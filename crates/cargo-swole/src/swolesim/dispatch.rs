@@ -207,6 +207,7 @@ pub enum Step {
 /// What a guest thread waits for without the lock.
 pub enum Blocked {
 	Io(reactor::Wait),
+	Poll(reactor::Poll),
 	/// Only other threads' turns, then continue the guest at `key`.
 	Yield {
 		key: u64,
@@ -226,6 +227,7 @@ impl Blocked {
 		match self {
 			Self::Yield { .. } => 0,
 			Self::Io(wait) => wait.run(before),
+			Self::Poll(poll) => poll.run(before),
 			Self::Syscall { nr, args, deadline, .. } => {
 				if let Some((at, _)) = deadline {
 					args[3] = std::ptr::from_ref(at).addr() as u64;
@@ -801,6 +803,9 @@ fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> 
 		return Err(unblocked(d, s, blocked, -(libc::EINTR as i64)));
 	}
 	let sleep = match &blocked {
+		Blocked::Poll(poll) => Some(reactor::Sleep::Io {
+			timed: poll.can_finish(),
+		}),
 		Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
 		Blocked::Syscall {
 			nr: libc::SYS_futex,
@@ -840,6 +845,19 @@ fn futex_word(mem: &Mem, addr: u64) -> Option<u32> {
 fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 	match blocked {
 		Blocked::Yield { key } => d.go(s, key),
+		Blocked::Poll(poll) => {
+			let next = poll.next;
+			if ret == -(libc::EINTR as i64) && signal::restarts(d, s).is_some() {
+				set_result(s, ret, next);
+				let handler = signal::deliver_masked(d, s, next, poll.original);
+				return d.go(s, handler);
+			}
+			match poll.resume(d, s, ret == 0) {
+				Outcome::Return(ret) => returned(d, s, ret, next),
+				Outcome::Block(blocked) => Step::Unlocked(blocked),
+				_ => unreachable!(),
+			}
+		}
 		Blocked::Io(wait) => {
 			let expired = ret == -(libc::ETIMEDOUT as i64);
 			assert!(expired || ret == -(libc::EINTR as i64), "unexpected reactor wake {ret}");
@@ -1466,28 +1484,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			8
 		}
-		libc::SYS_poll => {
-			assert_eq!(a[2], 0, "unsupported blocking poll");
-			assert!(a[1] <= 3, "unsupported poll descriptor count");
-			let len = a[1] as usize * std::mem::size_of::<libc::pollfd>();
-			assert!(
-				len == 0 || d.mem.covers(a[0], a[0] + len as u64),
-				"poll outside guest memory"
-			);
-			d.output(a[0], len as u64);
-			for i in 0..a[1] as usize {
-				// SAFETY: pollfd lies in the guest's buffer. poll permits unaligned buffers.
-				let p = unsafe { (a[0] as *mut libc::pollfd).add(i) };
-				let mut fd = unsafe { p.read_unaligned() };
-				assert!(
-					fd.fd >= 0 && fd.fd <= 2 && fd.events == 0,
-					"unsupported poll event or descriptor"
-				);
-				fd.revents = 0;
-				unsafe { p.write_unaligned(fd) };
-			}
-			0
-		}
+		libc::SYS_poll | libc::SYS_ppoll => return reactor::poll_fds(d, s, nr as i64, a, next),
 		libc::SYS_readlink | libc::SYS_readlinkat => {
 			let (dir, ptr, buf, len, call) = if nr as i64 == libc::SYS_readlink {
 				(libc::AT_FDCWD, a[0], a[1], a[2], "readlink")
@@ -1876,7 +1873,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			ret
 		}
-		libc::SYS_dup2 | libc::SYS_dup3 => {
+		libc::SYS_dup | libc::SYS_dup2 | libc::SYS_dup3 => {
 			let (old, new) = (a[0] as i32, a[1] as i32);
 			assert!(
 				!d.virtual_fds.contains_key(&old),
@@ -1886,11 +1883,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported dup3 flags {flags:#x}");
 			// The kernel placeholder must never survive exec, even if the guest
 			// sets FD_CLOEXEC later. Leave same-fd semantics to the original syscall.
-			let ret = if old != new && d.reactor.owns(old) {
+			let ret = if nr as i64 == libc::SYS_dup && d.reactor.owns(old) {
+				raw(libc::SYS_fcntl as u64, [a[0], libc::F_DUPFD_CLOEXEC as u64, 0, 0, 0, 0])
+			} else if old != new && d.reactor.owns(old) {
 				raw(libc::SYS_dup3 as u64, [a[0], a[1], libc::O_CLOEXEC as u64, 0, 0, 0])
 			} else {
 				raw(nr, a)
 			};
+			let new = ret as i32;
 			if ret >= 0 && old != new {
 				d.forget(new);
 				d.reactor.duplicate(old, new, flags);
@@ -2066,6 +2066,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let ret = raw(nr, a);
 			assert_eq!(ret, 0, "setup's ftruncate of {} failed", path.display());
 			0
+		}
+		// GStreamer's plugin loader flushes its pipe with fsync, which Linux refuses, and syncs the
+		// registry it wrote. Neither changes a byte the guest reads back.
+		libc::SYS_fsync | libc::SYS_fdatasync => {
+			let fd = a[0] as i32;
+			assert!(d.mode == 0, "its measured call synced descriptor {fd}");
+			if d.launch.pipes.contains(&fd) {
+				-(libc::EINVAL as i64)
+			} else {
+				assert!(d.written_fds.contains(&fd), "unsupported sync of guest descriptor {fd}");
+				let ret = raw(nr, a);
+				assert_eq!(ret, 0, "setup's sync of {} failed", observe::fd_path(fd).display());
+				0
+			}
 		}
 		libc::SYS_unlink | libc::SYS_unlinkat | libc::SYS_rmdir | libc::SYS_mkdir | libc::SYS_mkdirat => {
 			let (dir, ptr, flags, call) = match nr as i64 {

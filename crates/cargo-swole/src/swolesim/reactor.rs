@@ -813,6 +813,41 @@ pub fn check_deadlock(d: &mut Dbt, current: u64) {
 	d.checking_waits = true;
 }
 
+fn poll_args(
+	d: &Dbt,
+	s: &mut State,
+	timespec: bool,
+	timeout: u64,
+	mask: u64,
+	size: u64,
+) -> Result<(Option<u64>, u64), i64> {
+	let span = if timespec {
+		if timeout == 0 {
+			None
+		} else {
+			let sec = read_word(d, timeout);
+			let ns = read_word(d, timeout + 8);
+			if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+				return Err(INVALID);
+			}
+			Some(sec.saturating_mul(1_000_000_000).saturating_add(ns))
+		}
+	} else {
+		u64::try_from(timeout as i32).ok().map(|ms| ms * 1_000_000)
+	};
+	let original = s.sigmask;
+	if mask != 0 {
+		if size != 8 {
+			return Err(INVALID);
+		}
+		s.sigmask = read_word(d, mask) & !signal::UNBLOCKABLE;
+	}
+	Ok((span, original))
+}
+
+mod poll;
+pub use poll::{Poll, poll_fds};
+
 pub struct Wait {
 	file: Rc<File>,
 	pub next: u64,
@@ -1004,27 +1039,10 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 			return Outcome::Return(ret);
 		}
 		libc::SYS_epoll_wait | libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => {
-			let span = if nr == libc::SYS_epoll_pwait2 {
-				if a[3] == 0 {
-					None
-				} else {
-					let sec = read_word(d, a[3]);
-					let ns = read_word(d, a[3] + 8);
-					if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
-						return Outcome::Return(INVALID);
-					}
-					Some(sec.saturating_mul(1_000_000_000).saturating_add(ns))
-				}
-			} else {
-				u64::try_from(a[3] as i32).ok().map(|ms| ms * 1_000_000)
+			let mask = if nr == libc::SYS_epoll_wait { 0 } else { a[4] };
+			let Ok((span, original)) = poll_args(d, s, nr == libc::SYS_epoll_pwait2, a[3], mask, a[5]) else {
+				return Outcome::Return(INVALID);
 			};
-			let original = s.sigmask;
-			if nr != libc::SYS_epoll_wait && a[4] != 0 {
-				if a[5] != 8 {
-					return Outcome::Return(INVALID);
-				}
-				s.sigmask = read_word(d, a[4]) & !signal::UNBLOCKABLE;
-			}
 			if span == Some(0) {
 				s.sigmask = original;
 				return Outcome::Return(poll(d, &file, a[1], a[2] as i32));

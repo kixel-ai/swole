@@ -95,6 +95,93 @@ fn fixture() {
 			unsafe { libc::syscall(libc::SYS_exit, 0) };
 			unreachable!();
 		}
+		"poll-host" | "poll-measured" | "poll-mixed" => {
+			// SAFETY: the arrays and byte buffers cover each call and stay live through the joins.
+			unsafe {
+				let mut pipe = [-1; 2];
+				assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+				let read = libc::dup(pipe[0]);
+				assert!(read >= 0);
+				libc::close(pipe[0]);
+				let mut pair = [-1; 2];
+				assert_eq!(
+					libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+					0
+				);
+				let entry = |fd| libc::pollfd {
+					fd,
+					events: libc::POLLIN,
+					revents: -1,
+				};
+				let mut fds = [entry(read), entry(-2), entry(libc::dup(pair[0]))];
+				if list == "poll-host" {
+					fds[0] = entry(0);
+				} else if list == "poll-measured" {
+					request(START_INSTRUMENTATION, 0);
+				}
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 0), 0);
+				assert!(fds.iter().all(|p| p.revents == 0));
+				// A timeout ends a wait on the guest clock alone, and one with a pipe on the host's.
+				assert_eq!(libc::poll(&raw mut fds[2], 1, 10), 0);
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 1), 0);
+				for (index, writer) in [(2, pair[1]), (0, pipe[1])] {
+					let worker =
+						std::thread::spawn(move || assert_eq!(libc::write(writer, b"x".as_ptr().cast(), 1), 1));
+					assert_eq!(libc::ppoll(fds.as_mut_ptr(), 3, std::ptr::null(), std::ptr::null()), 1);
+					assert_eq!(fds[index].revents, libc::POLLIN);
+					let mut byte = 0u8;
+					assert_eq!(libc::read(fds[index].fd, (&raw mut byte).cast(), 1), 1);
+					worker.join().unwrap();
+				}
+				// A socket reports the normal-data bits Linux's do.
+				let mut out = libc::pollfd {
+					fd: pair[0],
+					events: libc::POLLOUT | libc::POLLWRNORM,
+					revents: 0,
+				};
+				assert_eq!(libc::poll(&raw mut out, 1, 0), 1);
+				assert_eq!(out.revents, libc::POLLOUT | libc::POLLWRNORM);
+				// A number closed before or during the wait reads as invalid.
+				let mut wake = [-1; 2];
+				assert_eq!(libc::pipe(wake.as_mut_ptr()), 0);
+				let copy = libc::dup(pair[0]);
+				let mut closing = [entry(wake[0]), entry(copy)];
+				let worker = std::thread::spawn(move || {
+					libc::close(copy);
+					assert_eq!(libc::write(wake[1], b"x".as_ptr().cast(), 1), 1);
+				});
+				assert!(libc::ppoll(closing.as_mut_ptr(), 2, std::ptr::null(), std::ptr::null()) >= 1);
+				assert_eq!(closing[1].revents, libc::POLLNVAL);
+				worker.join().unwrap();
+				// GStreamer's plugin loader flushes its pipe with fsync, which Linux refuses.
+				for sync in [libc::fsync, libc::fdatasync] {
+					assert_eq!(sync(pipe[1]), -1);
+					assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+				}
+				let file = std::fs::File::create("synced").unwrap();
+				assert_eq!(libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&file)), 0);
+				libc::close(pair[1]);
+				libc::close(pipe[1]);
+				fds[2].events = 0;
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 0), 2);
+				assert_eq!(fds[2].revents, libc::POLLHUP);
+				assert_eq!(fds[0].revents, libc::POLLHUP);
+				request(START_INSTRUMENTATION, 0);
+				std::hint::black_box(42);
+				request(STOP_INSTRUMENTATION, 0);
+				request(DUMP_STATS_AT, c"mixed".as_ptr() as u64);
+			}
+			return;
+		}
+		"sync-measured" => {
+			let mut pipe = [-1; 2];
+			// SAFETY: the array holds both descriptors.
+			assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+			request(START_INSTRUMENTATION, 0);
+			// SAFETY: fsync takes any descriptor.
+			unsafe { libc::fsync(pipe[1]) };
+			panic!("unexpected sync");
+		}
 		"spawn-command" => {
 			assert!(Command::new("true").status().unwrap().success());
 			return;
@@ -4287,6 +4374,9 @@ fn masked() {
 			assert_eq!(libc::syscall(nr, ep, &mut event, 1, arg, &0u64, 8usize), -1);
 			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 		}
+		assert_eq!(libc::raise(libc::SIGUSR1), 0);
+		assert_eq!(libc::syscall(libc::SYS_ppoll, 0usize, 0usize, 0usize, &0u64, 8usize), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 		let mut restored = 0u64;
 		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &original, &mut restored, 8), 0);
 		assert_eq!(restored, original | block);
@@ -4342,6 +4432,16 @@ fn main() { swole::main(); }
 		assert!(row["head"]["instructions"]["lower"].is_number(), "{name}");
 		assert!(row["head"]["instructions"]["upper"].is_number(), "{name}");
 	}
+}
+
+#[test]
+fn swolesim_poll() {
+	let dir = scratch("mixed-poll");
+	let out = bench(&dir, "poll-mixed", "", &[]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	reject_epoll("poll-host", "unsupported poll descriptor");
+	reject_epoll("poll-measured", "measured call polled a pipe");
+	reject_epoll("sync-measured", "measured call synced descriptor");
 }
 
 #[test]

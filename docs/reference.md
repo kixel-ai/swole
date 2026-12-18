@@ -373,6 +373,15 @@ or with `close_range`), read or set its close-on-exec flag, and exec once every 
 close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
 
+`poll` and `ppoll` answer for these sockets, `eventfd`s, and `inotify` files from their readiness
+in memory (a closed one reads as invalid, as Linux reports it), and for pipes the guest made from
+the host, in one wait that a change to either, a timeout, or a signal ends, as
+GStreamer's `GstPoll` waits on its plugin scanner. A timeout ends a wait on these files alone on
+the guest clock, and one that watches a pipe on the host's. A pipe in a measured call's `poll`,
+an `epoll` or `io_uring` descriptor, or a descriptor of any other kind, fails the run, except Rust's startup probe of the standard
+streams, which asks for no events and waits for none. `fsync` and `fdatasync` refuse a pipe, as
+Linux does, and pass a file setup wrote to the host.
+
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
 run takes a directory of its own there, so runs in one tree never read each other's reports, and removes it when it
