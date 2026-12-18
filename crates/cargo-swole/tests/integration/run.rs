@@ -3937,6 +3937,7 @@ fn main() { swole::main(); }
 		"signals",
 		"setup_writes",
 		"socketed",
+		"inet",
 		"pinned[1]",
 		"pinned[2]",
 	] {
@@ -4000,7 +4001,6 @@ fn main() { swole::main(); }
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
-		("inet", "non-loopback socket address"),
 		("outside", "non-loopback socket address"),
 		("nonblocking", "unsupported F_SETFL on guest descriptor"),
 		("overflow", "has overflowed its stack"),
@@ -4185,6 +4185,8 @@ fn swolesim_reactor() {
 		r#"mod reactor;
 #[swole::bench(setup = reactor::current_runtime)]
 fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); reactor::loopback(rt); }
+#[swole::bench(setup = reactor::current_runtime)]
+fn wildcard(rt: &mut tokio::runtime::Runtime) { reactor::wildcard(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
@@ -4253,7 +4255,15 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "idle", "readiness", "descriptors", "masked"]);
+	let first = run(&[
+		"current",
+		"workers",
+		"idle",
+		"readiness",
+		"descriptors",
+		"masked",
+		"wildcard",
+	]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);

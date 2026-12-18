@@ -387,6 +387,29 @@ pub(super) fn loopback(rt: &Runtime) {
 	}
 }
 
+/// Wildcard addresses are emulated as loopback addresses in SwoleSim.
+#[expect(dead_code, reason = "called by the generated SwoleSim fixture")]
+pub(super) fn wildcard(rt: &Runtime) {
+	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+	use tokio::io::AsyncWriteExt;
+	use tokio::net::{TcpListener, TcpStream};
+	for (wildcard, loopback) in [
+		(IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+		(IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+	] {
+		rt.block_on(async {
+			let listener = TcpListener::bind((wildcard, 0)).await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			assert_eq!(addr.ip(), loopback);
+			let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+			client.unwrap().write_all(b"ok").await.unwrap();
+			accepted.unwrap();
+		});
+		let socket = UdpSocket::bind((wildcard, 0)).unwrap();
+		assert_eq!(socket.local_addr().unwrap().ip(), loopback);
+	}
+}
+
 /// An IPv6-only socket takes no IPv4 peer: it neither binds to nor sends to a v4-mapped address.
 fn v6_only() {
 	let v4 = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -81,6 +81,11 @@ pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
 		libc::AF_INET6 if size >= 24 => IpAddr::V6(Ipv6Addr::from(load::<16>(d, addr + 8))),
 		_ => panic!("unsupported socket address family {family} or size {size}"),
 	};
+	let ip = match ip {
+		IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.into(),
+		IpAddr::V6(Ipv6Addr::UNSPECIFIED) => Ipv6Addr::LOCALHOST.into(),
+		ip => ip,
+	};
 	assert!(
 		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip),
 		"non-loopback socket address {ip}"
