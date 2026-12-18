@@ -225,6 +225,132 @@ fn ignored_signals_do_not_interrupt_a_wait() {
 }
 
 #[test]
+fn sysinfo_reports_the_pinned_guest_view() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut out = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
+	let address = out.as_mut_ptr() as u64;
+	d.mem.insert(
+		address,
+		address + std::mem::size_of::<libc::sysinfo>() as u64,
+		libc::PROT_READ | libc::PROT_WRITE,
+		None,
+	);
+	s.gpr[reg::RAX] = libc::SYS_sysinfo as u64;
+	s.gpr[reg::RDI] = address;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	// SAFETY: sysinfo filled the output after the guest range was registered.
+	let info = unsafe { out.assume_init() };
+	assert_eq!(info.totalram, 16 * 1024 * 1024 * 1024);
+	assert_eq!(info.freeram, info.totalram);
+	assert_eq!(info.procs, 1);
+	assert_eq!(info.mem_unit, 1);
+}
+
+#[test]
+fn prlimit64_tracks_nofile_and_rejects_untrusted_changes() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut new_limit: [u64; 2] = [4096, 4096];
+	let mut old_limit: [u64; 2] = [0, 0];
+	let new_address = new_limit.as_mut_ptr() as u64;
+	let old_address = old_limit.as_mut_ptr() as u64;
+	for address in [new_address, old_address] {
+		d.mem
+			.insert(address, address + 16, libc::PROT_READ | libc::PROT_WRITE, None);
+	}
+	s.gpr[reg::RAX] = libc::SYS_prlimit64 as u64;
+	s.gpr[reg::RDI] = 0;
+	s.gpr[reg::RSI] = libc::RLIMIT_NOFILE as u64;
+	s.gpr[reg::RDX] = new_address;
+	s.gpr[10] = old_address;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(old_limit, [1024, 4096]);
+	new_limit = [0, 0];
+	std::hint::black_box(new_limit);
+	s.gpr[reg::RDX] = 0;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(old_limit, [4096, 4096]);
+
+	new_limit = [4097, 4096];
+	std::hint::black_box(new_limit);
+	s.gpr[reg::RDX] = new_address;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::EINVAL as i64)));
+	new_limit = [4096, 4097];
+	std::hint::black_box(new_limit);
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::EPERM as i64)));
+
+	for (resource, limit) in [
+		(libc::RLIMIT_NOFILE, [4095, 4096]),
+		(libc::RLIMIT_NOFILE, [1024, 2048]),
+		(libc::RLIMIT_STACK, [state::STACK_SIZE - 1, state::STACK_SIZE]),
+		(libc::RLIMIT_NPROC, [1, 4096]),
+	] {
+		new_limit = limit;
+		std::hint::black_box(new_limit);
+		s.gpr[reg::RSI] = resource as u64;
+		assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| syscall(&mut d, s, 0))).is_err());
+	}
+}
+
+#[test]
+fn capget_negotiates_versions_and_returns_no_capabilities() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut header = [0xdead_beefu32, 0];
+	let mut data = [0xffff_ffffu32; 6];
+	let header_address = header.as_mut_ptr() as u64;
+	let data_address = data.as_mut_ptr() as u64;
+	d.mem.insert(
+		header_address,
+		header_address + 8,
+		libc::PROT_READ | libc::PROT_WRITE,
+		None,
+	);
+	d.mem.insert(
+		data_address,
+		data_address + 24,
+		libc::PROT_READ | libc::PROT_WRITE,
+		None,
+	);
+	s.gpr[reg::RAX] = libc::SYS_capget as u64;
+	s.gpr[reg::RDI] = header_address;
+	s.gpr[reg::RSI] = 0;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(header[0], 0x2008_0522);
+	s.gpr[reg::RSI] = data_address;
+	header[0] = 0xdead_beef;
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::EINVAL as i64)));
+	header[0] = 0x2008_0522;
+	std::hint::black_box(header[0]);
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(data, [0; 6]);
+	header[0] = 0x1998_0330;
+	data = [0xffff_ffff; 6];
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(&data[..3], &[0; 3]);
+	assert_eq!(&data[3..], &[0xffff_ffff; 3]);
+	header[0] = 0x2008_0522;
+	header[1] = (d.vpid() + 1) as u32;
+	std::hint::black_box(header[1]);
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::ESRCH as i64)));
+	let mut peer = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	scratch(&mut d, &mut peer, header[1] as u64);
+	data.fill(u32::MAX);
+	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
+	assert_eq!(data, [0; 6]);
+}
+
+#[test]
 fn fork_detaches_translations_and_registers_the_surviving_host_thread() {
 	let mut code = mem::code().unwrap();
 	let mut d = dbt(&mut code);

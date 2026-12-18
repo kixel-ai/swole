@@ -342,6 +342,10 @@ other than `/dev/null` opened for writing (`unsupported writable guest open`) or
 SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
+Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
+which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.
+Inherited standard streams are reported non-seekable.
+
 TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process. The IPv4
 and IPv6 wildcard addresses, `0.0.0.0` and `::`, are emulated as their family loopback address.
 SwoleSim assigns ephemeral ports deterministically and handles connections, datagrams,
@@ -502,8 +506,11 @@ which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the 
 `/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
 sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
 what the guest is told, not a limit: its allocations still come from the host, which may have less.
-The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported, as do
-`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads.
+The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, reports the same pinned
+16 GiB total and free memory, no swap, and uptime from the guest clock. `capget` reports an empty
+capability set for the guest process and its threads. Unknown positive IDs return `ESRCH`.
+`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo`
+crate's process refresh reads remain unsupported.
 `/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
