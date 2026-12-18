@@ -10,8 +10,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -92,7 +90,6 @@
               with pkgs;
               [
                 toolchain
-                quest-cli
                 just
                 jq
                 git
