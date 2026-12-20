@@ -24,7 +24,3 @@ Baseline: 2026-11-29, main at `8fb0079`.
 ## Scheduled
 
 - 2026-12-06 - a week after the last run
-
-## Required
-
-- [m1](/quest/m1/README.md) - runs once per milestone

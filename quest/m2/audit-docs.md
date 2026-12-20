@@ -16,7 +16,3 @@ All docs outside `quest/` (READMEs, `docs/`, comments, snippets, and export doc 
 ## Scheduled
 
 - 2026-12-06
-
-## Required
-
-- [m1](/quest/m1/README.md) - runs once per milestone

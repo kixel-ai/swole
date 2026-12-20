@@ -33,7 +33,3 @@ Check first:
 ## Scheduled
 
 - 2026-12-03 - a week after the previous run
-
-## Required
-
-- [After m0](/quest/m1/README.md) - runs once per milestone

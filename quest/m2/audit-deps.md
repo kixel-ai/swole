@@ -19,7 +19,3 @@ Direct dependencies across every ecosystem (Cargo manifests, flake inputs, toolc
 ## Scheduled
 
 - 2026-12-03 - a week after the last run
-
-## Required
-
-- [m1](/quest/m1/README.md) - runs once per milestone
