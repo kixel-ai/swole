@@ -973,6 +973,11 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 /// compares, so its build products stay warm for the next side and the next compare.
 fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 	let path = tree.to_str().ok_or("compare's worktree path is not UTF-8")?;
+	// A repository cloned again at the same path, as a restarted CI runner's is, does not know the
+	// worktree the clone before it made, and git adds none over a directory that is there.
+	if tree.join(".git").exists() && git(tree, &["rev-parse", "--git-dir"]).is_err() {
+		std::fs::remove_dir_all(tree).map_err(|e| format!("cannot remove {}: {e}", tree.display()))?;
+	}
 	if tree.join(".git").exists() {
 		git(tree, &["checkout", "--quiet", "--detach", "--force", sha])?;
 		// A lockfile the commit does not track is one an earlier side's build resolved, which
@@ -1137,6 +1142,38 @@ mod tests {
 			args(&["--locked", "--target-dir=/t", "--", "--target-dir", "c"])
 		);
 		assert_eq!(retarget(&[], "/t"), args(&["--target-dir=/t"]));
+	}
+
+	#[test]
+	fn checks_out_from_a_repository_cloned_again() {
+		let scratch = crate::cargo::Scratch::create().unwrap();
+		let (top, tree) = (scratch.0.join("repo"), scratch.0.join("tree"));
+		let clone = |text: &str| {
+			let _ = std::fs::remove_dir_all(&top);
+			std::fs::create_dir(&top).unwrap();
+			std::fs::write(top.join("file"), text).unwrap();
+			git(&top, &["init", "--quiet"]).unwrap();
+			git(&top, &["add", "file"]).unwrap();
+			let identity = [
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+			];
+			git(&top, &[&identity[..], &["commit", "--quiet", "-m", text]].concat()).unwrap();
+			git(&top, &["rev-parse", "HEAD"]).unwrap()
+		};
+		for text in ["first", "second"] {
+			let sha = clone(text);
+			checkout(&top, &tree, &sha).unwrap();
+			assert_eq!(std::fs::read_to_string(tree.join("file")).unwrap(), text);
+			// What a build leaves stays for the next side of the same clone.
+			std::fs::write(tree.join("built"), text).unwrap();
+			checkout(&top, &tree, &sha).unwrap();
+			assert_eq!(std::fs::read_to_string(tree.join("built")).unwrap(), text);
+		}
 	}
 
 	#[test]
