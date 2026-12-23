@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.2.0...swole-macros-v0.3.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] surface bench timing windows and withhold unreliable per-call verdicts ([#408](https://github.com/kixel-ai/swole/pull/408))
+- [**breaking**] replace exact crate-version lockstep with wire protocol versioning ([#342](https://github.com/kixel-ai/swole/pull/342))
+
+### Other
+
+- *(deps)* audit dependencies and switch TOML formatting to tombi ([#423](https://github.com/kixel-ai/swole/pull/423))
+- [**breaking**] count sim and inspect under SwoleSim alone, deleting Valgrind ([#343](https://github.com/kixel-ai/swole/pull/343))
+- close the prune epic with the surviving two-mode surface ([#345](https://github.com/kixel-ai/swole/pull/345))
+- [**breaking**] count bench with read() over five basic hardware events ([#337](https://github.com/kixel-ai/swole/pull/337))
+
 ## [0.2.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.1.3...swole-macros-v0.2.0) - 2026-12-12
 
 ### Added

@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.2.0...cargo-swole-v0.3.0) - 2026-12-23
+
+### Added
+
+- *(swolesim)* count CPython and Node programs ([#415](https://github.com/kixel-ai/swole/pull/415))
+- *(swolesim)* answer poll, ppoll, dup, and fsync for GStreamer's plugin scanner ([#410](https://github.com/kixel-ai/swole/pull/410))
+- [**breaking**] surface bench timing windows and withhold unreliable per-call verdicts ([#408](https://github.com/kixel-ai/swole/pull/408))
+- *(swolesim)* fork a guest holding reactor descriptors ([#373](https://github.com/kixel-ai/swole/pull/373))
+- *(swolesim)* show every launch one fixed path for its own executable ([#374](https://github.com/kixel-ai/swole/pull/374))
+- *(swolesim)* emulate io_uring for moq-uring's rings ([#363](https://github.com/kixel-ai/swole/pull/363))
+- *(swolesim)* serve the guest's own command line ([#369](https://github.com/kixel-ai/swole/pull/369))
+- *(swolesim)* handle setup's descriptor flags, statfs, and inotify ([#357](https://github.com/kixel-ai/swole/pull/357))
+- *(swolesim)* synthesize a pinned /proc/meminfo ([#365](https://github.com/kixel-ai/swole/pull/365))
+- *(swolesim)* synthesize the kernel files the one CPU shows ([#354](https://github.com/kixel-ai/swole/pull/354))
+- *(sim)* emulate loopback TCP and UDP in the guest reactor ([#355](https://github.com/kixel-ai/swole/pull/355))
+- *(swolesim)* emulate epoll, eventfd and Unix stream pairs for Tokio ([#350](https://github.com/kixel-ai/swole/pull/350))
+- *(swolesim)* keep setup stat series across checkouts and run shell pipes ([#348](https://github.com/kixel-ai/swole/pull/348))
+- *(sim)* SwoleSim lets setup write files and make sockets ([#349](https://github.com/kixel-ai/swole/pull/349))
+- *(sim)* print only the 50 costliest benchmarks on a large standalone suite ([#346](https://github.com/kixel-ai/swole/pull/346))
+- [**breaking**] replace exact crate-version lockstep with wire protocol versioning ([#342](https://github.com/kixel-ai/swole/pull/342))
+- *(swolesim)* trap guest writes to writable and executable code ([#340](https://github.com/kixel-ai/swole/pull/340))
+- *(swolesim)* guest threads, signals, and execve for --program ([#327](https://github.com/kixel-ai/swole/pull/327))
+
+### Fixed
+
+- use SYS_gettid syscall for glibc 2.28 compatibility and scope nix-cache ([#422](https://github.com/kixel-ai/swole/pull/422))
+- check the base out again after the repository is cloned again ([#418](https://github.com/kixel-ai/swole/pull/418))
+- support setup chdir in SwoleSim ([#398](https://github.com/kixel-ai/swole/pull/398))
+- *(sim)* stabilize program series across systemd scopes ([#399](https://github.com/kixel-ai/swole/pull/399))
+- *(metrics)* raise metrics.json size cap to 8 MiB inflated limit ([#394](https://github.com/kixel-ai/swole/pull/394))
+- *(test)* strip MBX_CARGO_SHIM_NOTE from sandboxed test launch env ([#395](https://github.com/kixel-ai/swole/pull/395))
+- *(sim)* keep AMX tile data off signal stacks and repair host-dependent checks ([#366](https://github.com/kixel-ai/swole/pull/366))
+- *(test)* pack macOS line tables so panic backtraces keep their lines ([#367](https://github.com/kixel-ai/swole/pull/367))
+- *(sim)* answer a futex wait whose word moved before it sleeps ([#362](https://github.com/kixel-ai/swole/pull/362))
+- *(sim)* keep the dynamic loader's library search out of SwoleSim's reported files ([#352](https://github.com/kixel-ai/swole/pull/352))
+- *(sim)* fail on an unpinnable library before any job runs, and close out agent-profiling ([#339](https://github.com/kixel-ai/swole/pull/339))
+
+### Other
+
+- *(deps)* audit dependencies and switch TOML formatting to tombi ([#423](https://github.com/kixel-ai/swole/pull/423))
+- Synthesize deterministic sysinfo, capget, and startup queries for CPython and Node in SwoleSim ([#407](https://github.com/kixel-ai/swole/pull/407))
+- Drop cargo-config2 from cargo-swole's dependency graph ([#406](https://github.com/kixel-ai/swole/pull/406))
+- Eliminate paired bench build and launch bias on identical sources ([#397](https://github.com/kixel-ai/swole/pull/397))
+- SwoleSim takes a guest socket on the wildcard address ([#404](https://github.com/kixel-ai/swole/pull/404))
+- Fuse clippy into test builds in justfile and CI ([#302](https://github.com/kixel-ai/swole/pull/302))
+- check main queue candidates on public Linux runners ([#379](https://github.com/kixel-ai/swole/pull/379))
+- fold the preload's waits, locks and pinned clock to one definition each ([#353](https://github.com/kixel-ai/swole/pull/353))
+- *(sim)* report typed SwoleSim observations ([#356](https://github.com/kixel-ai/swole/pull/356))
+- [**breaking**] count sim and inspect under SwoleSim alone, deleting Valgrind ([#343](https://github.com/kixel-ai/swole/pull/343))
+- close the prune epic with the surviving two-mode surface ([#345](https://github.com/kixel-ai/swole/pull/345))
+- [**breaking**] slim diagnostics and doctor to surviving measures ([#341](https://github.com/kixel-ai/swole/pull/341))
+- [**breaking**] delete sim result caching, keeping the measured-read guard and series identity ([#336](https://github.com/kixel-ai/swole/pull/336))
+- [**breaking**] count bench with read() over five basic hardware events ([#337](https://github.com/kixel-ai/swole/pull/337))
+
 ## [0.2.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.3...cargo-swole-v0.2.0) - 2026-12-12
 
 ### Added
