@@ -3337,7 +3337,8 @@ mod tests {
 			let status = Command::new("git").args(step).current_dir(&repo).status().unwrap();
 			assert!(status.success(), "git {step:?}");
 		}
-		let env = fixture.env(&[]);
+		// Disable Cargo's default net.retry backoff so the expected failed fetches fail immediately.
+		let env = fixture.env(&[("CARGO_NET_RETRY", "0")]);
 		// Online, once, to put the patch's repository in the Cargo home, then the network is gone.
 		let status = Command::new("cargo")
 			.arg("check")

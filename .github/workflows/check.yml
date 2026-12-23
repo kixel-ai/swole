@@ -5,6 +5,11 @@ name: Check
 on:
   push:
     branches: [main]
+    # Skip post-merge macOS and Windows runs on quest- and docs-only pushes; default to running on
+    # everything else so build- or checkout-affecting files (such as `.gitattributes`) cannot be missed.
+    paths-ignore:
+      - "quest/**"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       kodecs:

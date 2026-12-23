@@ -67,10 +67,14 @@
                   "--package"
                   "cargo-swole"
                 ];
+                # Strip the toolchain's store path from std panic locations so the runtime closure
+                # does not pull in rustc, rust-src, clippy, rust-analyzer, and cross targets (~1.4 GiB).
+                RUSTFLAGS = "--remap-path-prefix=${toolchain}=/rustc";
+                disallowedReferences = [ toolchain ];
                 nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
                 postInstall = lib.optionalString linux ''
                   for bin in swole cargo-swole; do
-                    wrapProgram $out/bin/$bin --prefix PATH : ${pkgs.binutils}/bin
+                    wrapProgram $out/bin/$bin --prefix PATH : ${pkgs.binutils-unwrapped}/bin
                   done
                 '';
                 # The tests run swole end to end: `just test` runs them.

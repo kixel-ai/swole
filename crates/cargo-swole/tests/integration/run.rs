@@ -4023,9 +4023,15 @@ fn main() { swole::main(); }
 	)
 	.unwrap();
 	let exe = env!("CARGO_BIN_EXE_swole");
-	let run = |name: &str, aslr: bool, value: &str| {
-		let label = format!("a/benches/e.rs::{name}");
-		std::fs::write(repo.join("selected"), &label).unwrap();
+	let label = |name: &str| format!("a/benches/e.rs::{name}");
+	let run_many = |names: &[&str], aslr: bool, value: &str, static_reloc: bool, tag: &str| {
+		let selected = format!("selected-{tag}");
+		let report_file = format!("report-{tag}.json");
+		let list = names
+			.iter()
+			.map(|name| format!("{}\n", label(name)))
+			.collect::<String>();
+		std::fs::write(repo.join(&selected), &list).unwrap();
 		let mut command = if aslr {
 			Command::new(exe)
 		} else {
@@ -4033,68 +4039,113 @@ fn main() { swole::main(); }
 			command.args(["x86_64", "--addr-no-randomize", exe]);
 			command
 		};
-		if name == "low_mappings" {
+		if static_reloc {
 			command
 				.env_remove("CARGO_ENCODED_RUSTFLAGS")
 				.env("RUSTFLAGS", "-C relocation-model=static");
 		}
-		command.args(["sim", "--report", "report.json"]);
-		if !name.is_empty() {
-			command.args(["--benchmarks", "selected"]);
-		}
 		command
-			.args(["--", "--bench", "e"])
+			.args([
+				"sim",
+				"--report",
+				&report_file,
+				"--benchmarks",
+				&selected,
+				"--",
+				"--bench",
+				"e",
+			])
 			.env("SIM_FIXTURE_EXTRA", value)
 			.env("SIM_UNPINNED", "yes")
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.current_dir(&*repo);
-		if name == "low_mappings" {
+		if static_reloc {
 			// Scope the relocation model to the guest, leaving host proc macros position independent.
 			command.args(["--target", "x86_64-unknown-linux-gnu"]);
 		}
 		let output = command.output().unwrap();
-		let row = if output.status.success() {
+		let benchmarks = if output.status.success() {
 			let report: serde_json::Value =
-				serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
-			Some(report["benchmarks"][&label].clone())
+				serde_json::from_slice(&std::fs::read(repo.join(&report_file)).unwrap()).unwrap();
+			Some(report["benchmarks"].clone())
 		} else {
 			None
 		};
-		(String::from_utf8_lossy(&output.stderr).into_owned(), row)
+		(String::from_utf8_lossy(&output.stderr).into_owned(), benchmarks)
 	};
-	let success = |aslr, value| {
-		let (err, row) = run("dropped", aslr, value);
-		row.unwrap_or_else(|| panic!("{err}"))
+	let ok = |names: &[&str], aslr: bool, value: &str, static_reloc: bool, tag: &str| {
+		let (err, benchmarks) = run_many(names, aslr, value, static_reloc, tag);
+		benchmarks.unwrap_or_else(|| panic!("{err}"))
 	};
+	fn row<'a>(benchmarks: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+		&benchmarks[format!("a/benches/e.rs::{name}")]
+	}
 
-	let first = success(true, "abc");
-	let repeat = success(true, "abc");
-	assert_eq!(first["head"], repeat["head"]);
-	assert_eq!(first["functions"], repeat["functions"]);
+	// Batch independent passing benchmarks into one `swole sim` run, then repeat the three
+	// exactness checks in one second run, instead of spawning Cargo and probe once per benchmark.
+	let passing = [
+		"dropped",
+		"short_loop_branches",
+		"absolute_sleep",
+		"jit_code",
+		"patched_code",
+		"read_code",
+		"cache_geometry",
+		"signals",
+		"setup_writes",
+		"socketed",
+		"inet",
+		"pinned[1]",
+		"pinned[2]",
+		"spawn",
+		"handed",
+		"rep_forward",
+		"rep_backward",
+		"rep_empty",
+		"rep_scan",
+		"gather_three",
+		"gather_none",
+	];
+	let first = ok(&passing, true, "abc", false, "first");
+	let repeat = ok(
+		&["dropped", "setup_writes", "patched_code"],
+		true,
+		"abc",
+		false,
+		"repeat",
+	);
+
+	let first_dropped = row(&first, "dropped");
+	let repeat_dropped = row(&repeat, "dropped");
+	assert_eq!(first_dropped["head"], repeat_dropped["head"]);
+	assert_eq!(first_dropped["functions"], repeat_dropped["functions"]);
 	if Command::new("setarch")
 		.args(["x86_64", "--addr-no-randomize", "true"])
 		.status()
 		.unwrap()
 		.success()
 	{
-		let fixed = success(false, "abc");
-		assert_eq!(first["head"], fixed["head"]);
-		assert_eq!(first["functions"], fixed["functions"]);
+		let fixed = ok(&["dropped"], false, "abc", false, "no-aslr");
+		let fixed_dropped = row(&fixed, "dropped");
+		assert_eq!(first_dropped["head"], fixed_dropped["head"]);
+		assert_eq!(first_dropped["functions"], fixed_dropped["functions"]);
 	}
-	assert_eq!(first["variables"], serde_json::json!(["SIM_FIXTURE_EXTRA"]));
+	assert_eq!(first_dropped["variables"], serde_json::json!(["SIM_FIXTURE_EXTRA"]));
 	assert!(
-		first["files"]
+		first_dropped["files"]
 			.as_array()
 			.unwrap()
 			.iter()
 			.any(|file| file.as_str().unwrap().contains("a/fixture.bin"))
 	);
+	assert_eq!(first_dropped["head"]["retained_bytes"]["value"], -10);
+	let longer = ok(&["dropped"], true, "longer", false, "longer");
+	assert_ne!(first_dropped["env"], row(&longer, "dropped")["env"]);
 
-	assert_eq!(first["head"]["retained_bytes"]["value"], -10);
-	assert_ne!(first["env"], success(true, "longer")["env"]);
+	let low = ok(&["low_mappings"], true, "abc", true, "low");
+	assert_eq!(row(&low, "low_mappings")["threaded"], false, "{low}");
 	for name in [
-		"low_mappings",
 		"short_loop_branches",
 		"absolute_sleep",
 		"jit_code",
@@ -4108,44 +4159,35 @@ fn main() { swole::main(); }
 		"pinned[1]",
 		"pinned[2]",
 	] {
-		let (err, row) = run(name, true, "abc");
-		let row = row.unwrap_or_else(|| panic!("{err}"));
-		assert_eq!(row["threaded"], false, "{row}");
+		let entry = row(&first, name);
+		assert_eq!(entry["threaded"], false, "{entry}");
 	}
 	// What setup wrote, and the socket it bound, are its own, so its count repeats, and the paths
 	// it wrote are its inputs.
-	let [wrote, again] = [(); 2].map(|()| {
-		let (err, row) = run("setup_writes", true, "abc");
-		row.unwrap_or_else(|| panic!("{err}"))
-	});
-	assert_eq!(wrote["head"], again["head"]);
+	let wrote = row(&first, "setup_writes");
+	assert_eq!(wrote["head"], row(&repeat, "setup_writes")["head"]);
 	let files = wrote["files"].to_string();
 	for call in ["mkdir", "rename", "rename-to", "rmdir", "unlink", "bind", "connect"] {
 		assert!(files.contains(&format!("{call} 0 ")), "{call}: {files}");
 	}
 	// Another thread's work counts, and labels the count threaded.
 	for name in ["spawn", "handed"] {
-		let (err, row) = run(name, true, "abc");
-		let row = row.unwrap_or_else(|| panic!("{err}"));
-		assert_eq!(row["threaded"], true, "{row}");
+		let entry = row(&first, name);
+		assert_eq!(entry["threaded"], true, "{entry}");
 	}
-	let (_, handed) = run("handed", true, "abc");
 	assert!(
-		handed.unwrap()["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
+		row(&first, "handed")["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
 		"the worker's loop counts"
 	);
 	// Writable code's traps and retranslations repeat exactly, as each call is attributed.
-	let [patched, again] = [(); 2].map(|()| {
-		let (err, row) = run("patched_code", true, "abc");
-		row.unwrap_or_else(|| panic!("{err}"))
-	});
-	assert_eq!(patched["head"], again["head"]);
-	assert_eq!(patched["functions"], again["functions"]);
+	let patched = row(&first, "patched_code");
+	let patched_again = row(&repeat, "patched_code");
+	assert_eq!(patched["head"], patched_again["head"]);
+	assert_eq!(patched["functions"], patched_again["functions"]);
 	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
 	// counts its instruction alone), backward as forward, and an early exit stops the count.
 	let counts = |name: &str| {
-		let (err, row) = run(name, true, "abc");
-		let head = &row.unwrap_or_else(|| panic!("{err}"))["head"];
+		let head = &row(&first, name)["head"];
 		["instructions", "data reads", "data writes"].map(|measure| head[measure]["value"].as_f64().unwrap() as i64)
 	};
 	let [forward, backward, empty, scan] = ["rep_forward", "rep_backward", "rep_empty", "rep_scan"].map(counts);
@@ -4158,29 +4200,52 @@ fn main() { swole::main(); }
 		assert_eq!(less(counts("gather_three"), counts("gather_none"))[1..], [3, 0]);
 	}
 
-	for (name, expected) in [
-		("getenv", "its measured call read the environment variable SIM_UNPINNED"),
-		("direct", "its measured call read the environment array"),
-		("file", "its measured call called"),
-		("executable_path", "its measured call called readlink on /proc/self/exe"),
-		("measured_write", "its measured call wrote "),
-		("measured_create", "its measured call called openat on "),
-		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
-		("measured_mkdir", "its measured call called mkdir on "),
-		("measured_bind", "its measured call called bind on "),
-		("outside", "non-loopback socket address"),
-		("nonblocking", "unsupported F_SETFL on guest descriptor"),
-		("overflow", "has overflowed its stack"),
-		("overflow", "SwoleSim's guest died of signal 6"),
+	let failures: &[(&str, &[&str])] = &[
+		(
+			"getenv",
+			&["its measured call read the environment variable SIM_UNPINNED"],
+		),
+		("direct", &["its measured call read the environment array"]),
+		("file", &["its measured call called"]),
+		(
+			"executable_path",
+			&["its measured call called readlink on /proc/self/exe"],
+		),
+		("measured_write", &["its measured call wrote "]),
+		("measured_create", &["its measured call called openat on "]),
+		("pinned[3]", &["asks for more than the one CPU sim pins every count to"]),
+		("measured_mkdir", &["its measured call called mkdir on "]),
+		("measured_bind", &["its measured call called bind on "]),
+		("outside", &["non-loopback socket address"]),
+		("nonblocking", &["unsupported F_SETFL on guest descriptor"]),
+		(
+			"overflow",
+			&["has overflowed its stack", "SwoleSim's guest died of signal 6"],
+		),
 		// Its first, unmeasured call replaces the harness with true.
 		(
 			"exec",
-			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
+			&["SwoleSim should measure a/benches/e.rs::exec alone, but measured []"],
 		),
-	] {
-		let (err, row) = run(name, true, "abc");
-		assert!(row.is_none() && err.contains(expected), "{err}");
-	}
+	];
+	let next = std::sync::atomic::AtomicUsize::new(0);
+	std::thread::scope(|scope| {
+		for _ in 0..4 {
+			scope.spawn(|| {
+				loop {
+					let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+					let Some(&(name, expected)) = failures.get(i) else {
+						break;
+					};
+					let (err, benchmarks) = run_many(&[name], true, "abc", false, &format!("fail-{i}"));
+					assert!(benchmarks.is_none(), "{name}: unexpectedly succeeded");
+					for needle in expected {
+						assert!(err.contains(needle), "{name}: missing {needle:?} in {err}");
+					}
+				}
+			});
+		}
+	});
 }
 
 /// SwoleSim counts what every guest thread runs while a benchmark counts, and labels such a count
