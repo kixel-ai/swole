@@ -1,6 +1,7 @@
 name: Check
 
-# Runs after each push to main; pull requests run `just ci` locally instead.
+# Runs native macOS and Windows checks after each push to main; Linux `just ci` already gates
+# every merge candidate in `queue.yml`, and pull requests run `just ci` locally before pushing.
 on:
   push:
     branches: [main]
@@ -24,13 +25,13 @@ concurrency:
   group: check-${{ github.ref }}
 
 jobs:
-  check:
-    # x86_64, where the tests count under SwoleSim; hosted, which costs a public repository
-    # nothing. Its VM exposes no perf counters, which the perf test accepts, saying so.
-    runs-on: ubuntu-24.04
+  # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
+  macos:
+    runs-on: macos-15
     if: ${{ !inputs.kodecs }}
-    # Backstop a hang instead of holding the runner for the 6-hour default.
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,40 +47,6 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: |
-          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
-          echo "Quest revision $rev"
-          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
-          "$RUNNER_TEMP/quest/bin/quest" --version
-          export PATH="$RUNNER_TEMP/quest/bin:$PATH"
-          nix develop --command just ci
-        env:
-          # A fresh checkout rebuilds swole itself whole, so incremental state is only cache weight.
-          CARGO_INCREMENTAL: 0
-      - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          # The same paths, or the save writes a cache no restore matches.
-          path: *cargo-paths
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
-
-  # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
-  macos:
-    runs-on: macos-15
-    if: ${{ !inputs.kodecs }}
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: 0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      - id: cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *cargo-paths
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
       - run: nix develop --command just test
       - run: nix develop --command just doc
