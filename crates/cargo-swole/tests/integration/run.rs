@@ -238,6 +238,17 @@ fn fixture() {
 			request(DUMP_STATS_AT, name.as_ptr() as u64);
 			return;
 		}
+		"runtime" => {
+			runtime::queries();
+			runtime::maps();
+			runtime::spawn();
+			request(ZERO_STATS, 0);
+			request(START_INSTRUMENTATION, 0);
+			runtime::pipe();
+			request(STOP_INSTRUMENTATION, 0);
+			request(DUMP_STATS_AT, c"runtime".as_ptr() as u64);
+			return;
+		}
 		case if case.starts_with("uring-") => return uring::refuse(case),
 		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
@@ -4266,7 +4277,34 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 }
 
 mod reactor;
+mod runtime;
 mod uring;
+
+#[test]
+fn linux_runtime() {
+	runtime::pipe();
+	runtime::queries();
+	runtime::maps();
+	runtime::spawn();
+}
+
+/// SwoleSim answers what CPython, Node, and `Command` ask as they start as Linux does, and counts
+/// a nonblocking pipe the same each run, inside a measured call.
+#[test]
+fn swolesim_starts_language_runtimes() {
+	let dir = scratch("swolesim-runtime");
+	let run = || {
+		let out = bench(&dir, "runtime", "", &["--report", "report.json"]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		report["benchmarks"]["runtime"].clone()
+	};
+	let first = run();
+	assert_eq!(first["threaded"], false, "{first}");
+	let second = run();
+	assert_eq!((&first["head"], &first["env"]), (&second["head"], &second["env"]));
+}
 
 #[test]
 fn linux_uring() {

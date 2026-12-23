@@ -2,7 +2,7 @@
 //! translator on the new image in the same process, so every process a guest starts is
 //! translated and counted, each image writing a report of its own.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -40,12 +40,21 @@ pub struct Launch {
 	pub sigmask: u64,
 	/// The signals the guest ignores, which an `execve` keeps.
 	pub ignored: u64,
-	/// The guest's descriptors of pipes it made, which an `execve` keeps unless close-on-exec.
-	pub pipes: BTreeSet<i32>,
+	/// The guest's descriptors of host pipes it made, which an `execve` keeps unless close-on-exec.
+	pub pipes: BTreeMap<i32, Pipe>,
 	/// The guest's virtual soft `RLIMIT_NOFILE`, whose hard limit is pinned at 4096.
 	pub nofile_soft: u64,
 	/// The runner's launch's own path and the one the guest sees, when it staged one.
 	pub pin: Option<Pin>,
+}
+
+/// What carries bytes between guest processes, on the host: only what they wrote, which is pinned
+/// already.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Pipe {
+	Bytes,
+	/// A `SOCK_SEQPACKET` socketpair, over which std's `Command` learns of a child's failed exec.
+	Packets,
 }
 
 /// The fixed path SwoleSim shows a guest for the runner's staged executable, whose own path
@@ -84,7 +93,7 @@ impl Launch {
 			tsc: 1 << 32,
 			sigmask: 0,
 			ignored: 0,
-			pipes: BTreeSet::new(),
+			pipes: BTreeMap::new(),
 			nofile_soft: 1024,
 		}
 	}
@@ -240,9 +249,9 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 			.launch
 			.pipes
 			.iter()
-			.copied()
+			.map(|(&fd, &pipe)| (fd, pipe))
 			// SAFETY: F_GETFD reads a descriptor's flags.
-			.filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0)
+			.filter(|&(fd, _)| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0)
 			.collect(),
 		..d.launch.clone()
 	};

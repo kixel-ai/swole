@@ -13,6 +13,7 @@ use std::path::Path;
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
 use super::observe::{self, Observations};
+use super::process::Pipe;
 use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
@@ -1225,6 +1226,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let vpid = d.vpid();
 	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
+		// A child reports a failed exec to the process that forked it over one of these, so it is the
+		// host's, as a pipe is.
+		libc::SYS_socketpair if a[1] as i32 & !libc::SOCK_CLOEXEC == libc::SOCK_SEQPACKET => {
+			assert!(a[0] as i32 == libc::AF_UNIX && a[2] == 0, "unsupported socketpair");
+			host_pair(d, nr, a, a[3], Pipe::Packets)
+		}
 		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair | libc::SYS_inotify_init1 => {
 			reactor::create(d, nr as i64, a)
 		}
@@ -1307,6 +1314,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_ioctl if a[1] == libc::FIONBIO && d.reactor.owns(a[0] as i32) => {
 			return reactor::syscall(d, s, nr as i64, a, next);
+		}
+		libc::SYS_ioctl if a[1] == libc::FIOCLEX => {
+			let set = [a[0], libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0];
+			if d.reactor.owns(a[0] as i32) {
+				return reactor::syscall(d, s, libc::SYS_fcntl, set, next);
+			}
+			assert!(d.mode == 0, "its measured call set descriptor {} close-on-exec", a[0]);
+			raw(libc::SYS_fcntl as u64, set)
 		}
 		libc::SYS_mmap => mmap(d, a),
 		libc::SYS_munmap => {
@@ -1424,6 +1439,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			d.clock += 1000;
 			// SAFETY: the guest's timespec.
 			unsafe { *(a[1] as *mut [u64; 2]) = [d.clock / 1_000_000_000, d.clock % 1_000_000_000] };
+			0
+		}
+		libc::SYS_clock_getres => {
+			// Every clock the guest names is the one guest clock, which moves 1 µs a read.
+			assert!(a[0] <= libc::CLOCK_TAI as u64, "unsupported clock {}", a[0] as i32);
+			if a[1] != 0 {
+				assert!(d.mem.covers(a[1], a[1] + 16), "clock_getres outside guest memory");
+				d.output(a[1], 16);
+				// SAFETY: the guest's timespec, checked above.
+				unsafe { (a[1] as *mut [u64; 2]).write_unaligned([0, 1000]) };
+			}
 			0
 		}
 		libc::SYS_gettimeofday => {
@@ -1584,9 +1610,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let real = d.launched(name);
 			let a = reaching(a, usize::from(nr as i64 == libc::SYS_openat), real.as_ref());
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
-			if name == b"/proc/self/maps" {
+			let by_pid = name == format!("/proc/{}/maps", d.vpid()).as_bytes();
+			if name == b"/proc/self/maps" || by_pid {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
-				let maps = d.mem.proc_maps();
+				let maps = d.mem.proc_maps(by_pid);
+				if by_pid {
+					// These paths follow the host, and move the count of what reads them. The key names no
+					// process, whose id can differ each run, and the rest of the text follows the guest.
+					let paths = Vec::from_iter(d.mem.installed()).join("\0");
+					d.observe
+						.metadata(std::path::Path::new("/proc/self/maps"), blake3::hash(paths.as_bytes()));
+				}
 				virtual_file(&mut d.virtual_fds, "/proc/self/maps", maps.as_bytes(), false)
 			} else if own_cmdline(name, d.vpid()) {
 				// The image's own argv, which its stack already holds, so a measured call may read it.
@@ -1721,6 +1755,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::RLIMIT_STACK => [state::STACK_SIZE; 2],
 				libc::RLIMIT_NOFILE => [d.launch.nofile_soft, 4096],
 				libc::RLIMIT_NPROC => [4096; 2],
+				libc::RLIMIT_AS | libc::RLIMIT_DATA => [libc::RLIM_INFINITY; 2],
 				resource => panic!("unsupported prlimit64 resource {resource}"),
 			};
 			if a[2] != 0 {
@@ -1820,7 +1855,23 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			);
 			ret
 		}
-		libc::SYS_getrusage => panic!("unsupported host resource usage query (getrusage)"),
+		libc::SYS_getrusage => {
+			assert_eq!(a[0] as i32, libc::RUSAGE_SELF, "unsupported getrusage target");
+			let len = std::mem::size_of::<libc::rusage>() as u64;
+			assert!(d.mem.covers(a[1], a[1] + len), "getrusage outside guest memory");
+			d.output(a[1], len);
+			d.clock += 1000;
+			// SAFETY: every field is an integer, for which zero is valid.
+			let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+			// What the guest's process CPU clock reads, all of it the guest's own.
+			usage.ru_utime = libc::timeval {
+				tv_sec: (d.clock / 1_000_000_000) as i64,
+				tv_usec: (d.clock % 1_000_000_000 / 1000) as i64,
+			};
+			// SAFETY: the guest output range was checked above.
+			unsafe { (a[1] as *mut libc::rusage).write_unaligned(usage) };
+			0
+		}
 		libc::SYS_close => {
 			let ret = raw(nr, a);
 			d.forget(a[0] as i32);
@@ -1844,7 +1895,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					.chain(d.written_fds.iter().copied())
 					.chain(d.socket_fds.iter().copied())
 					.chain(d.virtual_fds.keys().copied())
-					.chain(d.launch.pipes.iter().copied())
+					.chain(d.launch.pipes.keys().copied())
 					.filter(|&fd| within(fd))
 					.collect();
 				for fd in closed {
@@ -1860,19 +1911,19 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// A blocking read waits for the writer, so a read to its end gets the same bytes
 			// whatever the host's timing, though how each read splits them can differ.
 			let flags = if nr as i64 == libc::SYS_pipe2 { a[1] as i32 } else { 0 };
-			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported pipe flags {flags:#x}");
-			d.output(a[0], 8);
-			let ret = raw(nr, a);
-			if ret == 0 {
-				// SAFETY: the kernel wrote the two descriptors to the guest's array.
-				let fds = unsafe { (a[0] as *const [i32; 2]).read_unaligned() };
-				for fd in fds {
-					d.forget(fd);
-					d.launch.pipes.insert(fd);
-				}
+			assert!(
+				flags & !(libc::O_CLOEXEC | libc::O_NONBLOCK) == 0,
+				"unsupported pipe flags {flags:#x}"
+			);
+			if flags & libc::O_NONBLOCK != 0 {
+				return Outcome::Return(reactor::create(d, libc::SYS_pipe2, a));
 			}
-			ret
+			host_pair(d, nr, a, a[0], Pipe::Bytes)
 		}
+		// No pidfds, as before Linux 5.3: asyncio, which asks as it starts, then waits for a child from
+		// a thread, by calls SwoleSim answers.
+		libc::SYS_pidfd_open => -(libc::ENOSYS as i64),
+
 		libc::SYS_dup | libc::SYS_dup2 | libc::SYS_dup3 => {
 			let (old, new) = (a[0] as i32, a[1] as i32);
 			assert!(
@@ -1894,8 +1945,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if ret >= 0 && old != new {
 				d.forget(new);
 				d.reactor.duplicate(old, new, flags);
-				if d.launch.pipes.contains(&old) {
-					d.launch.pipes.insert(new);
+				if let Some(&pipe) = d.launch.pipes.get(&old) {
+					d.launch.pipes.insert(new, pipe);
 				}
 				for set in [&mut d.file_fds, &mut d.written_fds, &mut d.socket_fds] {
 					if set.contains(&old) {
@@ -1909,16 +1960,21 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// A hint, which changes no byte a read returns.
 			let fd = a[0] as i32;
 			assert!(
-				d.file_fds.contains(&fd) || d.launch.pipes.contains(&fd),
+				d.file_fds.contains(&fd) || d.launch.pipes.contains_key(&fd),
 				"fadvise64 on an unobserved guest descriptor {fd}"
 			);
 			raw(nr, a)
 		}
 		// The guest copies through its own reads and writes instead, which carry the same bytes.
 		libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice => -(libc::ENOSYS as i64),
-		libc::SYS_lseek | libc::SYS_pread64 if d.launch.pipes.contains(&(a[0] as i32)) => -(libc::ESPIPE as i64),
-		libc::SYS_read if d.launch.pipes.contains(&(a[0] as i32)) => {
+		libc::SYS_lseek | libc::SYS_pread64 if d.launch.pipes.contains_key(&(a[0] as i32)) => -(libc::ESPIPE as i64),
+		libc::SYS_read | libc::SYS_recvfrom if d.launch.pipes.contains_key(&(a[0] as i32)) => {
 			assert!(d.mode == 0, "its measured call read from a pipe");
+			assert!(
+				nr as i64 == libc::SYS_read || d.launch.pipes[&(a[0] as i32)] == Pipe::Packets && a[3..] == [0; 3],
+				"unsupported recvfrom of guest descriptor {}",
+				a[0]
+			);
 			d.output(a[1], a[2]);
 			return Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
@@ -1937,7 +1993,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		{
 			-(libc::ESPIPE as i64)
 		}
-		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains(&(a[0] as i32)) => {
+		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains_key(&(a[0] as i32)) => {
 			// A full pipe waits for its reader, which may be another guest thread of this process.
 			return Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
@@ -1953,8 +2009,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			} else {
 				let path = observe::fd_path(fd);
 				assert!(d.mode == 0, "its measured call read {}", path.display());
+				// CPython asks its position in each `.pyc` it writes. An end, or an append's position, would
+				// tell the file's size, which its open did not record.
+				let sought = (nr as i64, a[1], a[2] as i32) == (libc::SYS_lseek, 0, libc::SEEK_CUR)
+					&& d.written_fds.contains(&fd)
+					&& raw(libc::SYS_fcntl as u64, [a[0], libc::F_GETFL as u64, 0, 0, 0, 0]) as i32 & libc::O_APPEND
+						== 0;
 				assert!(
-					d.file_fds.contains(&fd),
+					sought || d.file_fds.contains(&fd),
 					"read from an unobserved guest descriptor {fd}"
 				);
 				assert!(!observe::pseudo(&path), "unpinned guest read from {}", path.display());
@@ -2072,7 +2134,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_fsync | libc::SYS_fdatasync => {
 			let fd = a[0] as i32;
 			assert!(d.mode == 0, "its measured call synced descriptor {fd}");
-			if d.launch.pipes.contains(&fd) {
+			if d.launch.pipes.contains_key(&fd) {
 				-(libc::EINVAL as i64)
 			} else {
 				assert!(d.written_fds.contains(&fd), "unsupported sync of guest descriptor {fd}");
@@ -2161,12 +2223,16 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				_ => panic!("the benchmark asks for more than the one CPU sim pins every count to"),
 			}
 		}
-		libc::SYS_fcntl if a[1] == libc::F_GETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+		libc::SYS_fcntl
+			if a[1] == libc::F_GETPIPE_SZ as u64 && d.launch.pipes.get(&(a[0] as i32)) == Some(&Pipe::Bytes) =>
+		{
 			assert!(d.mode == 0, "its measured call queried pipe {}", a[0]);
 			// Linux's default capacity, which a new pipe has unless its user holds too many.
 			1 << 16
 		}
-		libc::SYS_fcntl if a[1] == libc::F_SETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+		libc::SYS_fcntl
+			if a[1] == libc::F_SETPIPE_SZ as u64 && d.launch.pipes.get(&(a[0] as i32)) == Some(&Pipe::Bytes) =>
+		{
 			assert!(d.mode == 0, "its measured call resized pipe {}", a[0]);
 			// What a resize allows follows the host's `pipe-max-size`, so the guest's never does.
 			-(libc::EPERM as i64)
@@ -2205,6 +2271,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		// Rewriting the argument area needs CAP_SYS_RESOURCE, which the guest is pinned without, as
 		// coreutils' `env` finds when it renames itself.
 		libc::SYS_prctl if a[0] == libc::PR_SET_MM as u64 => -(libc::EPERM as i64),
+		// Naming a mapping for /proc/self/maps, as a kernel without CONFIG_ANON_VMA_NAME answers.
+		libc::SYS_prctl if a[0] == libc::PR_SET_VMA as u64 && a[1] == libc::PR_SET_VMA_ANON_NAME as u64 => {
+			-(libc::EINVAL as i64)
+		}
 		libc::SYS_prctl => panic!("unsupported prctl option {}", a[0]),
 		libc::SYS_madvise => {
 			// Glibc probes MADV_GUARD_INSTALL before falling back to mprotect for guard pages.
@@ -2268,6 +2338,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		_ => panic!("unsupported syscall {nr}"),
 	})
+}
+
+/// Makes a host pipe or socketpair, whose two descriptors the kernel writes at `out`.
+fn host_pair(d: &mut Dbt, nr: u64, a: [u64; 6], out: u64, pipe: Pipe) -> i64 {
+	d.output(out, 8);
+	let ret = raw(nr, a);
+	if ret == 0 {
+		// SAFETY: the kernel wrote the two descriptors to the guest's array.
+		for fd in unsafe { (out as *const [i32; 2]).read_unaligned() } {
+			d.forget(fd);
+			d.launch.pipes.insert(fd, pipe);
+		}
+	}
+	ret
 }
 
 /// The guest's sleep or yield already completed. Any signal after the handoff

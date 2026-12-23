@@ -26,6 +26,9 @@ pub struct Mem {
 
 pub const PAGE: u64 = 4096;
 
+/// Where a system installs its libraries, at paths no checkout or cache directory moves.
+const INSTALLED: [&str; 4] = ["/nix/store/", "/usr/", "/lib/", "/lib64/"];
+
 pub fn up(x: u64) -> u64 {
 	(x + PAGE - 1) & !(PAGE - 1)
 }
@@ -166,13 +169,22 @@ impl Mem {
 		(at + len <= hi).then_some(at)
 	}
 
-	/// What the guest reads as /proc/self/maps: its own mappings alone.
-	pub fn proc_maps(&self) -> String {
+	/// The path of each mapped file a host installed.
+	pub fn installed(&self) -> std::collections::BTreeSet<&str> {
+		let paths = self.maps.values().filter_map(|map| Some(map.file.as_ref()?.0.as_str()));
+		paths.filter(|path| installed(path)).collect()
+	}
+
+	/// What the guest reads as its own maps: its own mappings alone. Read by its process id, as
+	/// libffi does to open the object it runs from, `whole` names each file a host installed by
+	/// its whole path. `/proc/self/maps`, which every Rust program reads as it starts, never does.
+	pub fn proc_maps(&self, whole: bool) -> String {
 		let mut out = String::new();
 		for (s, m) in &self.maps {
 			let p = |bit, c| if m.prot & bit != 0 { c } else { '-' };
 			let (path, off) = match &m.file {
 				// Staged guest objects can live under different checkout and cache directories.
+				Some((p, off)) if whole && installed(p) => (p.as_str(), *off),
 				Some((p, off)) => (p.rsplit('/').next().unwrap_or(p), *off),
 				None if *s >= STACK_TOP - STACK_SIZE && m.end <= STACK_TOP => ("[stack]", 0),
 				None if *s == self.brk_start => ("[heap]", 0),
@@ -191,6 +203,10 @@ impl Mem {
 		}
 		out
 	}
+}
+
+fn installed(path: &str) -> bool {
+	INSTALLED.iter().any(|dir| path.starts_with(dir))
 }
 
 /// Sets the host protection of one guest page, which the guest's own mapping covers.

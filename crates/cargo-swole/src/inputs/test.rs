@@ -144,6 +144,7 @@ fn hashes_metadata_setup_saw_only_of_paths_the_run_and_its_checkout_do_not_own()
 		metadata: [
 			"/etc/hosts",
 			"/etc//hosts",
+			"/proc/self/maps",
 			"/my work/a/fixture.bin",
 			"/build/release/out",
 			"/tmp/scratch/x",
@@ -163,6 +164,7 @@ fn hashes_metadata_setup_saw_only_of_paths_the_run_and_its_checkout_do_not_own()
 			"layout digest=4567".to_owned(),
 			format!("metadata /etc/hosts digest={digest}"),
 			format!("metadata /etc//hosts digest={digest}"),
+			format!("metadata /proc/self/maps digest={digest}"),
 		])
 	);
 }

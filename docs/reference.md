@@ -344,7 +344,10 @@ writable and executable, and an instruction it cannot trace, such as an AVX-512 
 
 Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
 which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.
-Inherited standard streams are reported non-seekable.
+Its address space and data limits read as unlimited, whatever the host's.
+Inherited standard streams are reported non-seekable. `pidfd_open` fails as unsupported by the
+kernel, so asyncio waits for a child from a thread. A file setup only writes tells its position,
+but not its end or, opened to append, where that is.
 
 TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process. The IPv4
 and IPv6 wildcard addresses, `0.0.0.0` and `::`, are emulated as their family loopback address.
@@ -367,17 +370,23 @@ SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT, without a minimum w
 opcode, setup, enter, SQE or register flag, or a request on a host descriptor, fails the run
 naming it.
 
-These sockets, rings, and their `epoll`, `eventfd`, `socketpair`, and `inotify` files stay with
-the process that opened them. A forked child may close its copy of each descriptor (one by one
+A pipe made nonblocking (`pipe2` with `O_NONBLOCK`), as libuv's signal pipes are, lives in memory
+too, with Linux's sixteen 4 KiB pages, so what a read or write finds in it follows the guest
+alone, and a measured call may use it. It stays nonblocking. Every other pipe is the host's, and so
+is a `SOCK_SEQPACKET` `socketpair`, over which Rust's `Command` learns of a child's failed exec:
+processes share them, each read or write waits its turn, and a measured call may read neither.
+
+These sockets, rings, and nonblocking pipes, and their `epoll`, `eventfd`, `socketpair`, and
+`inotify` files stay with the process that opened them. A forked child may close its copy of each descriptor (one by one
 or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
 close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
 
-`poll` and `ppoll` answer for these sockets, `eventfd`s, and `inotify` files from their readiness
-in memory (a closed one reads as invalid, as Linux reports it), and for pipes the guest made from
-the host, in one wait that a change to either, a timeout, or a signal ends, as
-GStreamer's `GstPoll` waits on its plugin scanner. A timeout ends a wait on these files alone on
-the guest clock, and one that watches a pipe on the host's. A pipe in a measured call's `poll`,
+`poll` and `ppoll` answer for these sockets, nonblocking pipes, `eventfd`s, and `inotify` files from
+their readiness in memory (a closed one reads as invalid, as Linux reports it), and for the host's
+pipes from the host, in one wait that a change to either, a timeout, or a signal ends, as
+GStreamer's `GstPoll` waits on its plugin scanner. A timeout ends a wait on the files in memory alone
+on the guest clock, and one that watches a host's pipe on the host's. A host's pipe in a measured call's `poll`,
 an `epoll` or `io_uring` descriptor, or a descriptor of any other kind, fails the run, except Rust's startup probe of the standard
 streams, which asks for no events and waits for none. `fsync` and `fdatasync` refuse a pipe, as
 Linux does, and pass a file setup wrote to the host.
@@ -453,10 +462,14 @@ itself, in every process it runs, with no preload and no change to the executabl
   stream, and the auxiliary vector's `AT_RANDOM` bytes are fixed, so std's `HashMap` seeds and
   the `getrandom` crate's bytes repeat;
 - the clock: `clock_gettime`, `gettimeofday`, and `time` read one guest clock, whichever clock
-  they name, that starts at the same instant in every run and advances 1 µs a read, and a sleep
+  they name, that starts at the same instant in every run and advances 1 µs a read, which
+  `clock_getres` gives as its resolution, and a sleep
   (`nanosleep` or `clock_nanosleep`) moves it by what it asked without waiting, while the
   process's other threads take their turn; the guest has no vDSO, so every clock read reaches
   SwoleSim;
+- the CPU time a process used: `getrusage` of the process itself reads the guest clock, as its CPU
+  clock does, all of it user time, with every other field zero; of its children or one thread, it
+  fails the run;
 - `rdtsc` and `rdtscp` read a counter that steps 1 to 4,096 ticks a read, from a fixed seed, so
   the health tests of a jitter entropy source, such as aws-lc's, pass;
 - the process: `getpid` in the process swole starts returns the same id every run;
@@ -486,7 +499,10 @@ filesystem or the file is another user's. SwoleSim shows the guest one fixed pat
 `/tmp/swole-0000000000000000/<its file name>`, as its `argv[0]`, `AT_EXECFN`, `/proc/self/exe`,
 and command line, so a benchmark that compares, hashes, or parses its own path counts the same
 on every run whatever its checkout's or target directory's path; `/proc/self/maps`, which glibc
-reads into the heap as a Rust program starts, names each mapped file by its file name alone.
+reads into the heap as a Rust program starts, names each mapped file by its file name alone. The
+same maps at `/proc/<its pid>/maps`, where libffi finds the path of its own code to open, name a
+file under `/nix/store`, `/usr`, `/lib`, or `/lib64` by its whole path, so a benchmark that reads
+them there takes those paths as [an input](#what-a-benchmark-reads).
 The guest's reads of a path under that fixed directory (`open` to read, `access`, the `stat` and
 `statfs` calls, `readlink`, and `inotify_add_watch`) and its `execve` of one reach the same path
 in the launch's own directory, so `realpath` of its own path returns the fixed one, and any other
@@ -604,12 +620,12 @@ the guest process and fail the run inside a measured call or into the pinned lau
 SwoleSim observes system calls directly, including glibc's internal calls and raw `syscall`.
 It records `getcwd`, any errors, and link targets, naming paths relative to the directory swole
 runs in when under it. A process's look at itself, under
-`/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
+`/proc/self`, is left out, but for a digest of the installed paths its maps name by its process id. It also marks, without a path or result, that the benchmark forked a
 process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
 inside a measured call costs instructions that move with the host: glibc's `getenv` scans the
 environment in order, so another variable before it moves the count, and a file's contents are
 the host's. So a measured call that reads a variable, the environment array, a path, the working
-directory, `uname`, or `/proc/self/exe` or `/proc/self/maps` fails the run, naming the read,
+directory, `uname`, `/proc/self/exe`, or its own maps fails the run, naming the read,
 whether or not another thread ran beside it: read it in the benchmark's setup, which no count
 includes. The clock and randomness are [pinned](#randomness-and-the-clock), as are the kernel
 files SwoleSim writes for its [one CPU and memory](#paths-and-the-environment), so a measured call may read

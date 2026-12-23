@@ -391,6 +391,11 @@ impl Socket {
 }
 
 pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
+	if nr == libc::SYS_getsockname && matches!(file.kind, Kind::Stream(_)) {
+		// A socketpair's ends have no name: only the family.
+		sized(d, a[1], a[2], &(libc::AF_UNIX as libc::sa_family_t).to_ne_bytes());
+		return 0;
+	}
 	let Kind::Inet(socket) = &file.kind else {
 		panic!("unsupported reactor socket syscall {nr}")
 	};

@@ -49,7 +49,7 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 				);
 				poll.reactor.push((i, p.fd));
 				p.fd = -1;
-			} else if d.launch.pipes.contains(&p.fd) {
+			} else if d.launch.pipes.contains_key(&p.fd) {
 				assert!(d.mode == 0, "its measured call polled a pipe");
 				poll.pipes = true;
 			// SAFETY: F_GETFD only reads the descriptor table.
@@ -143,13 +143,14 @@ impl Poll {
 }
 
 /// A reactor file's readiness as `poll` reports it: its epoll events, with the normal-data bits
-/// Linux's sockets add, and the priority-band write bit all but TCP's add.
+/// Linux's sockets and pipes add, and the priority-band write bit its sockets but TCP's add.
 fn readiness(file: &File) -> i16 {
 	let ready = file.ready();
 	let mut revents = ready as i16;
 	let band = match &file.kind {
 		Kind::Stream(_) => true,
 		Kind::Inet(socket) => socket.datagram(),
+		Kind::Pipe(_) => false,
 		_ => return revents,
 	};
 	if ready & INPUT != 0 {

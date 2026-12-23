@@ -2,6 +2,7 @@
 //! counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
 
 mod inet;
+mod pipe;
 mod uring;
 
 pub use uring::{futex_wake, futex_watched, syscall as uring};
@@ -18,6 +19,7 @@ use super::state::State;
 const INPUT: u32 = libc::EPOLLIN as u32;
 const OUTPUT: u32 = libc::EPOLLOUT as u32;
 const HUP: u32 = libc::EPOLLHUP as u32;
+const ERR: u32 = libc::EPOLLERR as u32;
 const RDHUP: u32 = libc::EPOLLRDHUP as u32;
 const EDGE: u32 = libc::EPOLLET as u32;
 const ONCE: u32 = libc::EPOLLONESHOT as u32;
@@ -112,6 +114,7 @@ enum Kind {
 	Poll(RefCell<VecDeque<Watch>>),
 	Event { count: Cell<u64>, semaphore: bool },
 	Stream(Stream),
+	Pipe(pipe::End),
 	Inet(inet::Socket),
 	Uring(uring::Ring),
 	Inotify(Inotify),
@@ -130,6 +133,7 @@ impl Kind {
 			Kind::Poll(_) => "epoll",
 			Kind::Event { .. } => "eventfd",
 			Kind::Stream(_) => "socketpair",
+			Kind::Pipe(_) => "pipe",
 			Kind::Inet(_) => "socket",
 			Kind::Uring(_) => "io_uring",
 			Kind::Inotify(_) => "inotify",
@@ -146,12 +150,21 @@ impl File {
 		}
 	}
 
+	fn set_nonblock(&self, nonblock: bool) {
+		assert!(
+			nonblock || !matches!(self.kind, Kind::Pipe(_)),
+			"unsupported blocking use of a pipe made nonblocking"
+		);
+		self.nonblock.set(nonblock);
+	}
+
 	fn ready(&self) -> u32 {
 		match &self.kind {
 			Kind::Event { count, .. } => {
 				(INPUT * u32::from(count.get() != 0)) | (OUTPUT * u32::from(count.get() < u64::MAX - 1))
 			}
 			Kind::Stream(stream) => stream.ready(),
+			Kind::Pipe(end) => end.ready(),
 			Kind::Inet(socket) => socket.ready(),
 			Kind::Inotify(inotify) => INPUT * u32::from(!inotify.ignored.borrow().is_empty()),
 			Kind::Poll(_) => panic!("unsupported nested epoll"),
@@ -268,7 +281,7 @@ impl Reactor {
 				check(d, ptr, size_of::<libc::epoll_event>());
 				// SAFETY: a packed epoll_event in the guest mapping.
 				let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
-				let supported = INPUT | OUTPUT | HUP | RDHUP | EDGE | ONCE | (libc::EPOLLERR | libc::EPOLLPRI) as u32;
+				let supported = INPUT | OUTPUT | HUP | ERR | RDHUP | EDGE | ONCE | libc::EPOLLPRI as u32;
 				assert_eq!(event.events & !supported, 0, "unsupported epoll interests");
 				let watch = Watch {
 					fd,
@@ -344,6 +357,14 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 			unsafe { (a[3] as *mut [i32; 2]).write_unaligned(pair) };
 			0
 		}
+		libc::SYS_pipe2 => {
+			let pair = pipe::End::pair().map(|end| d.reactor.open(Kind::Pipe(end), flags));
+			check(d, a[0], 8);
+			d.output(a[0], 8);
+			// SAFETY: two guest ints in the checked output buffer.
+			unsafe { (a[0] as *mut [i32; 2]).write_unaligned(pair) };
+			0
+		}
 		_ => unreachable!(),
 	}
 }
@@ -405,10 +426,11 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			0
 		}
 		libc::F_GETFL => {
-			let access = if matches!(desc.file.kind, Kind::Inotify(_)) {
-				libc::O_RDONLY
-			} else {
-				libc::O_RDWR
+			let access = match &desc.file.kind {
+				Kind::Inotify(_) => libc::O_RDONLY,
+				Kind::Pipe(end) if end.write => libc::O_WRONLY,
+				Kind::Pipe(_) => libc::O_RDONLY,
+				_ => libc::O_RDWR,
 			};
 			(access | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64
 		}
@@ -418,7 +440,7 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 				0,
 				"unsupported reactor status flags"
 			);
-			desc.file.nonblock.set(arg & libc::O_NONBLOCK != 0);
+			desc.file.set_nonblock(arg & libc::O_NONBLOCK != 0);
 			0
 		}
 		libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => {
@@ -449,6 +471,15 @@ fn release(d: &mut Dbt, file: Rc<File>) {
 		Kind::Inet(socket) => socket.peers(),
 		Kind::Stream(stream) => vec![stream.tx],
 		Kind::Uring(ring) => return ring.release(d),
+		Kind::Pipe(end) => {
+			let id = end.id();
+			drop(end);
+			return changed(
+				d,
+				HUP,
+				|target| matches!(&target.kind, Kind::Pipe(other) if other.of(&id)),
+			);
+		}
 		_ => return,
 	};
 	// A listener can still own the far ends of unaccepted connections.
@@ -500,7 +531,7 @@ fn poll(d: &mut Dbt, file: &File, addr: u64, max: i32) -> i64 {
 	for _ in 0..watches.len() {
 		let mut w = watches.pop_front().unwrap();
 		let Some(source) = w.file.upgrade() else { continue };
-		let events = source.ready() & (w.event.events | HUP);
+		let events = source.ready() & (w.event.events | HUP | ERR);
 		if w.armed && events != 0 {
 			let ptr = addr
 				.checked_add(count as u64 * size_of::<libc::epoll_event>() as u64)
@@ -611,6 +642,43 @@ impl Transfer {
 		match &file.kind {
 			Kind::Poll(_) | Kind::Uring(_) => INVALID,
 			Kind::Inotify(_) if self.write => INVALID,
+			Kind::Pipe(end) if end.write != self.write => -(libc::EBADF as i64),
+			Kind::Pipe(end) if self.write => {
+				if end.alone() && len > 0 {
+					*pending |= signal::bit(libc::SIGPIPE);
+					return -(libc::EPIPE as i64);
+				}
+				let mut bytes = vec![0; len.min(pipe::MOST)];
+				self.copy(d, &mut bytes);
+				let ret = end.push(len, &bytes);
+				if ret > 0 {
+					let id = end.id();
+					changed(
+						d,
+						INPUT,
+						|target| matches!(&target.kind, Kind::Pipe(other) if !other.write && other.of(&id)),
+					);
+				}
+				ret
+			}
+			Kind::Pipe(end) => {
+				let full = end.full();
+				let mut bytes = match end.pull(len) {
+					Ok(bytes) => bytes,
+					Err(err) => return err,
+				};
+				self.copy(d, &mut bytes);
+				// Linux wakes a pipe's writers only once a read makes room in a full one.
+				if full && !end.full() {
+					let id = end.id();
+					changed(
+						d,
+						OUTPUT,
+						|target| matches!(&target.kind, Kind::Pipe(other) if other.write && other.of(&id)),
+					);
+				}
+				bytes.len() as i64
+			}
 			Kind::Inotify(inotify) => {
 				const EVENT: usize = size_of::<libc::inotify_event>();
 				let mut ignored = inotify.ignored.borrow_mut();
@@ -1028,7 +1096,7 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
 			check(d, a[2], 4);
 			// SAFETY: FIONBIO takes one guest int, checked above.
-			file.nonblock.set(unsafe { (a[2] as *const i32).read_unaligned() } != 0);
+			file.set_nonblock(unsafe { (a[2] as *const i32).read_unaligned() } != 0);
 			return Outcome::Return(0);
 		}
 		libc::SYS_epoll_ctl => {
