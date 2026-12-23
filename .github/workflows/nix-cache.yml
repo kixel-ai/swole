@@ -3,8 +3,19 @@ name: nix-cache
 on:
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "README.md"
+      - "crates/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/nix-cache.yml"
+      - ".github/actions/nix/**"
+  # Keep closures fresh through the CI cache's 30-day expiry on a quiet branch.
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 0"
   workflow_dispatch:
 
 concurrency:
@@ -44,7 +55,7 @@ jobs:
           else
             echo 'uploaded=true' >> "$GITHUB_OUTPUT"
           fi
-      # Exercise warm paths daily and on demand even when the package hasn't changed.
+      # Exercise warm paths on schedule and on demand even when the package hasn't changed.
       - name: Verify a second push and signed substitution
         if: steps.push.outputs.uploaded == 'true' || github.event_name != 'push'
         shell: bash

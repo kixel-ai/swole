@@ -759,8 +759,8 @@ pub extern "C" fn dispatch() -> bool {
 			Step::Resume => return false,
 			Step::Stop => {
 				thread::release();
-				// SAFETY: getpid and gettid have no preconditions.
-				if unsafe { libc::gettid() == libc::getpid() } {
+				// SAFETY: getpid and SYS_gettid have no preconditions.
+				if unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t == libc::getpid() } {
 					// The process's first thread ends with the process: the last guest thread's exit.
 					loop {
 						// SAFETY: waits for a signal, which a later exit_group never needs.

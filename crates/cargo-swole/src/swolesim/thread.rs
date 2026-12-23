@@ -94,8 +94,8 @@ impl Thread {
 		Self {
 			sleep: None,
 			state,
-			// SAFETY: gettid has no preconditions.
-			host: unsafe { libc::gettid() },
+			// SAFETY: SYS_gettid has no preconditions.
+			host: unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t },
 			clear_tid,
 			saved: Vec::new(),
 		}
