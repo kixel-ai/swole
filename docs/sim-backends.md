@@ -212,8 +212,9 @@ What the prototype leaves out, each failing loud today unless noted.
 - **`execve`, `fork`, and `--program`.** A forked guest forks the translator, which starts with
   an empty private code cache, and `vfork` runs as `fork`. `execve` loads the new image in a fresh translator, which
   writes a report of its own beside the others, so `sim --program` follows every process its shell
-  starts. A measured call that execs fails, as do `execveat` and `prctl` options but
-  `PR_SET_NAME` and `PR_SET_MM`, which the guest is pinned without the privilege for.
+  starts. A measured call that execs fails, as do `execveat` and `prctl` options other than
+  `PR_SET_NAME`, `PR_SET_MM` (pinned without privilege, `EPERM`), and `PR_SET_VMA`
+  `PR_SET_VMA_ANON_NAME` (answered with `EINVAL`, as on a kernel without `CONFIG_ANON_VMA_NAME`).
 - **Per-call and per-line attribution.** Closed: SwoleSim follows each translated call, return,
   and indirect jump on a shadow call stack, as Callgrind does: a return or indirect jump pops each
   frame the guest's stack pointer has risen past (so a `longjmp` or unwind closes what it skipped),

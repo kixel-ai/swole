@@ -6,7 +6,7 @@ All docs outside `quest/` (READMEs, `docs/`, comments, snippets, and export doc 
 
 ## Plan
 
-- Baseline: audited [40320d4](https://github.com/kixel-ai/swole/commit/40320d4f29c9a363c503524388b19044f1ca1186).
+- Baseline: audited [662d6d4](https://github.com/kixel-ai/swole/commit/662d6d4cff70b5c23e53efb7a1236c8edf5a33bc).
 - Check first: compare `docs/reference.md`'s synopsis with the installed runner's `swole --help`, check install examples against the crates.io API, and run the harness README doctests with `just doc`.
 
 ## Role
@@ -15,4 +15,8 @@ All docs outside `quest/` (READMEs, `docs/`, comments, snippets, and export doc 
 
 ## Scheduled
 
-- 2026-12-06
+- 2026-12-29 - a week after the last run
+
+## Required
+
+- [m2](/quest/m2/README.md) - runs once per milestone

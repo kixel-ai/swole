@@ -9,9 +9,8 @@ use serde_json::{Map, Number, Value, json};
 use crate::{Counter, Counts, Measure};
 
 /// The most uncompressed bytes of `metrics.json` Kixel Quest can read from one run attempt
-/// (`FILES = 8 << 20` in `kixel-ai/quest`'s `packages/web/src/metrics.ts`, shared across a run
-/// attempt's `metrics.json` and `junit.xml` files; uploaded zip archives also share `ARCHIVES = 1 << 20`
-/// compressed).
+/// (8 MiB shared across a run attempt's `metrics.json` and `junit.xml` files; uploaded zip
+/// archives also share a 1 MiB compressed limit).
 const LIMIT: usize = 8 << 20;
 /// The longest benchmark name Kixel Quest takes, in characters.
 const NAME_LIMIT: usize = 1024;

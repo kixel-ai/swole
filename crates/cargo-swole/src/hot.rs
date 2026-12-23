@@ -1,6 +1,6 @@
 //! Each benchmark's hottest functions by self cost, with the callers whose calls reached them, which
 //! a standalone run prints and reports, so triaging a suite needs no `swole inspect` of each
-//! benchmark. sim ranks the self costs of the Callgrind profiles it already reads by estimated
+//! benchmark. sim ranks the self costs of the profiles SwoleSim already writes by estimated
 //! cycles.
 
 use std::cmp::Reverse;

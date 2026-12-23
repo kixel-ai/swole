@@ -178,7 +178,7 @@ or `ffi/moq/bench/export.rs::rust::call`. Two of one name fail the run, as does 
 an argument that shows a line break: swole reads names a line each. Cargo names a member's file relative to the
 workspace root; a file it names by an absolute path, as for a target whose path lies outside
 its package, fails to compile, since a name holding a host's path would never match another
-host's: remap it with `--remap-path-prefix`, as [`just ffi bench-build`](https://github.com/kixel-ai/rust2/blob/main/ffi/justfile)
+host's: remap it with `--remap-path-prefix`, as [`just ffi bench-build`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/bench/ffi.rs)
 does.
 
 ## How it runs
@@ -203,9 +203,9 @@ if throughput is declared, `swole timer own <name>` if the benchmark times itsel
 `before`, `after`, `input_drop`, `output_drop`); or `own`, each run of a benchmark that times
 itself. It prints
 `swole sample <nanoseconds>` on a
-line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
-used over the sample: user and system CPU nanoseconds, peak resident bytes, minor (`-` where
-macOS's count fell during the sample, so how many it took is unknown) and major page faults, and voluntary and involuntary context switches, and, when one clock times the whole
+line of its own after each, until stdin ends; on 64-bit Unix and 64-bit Windows, after a `swole rusage` line of what the process
+used over the sample (on Unix: user and system CPU nanoseconds, peak resident bytes, minor (`-` where
+macOS's count fell during the sample, so how many it took is unknown) and major page faults, and voluntary and involuntary context switches; on Windows: `windows` followed by user and kernel CPU nanoseconds, peak working set bytes, page faults, and process cycles), and, when one clock times the whole
 sample, with no step, setup, or drop between calls, a `swole wall <nanoseconds>` line of the wall
 clock that covers, and a `swole recorded` line of each counter's total over the sample's calls that added to it.
 swole drives it so, and reads a

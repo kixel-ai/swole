@@ -27,7 +27,7 @@ Valgrind invocations. Quest's metrics UI presents histories by series, so
 the prototype read the underlying artifacts for its release-wide SHA join.
 It keyed each sample by its explicit `commit`, or by the workflow run's SHA
 if the sample omitted it.
-[Quest metrics ingestion](https://github.com/kixel-ai/quest/blob/main/packages/web/README.md)
+[Quest metrics ingestion](https://github.com/kixel-ai/quest/blob/main/docs/github-actions.md#post-ci-results)
 
 | History measurement | Result |
 | --- | ---: |

@@ -72,7 +72,7 @@ fn sum(measures: &[Measure], names: &[&str]) -> Option<Span> {
 /// Each native cache or branch miss counter, and its misses per thousand instructions.
 const NATIVE: [(&str, &str); 2] = [("cache-misses:u", "cache MPKI:u"), ("branch-misses:u", "branch MPKI:u")];
 
-/// Each of Callgrind's simulated misses, and its misses per thousand instructions.
+/// Each of SwoleSim's simulated misses (named after Callgrind's events), and its misses per thousand instructions.
 const SIMULATED: [(&[&str], &str); 4] = [
 	(&["I1 misses"], "L1i MPKI"),
 	(&["D1 read misses", "D1 write misses"], "L1d MPKI"),
@@ -85,7 +85,7 @@ const SIMULATED: [(&[&str], &str); 4] = [
 
 /// The ratios that derive from a benchmark's `measures`, each where the run took what it divides:
 /// misses per thousand instructions and the branch miss rate, natively in user space or as
-/// Callgrind simulates them. A ratio of a sampled measure is sampled, its spread the widest its
+/// SwoleSim simulates them. A ratio of a sampled measure is sampled, its spread the widest its
 /// inputs' allow.
 pub fn derive(measures: &[Measure]) -> Vec<Measure> {
 	let mut out = Vec::new();

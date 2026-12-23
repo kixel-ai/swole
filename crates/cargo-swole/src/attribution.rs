@@ -1,5 +1,5 @@
 //! Where a benchmark's change happened: the functions whose own cost moved most, from the
-//! per-function costs of the Callgrind profiles sim already reads, and the sites whose
+//! per-function costs of the profiles SwoleSim already writes, and the sites whose
 //! allocations moved its allocations most.
 
 use std::collections::{BTreeMap, BTreeSet};

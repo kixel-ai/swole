@@ -48,8 +48,8 @@ Run `swole --help` for the installed runner's full command and option list; ever
 also takes `--help` or `-h`.
 
 ```text
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--all-details] [--jobs <n>] [[--build <command>] --program <command>... | -- <cargo bench args>]
+swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--all-details] [-- <cargo bench args>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|bench
@@ -227,7 +227,7 @@ including through its own path, records a `self:exe` dependency on that file's f
 batch with this dependency always misses pre-build replay. A link probe such as
 `std::env::current_exe()` adds no such dependency.
 
-The cache lives under `~/.cache/swole/test`, which keeps about 1 GiB, evicting the least
+The cache lives under `~/.cache/swole/test` (or `$XDG_CACHE_HOME/swole/test`), which keeps about 1 GiB, evicting the least
 recently used, and in mbx's remote cache when mbx's settings name one: `remote.url` (plain
 HTTP, as mbx-cache's local forwarder serves it), `remote.namespace`, `remote.token` or
 `remote.token_file`, and `remote.mode`, read through `mbx settings get` or, without mbx, its
@@ -261,7 +261,7 @@ Cargo, such as `-p moq-net --bench varint`. Every mode builds with the same flag
 nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and debuginfo do not
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
-which a remap of their own overrides, then the cfg and `-Cdebuginfo=limited -Cstrip=none`, which
+which a remap of their own overrides, then `-Cdebuginfo=limited -Cstrip=none`, which
 keep the symbols and line tables `sim` and `inspect --native` attribute costs by whatever the Cargo profile
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
@@ -305,7 +305,7 @@ Elsewhere, `sim` counts the programs `--program` names, each a shell command who
 benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
 command builds them. Each program runs under SwoleSim, which follows every thread, `fork`, and
 `execve` its processes make, so a command may go through a shell or `just`.
-[`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/ffi/justfile) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
+[`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/bench/ffi.rs) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
 this way.
 
 Each benchmark is what SwoleSim counts between the Callgrind client requests its hooks make,
@@ -339,8 +339,11 @@ directory lists its entries in, which no repeat on one host would show.
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
 does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
 other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
-SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
-writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
+SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), `mremap` of
+executable code, and an instruction it cannot trace, such as an AVX-512 masked access. Both W^X
+and writable-executable (RWX) JIT or self-modifying code pages are supported: translated RWX pages
+stay read-only on the host so a guest store traps and drops their translations before retranslating
+(failing if a dropped page holds a hooked allocator or environment entry point).
 
 Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
 which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.

@@ -111,7 +111,7 @@ const ITERATIONS: &str = "SWOLE_ITERATIONS";
 const COUNTED: &str = "swole counted ";
 
 /// What a timed run prints before what the process used over each sample's calls, from
-/// `getrusage`.
+/// `getrusage` on Unix or Windows process accounting.
 const RUSAGE: &str = "swole rusage ";
 
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.

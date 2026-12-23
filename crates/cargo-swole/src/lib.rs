@@ -1,6 +1,6 @@
 //! swole: counts each benchmark's instructions under SwoleSim, its own x86_64 translator,
 //! simulating its caches and branches (`sim`), one process a job, in parallel, and times each by
-//! wall clock with every counter the host allows (`bench`), alone or beside a base commit's.
+//! wall clock with basic perf counters on x86_64 Linux (`bench`), alone or beside a base commit's.
 
 #![cfg(swole_supported)]
 
@@ -149,7 +149,7 @@ options:
                        benchmark has, or that only the host and not sim's SwoleSim lists, fails
                        the run
   --allow-missing      with --benchmarks, report each name no benchmark has and measure the
-                       rest, failing only when none is there, as a bisect step needs (no <base>)
+                       rest, failing only when none is there, as a bisect step needs (sim, no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        and estimated cycles for sim, time for bench, with heap allocations
                        and recorded counts (sim: no <base>)
