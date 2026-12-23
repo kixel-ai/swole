@@ -16,7 +16,7 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
-- Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (shipped since `0.1.3`; `v0.2.0` release PR is [kixel-ai/swole#214](https://github.com/kixel-ai/swole/pull/214)).
+- Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (archives shipped since `0.1.3`, found by `cargo binstall` in releases after `0.3.0`; `v0.2.0` release PR is [kixel-ai/swole#214](https://github.com/kixel-ai/swole/pull/214)).
 
 ## Waiting
 

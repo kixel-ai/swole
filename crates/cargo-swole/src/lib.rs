@@ -124,6 +124,7 @@ usage: swole sim [<base>] [options] [-- cargo bench args...]
        swole check [options] [-- cargo test args...]
        swole fingerprint sim|bench
        swole doctor [--json]
+       swole --version
 
 sim counts each benchmark under SwoleSim, the same on any host that shares its
 fingerprint; bench times each by wall clock, with basic perf counters on x86_64 Linux. With
@@ -264,7 +265,9 @@ fn cli(args: &[String]) -> Result<(), String> {
 			#[cfg(not(unix))]
 			"test" => return Err("swole test needs Unix process groups".to_owned()),
 			"doctor" => doctor::USAGE,
-			"sim" | "bench" | "inspect" | "list" | "fingerprint" | "-h" | "--help" | "help" => USAGE,
+			"sim" | "bench" | "inspect" | "list" | "fingerprint" | "-h" | "--help" | "help" | "-V" | "--version" => {
+				USAGE
+			}
 			_ => return Err(USAGE.to_owned()),
 		};
 		println!("{usage}");
@@ -370,6 +373,10 @@ fn cli(args: &[String]) -> Result<(), String> {
 		}
 		"-h" | "--help" | "help" => {
 			println!("{USAGE}");
+			Ok(())
+		}
+		"-V" | "--version" => {
+			println!("swole {}", env!("CARGO_PKG_VERSION"));
 			Ok(())
 		}
 		_ => Err(USAGE.to_owned()),
@@ -1888,6 +1895,16 @@ fn script(path: &Path, text: &str) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn version_flags_are_commands() {
+		let run = |args: &[&str]| cli(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+		for flag in ["--version", "-V"] {
+			assert_eq!(run(&[flag]), Ok(()));
+			assert_eq!(run(&[flag, "--help"]), Ok(()));
+		}
+		assert_eq!(run(&["--versions"]), Err(USAGE.to_owned()));
+	}
 
 	#[cfg(windows)]
 	#[test]

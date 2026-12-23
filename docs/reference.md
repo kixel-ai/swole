@@ -30,7 +30,7 @@ Three crates:
 ```bash
 # On x86_64 or aarch64 Linux with glibc, macOS, or x86_64 Windows with MSVC:
 cargo install --locked cargo-swole
-# Or install an attested prebuilt binary, from releases after 0.1.2:
+# Or install an attested prebuilt binary, from releases after 0.3.0:
 cargo binstall cargo-swole
 # Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
 nix run github:kixel-ai/swole -- sim --out metrics.json
@@ -45,7 +45,7 @@ move the harness. `sim` and `inspect` (but not `inspect --native`) run on x86_64
 SwoleSim runs, and need nothing else installed; outside Nix, put `objdump` on `PATH` for `inspect`.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand
-also takes `--help` or `-h`.
+also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
 
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--all-details] [--jobs <n>] [[--build <command>] --program <command>... | -- <cargo bench args>]
@@ -56,6 +56,7 @@ swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--time-warp] [--shuffle <seed>] [--ignored] [--no-cache] [--cross] [-- <cargo test args>]
 swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>]
 swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
+swole --version
 ```
 
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
