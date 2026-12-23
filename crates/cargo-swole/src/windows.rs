@@ -16,7 +16,7 @@ use windows_sys::Win32::{
 			SDDL_REVISION_1, SE_FILE_OBJECT,
 		},
 		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSID,
-		SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_USER, TokenUser,
+		SECURITY_ATTRIBUTES, TOKEN_USER, TokenUser,
 	},
 	Storage::FileSystem::{
 		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
@@ -231,19 +231,13 @@ fn replaceable(dir: &Path, user: &str, rights: u32, inherited: bool) -> Result<(
 
 /// The SID of the account this process runs as.
 fn user_sid() -> std::io::Result<String> {
-	token_sid(PROCESS_TOKEN, TokenUser)
-}
-
-/// The SID `token`'s `class`, `TokenUser` or `TokenIntegrityLevel`, holds, as a string: each is a
-/// SID and its attributes, as TOKEN_USER and TOKEN_MANDATORY_LABEL lay them out alike.
-fn token_sid(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> std::io::Result<String> {
 	let mut len = 0;
 	// SAFETY: the first call asks for the buffer length, the second fills a buffer that long,
 	// aligned for TOKEN_USER since it is made of u64s.
 	unsafe {
-		GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut len);
+		GetTokenInformation(PROCESS_TOKEN, TokenUser, std::ptr::null_mut(), 0, &mut len);
 		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
-		if GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
+		if GetTokenInformation(PROCESS_TOKEN, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
 			return Err(std::io::Error::last_os_error());
 		}
 		sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)

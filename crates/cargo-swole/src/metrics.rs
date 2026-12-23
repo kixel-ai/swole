@@ -126,7 +126,6 @@ impl Throughput {
 					}
 					continue;
 				}
-				// A call's allocations sum over it as a count does; the most it held at once does not.
 				(_, "instructions", true) => "instructions/byte",
 				(_, "instructions", false) => "instructions/item",
 				(_, "cycles", true) => "cycles/byte",
@@ -350,15 +349,10 @@ impl Report {
 		};
 	}
 
-	/// Writes the report at `path`.
+	/// Writes the report at `path`, creating its parent directory if needed.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
-		write_report(path, &self.0)
+		write(path, &format!("{:#}\n", self.0))
 	}
-}
-
-/// Writes a JSON report at `path`, creating its parent directory if needed.
-pub fn write_report(path: &Path, report: &Value) -> Result<(), String> {
-	write(path, &format!("{report:#}\n"))
 }
 
 /// Each measure of `measures` as a report holds it: its value and unit by name, and the least and

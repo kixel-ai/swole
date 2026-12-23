@@ -22,7 +22,6 @@ fn main() {
 		"test_shim.rs",
 		"interpose.rs",
 		"test_interpose.rs",
-		"mapped_libc.rs",
 		"pinned.rs",
 		"lock.rs",
 	] {

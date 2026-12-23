@@ -8,32 +8,73 @@ use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
 use crate::{Counter, Counts, Options, measure, metrics, missing};
 
+/// The repository and shared compare worktree resolved for one `base` commit.
+struct Repo {
+	top: PathBuf,
+	real: PathBuf,
+	prefix: String,
+	sha: String,
+	tree: PathBuf,
+}
+
+impl Repo {
+	fn open(base: &str) -> Result<Self, String> {
+		let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+		// Where the run is within the repository, so both sides run from the same place in the worktree.
+		let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
+		let sha = git(
+			Path::new("."),
+			&[
+				"rev-parse",
+				"--verify",
+				"--end-of-options",
+				&format!("{base}^{{commit}}"),
+			],
+		)?;
+		let real = top
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
+		let tree = worktree(&real)?;
+		Ok(Self {
+			top,
+			real,
+			prefix,
+			sha,
+			tree,
+		})
+	}
+
+	/// Locks the shared worktree so another compare or time of this repository waits.
+	fn lock(&self) -> Result<std::fs::File, String> {
+		let lock = self.tree.with_extension("lock");
+		let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
+		lock.lock()
+			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+		Ok(lock)
+	}
+}
+
 /// Counts `base`, then a snapshot of the working tree, both in one worktree of their own, under
 /// `sim`, and prints each change. One directory counts both, so a path a
 /// build compiles in, such as a panic's location, is the same on both sides and moves neither count.
 pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so a host that cannot count fails first.
 	let counter = Counter::new()?;
-	let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
-	// Where the run is within the repository, so both sides run from the same place in the worktree.
-	let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
-	let sha = git(
-		Path::new("."),
-		&["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-	)?;
-	let real = top
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
-	let tree = worktree(&real)?;
+	let repo = Repo::open(base)?;
 	// Taken first, so the head is the working tree as it was when compare started, however
 	// long it waits for the lock or the base takes to count.
-	let head = snapshot(&top, &tree.with_extension(format!("index-{}", std::process::id())))?;
-	// Another compare of this repository shares the worktree, so it waits until this one has
-	// counted both sides rather than check out another commit under it.
-	let lock = tree.with_extension("lock");
-	let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-	lock.lock()
-		.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+	let head = snapshot(
+		&repo.top,
+		&repo.tree.with_extension(format!("index-{}", std::process::id())),
+	)?;
+	let lock = repo.lock()?;
+	let Repo {
+		top,
+		real,
+		prefix,
+		sha,
+		tree,
+	} = repo;
 	let mut both = options.clone();
 	both.cargo = rebase(&options.cargo, &real, &tree)?;
 	// Parsed before either side counts, so a selector compare cannot resolve fails first.
@@ -131,26 +172,15 @@ pub struct Checkout {
 impl Checkout {
 	/// Checks `base` out, waiting for any other compare or time of this repository to finish.
 	pub fn new(base: &str, options: &Options) -> Result<Self, String> {
-		let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
-		let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
-		let sha = git(
-			Path::new("."),
-			&[
-				"rev-parse",
-				"--verify",
-				"--end-of-options",
-				&format!("{base}^{{commit}}"),
-			],
-		)?;
-		let real = top
-			.canonicalize()
-			.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
-		let cached = worktree(&real)?;
-		let lock = cached.with_extension("lock");
-		let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-		lock.lock()
-			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
-		let tree = cached;
+		let repo = Repo::open(base)?;
+		let lock = repo.lock()?;
+		let Repo {
+			top,
+			real,
+			prefix,
+			sha,
+			tree,
+		} = repo;
 		checkout(&top, &tree, &sha)?;
 		let mut moved = options.clone();
 		// The base builds into the worktree's own target directory, kept warm with it: one the

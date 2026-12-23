@@ -104,83 +104,41 @@ pub fn report(counts: &Counts, name: &str) -> Option<Value> {
 }
 
 /// Each sim-profiled benchmark's hottest functions by self estimated cycles, each with its
-/// costliest caller, as [`triage`] tables them. A benchmark counted more than once is marked,
-/// since its functions' costs are its first run's.
+/// costliest caller: up to [`SHOWN`] of each in a suite of at most [`crate::metrics::SMALL`]
+/// benchmarks or with `all`, else each one's hottest alone, so a large suite takes a line a
+/// benchmark. A benchmark counted more than once is marked, since its functions' costs are its
+/// first run's. Empty when none has any.
 pub fn table(counts: &Counts, all: bool) -> String {
-	let benchmarks: Vec<(String, Vec<Line>)> = counts
-		.functions
-		.iter()
-		.map(|(name, functions)| {
-			let shown = if counts.spread.contains_key(name) {
-				format!("{name} (first run)")
-			} else {
-				name.clone()
-			};
-			let lines = hottest(functions, counts.callers.get(name), SHOWN)
-				.into_iter()
-				.map(|hot| Line {
-					function: hot.function.name.clone(),
-					object: hot.function.object.clone(),
-					cost: hot.costs.cycles().to_string(),
-					share: hot.share,
-					caller: hot.callers.first().map(|(caller, call)| {
-						let calls = if call.count == 1 { "call" } else { "calls" };
-						format!("{} ({} {calls})", caller.name, call.count)
-					}),
-				})
-				.collect();
-			(shown, lines)
-		})
-		.collect();
-	triage(
-		&format!(
-			"Hottest functions by self estimated cycles, each with the direct caller whose calls cost most; --report \
-			 writes up to {REPORTED} of each benchmark's, with up to {CALLERS} callers each:"
-		),
-		"self estimated cycles",
-		&benchmarks,
-		counts.counts.len(),
-		all,
-	)
-}
-
-/// One hot function as [`triage`] shows it.
-pub struct Line {
-	pub function: String,
-	pub object: String,
-	/// Its self cost, as the cost column shows it.
-	pub cost: String,
-	/// Its share of the benchmark's cost.
-	pub share: f64,
-	/// Its costliest caller, as shown.
-	pub caller: Option<String>,
-}
-
-/// Each benchmark's hottest functions, `benchmarks` holding them hottest first, as a Markdown
-/// table under `heading` whose cost column `cost` names: up to [`SHOWN`] of each in a `suite` of
-/// at most [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's hottest alone, so a
-/// large suite takes a line a benchmark. Empty when none has any.
-pub fn triage(heading: &str, cost: &str, benchmarks: &[(String, Vec<Line>)], suite: usize, all: bool) -> String {
-	let each = if all || suite <= crate::metrics::SMALL {
+	let each = if all || counts.counts.len() <= crate::metrics::SMALL {
 		SHOWN
 	} else {
 		1
 	};
 	let mut rows = String::new();
 	let mut left_out = false;
-	for (name, lines) in benchmarks {
+	for (name, functions) in &counts.functions {
+		let shown = if counts.spread.contains_key(name) {
+			format!("{name} (first run)")
+		} else {
+			name.clone()
+		};
+		let lines = hottest(functions, counts.callers.get(name), SHOWN);
 		left_out |= lines.len() > each;
-		for line in lines.iter().take(each) {
+		for hot in lines.iter().take(each) {
+			let caller = hot.callers.first().map(|(caller, call)| {
+				let calls = if call.count == 1 { "call" } else { "calls" };
+				format!("{} ({} {calls})", caller.name, call.count)
+			});
 			// A `|` in a name would split its cell.
 			writeln!(
 				rows,
 				"| {} | {} | {} | {} ({:.2}%) | {} |",
-				name.replace('|', "\\|"),
-				line.function.replace('|', "\\|"),
-				line.object.replace('|', "\\|"),
-				line.cost,
-				line.share * 100.0,
-				line.caller.as_deref().unwrap_or("-").replace('|', "\\|"),
+				shown.replace('|', "\\|"),
+				hot.function.name.replace('|', "\\|"),
+				hot.function.object.replace('|', "\\|"),
+				hot.costs.cycles(),
+				hot.share * 100.0,
+				caller.as_deref().unwrap_or("-").replace('|', "\\|"),
 			)
 			.expect("a String takes every write");
 		}
@@ -189,7 +147,9 @@ pub fn triage(heading: &str, cost: &str, benchmarks: &[(String, Vec<Line>)], sui
 		return rows;
 	}
 	let mut out = format!(
-		"\n{heading}\n\n| benchmark | function | object | {cost} (share) | top caller |\n|---|---|---|---:|---|\n{rows}"
+		"\nHottest functions by self estimated cycles, each with the direct caller whose calls cost most; --report \
+		 writes up to {REPORTED} of each benchmark's, with up to {CALLERS} callers each:\n\n\
+		 | benchmark | function | object | self estimated cycles (share) | top caller |\n|---|---|---|---:|---|\n{rows}"
 	);
 	if left_out && each == 1 {
 		writeln!(

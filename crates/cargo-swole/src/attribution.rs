@@ -168,64 +168,25 @@ impl Label for Site {
 	}
 }
 
-/// A cost a function's row reports: sim's exact counts, or bench's sampled cost per call.
-pub trait Cost: Copy + PartialOrd + std::iter::Sum + std::ops::Add<Output = Self> {
-	/// How far apart `self` and `other` are.
-	fn gap(self, other: Self) -> Self;
-}
-
-impl Cost for u64 {
-	fn gap(self, other: Self) -> Self {
-		self.abs_diff(other)
-	}
-}
-
-impl Cost for f64 {
-	fn gap(self, other: Self) -> Self {
-		(self - other).abs()
-	}
-}
-
 /// A function or site behind a benchmark's change, as its table row names it, with its base and
 /// head cost.
 #[derive(Debug, PartialEq)]
-pub struct Row<C> {
+pub struct Row {
 	/// Its [`Label`], marked when one side lacks it entirely.
 	pub function: String,
-	pub before: C,
-	pub after: C,
+	pub before: u64,
+	pub after: u64,
 }
 
 /// The functions whose self cost moved the way the benchmark's did, base to head, largest first:
 /// at least [`LEAST`] and at most [`MOST`], and past the least only until they explain the
 /// majority of the benchmark's change. Empty when the benchmark's cost, its functions' added,
 /// did not move.
-pub fn shifted<K: Label, C: Cost>(base: &BTreeMap<K, C>, head: &BTreeMap<K, C>) -> Vec<Row<C>> {
-	changes(base, head, |function, names, before, after| {
-		// A function one side's profile lacks entirely, not merely idle there, may only have gone unseen.
-		let kind = match (base.contains_key(function), head.contains_key(function)) {
-			(false, _) => " (not in base)",
-			(_, false) => " (not in head)",
-			_ => "",
-		};
-		Row {
-			function: format!("{}{kind}", function.label(names)),
-			before,
-			after,
-		}
-	})
-}
-
-fn changes<K: Ord, C: Cost, R>(
-	base: &BTreeMap<K, C>,
-	head: &BTreeMap<K, C>,
-	mut row: impl FnMut(&K, &BTreeSet<&K>, C, C) -> R,
-) -> Vec<R> {
-	let (was, now): (C, C) = (base.values().copied().sum(), head.values().copied().sum());
+pub fn shifted<K: Label>(base: &BTreeMap<K, u64>, head: &BTreeMap<K, u64>) -> Vec<Row> {
+	let (was, now): (u64, u64) = (base.values().copied().sum(), head.values().copied().sum());
 	let names: BTreeSet<&K> = base.keys().chain(head.keys()).collect();
-	let zero = was.gap(was);
-	let value = |functions: &BTreeMap<K, C>, function: &K| functions.get(function).copied().unwrap_or(zero);
-	let mut moved: Vec<(&K, C, C)> = names
+	let value = |functions: &BTreeMap<K, u64>, function: &K| functions.get(function).copied().unwrap_or(0);
+	let mut moved: Vec<(&K, u64, u64)> = names
 		.iter()
 		.map(|&function| (function, value(base, function), value(head, function)))
 		// What moved with the benchmark; a function that moved against it only offset some.
@@ -237,21 +198,26 @@ fn changes<K: Ord, C: Cost, R>(
 			}
 		})
 		.collect();
-	moved.sort_by(|a, b| {
-		b.2.gap(b.1)
-			.partial_cmp(&a.2.gap(a.1))
-			.expect("costs are finite")
-			.then(a.0.cmp(b.0))
-	});
-	let net = was.gap(now);
-	let mut explained = zero;
+	moved.sort_by(|a, b| b.2.abs_diff(b.1).cmp(&a.2.abs_diff(a.1)).then(a.0.cmp(b.0)));
+	let net = was.abs_diff(now);
+	let mut explained = 0;
 	let mut shown = Vec::new();
 	for (function, before, after) in moved {
 		if shown.len() >= MOST || (shown.len() >= LEAST && explained + explained > net) {
 			break;
 		}
-		explained = explained + before.gap(after);
-		shown.push(row(function, &names, before, after));
+		explained += before.abs_diff(after);
+		// A function one side's profile lacks entirely, not merely idle there, may only have gone unseen.
+		let kind = match (base.contains_key(function), head.contains_key(function)) {
+			(false, _) => " (not in base)",
+			(_, false) => " (not in head)",
+			_ => "",
+		};
+		shown.push(Row {
+			function: format!("{}{kind}", function.label(&names)),
+			before,
+			after,
+		});
 	}
 	shown
 }

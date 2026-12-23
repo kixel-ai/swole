@@ -7,7 +7,7 @@
 mod attribution;
 #[cfg_attr(
 	not(target_os = "linux"),
-	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
+	allow(dead_code, reason = "elsewhere it does not sample for inspect --native")
 )]
 mod bench;
 #[cfg_attr(
@@ -62,6 +62,8 @@ mod hot;
 )]
 mod inputs;
 mod inspect;
+#[cfg(target_os = "linux")]
+mod mapped_libc;
 #[cfg(unix)]
 mod mbx;
 mod metrics;
@@ -101,9 +103,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fingerprint::{Fingerprint, Native};
-
-/// The hidden argument that runs this executable as the fingerprint's CPU probe.
-const PROBE: &str = "__cpu";
 
 /// The variable set on each process SwoleSim runs, whose guest CPUID and affinity show one CPU, so
 /// a benchmark that checks the CPUs it may use can tell `sim` pinned it.
@@ -180,10 +179,6 @@ pub fn main() -> ExitCode {
 	// Cargo runs `cargo swole <args>` as `cargo-swole swole <args>`.
 	if args.first().map(String::as_str) == Some("swole") {
 		args.remove(0);
-	}
-	if args.first().map(String::as_str) == Some(PROBE) {
-		print!("{}", fingerprint::cpu());
-		return ExitCode::SUCCESS;
 	}
 	#[cfg(unix)]
 	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
@@ -634,58 +629,10 @@ impl Launch {
 				}
 			}
 			if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
-				launch.library_path = Some(launch.link_libraries(paths, owned)?);
+				launch.library_path = Some(link_library_path(paths, &launch.aliases(), owned)?);
 			}
 			return Ok(launch);
 		}
-	}
-
-	/// `paths`, with each entry under a directory `owned` replaced by a link to it at
-	/// `.lib/<index>` in the launch's directory, its index padded to the width of the last one's,
-	/// so every such entry is as long wherever the build is. Split as glibc splits it, on `:` and
-	/// `;`, each separator kept; an entry naming a token the loader expands, such as `$LIB`, stays.
-	#[cfg(unix)]
-	fn link_libraries(&self, paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
-		use std::os::unix::ffi::{OsStrExt, OsStringExt};
-		use std::os::unix::fs::DirBuilderExt;
-		let links = self.aliases();
-		let bytes = paths.as_bytes();
-		let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
-		let width = entries.len().saturating_sub(1).to_string().len();
-		let mut linked = Vec::with_capacity(bytes.len());
-		let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
-		for (i, raw) in entries.into_iter().enumerate() {
-			let entry = Path::new(OsStr::from_bytes(raw));
-			if Self::links_library_path(entry, owned) {
-				if !links.exists() {
-					std::fs::DirBuilder::new()
-						.mode(0o700)
-						.create(&links)
-						.map_err(|e| format!("cannot create {}: {e}", links.display()))?;
-				}
-				let link = links.join(format!("{i:0width$}"));
-				// The entry as given, which the kernel resolves as the loader would have.
-				std::os::unix::fs::symlink(entry, &link)
-					.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
-				linked.extend_from_slice(link.as_os_str().as_bytes());
-			} else {
-				linked.extend_from_slice(raw);
-			}
-			linked.extend(separators.next());
-		}
-		Ok(OsString::from_vec(linked))
-	}
-
-	#[cfg(unix)]
-	fn links_library_path(entry: &Path, owned: &BTreeMap<PathBuf, String>) -> bool {
-		if !entry.is_absolute() || entry.as_os_str().as_encoded_bytes().contains(&b'$') {
-			return false;
-		}
-		// An entry may reach the build through a link, or a `..` past one.
-		let real = entry.canonicalize().ok();
-		owned
-			.keys()
-			.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)))
 	}
 
 	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
@@ -739,12 +686,55 @@ impl Launch {
 	}
 }
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
 /// The variable naming the directories the loader searches first.
+#[cfg_attr(windows, allow(dead_code, reason = "only Unix launches rewrite LD_LIBRARY_PATH"))]
 pub(crate) const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
+/// `paths`, with each entry under a directory `owned` replaced by a link to it at
+/// `<aliases>/<index>`, its index padded to the width of the last one's, so every such entry is as
+/// long wherever the build is. Split as glibc splits it, on `:` and `;`, each separator kept; an
+/// entry naming a token the loader expands, such as `$LIB`, stays.
+#[cfg(unix)]
+pub(crate) fn link_library_path(
+	paths: &OsStr,
+	aliases: &Path,
+	owned: &BTreeMap<PathBuf, String>,
+) -> Result<OsString, String> {
+	use std::os::unix::ffi::{OsStrExt, OsStringExt};
+	use std::os::unix::fs::DirBuilderExt;
+	let bytes = paths.as_bytes();
+	let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
+	let width = entries.len().saturating_sub(1).to_string().len();
+	let mut linked = Vec::with_capacity(bytes.len());
+	let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
+	for (i, raw) in entries.into_iter().enumerate() {
+		let entry = Path::new(OsStr::from_bytes(raw));
+		let links = entry.is_absolute() && !raw.contains(&b'$') && {
+			// An entry may reach the build through a link, or a `..` past one.
+			let real = entry.canonicalize().ok();
+			owned
+				.keys()
+				.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)))
+		};
+		if links {
+			if !aliases.exists() {
+				std::fs::DirBuilder::new()
+					.mode(0o700)
+					.create(aliases)
+					.map_err(|e| format!("cannot create {}: {e}", aliases.display()))?;
+			}
+			let link = aliases.join(format!("{i:0width$}"));
+			// The entry as given, which the kernel resolves as the loader would have.
+			std::os::unix::fs::symlink(entry, &link)
+				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+			linked.extend_from_slice(link.as_os_str().as_bytes());
+		} else {
+			linked.extend_from_slice(raw);
+		}
+		linked.extend(separators.next());
+	}
+	Ok(OsString::from_vec(linked))
+}
 
 impl Drop for Launch {
 	fn drop(&mut self) {

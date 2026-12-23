@@ -931,7 +931,7 @@ pub(crate) struct Attr {
 }
 
 const PERF_TYPE_HARDWARE: u32 = 0;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) const PERF_TYPE_SOFTWARE: u32 = 1;
 /// Where a hardware event's config names the PMU on a host with several.
 const PERF_PMU_TYPE_SHIFT: u32 = 32;

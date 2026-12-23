@@ -11,10 +11,6 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(target_os = "linux")]
-#[path = "../mapped_libc.rs"]
-mod mapped_libc;
-
 /// The rustflags the host gave a build, and what `rustc` resolves them to on this host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostFlags {
@@ -279,13 +275,9 @@ impl Native {
 /// The runner's own mapped libc, for the native host probe.
 #[cfg(target_os = "linux")]
 fn libc() -> Result<Option<String>, String> {
-	let mut id = Vec::new();
-	mapped_libc::read(&mut |part| {
-		id.extend_from_slice(part);
-		true
-	})
-	.map_err(|why| format!("cannot identify mapped libc: {why}"))?;
-	Ok(Some(String::from_utf8(id).expect("the libc identity is ASCII")))
+	crate::mapped_libc::read()
+		.map(Some)
+		.map_err(|why| format!("cannot identify mapped libc: {why}"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -420,13 +412,13 @@ fn model() -> Result<String, String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64"))))]
 fn model() -> Result<String, String> {
-	Err("swole names CPUs on Linux and macOS alone".to_owned())
+	Err("swole names CPUs on Linux, macOS, and x86_64 Windows alone".to_owned())
 }
 
 /// The CPU's identification, every CPUID leaf and its first 16 subleaves, one line each,
 /// with the fields that name the core it ran on masked, since those change from one run to
 /// the next on a host that passes them through.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn cpu() -> String {
 	use std::arch::x86_64::__cpuid_count;
 	use std::fmt::Write;
@@ -461,11 +453,6 @@ pub fn cpu() -> String {
 		}
 	}
 	out
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn cpu() -> String {
-	unreachable!("probe refuses every other architecture first")
 }
 
 /// The x86_64 features a benchmark commonly picks a path by, and every one SwoleSim hides, each as

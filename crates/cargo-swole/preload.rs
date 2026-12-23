@@ -493,20 +493,6 @@ until! {
 	fn mq_timedreceive(queue: c_int, msg: *mut c_char, len: usize, priority: *mut c_uint) -> isize, CLOCK_REALTIME, set_timeout;
 }
 
-/// Whether `new` arms a timer at an absolute deadline, which the kernel reads on the host's
-/// clock; translating one would mean tracking each timer's clock, and no benchmark has needed it.
-/// A malformed setting is not, so the real call refuses it with `EINVAL` as it would without
-/// this library.
-fn absolute(flags: c_int, new: *const Itimerspec) -> bool {
-	// The kernel's own check, field by field: any seconds it takes, however many nanoseconds
-	// they would make.
-	let valid = |at: &Timespec| at.sec >= 0 && (0..NS as i64).contains(&at.nsec);
-	// SAFETY: when not null, the caller hands a setting to read.
-	flags & TIMER_ABSTIME != 0
-		&& unsafe { new.as_ref() }
-			.is_some_and(|new| valid(&new.interval) && valid(&new.value) && (new.value.sec != 0 || new.value.nsec != 0))
-}
-
 #[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn timerfd_settime(
@@ -517,11 +503,6 @@ pub unsafe extern "C" fn timerfd_settime(
 ) -> c_int {
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timerfd_settime");
-	}
-	if absolute(flags, new) {
-		refuse(
-			b"swole preload: timerfd_settime with TFD_TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0",
-		);
 	}
 	let real =
 		real!("timerfd_settime": unsafe extern "C" fn(c_int, c_int, *const Itimerspec, *mut Itimerspec) -> c_int);
@@ -539,9 +520,6 @@ pub unsafe extern "C" fn timer_settime(
 ) -> c_int {
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timer_settime");
-	}
-	if absolute(flags, new) {
-		refuse(b"swole preload: timer_settime with TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0");
 	}
 	let real = real!("timer_settime" @ "GLIBC_2.3.3": unsafe extern "C" fn(*mut c_void, c_int, *const Itimerspec, *mut Itimerspec) -> c_int);
 	// SAFETY: the caller's arguments, as it passed them.

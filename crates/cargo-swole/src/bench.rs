@@ -1504,10 +1504,7 @@ fn observe_monotonic_tick_ns() -> Option<f64> {
 /// Extracts an observed quantized tick step in nanoseconds from back-to-back monotonic timestamps,
 /// returning `None` when reads advance on every call (read latency on a fine clock, not
 /// quantization).
-#[cfg_attr(
-	any(target_os = "macos", windows),
-	allow(dead_code, reason = "unit-tested everywhere; called at runtime on Linux")
-)]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 fn observed_tick_ns(stamps: &[u64]) -> Option<f64> {
 	const MIN_EQUAL_READS: usize = 8;
 	let mut equal_reads = 0usize;
@@ -2259,8 +2256,6 @@ fn equalize_library_path(
 	dir: &Path,
 	owned: &BTreeMap<PathBuf, String>,
 ) -> Result<Option<std::ffi::OsString>, String> {
-	use std::os::unix::ffi::{OsStrExt, OsStringExt};
-	use std::os::unix::fs::DirBuilderExt;
 	let Some(value) = command
 		.get_envs()
 		.find_map(|(key, value)| (key == std::ffi::OsStr::new(crate::LIBRARY_PATH)).then_some(value))
@@ -2268,40 +2263,9 @@ fn equalize_library_path(
 	else {
 		return Ok(None);
 	};
-	let entries: Vec<&[u8]> = value.as_bytes().split(|byte| matches!(byte, b':' | b';')).collect();
-	let width = entries.len().saturating_sub(1).to_string().len();
 	let aliases =
 		std::path::absolute(dir.join(".lib")).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let mut linked = Vec::with_capacity(value.len());
-	let mut separators = value.as_bytes().iter().filter(|byte| matches!(byte, b':' | b';'));
-	let mut made = false;
-	for (index, raw) in entries.into_iter().enumerate() {
-		let entry = Path::new(std::ffi::OsStr::from_bytes(raw));
-		let real = entry.canonicalize().ok();
-		let owned = entry.is_absolute()
-			&& owned
-				.keys()
-				.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
-		if owned {
-			if !made {
-				std::fs::DirBuilder::new()
-					.mode(0o700)
-					.create(&aliases)
-					.map_err(|e| format!("cannot create {}: {e}", aliases.display()))?;
-				made = true;
-			}
-			let link = aliases.join(format!("{index:0width$}"));
-			std::os::unix::fs::symlink(entry, &link)
-				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
-			linked.extend_from_slice(link.as_os_str().as_bytes());
-		} else {
-			linked.extend_from_slice(raw);
-		}
-		if let Some(separator) = separators.next() {
-			linked.push(*separator);
-		}
-	}
-	Ok(Some(std::ffi::OsString::from_vec(linked)))
+	crate::link_library_path(value, &aliases, owned).map(Some)
 }
 
 impl Drop for Copied {

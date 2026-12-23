@@ -1,5 +1,4 @@
-//! What the harness learns of a macOS process's threads: how many it has, from the kernel, and
-//! how many swole's inserted interposer saw it start.
+//! What the harness learns of a macOS process's threads from the kernel.
 
 use std::ffi::{c_int, c_void};
 

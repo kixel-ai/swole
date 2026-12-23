@@ -596,10 +596,14 @@ fn inputs(
 		}
 	}
 	// A registry's or git's sources are the lockfile's to pin, and the toolchain's its own.
+	let home = std::env::current_dir()
+		.ok()
+		.and_then(|dir| crate::cargo::cargo_home(&dir));
 	let pinned = |path: &Path| {
 		path.starts_with("/nix/store")
 			|| path.components().any(|part| part.as_os_str() == "rustlib")
-			|| cargo_home()
+			|| home
+				.as_ref()
 				.is_some_and(|home| path.starts_with(home.join("registry")) || path.starts_with(home.join("git")))
 	};
 	let mut packages: BTreeMap<PathBuf, BTreeSet<Input>> = BTreeMap::new();
@@ -787,12 +791,6 @@ fn env(roots: &Roots, name: &str) -> Input {
 /// `path` as an input names it: under a root's placeholder, or absolute outside every root.
 fn name(roots: &Roots, path: &Path) -> Option<String> {
 	roots.relative(path).or_else(|| path.to_str().map(str::to_owned))
-}
-
-fn cargo_home() -> Option<PathBuf> {
-	std::env::var_os("CARGO_HOME")
-		.map(PathBuf::from)
-		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")))
 }
 
 /// The directories whose entries decide which packages the root manifest's member globs match:

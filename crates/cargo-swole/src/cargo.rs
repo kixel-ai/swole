@@ -1738,10 +1738,15 @@ pub(crate) fn home(dir: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf
 		})
 }
 
+/// Cargo's home for a build in `dir` under this process's environment.
+pub(crate) fn cargo_home(dir: &Path) -> Option<PathBuf> {
+	home(dir, &variables(std::env::vars_os()))
+}
+
 /// The registry root under Cargo's home for a build in `dir`, which a build that remaps it names
 /// [`REGISTRY`].
 pub(crate) fn registry(dir: &Path) -> Option<PathBuf> {
-	home(dir, &variables(std::env::vars_os())).map(|home| home.join("registry"))
+	cargo_home(dir).map(|home| home.join("registry"))
 }
 
 /// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads

@@ -559,8 +559,6 @@ impl Cache {
 		self.store.store(key, &inputs, &output, pass.elapsed)
 	}
 
-	/// Records that `key`'s task printed `output` in `elapsed`, having observed `inputs`: here, and
-	/// on the remote where this host publishes.
 	/// The first of `inputs` in the workspace that changed after `since`, whose contents now a task
 	/// that started then may not have read. The target directory's are Cargo's, which the build
 	/// that wrote them finished before. Linux stamps a change by a clock up to a tick behind, so one
