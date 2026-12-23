@@ -62,11 +62,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1797314455,
-        "narHash": "sha256-uACgLBAMBOPo76P+kmI9CA/VG/rKw2gEwQzRtaaNeoI=",
+        "lastModified": 1797379190,
+        "narHash": "sha256-iDX6v+CT0mYQTiZSznl9Vv5Uvd/C+nXTicu/L86kK5I=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "3347622ae0b526db176ec2d750a7fe9b7d7f10f6",
+        "rev": "a9000011d26bb72f919ebdf1f400d4657872f7e3",
         "type": "github"
       },
       "original": {
@@ -114,11 +114,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796826847,
-        "narHash": "sha256-YDaJSc5ZB3oIet8ib5qS0VUgVzPXY9R96CQ+pA+VtP0=",
+        "lastModified": 1797370063,
+        "narHash": "sha256-eUN58efT6bJOnL0VUJiKC3oiAhCUe/hc82OCrCYX+/o=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "0e754f122e4ba67a11066ca5e6c469e421a083cc",
+        "rev": "e26da0b6ef2c5113ebfbfb137d1df67d9804a19b",
         "type": "github"
       },
       "original": {
