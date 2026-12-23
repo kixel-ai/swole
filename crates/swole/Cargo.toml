@@ -1,41 +1,41 @@
 [package]
 name = "swole"
-description = "Benchmarks as plain functions marked #[bench], counted under swole's simulator and timed by swole"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+description = "Benchmarks as plain functions marked #[bench], counted under swole's simulator and timed by swole"
 repository.workspace = true
-keywords = ["benchmark", "simulator", "instructions", "perf"]
+license.workspace = true
+keywords = ["benchmark", "instructions", "perf", "simulator"]
 categories = ["development-tools::profiling"]
+
+[[bench]]
+harness = false
+name = "fixture"
+
+# Allocations counted beside a global allocator that counts them too.
+[[bench]]
+harness = false
+name = "allocs"
+
+# A global allocator that never reaches malloc.
+[[bench]]
+harness = false
+name = "bypass"
+
+# Counts benchmarks record themselves.
+[[bench]]
+harness = false
+name = "recorded"
+
+# Setups that read the CPU's clock and randomness instructions, which SwoleSim pins.
+[[bench]]
+harness = false
+name = "hardware"
 
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
-swole-macros = { version = "=0.2.0", path = "../swole-macros" }
-
-[[bench]]
-name = "fixture"
-harness = false
-
-# Allocations counted beside a global allocator that counts them too.
-[[bench]]
-name = "allocs"
-harness = false
-
-# A global allocator that never reaches malloc.
-[[bench]]
-name = "bypass"
-harness = false
-
-# Counts benchmarks record themselves.
-[[bench]]
-name = "recorded"
-harness = false
-
-# Setups that read the CPU's clock and randomness instructions, which SwoleSim pins.
-[[bench]]
-name = "hardware"
-harness = false
+swole-macros = { path = "../swole-macros", version = "=0.2.0" }
 
 [lints]
 workspace = true

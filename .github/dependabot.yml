@@ -27,6 +27,11 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    # Reusable release workflows stay pinned to deliberate pipeline-v* release tags;
+    # Dependabot otherwise moves them onto untagged main commits with stale comments.
+    ignore:
+      - dependency-name: "kixel-ai/crabx/.github/workflows/crabx.yml"
+      - dependency-name: "kixel-ai/crabx/.github/workflows/crabx-dry-run.yml"
     groups:
       github-actions:
         patterns:

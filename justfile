@@ -11,7 +11,6 @@ _lint:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
     cargo fmt --all --check
     cargo shear
-    cargo sort --workspace --check --no-format
     actionlint
     # crabx builds Windows archives from a checkout, where Git writes a symlink as a file holding its path.
     cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
@@ -20,7 +19,7 @@ _lint:
     # The public runners admit our reusable queue build only from main.
     # yq parses every form of a job's, step's, or composite step's `uses`, such as a quoted key or an inline mapping.
     find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE -e '^\.github/workflows/queue\.yml:[0-9]+: kixel-ai/swole/\.github/workflows/queue-build\.yml@main #$' -e '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #([a-z-]+-)?v[0-9]\S*)$'; }
-    taplo format --check
+    tombi format --offline --check
     nixfmt --check flake.nix
     quest check
 
@@ -80,6 +79,5 @@ fix:
     cargo clippy --locked --fix --allow-staged --allow-dirty --workspace --all-targets
     cargo fmt --all
     cargo shear --fix
-    cargo sort --workspace --no-format
-    taplo format
+    tombi format --offline
     nixfmt flake.nix

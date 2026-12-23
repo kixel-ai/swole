@@ -1031,7 +1031,12 @@ mod clock {
 }
 "#,
 		);
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
+		std::fs::copy(
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+			dir.join("Cargo.lock"),
+		)
+		.unwrap();
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
 		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
 		// sampled by a harness of one thread.
 		std::fs::write(
@@ -1385,7 +1390,12 @@ mod clock {
 }
 "#,
 		);
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
+		std::fs::copy(
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+			dir.join("Cargo.lock"),
+		)
+		.unwrap();
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
 		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
 		// sampled by a harness of one thread.
 		std::fs::write(

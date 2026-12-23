@@ -96,10 +96,9 @@
                 gh
                 release-plz
                 cargo-shear
-                cargo-sort
                 actionlint
                 yq-go
-                taplo
+                tombi
                 nixfmt
               ]
               # `swole inspect` disassembles with objdump, and a test turns off ASLR with setarch.

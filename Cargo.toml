@@ -1,16 +1,16 @@
 [workspace]
-members = ["crates/*"]
 resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
 repository = "https://github.com/kixel-ai/swole"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 libc = "0.2.191"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
