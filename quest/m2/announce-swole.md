@@ -12,12 +12,20 @@ Decided 2026-12-17 (maintainer, /quest-run): ✅ hold announcement until a post-
 
 Decided 2026-12-17 (maintainer, /quest-run): ✅ fold `quest/m2/promote-native-inspect.md` into this quest after AMD Ryzen 9 9950X AVX-512/IBS verification passed on `rind` (`aes128_gcm::rind[16KB]` printed function, source-line, and `vaesenc` disassembly shares labeled latency) and skip bare-metal Intel PEBS verification since `azure-x64` exposes no PMU and `windows` is Windows 11 (rejected: wait for bare-metal Intel Linux hardware, drop without folding).
 
+Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
+
+- `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
+- `cargo install --locked cargo-swole --version 0.3.1` built and printed `swole 0.3.1`.
+- The README quickstart passed in a new crate: two `swole sim` runs printed identical output, and `swole bench` and `swole doctor` succeeded.
+- `swole sim -- -p kio` on `moq` (`d2118f7454`, harness pinned to Git revision `0cc50d407c`, not the crates.io `0.2.0`) ran twice: all 84 exact benchmarks repeated identically, and the 51 threaded ones were sampled (`~`), as documented.
+- `gh attestation verify <archive> --repo kixel-ai/swole --signer-repo kixel-ai/crabx` passed; it fails without `--signer-repo`, since crabx's workflow signs the archives.
+
 The maintainer writes the announcement; agents leave copy as a stub. Notes on what to cover:
 
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
-- Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (archives shipped since `0.1.3`, found by `cargo binstall` in releases after `0.3.0`; `v0.2.0` release PR is [kixel-ai/swole#214](https://github.com/kixel-ai/swole/pull/214)).
+- Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
 
 ## Waiting
 
-- Maintainer (action): after a post-SwoleSim crates.io release ships, install `cargo-swole` from crates.io and verify the install command and README quickstart from a clean machine, then run `swole sim` on a real workspace such as moq or rind and write and post the combined announcement, including `swole inspect --native` promotion notes.
+- Maintainer (action): write and post the combined announcement for swole v0.3.1 (including swole inspect --native promotion notes); crates.io v0.3.1 cargo install, cargo binstall, README quickstart, and moq swole sim verification passed.
