@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.0...cargo-swole-v0.3.1) - 2026-12-23
+
+### Added
+
+- *(cli)* add --version and cargo-binstall metadata ([#436](https://github.com/kixel-ai/swole/pull/436))
+
+### Other
+
+- *(ci)* audit build and CI cost, cut test wait and Nix closure ([#429](https://github.com/kixel-ai/swole/pull/429))
+- audit the code ([#427](https://github.com/kixel-ai/swole/pull/427))
+- audit docs against current code and CLI ([#428](https://github.com/kixel-ai/swole/pull/428))
+
 ## [0.3.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.2.0...cargo-swole-v0.3.0) - 2026-12-23
 
 ### Added

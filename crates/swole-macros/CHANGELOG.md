@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/kixel-ai/swole/compare/swole-macros-v0.3.0...swole-macros-v0.3.1) - 2026-12-23
+
+### Other
+
+- audit docs against current code and CLI ([#428](https://github.com/kixel-ai/swole/pull/428))
+
 ## [0.3.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.2.0...swole-macros-v0.3.0) - 2026-12-23
 
 ### Added
