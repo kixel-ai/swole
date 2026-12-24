@@ -28,4 +28,12 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Waiting
 
-- Maintainer (action): write and post the combined announcement for swole v0.3.1 (including swole inspect --native promotion notes); crates.io v0.3.1 cargo install, cargo binstall, README quickstart, and moq swole sim verification passed.
+- Maintainer (action): once the pre-announcement agent-readiness quests under `## Required` ship in a crates.io release, spot-check the new CLI surface (`swole skill`, `--json`, direct `-p`) and write and post the combined announcement (including `swole inspect --native` promotion notes); baseline crates.io `v0.3.1` `cargo install`, `cargo binstall`, README quickstart, and `moq` `swole sim` verification already passed.
+
+## Required
+
+- [bench-aa-false-verdicts](/quest/m2/bench-aa-false-verdicts.md)
+- [compare-shared-worktree](/quest/m2/compare-shared-worktree.md)
+- [agent-skill](/quest/m2/agent-skill.md)
+- [cli-json-stdout](/quest/m2/cli-json-stdout.md)
+- [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md)
