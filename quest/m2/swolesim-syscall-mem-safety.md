@@ -30,5 +30,6 @@ Implementation guidance:
 
 ## Related
 
+- [announce-swole](/quest/m2/announce-swole.md) - gated on this quest
 - [swolesim-stdio-nonblock](/quest/m2/swolesim-stdio-nonblock.md) - touches `swolesim/dispatch.rs`
 - [dedup-object-and-gate-elf-deps](/quest/m2/dedup-object-and-gate-elf-deps.md) - touches `swolesim/symbols.rs`

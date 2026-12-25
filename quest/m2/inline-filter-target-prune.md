@@ -32,4 +32,4 @@ Implementation guidance:
 ## Related
 
 - [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md) - also updates CLI flag parsing in `lib.rs` and `inspect.rs`
-- [announce-swole](/quest/m2/announce-swole.md)
+- [announce-swole](/quest/m2/announce-swole.md) - gated on this quest

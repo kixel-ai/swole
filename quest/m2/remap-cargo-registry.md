@@ -25,4 +25,4 @@ Implementation guidance:
 
 ## Related
 
-- [announce-swole](/quest/m2/announce-swole.md)
+- [announce-swole](/quest/m2/announce-swole.md) - gated on this quest

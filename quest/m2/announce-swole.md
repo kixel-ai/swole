@@ -16,6 +16,8 @@ Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ also gate announcement on the three public storefront and harness-API polish quests ([registry-release-metadata](/quest/m2/registry-release-metadata.md), [rustdoc-and-black-box](/quest/m2/rustdoc-and-black-box.md), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)) so GitHub metadata, `Latest` release, `docs.rs/swole`, `swole::black_box`, and the runnable README demo are clean before announcing, while keeping the remaining DX/docs/benchmark/eval quests unblocked in `m2` (rejected: announcing with stale Valgrind GitHub metadata, a 2-sentence `docs.rs/swole` page, and a non-runnable README demo; gating announcement on every `m2` docs/eval quest).
 
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ add [swolesim-syscall-mem-safety](/quest/m2/swolesim-syscall-mem-safety.md) (fixes guest `brk(u64::MAX)` memory unmapping and translator SIGSEGVs), [remap-cargo-registry](/quest/m2/remap-cargo-registry.md) (ships the single pre-announcement `sim` fingerprint shift alongside `sim-function-scoped-counting`), and [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) (`--filter` and fail-loud `harness = true`, now required by `agent-skill`) to `## Required` while preserving [#449](https://github.com/kixel-ai/swole/pull/449)'s decision to keep [inspect-iced-x86-disasm](/quest/m2/inspect-iced-x86-disasm.md) independent of announcement and keeping the remaining `m2` polish, benchmark, eval, and Nix quests unblocked (rejected: announcing with a known `brk(u64::MAX)` memory-safety bug or shifting `sim` fingerprints again right after announcement; overriding `#449`'s settled independence of `inspect-iced-x86-disasm`).
+
 Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
 
 - `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
@@ -32,16 +34,19 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Waiting
 
-- Maintainer (action): once the pre-announcement agent-readiness quests under `## Required` ship in a crates.io release, spot-check the new CLI surface (`swole skill`, `--json`, direct `-p`) and write and post the combined announcement (including `swole inspect --native` promotion notes); baseline crates.io `v0.3.1` `cargo install`, `cargo binstall`, README quickstart, and `moq` `swole sim` verification already passed.
+- Maintainer (action): once the pre-announcement quests under `## Required` ship in a crates.io release, spot-check the new CLI and harness surface (`swole skill`, `--json`, direct `-p`, `--filter`) and write and post the combined announcement (including `swole inspect --native` promotion notes); baseline crates.io `v0.3.1` `cargo install`, `cargo binstall`, README quickstart, and `moq` `swole sim` verification already passed.
 
 ## Required
 
 - [bench-aa-false-verdicts](/quest/m2/bench-aa-false-verdicts.md)
+- [swolesim-syscall-mem-safety](/quest/m2/swolesim-syscall-mem-safety.md)
 - [compare-shared-worktree](/quest/m2/compare-shared-worktree.md)
 - [agent-skill](/quest/m2/agent-skill.md)
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md)
 - [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md)
+- [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md)
 - [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
+- [remap-cargo-registry](/quest/m2/remap-cargo-registry.md)
 - [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md)
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [counter-max-units-const](/quest/m2/counter-max-units-const.md)

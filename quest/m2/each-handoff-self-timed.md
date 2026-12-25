@@ -28,7 +28,7 @@ Implementation guidance:
     - Refuse `Duration::ZERO` (already guarded in `bench`) and fail loud if consumed count != requested count in both `sim` (`iterations = 1`) and `bench`.
 - **Keep `self_timed` scope labeling exact when single-threaded (`crates/cargo-swole/src/lib.rs`, `compare.rs`, `metrics.rs`):**
   - Keep single-threaded `self_timed` `sim` counts exact (deterministic under SwoleSim, preserving exact `sim <base>` verdicts for `moq`'s `kuic` benches), while continuing to label their wider scope via `self_timed: true` in JSON and the whole-call scope note in Markdown (marking `~` only when `threaded`, matching `AGENTS.md`).
-  - Check whether adding a new `CallReasons` token (`each`) requires bumping `SWOLE_PROTOCOL`; use a `feat!:` conventional PR title for the breaking `#[bench(self_timed)]` / `Iterations` API change.
+  - Check whether adding a new `CallReasons` token (`each`) requires raising `SWOLE_PROTOCOL` (raise it by one unless it was already raised since the last published `swole-v*` release, sharing at most one bump between published releases per `docs/reference.md`); use a `feat!:` conventional PR title for the breaking `#[bench(self_timed)]` / `Iterations` API change.
 - **Docs & tests:**
   - Update `crates/swole/README.md`, `docs/reference.md`, and `docs/agent-workflow.md`.
   - Add unit and integration tests covering:
