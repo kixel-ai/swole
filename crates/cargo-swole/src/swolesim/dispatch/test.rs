@@ -643,20 +643,19 @@ fn writing_code_beside_a_hook_fails() {
 fn growing_the_heap_keeps_a_reprotected_top() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
-	let heap = memmap2::MmapMut::map_anon(2 * mem::PAGE as usize).unwrap();
-	let start = heap.as_ptr() as u64;
-	// SAFETY: the second page of this test's own mapping, which brk maps again.
-	unsafe { libc::munmap((start + mem::PAGE) as *mut _, mem::PAGE as usize) };
-	let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+	let rw = libc::PROT_READ | libc::PROT_WRITE;
+	let rwx = rw | libc::PROT_EXEC;
+	// The guest's own heap address, where the kernel places no other test's mapping.
+	let start = state::BRK;
+	mem::map_new(start, mem::PAGE, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
 	d.mem.brk_start = start;
 	d.mem.brk = start + mem::PAGE;
 	d.mem.insert(start, start + mem::PAGE, rwx, None);
 	assert_eq!(brk(&mut d, start + 2 * mem::PAGE), (start + 2 * mem::PAGE) as i64);
 	assert_eq!(d.mem.find(start).unwrap().1.prot, rwx);
-	assert_eq!(
-		d.mem.find(start + mem::PAGE).unwrap().1.prot,
-		libc::PROT_READ | libc::PROT_WRITE
-	);
+	assert_eq!(d.mem.find(start + mem::PAGE).unwrap().1.prot, rw);
+	// Unmaps both pages.
+	assert_eq!(brk(&mut d, start), start as i64);
 }
 
 #[test]

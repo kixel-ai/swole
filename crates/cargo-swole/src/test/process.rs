@@ -1,18 +1,18 @@
-//! A test process in a process group of its own, so a bound that runs out kills everything it
-//! started, and nothing it started outlives it.
+//! A test process in a process group of its own, so a bound that runs out kills everything left in
+//! it, and no process still in the group outlives it.
 
-use std::io::Read;
-use std::os::fd::IntoRawFd;
+use std::io::{PipeReader, PipeWriter, Read};
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-/// How long a process has between SIGTERM and SIGKILL, and how long its output may stay open
-/// once it exits. SIGTERM comes first because a runner such as `simctl spawn` passes it on to
-/// the test, but dies to SIGKILL and leaves the test running.
+/// How long a process has between SIGTERM and SIGKILL, and how long another may hold its output
+/// open once its group is killed. SIGTERM comes first because a runner such as `simctl spawn`
+/// passes it on to the test, but dies to SIGKILL and leaves the test running.
 const GRACE: Duration = Duration::from_secs(1);
 
 /// How many reads of output may wait to be handled, so a process that prints without end waits
@@ -111,14 +111,22 @@ pub enum Next {
 	Error(Vec<u8>),
 	/// The deadline passed with it still running.
 	Timeout,
-	/// It exited, and everything it started is gone.
-	Done(ExitStatus),
+	/// It exited, and everything left in its group was killed.
+	Done {
+		status: ExitStatus,
+		/// Whether a process that left its group still held its output open, so what was read may
+		/// not be all of it.
+		truncated: bool,
+	},
 }
 
 enum Message {
 	Output(Vec<u8>),
 	Error(Vec<u8>),
-	Closed,
+	/// One of stdout and stderr ended, or was given up on.
+	Closed {
+		truncated: bool,
+	},
 	Exited,
 }
 
@@ -136,31 +144,99 @@ pub struct Child {
 	status: Option<ExitStatus>,
 	/// How many of stdout and stderr closed.
 	closed: usize,
-	/// When output stops being waited for, once the process exited.
-	drain: Option<Instant>,
+	/// Whether either was given up on while still open.
+	truncated: bool,
+	/// Dropped once the group is killed, which tells the readers of its output.
+	running: Option<PipeWriter>,
 	/// When the group gets SIGKILL, once it got SIGTERM.
 	kill: Option<Instant>,
 }
 
+#[cfg(test)]
+thread_local! {
+	/// How long the readers of each process this thread spawns sit on a read before sending it, as
+	/// on a host too loaded to run them.
+	pub static STALL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 /// Sends each read of `reader` as `wrap` makes it, then [`Message::Closed`].
-fn forward(mut reader: std::io::PipeReader, sender: SyncSender<(Instant, Message)>, wrap: fn(Vec<u8>) -> Message) {
+fn forward(
+	mut reader: PipeReader,
+	running: Arc<PipeReader>,
+	sender: SyncSender<(Instant, Message)>,
+	wrap: fn(Vec<u8>) -> Message,
+) {
+	#[cfg(test)]
+	let stall = STALL.get();
 	std::thread::spawn(move || {
 		let mut buffer = vec![0; 64 * 1024];
-		loop {
+		// When a pipe still open is given up on, once the group is killed.
+		let mut deadline = None;
+		let truncated = loop {
+			let now = Instant::now();
+			let Ok((output, killed)) = poll(&reader, deadline.is_none().then_some(&*running), deadline) else {
+				break true;
+			};
+			if killed {
+				deadline = Some(Instant::now() + GRACE);
+			}
+			// Without a writer, what the pipe holds is all there is, however late it is read. With
+			// one, `now` is from before the poll, so a stall since cannot pass for a pipe held open.
+			if output & libc::POLLHUP == 0 && deadline.is_some_and(|deadline| now >= deadline) {
+				break true;
+			}
+			if output == 0 {
+				continue;
+			}
 			match reader.read(&mut buffer) {
-				Ok(0) => break,
+				Ok(0) => break false,
 				Ok(n) => {
+					#[cfg(test)]
+					std::thread::sleep(stall);
 					if sender.send((Instant::now(), wrap(buffer[..n].to_vec()))).is_err() {
 						return;
 					}
 				}
 				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-				Err(_) => break,
+				Err(_) => break true,
 			}
-		}
-		let _ = sender.send((Instant::now(), Message::Closed));
+		};
+		let _ = sender.send((Instant::now(), Message::Closed { truncated }));
 	});
 }
+
+/// Waits until `reader` can be read or closes, `running` closes, or `deadline` passes, and
+/// returns what `reader` is ready for and whether `running` closed.
+fn poll(
+	reader: &PipeReader,
+	running: Option<&PipeReader>,
+	deadline: Option<Instant>,
+) -> std::io::Result<(libc::c_short, bool)> {
+	let entry = |fd| libc::pollfd {
+		fd,
+		events: libc::POLLIN,
+		revents: 0,
+	};
+	// A negative descriptor is skipped.
+	let mut fds = [entry(reader.as_raw_fd()), entry(running.map_or(-1, AsRawFd::as_raw_fd))];
+	let timeout = deadline.map_or(-1, |deadline| {
+		// Rounded up, so it wakes past the deadline rather than spin just before it.
+		deadline.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
+	});
+	// SAFETY: `fds` holds as many entries as it says, and both pipes outlive the call.
+	if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+		let error = std::io::Error::last_os_error();
+		return match error.kind() {
+			std::io::ErrorKind::Interrupted => Ok((0, false)),
+			_ => Err(error),
+		};
+	}
+	Ok((fds[0].revents, fds[1].revents != 0))
+}
+
+/// Held to write while pipes open and to read while a process starts: macOS opens a pipe before
+/// it marks it close-on-exec, and one started in between would hold another's output open.
+static SPAWN: RwLock<()> = RwLock::new(());
 
 /// Starts `command` in a group of its own, its stdin empty. Its stdout, which libtest's lines
 /// are read from, stays apart from its stderr, where a test's children write progress that
@@ -171,7 +247,9 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 	static INSTALL: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 	INSTALL.get_or_init(watch_signals).clone()?;
 	let pipe = || std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"));
-	let ((out, out_writer), (err, err_writer)) = (pipe()?, pipe()?);
+	let opening = SPAWN.write().unwrap_or_else(PoisonError::into_inner);
+	let ((out, out_writer), (err, err_writer), (alive, running)) = (pipe()?, pipe()?, pipe()?);
+	drop(opening);
 	command
 		.stdin(Stdio::null())
 		.stdout(out_writer)
@@ -185,7 +263,10 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 				.is_ok()
 		})
 		.ok_or("more than 4096 processes at once")?;
-	let child = match command.spawn() {
+	let starting = SPAWN.read().unwrap_or_else(PoisonError::into_inner);
+	let spawned = command.spawn();
+	drop(starting);
+	let child = match spawned {
 		Ok(child) => child,
 		Err(e) => {
 			GROUPS[slot].store(0, Ordering::SeqCst);
@@ -197,8 +278,9 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 	let pid = child.id();
 	GROUPS[slot].store(pid as i32, Ordering::SeqCst);
 	let (sender, messages) = std::sync::mpsc::sync_channel(QUEUED);
-	forward(out, sender.clone(), Message::Output);
-	forward(err, sender.clone(), Message::Error);
+	let alive = Arc::new(alive);
+	forward(out, alive.clone(), sender.clone(), Message::Output);
+	forward(err, alive, sender.clone(), Message::Error);
 	let exited = Arc::new(OnceLock::new());
 	let observed = exited.clone();
 	std::thread::spawn(move || {
@@ -225,7 +307,8 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 		exited,
 		status: None,
 		closed: 0,
-		drain: None,
+		truncated: false,
+		running: Some(running),
 		kill: None,
 	})
 }
@@ -243,9 +326,12 @@ impl Child {
 		loop {
 			let now = Instant::now();
 			if let Some(status) = self.status
-				&& (self.closed == 2 || self.drain.is_some_and(|drain| now >= drain))
+				&& self.closed == 2
 			{
-				return Ok(Next::Done(status));
+				return Ok(Next::Done {
+					status,
+					truncated: self.truncated,
+				});
 			}
 			if self.queued.is_none() {
 				match self.messages.try_recv() {
@@ -265,7 +351,8 @@ impl Child {
 			}
 			let Some((_, message)) = self.queued.take() else {
 				let until = match (self.status, self.kill) {
-					(Some(_), _) => self.drain.expect("an exited process drains"),
+					// Its output ends or is given up on, and either is on the way.
+					(Some(_), _) => now + GRACE,
 					(None, Some(kill)) if now < kill => kill,
 					(None, Some(_)) => now + GRACE,
 					// It exited in time, and its exit is on the way.
@@ -282,7 +369,10 @@ impl Child {
 			match message {
 				Message::Output(bytes) => return Ok(Next::Output(bytes)),
 				Message::Error(bytes) => return Ok(Next::Error(bytes)),
-				Message::Closed => self.closed += 1,
+				Message::Closed { truncated } => {
+					self.closed += 1;
+					self.truncated |= truncated;
+				}
 				Message::Exited => {
 					// A wrapper such as `simctl spawn` or cross's docker client may exit on SIGTERM
 					// while what it passed the signal to still winds down, so its group keeps the
@@ -296,7 +386,7 @@ impl Child {
 					let status = self.child.wait().map_err(|e| format!("cannot wait for a test: {e}"))?;
 					GROUPS[self.slot].store(-1, Ordering::SeqCst);
 					self.status = Some(status);
-					self.drain = Some(Instant::now() + GRACE);
+					self.running = None;
 				}
 			}
 		}

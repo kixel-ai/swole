@@ -1382,6 +1382,10 @@ fn list_budget(timeout: Duration) -> Duration {
 	timeout.max(LIST_TIMEOUT_FLOOR)
 }
 
+/// Why output that a process kept open after its own exited cannot be trusted.
+const CUT_SHORT: &str =
+	"its output cut short by a process it started that left its process group and holds its stdout or stderr open";
+
 /// The tests `binary` lists, or its own label when libtest is not its harness.
 fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>, bool), String> {
 	list_within(run, binary, probe_shuffle, list_budget(run.options.timeout))
@@ -1410,7 +1414,7 @@ fn list_within(
 	let mut err = Vec::new();
 	// A runner may exit zero once terminated, which lists only part of the tests.
 	let mut timed_out = false;
-	let status = loop {
+	let (status, truncated) = loop {
 		match child.next(deadline)? {
 			process::Next::Output(bytes) => out.extend(bytes),
 			// A runner may log without end: only its last is kept, to show.
@@ -1424,11 +1428,11 @@ fn list_within(
 				timed_out = true;
 				child.terminate();
 			}
-			process::Next::Done(status) => break status,
+			process::Next::Done { status, truncated } => break (status, truncated),
 		}
 	};
 	let out = String::from_utf8_lossy(&out);
-	if timed_out || !status.success() {
+	if timed_out || truncated || !status.success() {
 		if probe_shuffle
 			&& !timed_out
 			&& String::from_utf8_lossy(&err).lines().any(|line| {
@@ -1440,10 +1444,12 @@ fn list_within(
 		}
 		let why = if timed_out {
 			format!("ran past {}", seconds(budget))
+		} else if truncated {
+			format!("{}, {CUT_SHORT}", process::describe(status))
 		} else {
 			process::describe(status)
 		};
-		let hint = if run.workspace.is_some() && binary.native_linux() {
+		let hint = if !truncated && run.workspace.is_some() && binary.native_linux() {
 			" (pass --no-sandbox if the binary needs host files or environment)"
 		} else {
 			""
@@ -1582,6 +1588,9 @@ struct Attempt {
 	nested: bool,
 	/// Whether the bound ran out.
 	timed_out: bool,
+	/// Whether what the process printed may not all have been read, so what is missing from it
+	/// says nothing.
+	truncated: bool,
 	status: ExitStatus,
 	/// How long the process ran.
 	elapsed: Duration,
@@ -1593,22 +1602,25 @@ struct Attempt {
 }
 
 impl Attempt {
-	/// Whether the process exited zero inside its bound, which libtest does only once each test
+	/// Whether the process exited zero inside its bound with its output whole, which libtest does only once each test
 	/// it ran passed.
 	fn clean(&self) -> bool {
-		!self.timed_out && self.status.success()
+		!self.timed_out && !self.truncated && self.status.success()
 	}
 
 	/// Whether the process exited as libtest does once a test it ran failed.
 	fn failing(&self) -> bool {
-		!self.timed_out && self.status.code() == Some(101)
+		!self.timed_out && !self.truncated && self.status.code() == Some(101)
 	}
 
 	/// How the process ended, when it did not end clean.
 	fn ended(&self, timeout: &str) -> String {
-		match self.timed_out {
-			true => format!("ran past {timeout}"),
-			false => format!("exited with {}", process::describe(self.status)),
+		if self.timed_out {
+			format!("ran past {timeout}")
+		} else if self.truncated {
+			format!("exited with {}, {CUT_SHORT}", process::describe(self.status))
+		} else {
+			format!("exited with {}", process::describe(self.status))
 		}
 	}
 
@@ -1616,6 +1628,8 @@ impl Attempt {
 	fn unfinished(&self, timeout: &str) -> String {
 		if self.timed_out {
 			format!("ran past {timeout}, so it was killed")
+		} else if self.truncated {
+			format!("its process {}", self.ended(timeout))
 		} else if self.nested && self.failing() {
 			// libtest exited as it does once a test failed, with this one unreported.
 			"libtest's result for it was lost among the output of a libtest run it started that never finished"
@@ -1718,7 +1732,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 	let mut timed_out = false;
 	// How the test binary itself ended, which `--cross`'s runner says.
 	let mut exited = None;
-	let status = loop {
+	let (status, truncated) = loop {
 		// No bound while waiting for mbx: a day stands in for none.
 		let deadline = if granted {
 			mark + timeout
@@ -1795,7 +1809,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 				timed_out = true;
 				child.terminate();
 			}
-			process::Next::Done(status) => break status,
+			process::Next::Done { status, truncated } => break (status, truncated),
 		}
 	};
 	let status = match exited {
@@ -1829,6 +1843,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 		running: running.map(|(name, start)| (name, start.elapsed())),
 		nested,
 		timed_out,
+		truncated,
 		status,
 		elapsed: start.elapsed(),
 		parser,
@@ -2333,6 +2348,8 @@ fn run_batch(
 			// The binary never started a test, so another process would not either.
 			let why = if attempt.timed_out {
 				format!("its binary hung for {timeout} before running it")
+			} else if attempt.truncated {
+				format!("its binary {}", attempt.ended(&timeout))
 			} else if attempt.status.success() {
 				"its binary never ran it: no test has that name".to_owned()
 			} else {
@@ -2442,6 +2459,7 @@ mod tests {
 			running: running.map(|name| (name.to_owned(), Duration::ZERO)),
 			nested,
 			timed_out: matches!(end, End::Timeout),
+			truncated: false,
 			status,
 			elapsed: Duration::ZERO,
 			parser,
@@ -2948,6 +2966,96 @@ mod tests {
 		let binary = slow_binary("exec sleep 30; echo 'tests::a: test'");
 		let err = list_under("100ms", &binary, |_| Duration::from_millis(300)).unwrap_err();
 		assert!(err.contains("failed listing its tests (ran past 0.3s)"), "{err}");
+	}
+
+	/// Runs `script` as a libtest binary asked for `tests::a`, as a batch of its own.
+	#[cfg(unix)]
+	fn run_script(script: &str) -> Vec<Outcome> {
+		let options = Options::parse(&[]).unwrap();
+		let run = Run {
+			options: &options,
+			mbx: None,
+			exe: PathBuf::new(),
+			workspace: None,
+			preload: None,
+			cache: None,
+		};
+		let tests = args(&["tests::a"]);
+		dispatch(&run, &slow_binary(script), 0, &tests, None).unwrap()
+	}
+
+	/// What libtest prints as it lists `tests::a`, and as it runs it.
+	#[cfg(unix)]
+	const LISTED: &str = "echo 'tests::a: test'";
+	#[cfg(unix)]
+	const RAN: &str = "echo 'running 1 test'; echo 'test tests::a ... ok'";
+
+	#[test]
+	#[cfg(unix)]
+	fn keeps_output_read_long_after_the_process_exits() {
+		// Longer than a process that left the group may hold the output open.
+		process::STALL.set(Duration::from_millis(1500));
+		// The straggler shares the group, so it dies with the process rather than hold its output.
+		let listed = list_under("60s", &slow_binary(&format!("sleep 60 & {LISTED}")), list_budget);
+		assert_eq!(listed.unwrap(), ["tests::a"]);
+		let outcomes = run_script(&format!("sleep 60 & {RAN}"));
+		assert_eq!(outcomes.len(), 1);
+		assert_eq!(outcomes[0].test, "tests::a");
+		assert!(matches!(outcomes[0].verdict, Verdict::Passed));
+	}
+
+	/// A `sleep` in a process group of its own, which outlives the script that started it.
+	#[cfg(unix)]
+	struct Escaped(cargo::Scratch);
+
+	#[cfg(unix)]
+	impl Escaped {
+		fn new() -> Self {
+			Self(cargo::Scratch::create().unwrap())
+		}
+
+		/// The script that starts it, holding the script's output open.
+		fn script(&self) -> String {
+			// Job control gives each background job a group of its own.
+			format!("bash -c 'set -m; sleep 60 & echo $! > \"{}/pid\"'", self.0.0.display())
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for Escaped {
+		fn drop(&mut self) {
+			let pid = std::fs::read_to_string(self.0.0.join("pid")).unwrap();
+			let killed = Command::new("kill").arg(pid.trim()).status().unwrap();
+			assert!(killed.success(), "the escaped process was gone before the test ended");
+		}
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn fails_a_listing_an_escaped_process_holds_open() {
+		let escaped = Escaped::new();
+		let binary = slow_binary(&format!("{}; {LISTED}", escaped.script()));
+		let err = list_under("60s", &binary, list_budget).unwrap_err();
+		assert!(err.contains("its output cut short"), "{err}");
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn fails_a_run_an_escaped_process_holds_open() {
+		// Whether or not the test's result was read, the failure is the output's, not its name's.
+		for ran in [RAN, "true"] {
+			let escaped = Escaped::new();
+			let outcomes = run_script(&format!("{}; {ran}", escaped.script()));
+			let whys: Vec<&str> = outcomes
+				.iter()
+				.filter_map(|outcome| match &outcome.verdict {
+					Verdict::Failed(failure) => Some(failure.why.as_str()),
+					_ => None,
+				})
+				.collect();
+			assert_eq!(whys.len(), 1, "{whys:?}");
+			assert!(whys[0].contains("its output cut short"), "{whys:?}");
+		}
 	}
 
 	#[test]

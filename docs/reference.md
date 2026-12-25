@@ -140,6 +140,11 @@ whether it passes alone, so a test before it left state that broke it, or fails 
 failing test whose output a later crash or hang lost takes its output from that run alone. A
 process that crashed or hung after each of its tests passed fails the batch, naming them.
 
+Once a binary exits, swole kills what is left of its process group and reads the rest of its
+output, however long a loaded host takes. A process that left the group, such as a daemon a test
+started, and still holds the binary's stdout or stderr open a second later fails the batch, or the
+listing, as output cut short: give such a process its own stdout and stderr.
+
 Each failure prints as its batch finishes, as `FAIL [<time>] <test>: <why>` with what the test
 printed, and the run ends with a line counting the tests that passed, failed, and were ignored.
 Libtest's own `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_TEST_SHUFFLE`, and
