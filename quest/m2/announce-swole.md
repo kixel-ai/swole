@@ -14,6 +14,8 @@ Decided 2026-12-17 (maintainer, /quest-run): ✅ fold `quest/m2/promote-native-i
 
 Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md), [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md), and [counter-max-units-const](/quest/m2/counter-max-units-const.md)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
 
+Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ also gate announcement on the three public storefront and harness-API polish quests ([registry-release-metadata](/quest/m2/registry-release-metadata.md), [rustdoc-and-black-box](/quest/m2/rustdoc-and-black-box.md), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)) so GitHub metadata, `Latest` release, `docs.rs/swole`, `swole::black_box`, and the runnable README demo are clean before announcing, while keeping the remaining DX/docs/benchmark/eval quests unblocked in `m2` (rejected: announcing with stale Valgrind GitHub metadata, a 2-sentence `docs.rs/swole` page, and a non-runnable README demo; gating announcement on every `m2` docs/eval quest).
+
 Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
 
 - `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
@@ -43,3 +45,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md)
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [counter-max-units-const](/quest/m2/counter-max-units-const.md)
+- [registry-release-metadata](/quest/m2/registry-release-metadata.md)
+- [rustdoc-and-black-box](/quest/m2/rustdoc-and-black-box.md)
+- [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)
