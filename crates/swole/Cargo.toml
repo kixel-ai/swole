@@ -35,7 +35,7 @@ name = "hardware"
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
-swole-macros = { path = "../swole-macros", version = "=0.3.1" }
+swole-macros = { path = "../swole-macros", version = "=0.3.2" }
 
 [lints]
 workspace = true
