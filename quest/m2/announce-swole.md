@@ -12,6 +12,8 @@ Decided 2026-12-17 (maintainer, /quest-run): ✅ hold announcement until a post-
 
 Decided 2026-12-17 (maintainer, /quest-run): ✅ fold `quest/m2/promote-native-inspect.md` into this quest after AMD Ryzen 9 9950X AVX-512/IBS verification passed on `rind` (`aes128_gcm::rind[16KB]` printed function, source-line, and `vaesenc` disassembly shares labeled latency) and skip bare-metal Intel PEBS verification since `azure-x64` exposes no PMU and `windows` is Windows 11 (rejected: wait for bare-metal Intel Linux hardware, drop without folding).
 
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md), [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md), and [counter-max-units-const](/quest/m2/counter-max-units-const.md)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
+
 Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
 
 - `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
@@ -37,3 +39,7 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - [agent-skill](/quest/m2/agent-skill.md)
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md)
 - [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md)
+- [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
+- [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md)
+- [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
+- [counter-max-units-const](/quest/m2/counter-max-units-const.md)
