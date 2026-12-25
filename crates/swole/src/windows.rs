@@ -22,6 +22,7 @@ struct Memory {
 unsafe extern "system" {
 	fn GetCurrentProcess() -> Handle;
 	fn GetThreadId(thread: Handle) -> u32;
+	fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
 	fn CloseHandle(handle: Handle) -> i32;
 	fn GetProcessTimes(process: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
 	fn QueryProcessCycleTime(process: Handle, cycles: *mut u64) -> i32;
@@ -48,6 +49,12 @@ const NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
 /// The access `GetThreadId` needs.
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 
+/// The access `WaitForSingleObject` needs.
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x102;
+
 /// The threads the process started with, before any benchmark ran.
 static BASELINE: OnceLock<BTreeSet<u32>> = OnceLock::new();
 
@@ -64,7 +71,7 @@ pub fn threads() -> Result<usize, String> {
 	Ok(1 + snapshot()?.difference(baseline).count())
 }
 
-/// The IDs of this process's threads.
+/// The IDs of this process's running threads.
 fn snapshot() -> Result<BTreeSet<u32>, String> {
 	let mut ids = BTreeSet::new();
 	each_thread(|_, id| {
@@ -77,7 +84,22 @@ fn snapshot() -> Result<BTreeSet<u32>, String> {
 	Ok(ids)
 }
 
-/// Calls `f` with each of this process's threads, open for limited queries, and its ID.
+/// Whether a thread has exited, though an open handle keeps it listed. Its exit code cannot tell,
+/// since a thread may exit with `STILL_ACTIVE`.
+fn exited(thread: Handle) -> Result<bool, String> {
+	// SAFETY: it reads no memory of ours, and fails on a handle that is not open for waiting.
+	match unsafe { WaitForSingleObject(thread, 0) } {
+		WAIT_OBJECT_0 => Ok(true),
+		WAIT_TIMEOUT => Ok(false),
+		_ => Err(format!(
+			"cannot tell whether a thread exited: {}",
+			io::Error::last_os_error()
+		)),
+	}
+}
+
+/// Calls `f` with each of this process's running threads, open for limited queries and waiting,
+/// and its ID.
 fn each_thread(mut f: impl FnMut(Handle, u32) -> Result<(), String>) -> Result<(), String> {
 	let mut thread: Handle = std::ptr::null_mut();
 	// SAFETY: the pseudo-handle names this process, each handle it returns is closed once the next
@@ -86,7 +108,14 @@ fn each_thread(mut f: impl FnMut(Handle, u32) -> Result<(), String>) -> Result<(
 		let process = GetCurrentProcess();
 		loop {
 			let mut next: Handle = std::ptr::null_mut();
-			let status = NtGetNextThread(process, thread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+			let status = NtGetNextThread(
+				process,
+				thread,
+				THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+				0,
+				0,
+				&mut next,
+			);
 			if !thread.is_null() {
 				CloseHandle(thread);
 			}
@@ -96,12 +125,15 @@ fn each_thread(mut f: impl FnMut(Handle, u32) -> Result<(), String>) -> Result<(
 				status => return Err(format!("cannot enumerate this process's threads: NTSTATUS {status:#x}")),
 			}
 			thread = next;
-			let id = GetThreadId(thread);
-			let result = if id == 0 {
-				Err(format!("cannot read a thread's ID: {}", io::Error::last_os_error()))
-			} else {
-				f(thread, id)
-			};
+			let result = exited(thread).and_then(|exited| {
+				if exited {
+					return Ok(());
+				}
+				match GetThreadId(thread) {
+					0 => Err(format!("cannot read a thread's ID: {}", io::Error::last_os_error())),
+					id => f(thread, id),
+				}
+			});
 			if let Err(err) = result {
 				CloseHandle(thread);
 				return Err(err);
@@ -183,6 +215,7 @@ impl Usage {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::os::windows::io::AsHandle;
 	use std::process::Command;
 	use std::time::{Duration, Instant};
 
@@ -212,6 +245,20 @@ mod tests {
 		tx.send(()).unwrap();
 		thread.join().unwrap();
 		assert!(!snapshot().unwrap().contains(&id));
+	}
+
+	#[test]
+	fn leaves_out_an_exited_thread_whose_handle_is_open() {
+		let thread = std::thread::spawn(current);
+		let _open = thread.as_handle().try_clone_to_owned().unwrap();
+		let id = thread.join().unwrap();
+		assert!(!snapshot().unwrap().contains(&id));
+	}
+
+	#[test]
+	fn fails_when_it_cannot_tell_whether_a_thread_exited() {
+		let err = exited(std::ptr::null_mut()).unwrap_err();
+		assert!(err.starts_with("cannot tell whether a thread exited: "), "{err}");
 	}
 
 	#[test]
