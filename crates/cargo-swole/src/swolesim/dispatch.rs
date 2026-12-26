@@ -344,6 +344,15 @@ impl Dbt {
 		if let Some(c) = self.jit.blocks[mode].get(&key) {
 			return *c;
 		}
+		if let Some(code) = self.translate(key, mode) {
+			return code;
+		}
+		self.flush_code();
+		self.translate(key, mode)
+			.expect("a single block fits in an empty cache")
+	}
+
+	fn translate(&mut self, key: u64, mode: usize) -> Option<u64> {
 		let rip = key & !jit::BODY;
 		let (start, map) = self
 			.mem
@@ -362,9 +371,9 @@ impl Dbt {
 				.map(Special::Heap)
 				.or_else(|| self.observe.hooks.get(&rip).copied().map(Special::Environment));
 			if let Some(hook) = hook {
-				let code = self.jit.translate_hook(rip, mode, hook);
+				let code = self.jit.translate_hook(rip, mode, hook)?;
 				self.jit.blocks[mode].insert(key, code);
-				return code;
+				return Some(code);
 			}
 		}
 		// W^X reprotection splits a code arena into separate mappings, and an instruction may
@@ -388,7 +397,7 @@ impl Dbt {
 		let len = (end - rip).min(4096) as usize;
 		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
-		let (code, end) = self.jit.translate(key, rip, mode, bytes, writable);
+		let (code, end) = self.jit.translate(key, rip, mode, bytes, writable)?;
 		if writable.is_some_and(|at| at < end) {
 			self.mem.protect_code(rip, end);
 		}
@@ -398,7 +407,7 @@ impl Dbt {
 			*places.last_mut().expect("the block just translated") = self.syms.place(&self.mem, rip);
 		}
 		self.jit.blocks[mode].insert(key, code);
-		code
+		Some(code)
 	}
 
 	/// Continues the guest at `key`, first delivering the signals the thread takes there, unless
@@ -429,9 +438,19 @@ impl Dbt {
 			self.observe.hooks.retain(|addr, _| !range.contains(addr));
 			self.hooked.retain(|addr, _| !range.contains(addr));
 		}
+		self.flush_code();
+		true
+	}
+
+	fn flush_code(&mut self) {
 		self.jit.flush(self.threads.values().map(|t| t.state as u64));
 		self.mem.unprotect_code();
-		true
+	}
+
+	pub fn prepare_output(&mut self, start: u64, len: u64) -> Result<(), i64> {
+		self.mem.access(start, len, libc::PROT_WRITE)?;
+		self.output(start, len);
+		Ok(())
 	}
 
 	/// Readies [start, start + len) for the translator or the kernel to write for the guest: a
@@ -726,12 +745,8 @@ impl Dbt {
 			self.finish(s, code);
 		}
 		signal::retire(self, s);
-		if thread.clear_tid != 0 {
-			assert!(
-				self.mem.covers(thread.clear_tid, thread.clear_tid + 4),
-				"thread id pointer outside guest memory"
-			);
-			self.output(thread.clear_tid, 4);
+		// Like Linux, skip a clear_child_tid that is no longer writable at exit.
+		if thread.clear_tid != 0 && self.prepare_output(thread.clear_tid, 4).is_ok() {
 			// SAFETY: the guest's four-byte thread id, which a joining thread waits on.
 			unsafe {
 				(thread.clear_tid as *mut u32).write_unaligned(0);
@@ -835,7 +850,7 @@ fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> 
 
 /// A futex word the kernel can compare: aligned and readable guest memory.
 fn futex_word(mem: &Mem, addr: u64) -> Option<u32> {
-	if !addr.is_multiple_of(4) || !mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
+	if !addr.is_multiple_of(4) || mem.access(addr, 4, libc::PROT_READ).is_err() {
 		return None;
 	}
 	// SAFETY: a readable, aligned guest word under the dispatcher lock.
@@ -937,7 +952,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			d.heap.returned(target, &s.gpr);
 			if d.observe.returns_at(target, s.gpr[reg::RSP]) {
 				d.drain(s);
-				d.observe.returned(&s.gpr);
+				d.observe.returned(&s.gpr, &d.mem);
 			}
 			if d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target) {
 				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
@@ -962,8 +977,12 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			d.stats.direct += 1;
 			assert_eq!(mode, d.mode);
 			if !stale {
+				let generation = d.jit.generation;
 				let code = d.code_for(target, mode);
-				d.jit.link(stub, code);
+				// A full cache may have reused this very stub for the new block.
+				if generation == d.jit.generation {
+					d.jit.link(stub, code);
+				}
 			}
 			d.go(s, target)
 		}
@@ -1044,6 +1063,10 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 		}
 		Special::Client => client(d, s, next),
 		Special::Heap(f) => {
+			let rsp = g[reg::RSP];
+			if d.mem.access(rsp, 8, libc::PROT_READ).is_err() {
+				signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
+			}
 			let stack = d.heap.counting(f).then(|| {
 				d.drain(s);
 				let hook = next & !jit::BODY;
@@ -1056,7 +1079,8 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 					}
 				};
 				// One caller more for realloc, as Callgrind names its callers.
-				let callers = crate::sites::CALLERS + usize::from(f == super::heap::Fn::Realloc);
+				let callers = crate::sites::CALLERS
+					+ usize::from(matches!(f, super::heap::Fn::Realloc | super::heap::Fn::ReallocArray));
 				std::iter::once(entry)
 					.chain(d.sim.stack().into_iter().take(callers))
 					.collect()
@@ -1067,8 +1091,27 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 		}
 		Special::Environment(call) => {
 			d.drain(s);
-			if let Some(ret) = d.observe.enter(call, &s.gpr, d.mode == 1) {
-				unlink_return(s, ret);
+			let rsp = s.gpr[reg::RSP];
+			if matches!(call, observe::EnvCall::Getenv) {
+				if d.mem.access(rsp, 8, libc::PROT_READ).is_err() {
+					signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
+				}
+				// A null name has no lookup. Return NULL without running libc's dereference.
+				if s.gpr[reg::RDI] == 0 {
+					// SAFETY: the return address is readable, checked above.
+					let ret = unsafe { (rsp as *const u64).read_unaligned() };
+					let Some(next_rsp) = rsp.checked_add(8) else {
+						signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
+					};
+					s.gpr[reg::RAX] = 0;
+					s.gpr[reg::RSP] = next_rsp;
+					return d.go(s, ret);
+				}
+			}
+			match d.observe.enter(call, &s.gpr, d.mode == 1, &d.mem) {
+				Ok(Some(ret)) => unlink_return(s, ret),
+				Ok(None) => {}
+				Err(_) => signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(s.gpr[reg::RDI])),
 			}
 		}
 		Special::Trap { signal, rip } => {
@@ -1104,8 +1147,10 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 	const MAGIC: [u8; 19] = [
 		0x48, 0xc1, 0xc7, 3, 0x48, 0xc1, 0xc7, 13, 0x48, 0xc1, 0xc7, 61, 0x48, 0xc1, 0xc7, 51, 0x48, 0x87, 0xdb,
 	];
-	let start = next - MAGIC.len() as u64;
-	if !d.mem.covers(start, next) {
+	let Some(start) = next.checked_sub(MAGIC.len() as u64) else {
+		return;
+	};
+	if !d.mem.covers_prot(start, next, libc::PROT_READ) {
 		return;
 	}
 	// SAFETY: the bytes lie within the guest's mapped code.
@@ -1113,7 +1158,9 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		return;
 	}
 	let args = s.gpr[reg::RAX];
-	assert!(d.mem.covers(args, args + 48), "client request outside guest memory");
+	if d.mem.access(args, 48, libc::PROT_READ).is_err() {
+		signal::die(d, s, libc::SIGSEGV, next, Some(args));
+	}
 	// SAFETY: the guest passes six words in its mapped memory.
 	let args = unsafe { (args as *const [u64; 6]).read_unaligned() };
 	match args[0] {
@@ -1130,10 +1177,10 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 			let name = if x == CT || args[1] == 0 {
 				String::new()
 			} else {
-				// SAFETY: a NUL-terminated name in guest memory.
-				unsafe { std::ffi::CStr::from_ptr(args[1] as *const libc::c_char) }
-					.to_string_lossy()
-					.into_owned()
+				let Ok(name) = d.mem.string(args[1], isize::MAX as u64, libc::EINVAL) else {
+					signal::die(d, s, libc::SIGSEGV, next, Some(args[1]));
+				};
+				name.to_string_lossy().into_owned()
 			};
 			d.dump(s, &name);
 		}
@@ -1173,18 +1220,8 @@ fn reaching(mut a: [u64; 6], at: usize, real: Option<&CString>) -> [u64; 6] {
 	a
 }
 
-pub fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
-	if p == 0 {
-		return b"";
-	}
-	let (_, map) = mem.find(p).expect("pathname outside guest memory");
-	assert!(map.prot & libc::PROT_READ != 0, "unreadable guest pathname");
-	let len = (map.end - p).min(libc::PATH_MAX as u64) as usize;
-	// SAFETY: these bytes are in the guest's readable mapping.
-	let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
-	std::ffi::CStr::from_bytes_until_nul(bytes)
-		.expect("unterminated guest pathname")
-		.to_bytes()
+pub fn path_bytes(mem: &Mem, p: u64) -> Result<&[u8], i64> {
+	Ok(mem.string(p, libc::PATH_MAX as u64, libc::ENAMETOOLONG)?.to_bytes())
 }
 
 fn capget(d: &mut Dbt, a: [u64; 6], vpid: u64) -> i64 {
@@ -1192,11 +1229,16 @@ fn capget(d: &mut Dbt, a: [u64; 6], vpid: u64) -> i64 {
 	const V2: u32 = 0x2007_1026;
 	const V3: u32 = 0x2008_0522;
 	let hdr = a[0];
-	assert!(d.mem.covers(hdr, hdr + 8), "capget header outside guest memory");
+	if let Err(e) = d.mem.access(hdr, 8, libc::PROT_READ) {
+		return e;
+	}
 	// SAFETY: the header range was checked above.
 	let version = unsafe { (hdr as *const u32).read_unaligned() };
 	let pid = unsafe { (hdr as *const i32).add(1).read_unaligned() };
 	if !matches!(version, V1 | V2 | V3) {
+		if let Err(e) = d.mem.access(hdr, 4, libc::PROT_WRITE) {
+			return e;
+		}
 		d.output(hdr, 4);
 		unsafe { (hdr as *mut u32).write_unaligned(V3) };
 		return if a[1] == 0 { 0 } else { -(libc::EINVAL as i64) };
@@ -1212,7 +1254,9 @@ fn capget(d: &mut Dbt, a: [u64; 6], vpid: u64) -> i64 {
 	}
 	let words = if version == V1 { 1 } else { 2 };
 	let len = words * 12;
-	assert!(d.mem.covers(a[1], a[1] + len), "capget data outside guest memory");
+	if let Err(e) = d.mem.access(a[1], len, libc::PROT_WRITE) {
+		return e;
+	}
 	d.output(a[1], len);
 	// SAFETY: the data range was checked above and all fields are zero.
 	unsafe { std::ptr::write_bytes(a[1] as *mut u8, 0, len as usize) };
@@ -1220,12 +1264,16 @@ fn capget(d: &mut Dbt, a: [u64; 6], vpid: u64) -> i64 {
 }
 
 fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
+	try_syscall(d, s, next).unwrap_or_else(Outcome::Return)
+}
+
+fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 	let g = &s.gpr;
 	let nr = g[reg::RAX];
 	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
 	let vpid = d.vpid();
 	d.observe.syscall(next);
-	Outcome::Return(match nr as i64 {
+	Ok(Outcome::Return(match nr as i64 {
 		// A child reports a failed exec to the process that forked it over one of these, so it is the
 		// host's, as a pipe is.
 		libc::SYS_socketpair if a[1] as i32 & !libc::SOCK_CLOEXEC == libc::SOCK_SEQPACKET => {
@@ -1238,7 +1286,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_inotify_init => reactor::create(d, libc::SYS_inotify_init1, [0; 6]),
 		libc::SYS_inotify_add_watch => {
 			let mask = a[2] as u32;
-			let name = path_bytes(&d.mem, a[1]);
+			let name = path_bytes(&d.mem, a[1])?;
 			let real = d.launched(name);
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			let path = d.observe.path(libc::AT_FDCWD, name);
@@ -1281,7 +1329,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_socket if matches!(a[0] as i32, libc::AF_INET | libc::AF_INET6) => reactor::create(d, nr as i64, a),
 		// A registered ring passes a slot index, not a descriptor, so these route on the call alone.
 		libc::SYS_io_uring_setup | libc::SYS_io_uring_enter | libc::SYS_io_uring_register => {
-			return reactor::uring(d, s, nr as i64, a, next);
+			return Ok(reactor::uring(d, s, nr as i64, a, next));
 		}
 		libc::SYS_epoll_ctl
 		| libc::SYS_bind
@@ -1310,37 +1358,42 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		| libc::SYS_sendmsg
 			if d.reactor.owns(a[0] as i32) =>
 		{
-			return reactor::syscall(d, s, nr as i64, a, next);
+			return Ok(reactor::syscall(d, s, nr as i64, a, next));
 		}
 		libc::SYS_ioctl if a[1] == libc::FIONBIO && d.reactor.owns(a[0] as i32) => {
-			return reactor::syscall(d, s, nr as i64, a, next);
+			return Ok(reactor::syscall(d, s, nr as i64, a, next));
 		}
 		libc::SYS_ioctl if a[1] == libc::FIOCLEX => {
 			let set = [a[0], libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0];
 			if d.reactor.owns(a[0] as i32) {
-				return reactor::syscall(d, s, libc::SYS_fcntl, set, next);
+				return Ok(reactor::syscall(d, s, libc::SYS_fcntl, set, next));
 			}
 			assert!(d.mode == 0, "its measured call set descriptor {} close-on-exec", a[0]);
 			raw(libc::SYS_fcntl as u64, set)
 		}
 		libc::SYS_mmap => mmap(d, a),
-		libc::SYS_munmap => {
-			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "munmap outside guest memory");
-			let r = raw(nr, a);
-			if r == 0 {
-				d.mem.remove(a[0], a[0] + mem::up(a[1]));
+		libc::SYS_munmap | libc::SYS_mprotect => {
+			let unmap = nr as i64 == libc::SYS_munmap;
+			if !a[0].is_multiple_of(mem::PAGE) || unmap && a[1] == 0 {
+				return Err(-(libc::EINVAL as i64));
 			}
-			r
-		}
-		libc::SYS_mprotect => {
-			assert!(
-				d.mem.covers(a[0], a[0] + mem::up(a[1])),
-				"mprotect outside guest memory"
-			);
+			if a[1] == 0 {
+				return Ok(Outcome::Return(0));
+			}
+			let Some(end) = mem::try_up(a[1]).and_then(|len| a[0].checked_add(len)) else {
+				return Err(-i64::from(if unmap { libc::EINVAL } else { libc::ENOMEM }));
+			};
+			if unmap {
+				unmap_guest(&mut d.mem, a[0], end)?;
+				return Ok(Outcome::Return(0));
+			}
+			if !d.mem.covers(a[0], end) {
+				return Err(-(libc::ENOMEM as i64));
+			}
 			// The guest's code runs from translations alone, so its pages never execute.
 			let r = raw(nr, [a[0], a[1], a[2] & !(libc::PROT_EXEC as u64), 0, 0, 0]);
 			if r == 0 {
-				d.mem.protect(a[0], a[0] + mem::up(a[1]), a[2] as i32);
+				d.mem.protect(a[0], end, a[2] as i32);
 			}
 			r
 		}
@@ -1352,19 +1405,22 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				0
 			}
 			0x1003 => {
-				d.output(a[1], 8);
+				d.prepare_output(a[1], 8)?;
 				// SAFETY: the guest's out pointer.
-				unsafe { *(a[1] as *mut u64) = s.fs };
+				unsafe { (a[1] as *mut u64).write_unaligned(s.fs) };
 				0
 			}
 			_ => -(libc::EINVAL as i64),
 		},
 		libc::SYS_rt_sigaction => {
 			if a[3] != 8 {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
-			for at in [a[1], a[2]].into_iter().filter(|&at| at != 0) {
-				assert!(d.mem.covers(at, at + 32), "rt_sigaction outside guest memory");
+			if a[1] != 0 {
+				d.mem.access(a[1], 32, libc::PROT_READ)?;
+			}
+			if a[2] != 0 {
+				d.mem.access(a[2], 32, libc::PROT_WRITE)?;
 			}
 			// SAFETY: the guest's kernel sigaction, checked above.
 			let new = (a[1] != 0).then(|| unsafe { (a[1] as *const [u64; 4]).read_unaligned() });
@@ -1381,14 +1437,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 		}
 		libc::SYS_sigaltstack => signal::altstack(d, s, a[0], a[1]),
-		libc::SYS_rt_sigreturn => return Outcome::Jump(signal::sigreturn(d, s)),
+		libc::SYS_rt_sigreturn => return Ok(Outcome::Jump(signal::sigreturn(d, s))),
 		libc::SYS_rseq => -(libc::ENOSYS as i64),
 		libc::SYS_getpid => vpid as i64,
 		libc::SYS_sysinfo => {
 			let out = a[0];
 			let len = std::mem::size_of::<libc::sysinfo>() as u64;
-			assert!(d.mem.covers(out, out + len), "sysinfo outside guest memory");
-			d.output(out, len);
+			d.prepare_output(out, len)?;
 			let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
 			info.uptime = (d.clock / 1_000_000_000) as libc::c_long;
 			info.totalram = GUEST_MEMORY_BYTES;
@@ -1426,7 +1481,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		| libc::SYS_rt_sigtimedwait
 		| libc::SYS_pause => panic!("unsupported signal operation (syscall {nr})"),
 		libc::SYS_getrandom => {
-			d.output(a[0], a[1]);
+			d.prepare_output(a[0], a[1])?;
 			for i in 0..a[1] {
 				let v = d.next_random() as u8;
 				// SAFETY: the guest's buffer of a[1] bytes.
@@ -1435,39 +1490,52 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			a[1] as i64
 		}
 		libc::SYS_clock_gettime => {
-			d.output(a[1], 16);
-			d.clock += 1000;
+			let clock = d.clock.checked_add(1000).ok_or(-(libc::EOVERFLOW as i64))?;
+			d.prepare_output(a[1], 16)?;
+			d.clock = clock;
 			// SAFETY: the guest's timespec.
-			unsafe { *(a[1] as *mut [u64; 2]) = [d.clock / 1_000_000_000, d.clock % 1_000_000_000] };
+			unsafe { (a[1] as *mut [u64; 2]).write_unaligned([d.clock / 1_000_000_000, d.clock % 1_000_000_000]) };
 			0
 		}
 		libc::SYS_clock_getres => {
 			// Every clock the guest names is the one guest clock, which moves 1 µs a read.
 			assert!(a[0] <= libc::CLOCK_TAI as u64, "unsupported clock {}", a[0] as i32);
 			if a[1] != 0 {
-				assert!(d.mem.covers(a[1], a[1] + 16), "clock_getres outside guest memory");
-				d.output(a[1], 16);
+				d.prepare_output(a[1], 16)?;
 				// SAFETY: the guest's timespec, checked above.
 				unsafe { (a[1] as *mut [u64; 2]).write_unaligned([0, 1000]) };
 			}
 			0
 		}
 		libc::SYS_gettimeofday => {
-			d.clock += 1000;
+			let clock = d.clock.checked_add(1000).ok_or(-(libc::EOVERFLOW as i64))?;
 			if a[0] != 0 {
-				d.output(a[0], 16);
+				d.prepare_output(a[0], 16)?;
+			}
+			if a[1] != 0 {
+				d.prepare_output(a[1], 8)?;
+				// SAFETY: the guest's writable timezone, pinned to UTC.
+				unsafe { (a[1] as *mut u64).write_unaligned(0) };
+			}
+			d.clock = clock;
+			if a[0] != 0 {
 				// SAFETY: the guest's timeval.
-				unsafe { *(a[0] as *mut [u64; 2]) = [d.clock / 1_000_000_000, d.clock % 1_000_000_000 / 1000] };
+				unsafe {
+					(a[0] as *mut [u64; 2]).write_unaligned([d.clock / 1_000_000_000, d.clock % 1_000_000_000 / 1000])
+				};
 			}
 			0
 		}
 		libc::SYS_time => {
-			d.clock += 1000;
+			let clock = d.clock.checked_add(1000).ok_or(-(libc::EOVERFLOW as i64))?;
+			if a[0] != 0 {
+				d.prepare_output(a[0], 8)?;
+			}
+			d.clock = clock;
 			let t = d.clock / 1_000_000_000;
 			if a[0] != 0 {
-				d.output(a[0], 8);
 				// SAFETY: the guest's time_t.
-				unsafe { *(a[0] as *mut u64) = t };
+				unsafe { (a[0] as *mut u64).write_unaligned(t) };
 			}
 			t as i64
 		}
@@ -1476,33 +1544,36 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let (ts, absolute) = if nr as i64 == libc::SYS_nanosleep {
 				(a[0], false)
 			} else {
-				assert!(matches!(a[1], 0 | 1), "unsupported clock_nanosleep flags {}", a[1]);
+				if !matches!(a[1], 0 | 1) {
+					return Err(-(libc::EINVAL as i64));
+				}
 				(a[2], a[1] == libc::TIMER_ABSTIME as u64)
 			};
-			// SAFETY: the guest's timespec.
+			d.mem.access(ts, 16, libc::PROT_READ)?;
+			// SAFETY: the guest's readable timespec.
 			let [sec, ns] = unsafe { (ts as *const [u64; 2]).read_unaligned() };
 			let Some(nanos) = sec.checked_mul(1_000_000_000).and_then(|sec| sec.checked_add(ns)) else {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			};
 			if ns >= 1_000_000_000 {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
 			d.clock = if absolute {
 				d.clock.max(nanos)
 			} else {
-				d.clock.checked_add(nanos).expect("guest clock overflow")
+				d.clock.checked_add(nanos).ok_or(-(libc::EINVAL as i64))?
 			};
-			return yielded(s, next);
+			return Ok(yielded(s, next));
 		}
-		libc::SYS_sched_yield => return yielded(s, next),
+		libc::SYS_sched_yield => return Ok(yielded(s, next)),
 		libc::SYS_sched_getaffinity => {
 			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
-				return Outcome::Return(-(libc::ESRCH as i64));
+				return Err(-(libc::ESRCH as i64));
 			}
 			if a[1] < 8 || !a[1].is_multiple_of(8) {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
-			d.output(a[2], a[1]);
+			d.prepare_output(a[2], a[1])?;
 			// SAFETY: the guest's mask of a[1] bytes.
 			unsafe {
 				std::ptr::write_bytes(a[2] as *mut u8, 0, a[1] as usize);
@@ -1510,24 +1581,25 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			8
 		}
-		libc::SYS_poll | libc::SYS_ppoll => return reactor::poll_fds(d, s, nr as i64, a, next),
+		libc::SYS_poll | libc::SYS_ppoll => return Ok(reactor::poll_fds(d, s, nr as i64, a, next)),
 		libc::SYS_readlink | libc::SYS_readlinkat => {
 			let (dir, ptr, buf, len, call) = if nr as i64 == libc::SYS_readlink {
 				(libc::AT_FDCWD, a[0], a[1], a[2], "readlink")
 			} else {
 				(a[0] as i32, a[1], a[2], a[3], "readlinkat")
 			};
-			let name = path_bytes(&d.mem, ptr);
+			if len as i32 <= 0 {
+				return Err(-(libc::EINVAL as i64));
+			}
+			let len = u64::from(len as u32);
+			let name = path_bytes(&d.mem, ptr)?;
 			let real = d.launched(name);
 			let a = reaching(a, usize::from(nr as i64 == libc::SYS_readlinkat), real.as_ref());
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			if name == b"/proc/self/exe" {
 				assert!(d.mode == 0, "its measured call called {call} on /proc/self/exe");
-				if len == 0 {
-					return Outcome::Return(-(libc::EINVAL as i64));
-				}
 				let n = d.exe.len().min(len as usize);
-				d.output(buf, n as u64);
+				d.prepare_output(buf, n as u64)?;
 				let exe = d.exe.as_bytes();
 				d.observe
 					.metadata(std::path::Path::new("/proc/self/exe"), blake3::hash(&exe[..n]));
@@ -1572,10 +1644,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			} else {
 				(a[0] as i32, a[1], a[2] as i32, "openat")
 			};
-			let name = path_bytes(&d.mem, ptr);
+			let name = path_bytes(&d.mem, ptr)?;
 			// The guest has no controlling terminal, whatever the runner's.
 			if name == b"/dev/tty" {
-				return Outcome::Return(-(libc::ENXIO as i64));
+				return Err(-(libc::ENXIO as i64));
 			}
 			let tmpfile = flags & libc::O_TMPFILE == libc::O_TMPFILE;
 			let writes = flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) != 0 || tmpfile;
@@ -1605,7 +1677,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 						d.written_fds.insert(ret as i32);
 					}
 				}
-				return Outcome::Return(ret);
+				return Ok(Outcome::Return(ret));
 			}
 			let real = d.launched(name);
 			let a = reaching(a, usize::from(nr as i64 == libc::SYS_openat), real.as_ref());
@@ -1652,14 +1724,18 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			} else {
 				std::mem::size_of::<libc::stat>()
 			};
-			d.output(output, size as u64);
-			let name = path_bytes(&d.mem, ptr);
+			d.prepare_output(output, size as u64)?;
+			let name = if ptr == 0 && flags & libc::AT_EMPTY_PATH != 0 {
+				&b""[..]
+			} else {
+				path_bytes(&d.mem, ptr)?
+			};
 			if name.is_empty()
 				&& flags & libc::AT_EMPTY_PATH != 0
 				&& let Some(file) = d.virtual_fds.get(&dir)
 			{
 				assert!(d.mode == 0 || file.pinned, "its measured call statted {}", file.path);
-				return Outcome::Return(virtual_stat(file, output, call == "statx"));
+				return Ok(Outcome::Return(virtual_stat(file, output, call == "statx")));
 			}
 			let real = d.launched(name);
 			let at = usize::from(matches!(nr as i64, libc::SYS_newfstatat | libc::SYS_statx));
@@ -1680,22 +1756,21 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			ret
 		}
 		libc::SYS_statfs | libc::SYS_fstatfs => {
-			let real = (nr as i64 == libc::SYS_statfs)
-				.then(|| d.launched(path_bytes(&d.mem, a[0])))
-				.flatten();
-			let (path, call) = if nr as i64 == libc::SYS_statfs {
-				let name = real.as_ref().map_or(path_bytes(&d.mem, a[0]), |real| real.to_bytes());
-				(d.observe.path(libc::AT_FDCWD, name), "statfs")
+			let (path, call, real) = if nr as i64 == libc::SYS_statfs {
+				let name = path_bytes(&d.mem, a[0])?;
+				let real = d.launched(name);
+				let name = real.as_ref().map_or(name, |real| real.to_bytes());
+				(d.observe.path(libc::AT_FDCWD, name), "statfs", real)
 			} else {
 				let fd = a[0] as i32;
 				assert!(
 					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
 					"unsupported fstatfs on guest descriptor {fd}"
 				);
-				(d.observe.path(fd, b""), "fstatfs")
+				(d.observe.path(fd, b""), "fstatfs", None)
 			};
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
-			d.output(a[1], std::mem::size_of::<libc::statfs>() as u64);
+			d.prepare_output(a[1], std::mem::size_of::<libc::statfs>() as u64)?;
 			let ret = raw(nr, reaching(a, 0, real.as_ref()));
 			d.observe.file(call, ret, 0, &path, Detail::None);
 			if ret == 0 {
@@ -1719,7 +1794,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					"faccessat",
 				)
 			};
-			let name = path_bytes(&d.mem, ptr);
+			let name = path_bytes(&d.mem, ptr)?;
 			let real = d.launched(name);
 			let a = reaching(a, usize::from(nr as i64 != libc::SYS_access), real.as_ref());
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
@@ -1758,20 +1833,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::RLIMIT_AS | libc::RLIMIT_DATA => [libc::RLIM_INFINITY; 2],
 				resource => panic!("unsupported prlimit64 resource {resource}"),
 			};
+			if a[3] != 0 {
+				d.mem.access(a[3], 16, libc::PROT_WRITE)?;
+			}
 			if a[2] != 0 {
-				assert!(
-					d.mem.covers(a[2], a[2] + 16),
-					"prlimit64 new limit outside guest memory"
-				);
+				d.mem.access(a[2], 16, libc::PROT_READ)?;
 				// SAFETY: the new limit is a fully covered guest rlimit64.
 				let new_limit = unsafe { (a[2] as *const [u64; 2]).read_unaligned() };
 				if new_limit[0] > new_limit[1] {
-					return Outcome::Return(-(libc::EINVAL as i64));
+					return Err(-(libc::EINVAL as i64));
 				}
 				match resource {
 					libc::RLIMIT_NOFILE => {
 						if new_limit[1] > 4096 {
-							return Outcome::Return(-(libc::EPERM as i64));
+							return Err(-(libc::EPERM as i64));
 						}
 						assert!(new_limit[1] == 4096, "lowering RLIMIT_NOFILE hard limit");
 						assert!(
@@ -1784,7 +1859,6 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				}
 			}
 			if a[3] != 0 {
-				assert!(d.mem.covers(a[3], a[3] + 16), "prlimit64 outside guest memory");
 				d.output(a[3], 16);
 				// SAFETY: prlimit64 is querying a limit into the guest's rlimit64, checked above.
 				unsafe { (a[3] as *mut [u64; 2]).write_unaligned(limit) };
@@ -1793,7 +1867,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_uname => {
 			assert!(d.mode == 0, "its measured call called uname");
-			d.output(a[0], std::mem::size_of::<libc::utsname>() as u64);
+			d.prepare_output(a[0], std::mem::size_of::<libc::utsname>() as u64)?;
 			let ret = raw(nr, a);
 			let bytes = if ret == 0 {
 				// SAFETY: uname succeeded and wrote a fully initialized utsname.
@@ -1808,7 +1882,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_chdir | libc::SYS_fchdir => {
 			let (path, call) = if nr as i64 == libc::SYS_chdir {
-				let name = path_bytes(&d.mem, a[0]);
+				let name = path_bytes(&d.mem, a[0])?;
 				(d.observe.path(libc::AT_FDCWD, name), "chdir")
 			} else {
 				let fd = a[0] as i32;
@@ -1858,9 +1932,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_getrusage => {
 			assert_eq!(a[0] as i32, libc::RUSAGE_SELF, "unsupported getrusage target");
 			let len = std::mem::size_of::<libc::rusage>() as u64;
-			assert!(d.mem.covers(a[1], a[1] + len), "getrusage outside guest memory");
-			d.output(a[1], len);
-			d.clock += 1000;
+			let clock = d.clock.checked_add(1000).ok_or(-(libc::EOVERFLOW as i64))?;
+			d.prepare_output(a[1], len)?;
+			d.clock = clock;
 			// SAFETY: every field is an integer, for which zero is valid.
 			let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
 			// What the guest's process CPU clock reads, all of it the guest's own.
@@ -1916,7 +1990,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				"unsupported pipe flags {flags:#x}"
 			);
 			if flags & libc::O_NONBLOCK != 0 {
-				return Outcome::Return(reactor::create(d, libc::SYS_pipe2, a));
+				return Ok(Outcome::Return(reactor::create(d, libc::SYS_pipe2, a)));
 			}
 			host_pair(d, nr, a, a[0], Pipe::Bytes)
 		}
@@ -1975,13 +2049,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				"unsupported recvfrom of guest descriptor {}",
 				a[0]
 			);
-			d.output(a[1], a[2]);
-			return Outcome::Block(Blocked::Syscall {
+			d.prepare_output(a[1], a[2])?;
+			return Ok(Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
 				args: a,
 				next,
 				deadline: None,
-			});
+			}));
 		}
 		// The runner gives the worker pipes for all three standard streams. Treat
 		// untracked standard descriptors as those pipes when CPython probes seekability.
@@ -1995,12 +2069,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains_key(&(a[0] as i32)) => {
 			// A full pipe waits for its reader, which may be another guest thread of this process.
-			return Outcome::Block(Blocked::Syscall {
+			return Ok(Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
 				args: a,
 				next,
 				deadline: None,
-			});
+			}));
 		}
 		libc::SYS_read | libc::SYS_pread64 | libc::SYS_lseek => {
 			let fd = a[0] as i32;
@@ -2042,10 +2116,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
 			// set_tid, set_tid_size, cgroup.
 			if a[1] < 64 || !a[1].is_multiple_of(8) {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
 			let size = a[1].min(88);
-			assert!(d.mem.covers(a[0], a[0] + size), "clone3 arguments outside guest memory");
+			d.mem.access(a[0], size, libc::PROT_READ)?;
 			let mut args = [0u64; 11];
 			// SAFETY: the guest's clone_args, as long as it says, checked above.
 			unsafe { std::ptr::copy_nonoverlapping(a[0] as *const u8, args.as_mut_ptr().cast(), size as usize) };
@@ -2058,9 +2132,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// itself on kernels that return EINVAL for the unsupported flag.
 			const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 			if args[0] & CLONE_CLEAR_SIGHAND != 0 {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
-			let stack = if args[5] == 0 { 0 } else { args[5] + args[6] };
+			let stack = if args[5] == 0 {
+				0
+			} else {
+				args[5].checked_add(args[6]).ok_or(-(libc::EINVAL as i64))?
+			};
 			clone(
 				d,
 				s,
@@ -2087,25 +2165,27 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// The status, or the siginfo, which the host writes while the lock is let go.
 			let (out, len) = if idtype.is_none() { (a[1], 4) } else { (a[2], 128) };
 			if out != 0 {
-				d.output(out, len);
+				d.prepare_output(out, len)?;
 			}
 			assert!(
 				idtype.is_none_or(|idtype| matches!(idtype, libc::P_ALL | libc::P_PID)),
 				"unsupported waitid id type"
 			);
-			return Outcome::Block(Blocked::Syscall {
+			return Ok(Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
 				args: a,
 				next,
 				deadline: None,
-			});
+			}));
 		}
 		libc::SYS_exit_group => d.finish(s, a[0] as i32),
-		libc::SYS_exit => return Outcome::Exit(a[0] as i32),
+		libc::SYS_exit => return Ok(Outcome::Exit(a[0] as i32)),
 		libc::SYS_getuid | libc::SYS_geteuid | libc::SYS_getgid | libc::SYS_getegid => 1000,
 		libc::SYS_getresuid | libc::SYS_getresgid => {
 			for at in [a[0], a[1], a[2]] {
-				assert!(d.mem.covers(at, at + 4), "{nr} outside guest memory");
+				d.mem.access(at, 4, libc::PROT_WRITE)?;
+			}
+			for at in [a[0], a[1], a[2]] {
 				d.output(at, 4);
 				// SAFETY: the guest's id, checked above.
 				unsafe { (at as *mut u32).write_unaligned(1000) };
@@ -2125,7 +2205,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				d.written_fds.contains(&fd),
 				"unsupported ftruncate of guest descriptor {fd}"
 			);
-			let ret = raw(nr, a);
+			let ret = uninterrupted(nr, a);
 			assert_eq!(ret, 0, "setup's ftruncate of {} failed", path.display());
 			0
 		}
@@ -2138,7 +2218,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				-(libc::EINVAL as i64)
 			} else {
 				assert!(d.written_fds.contains(&fd), "unsupported sync of guest descriptor {fd}");
-				let ret = raw(nr, a);
+				let ret = uninterrupted(nr, a);
 				assert_eq!(ret, 0, "setup's sync of {} failed", observe::fd_path(fd).display());
 				0
 			}
@@ -2151,7 +2231,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::SYS_mkdir => (libc::AT_FDCWD, a[0], 0, "mkdir"),
 				_ => (a[0] as i32, a[1], 0, "mkdirat"),
 			};
-			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
+			let path = d.observe.path(dir, path_bytes(&d.mem, ptr)?);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
 			d.observe.file(call, ret, flags, &path, Detail::None);
@@ -2163,7 +2243,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::SYS_renameat => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), 0),
 				_ => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as i32),
 			};
-			let [from, to] = [from, to].map(|(dir, ptr)| d.observe.path(dir, path_bytes(&d.mem, ptr)));
+			let from = d.observe.path(from.0, path_bytes(&d.mem, from.1)?);
+			let to = d.observe.path(to.0, path_bytes(&d.mem, to.1)?);
 			assert!(d.mode == 0, "its measured call renamed {}", from.display());
 			let ret = raw(nr, a);
 			// Both names are inputs: what each held decides the result.
@@ -2191,7 +2272,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				d.socket_fds.contains(&fd),
 				"unsupported {call} on guest descriptor {fd}"
 			);
-			let path = match unix_address(&d.mem, a[1], a[2]) {
+			let path = match unix_address(&d.mem, a[1], a[2])? {
 				// An abstract name is in no directory.
 				(true, name) => std::path::PathBuf::from(
 					<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec([b"@", name.as_slice()].concat()),
@@ -2205,15 +2286,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_sched_setaffinity => {
 			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
-				return Outcome::Return(-(libc::ESRCH as i64));
+				return Err(-(libc::ESRCH as i64));
 			}
 			if a[1] == 0 {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
-			assert!(
-				d.mem.covers(a[2], a[2].saturating_add(a[1])),
-				"affinity mask outside guest memory"
-			);
+			d.mem.access(a[2], a[1], libc::PROT_READ)?;
 			// SAFETY: the guest's mask of a[1] bytes, checked above.
 			let mask = unsafe { std::slice::from_raw_parts(a[2] as *const u8, a[1] as usize) };
 			// Every guest thread already runs one at a time, as on one CPU, whichever a mask names.
@@ -2283,50 +2361,62 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// As a kernel without them would: callers fall back to clearing memory a fork copies
 			// themselves, and to mprotect.
 			if advice < 0 || matches!(advice, libc::MADV_WIPEONFORK | MADV_GUARD_INSTALL) {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
-			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "madvise outside guest memory");
-			let end = a[0] + mem::up(a[1]);
-			// io_uring's rings ask for this. A forked child loses those pages, as Linux's would.
-			if matches!(advice, libc::MADV_DONTFORK | libc::MADV_DOFORK) {
-				assert!(
-					d.mem
-						.maps
-						.range(..end)
-						.all(|(_, map)| map.end <= a[0] || map.prot & libc::PROT_EXEC == 0),
-					"unsupported madvise fork advice on guest code"
-				);
-				return Outcome::Return(raw(nr, a));
+			if !a[0].is_multiple_of(mem::PAGE) {
+				return Err(-(libc::EINVAL as i64));
 			}
-			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
-			assert!(
-				d.mem
-					.maps
-					.range(..end)
-					.all(|(_, map)| map.end <= a[0] || map.file.is_none()),
-				"unsupported madvise on a file mapping"
-			);
-			let r = raw(nr, a);
-			if r == 0 {
-				// Discarded code reads back as zeros, so its translations are stale.
-				d.mem.discard(a[0], end);
+			if a[1] == 0 {
+				return Ok(Outcome::Return(0));
 			}
-			r
+			let Some(end) = mem::try_up(a[1]).and_then(|len| a[0].checked_add(len)) else {
+				return Err(-(libc::EINVAL as i64));
+			};
+			let complete = d.mem.covers(a[0], end);
+			// Linux skips holes and applies the advice on both sides before reporting ENOMEM.
+			for range in d.mem.ranges(a[0], end) {
+				let (_, map) = d.mem.find(range.start).unwrap();
+				match advice {
+					// io_uring's rings ask for this. A forked child loses those pages, as Linux's would.
+					libc::MADV_DONTFORK | libc::MADV_DOFORK => {
+						assert_eq!(
+							map.prot & libc::PROT_EXEC,
+							0,
+							"unsupported madvise fork advice on guest code"
+						);
+					}
+					libc::MADV_DONTNEED => assert!(map.file.is_none(), "unsupported madvise on a file mapping"),
+					_ => panic!("unsupported madvise advice {advice}"),
+				}
+				let r = raw(nr, [range.start, range.end - range.start, a[2], 0, 0, 0]);
+				if r != 0 {
+					return Err(r);
+				}
+				if advice == libc::MADV_DONTNEED {
+					// Discarded code reads back as zeros, so its translations are stale.
+					d.mem.discard(range.start, range.end);
+				}
+			}
+			if complete { 0 } else { -(libc::ENOMEM as i64) }
 		}
-		libc::SYS_futex => return futex(d, a, next),
+		libc::SYS_futex => return Ok(futex(d, a, next)),
 		libc::SYS_rt_sigprocmask => {
 			if a[3] != 8 {
-				return Outcome::Return(-(libc::EINVAL as i64));
+				return Err(-(libc::EINVAL as i64));
 			}
 			let old = s.sigmask;
+			if a[2] != 0 {
+				d.mem.access(a[2], 8, libc::PROT_WRITE)?;
+			}
 			if a[1] != 0 {
+				d.mem.access(a[1], 8, libc::PROT_READ)?;
 				// SAFETY: the guest passes its kernel sigset_t as an eight-byte word.
 				let mask = unsafe { (a[1] as *const u64).read_unaligned() };
 				s.sigmask = match a[0] as i32 {
 					libc::SIG_BLOCK => old | mask,
 					libc::SIG_UNBLOCK => old & !mask,
 					libc::SIG_SETMASK => mask,
-					_ => return Outcome::Return(-(libc::EINVAL as i64)),
+					_ => return Err(-(libc::EINVAL as i64)),
 				} & !(signal::bit(libc::SIGSTOP) | signal::bit(libc::SIGKILL));
 			}
 			if a[2] != 0 {
@@ -2337,12 +2427,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			0
 		}
 		_ => panic!("unsupported syscall {nr}"),
-	})
+	}))
 }
 
 /// Makes a host pipe or socketpair, whose two descriptors the kernel writes at `out`.
 fn host_pair(d: &mut Dbt, nr: u64, a: [u64; 6], out: u64, pipe: Pipe) -> i64 {
-	d.output(out, 8);
+	if let Err(e) = d.prepare_output(out, 8) {
+		return e;
+	}
 	let ret = raw(nr, a);
 	if ret == 0 {
 		// SAFETY: the kernel wrote the two descriptors to the guest's array.
@@ -2364,6 +2456,16 @@ fn yielded(s: &mut State, next: u64) -> Outcome {
 /// A new thread, or a new process when the guest does not share its memory with it.
 fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 	let flags = clone.flags;
+	for (flag, at) in [
+		(libc::CLONE_PARENT_SETTID, clone.parent_tid),
+		(libc::CLONE_CHILD_SETTID, clone.child_tid),
+	] {
+		if flags & flag as u64 != 0
+			&& let Err(e) = d.prepare_output(at, 4)
+		{
+			return e;
+		}
+	}
 	if flags & libc::CLONE_THREAD as u64 != 0 {
 		let tid = thread::spawn(d, s, clone, next);
 		d.spawned |= tid > 0;
@@ -2430,7 +2532,9 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 		libc::FUTEX_WAKE_OP => {
 			futex_unwatched(d, a);
 			// The kernel updates the second word.
-			d.output(a[4], 4);
+			if let Err(e) = d.prepare_output(a[4], 4) {
+				return Outcome::Return(e);
+			}
 			Outcome::Return(raw(libc::SYS_futex as u64, a))
 		}
 		libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
@@ -2438,7 +2542,9 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 			let deadline = if a[3] == 0 {
 				None
 			} else {
-				assert!(d.mem.covers(a[3], a[3] + 16), "futex timeout outside guest memory");
+				if let Err(e) = d.mem.access(a[3], 16, libc::PROT_READ) {
+					return Outcome::Return(e);
+				}
 				// SAFETY: the guest's timespec, checked above.
 				let [sec, ns] = unsafe { (a[3] as *const [u64; 2]).read_unaligned() };
 				let Some(span) = sec.checked_mul(1_000_000_000).and_then(|sec| sec.checked_add(ns)) else {
@@ -2482,24 +2588,33 @@ fn futex_unwatched(d: &Dbt, a: [u64; 6]) {
 }
 
 fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
-	// SAFETY: the memfd belongs to the guest. The byte slice is live for write.
-	unsafe {
-		let fd = libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC);
-		assert!(fd >= 0, "cannot create {path}");
-		assert_eq!(
-			libc::write(fd, contents.as_ptr() as *const _, contents.len()),
-			contents.len() as isize
-		);
-		assert_eq!(libc::lseek(fd, 0, libc::SEEK_SET), 0);
-		fds.insert(
-			fd,
-			VirtualFile {
-				path,
-				len: contents.len(),
-				pinned,
-			},
-		);
-		fd as i64
+	use std::io::Seek;
+	use std::os::fd::{FromRawFd, IntoRawFd};
+	// SAFETY: a NUL-terminated name for a new private descriptor.
+	let fd = unsafe { libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC) };
+	assert!(fd >= 0, "cannot create {path}");
+	// SAFETY: we own this fresh descriptor until handing it to the guest.
+	let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+	file.write_all(contents)
+		.unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
+	file.rewind().expect("cannot rewind virtual file");
+	fds.insert(
+		fd,
+		VirtualFile {
+			path,
+			len: contents.len(),
+			pinned,
+		},
+	);
+	i64::from(file.into_raw_fd())
+}
+
+fn uninterrupted(nr: u64, args: [u64; 6]) -> i64 {
+	loop {
+		let ret = raw(nr, args);
+		if ret != -(libc::EINTR as i64) {
+			return ret;
+		}
 	}
 }
 
@@ -2513,35 +2628,85 @@ fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
 		d.written_fds.contains(&fd),
 		"unsupported write to guest descriptor {fd}"
 	);
-	let len = if nr as i64 == libc::SYS_writev {
-		let bytes = a[2].saturating_mul(std::mem::size_of::<libc::iovec>() as u64);
-		assert!(
-			bytes == 0 || d.mem.covers(a[1], a[1].saturating_add(bytes)),
-			"writev outside guest memory"
-		);
-		(0..a[2] as usize)
-			// SAFETY: the guest's iovec array, checked above, which need not be aligned.
-			.map(|i| unsafe { (a[1] as *const libc::iovec).add(i).read_unaligned() }.iov_len as u64)
-			.sum()
+	let mut vectors = Vec::new();
+	if nr as i64 == libc::SYS_writev {
+		if a[2] > libc::UIO_MAXIOV as u64 {
+			return -(libc::EINVAL as i64);
+		}
+		let Some(bytes) = a[2].checked_mul(size_of::<libc::iovec>() as u64) else {
+			return -(libc::EINVAL as i64);
+		};
+		if let Err(e) = d.mem.access(a[1], bytes, libc::PROT_READ) {
+			return e;
+		}
+		for i in 0..a[2] as usize {
+			// SAFETY: checked the entire guest iovec array. Advance only our private copy.
+			vectors.push(unsafe { (a[1] as *const libc::iovec).add(i).read_unaligned() });
+		}
 	} else {
-		a[2]
-	};
-	let ret = raw(nr, a);
-	assert!(
-		ret as u64 == len,
-		"setup's write to {} wrote {ret} of {len} bytes",
-		path.display()
-	);
-	ret
+		vectors.push(libc::iovec {
+			iov_base: a[1] as *mut _,
+			iov_len: a[2] as usize,
+		});
+	}
+	let mut len = 0i64;
+	for v in &vectors {
+		let Ok(size) = i64::try_from(v.iov_len) else {
+			return -(libc::EINVAL as i64);
+		};
+		let Some(total) = len.checked_add(size) else {
+			return -(libc::EINVAL as i64);
+		};
+		len = total;
+		if let Err(e) = d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ) {
+			return e;
+		}
+	}
+	let mut pending = vectors.as_mut_slice();
+	let mut done = 0;
+	while done < len {
+		let mut args = a;
+		if nr as i64 == libc::SYS_writev {
+			args[1] = pending.as_ptr() as u64;
+			args[2] = pending.len() as u64;
+		} else {
+			args[1] = pending[0].iov_base as u64;
+			args[2] = pending[0].iov_len as u64;
+			if nr as i64 == libc::SYS_pwrite64 {
+				let Some(offset) = a[3].checked_add(done as u64) else {
+					return -(libc::EOVERFLOW as i64);
+				};
+				args[3] = offset;
+			}
+		}
+		let ret = uninterrupted(nr, args);
+		assert!(
+			ret > 0,
+			"setup's write to {} stopped after {done} of {len} bytes ({ret})",
+			path.display()
+		);
+		done += ret;
+		let mut n = ret as usize;
+		while let Some(v) = pending.first_mut() {
+			if n < v.iov_len {
+				v.iov_base = v.iov_base.wrapping_byte_add(n);
+				v.iov_len -= n;
+				break;
+			}
+			n -= v.iov_len;
+			pending = &mut pending[1..];
+		}
+	}
+	done
 }
 
 /// The name an `AF_UNIX` address holds, and whether it is abstract.
-fn unix_address(mem: &Mem, addr: u64, len: u64) -> (bool, Vec<u8>) {
+fn unix_address(mem: &Mem, addr: u64, len: u64) -> Result<(bool, Vec<u8>), i64> {
 	let family = std::mem::size_of::<libc::sa_family_t>() as u64;
-	assert!(
-		len >= family && len <= std::mem::size_of::<libc::sockaddr_un>() as u64 && mem.covers(addr, addr + len),
-		"unsupported socket address"
-	);
+	if !(family..=size_of::<libc::sockaddr_un>() as u64).contains(&len) {
+		return Err(-(libc::EINVAL as i64));
+	}
+	mem.access(addr, len, libc::PROT_READ)?;
 	// SAFETY: the guest's address of len bytes, checked above.
 	let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) };
 	assert_eq!(
@@ -2550,12 +2715,12 @@ fn unix_address(mem: &Mem, addr: u64, len: u64) -> (bool, Vec<u8>) {
 		"unsupported socket address family"
 	);
 	let path = &bytes[family as usize..];
-	match path.split_first() {
+	Ok(match path.split_first() {
 		// An unnamed address, as an autobind's, names no path either.
 		None => (true, Vec::new()),
 		Some((0, name)) => (true, name.to_vec()),
 		_ => (false, path.split(|&b| b == 0).next().unwrap_or_default().to_vec()),
-	}
+	})
 }
 
 fn virtual_stat(file: &VirtualFile, output: u64, extended: bool) -> i64 {
@@ -2588,7 +2753,15 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	if len == 0 {
 		return -(libc::EINVAL as i64);
 	}
-	let len = mem::up(len);
+	if !off.is_multiple_of(mem::PAGE) {
+		return -(libc::EINVAL as i64);
+	}
+	let Some(len) = mem::try_up(len) else {
+		return -(libc::ENOMEM as i64);
+	};
+	if flags & (libc::MAP_FIXED | libc::MAP_FIXED_NOREPLACE) != 0 && !addr.is_multiple_of(mem::PAGE) {
+		return -(libc::EINVAL as i64);
+	}
 	// An io_uring's rings map like anonymous memory: the reactor's memfd, at an address that
 	// depends only on the guest's other mappings.
 	let ring = (flags & libc::MAP_ANONYMOUS == 0)
@@ -2621,6 +2794,9 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		assert!(d.file_fds.contains(&fd), "mmap of an unobserved guest descriptor {fd}");
 		assert!(!observe::pseudo(&path), "unpinned guest mmap of {}", path.display());
 	}
+	if !anon && off.checked_add(len).is_none() {
+		return -(libc::EOVERFLOW as i64);
+	}
 	let fixed = flags & (libc::MAP_FIXED | libc::MAP_FIXED_NOREPLACE) != 0;
 	let at = if fixed {
 		addr
@@ -2638,7 +2814,12 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		}
 	};
 	let mut f = flags & !(libc::MAP_FIXED | libc::MAP_32BIT | libc::MAP_GROWSDOWN);
-	let replace = fixed && flags & libc::MAP_FIXED_NOREPLACE == 0 && d.mem.covers(at, at + len);
+	let Some(end) = at.checked_add(len) else {
+		return -(libc::ENOMEM as i64);
+	};
+	// Never let a guest MAP_FIXED overwrite simulator mappings. A replacement is safe only when
+	// the whole requested range already belongs to the guest.
+	let replace = fixed && flags & libc::MAP_FIXED_NOREPLACE == 0 && d.mem.covers(at, end);
 	f |= if replace {
 		libc::MAP_FIXED
 	} else {
@@ -2651,7 +2832,7 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	}
 	assert_eq!(got as u64, at, "mmap landed elsewhere");
 	let file = (!anon).then(|| (observe::fd_path(fd).to_string_lossy().into_owned(), off));
-	d.mem.insert(at, at + len, prot, file.clone());
+	d.mem.insert(at, end, prot, file.clone());
 	d.drop_translations();
 	if let Some((path, off)) = &file {
 		if prot & libc::PROT_EXEC != 0 {
@@ -2660,26 +2841,40 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 				std::path::Path::new(&format!("/proc/self/fd/{fd}")),
 			);
 		}
-		d.syms.note_map(path, at, *off);
-		if *off == 0 {
-			d.heap.note_map(path, at);
-			d.observe.note_map(path, at);
+		if let Some(file) = d.syms.note_map(path, at, *off) {
+			d.heap.note_map(&file, at);
+			d.observe.note_map(&file, at);
 		}
 	}
 	at as i64
 }
 
 fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
-	let [old, old_len, new_len, flags, _] = [a[0], mem::up(a[1]), mem::up(a[2]), a[3], a[4]];
-	let Some((start, map)) = d.mem.find(old).map(|(s, m)| (s, m.clone())) else {
+	let [old, old_len, new_len, flags, ..] = a;
+	let (Some(old_len), Some(new_len)) = (mem::try_up(old_len), mem::try_up(new_len)) else {
+		return -(libc::EINVAL as i64);
+	};
+	if !old.is_multiple_of(mem::PAGE) || old_len == 0 || new_len == 0 {
+		return -(libc::EINVAL as i64);
+	}
+	let Some(old_end) = old.checked_add(old_len) else {
 		return -(libc::EFAULT as i64);
 	};
-	assert_eq!(start, old, "mremap of part of a mapping");
-	assert_eq!(map.end, old + old_len, "mremap across guest mapping boundaries");
+	let Some((start, map)) = d.mem.find(old).map(|(start, map)| (start, map.clone())) else {
+		return -(libc::EFAULT as i64);
+	};
+	if start != old || map.end != old_end {
+		if d.mem.covers(old, old_end) {
+			panic!("mremap of part of or across guest mappings");
+		}
+		return -(libc::EFAULT as i64);
+	}
 	assert!(map.prot & libc::PROT_EXEC == 0, "mremap of guest code is unsupported");
 	assert!(flags & !(libc::MREMAP_MAYMOVE as u64) == 0, "unsupported mremap flags");
 	let grow_in_place = new_len <= old_len
-		|| d.mem.find(old + old_len).is_none() && d.mem.gap(old + old_len, old + new_len, new_len - old_len).is_some();
+		|| old_end
+			.checked_add(new_len - old_len)
+			.is_some_and(|new_end| d.mem.gap(old_end, new_end, new_len - old_len).is_some());
 	let to = if grow_in_place {
 		old
 	} else if flags & libc::MREMAP_MAYMOVE as u64 != 0 {
@@ -2713,9 +2908,25 @@ fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	if r < 0 {
 		return r;
 	}
-	d.mem.remove(old, old + old_len);
+	d.mem.remove(old, old_end);
 	d.mem.insert(to, to + new_len, map.prot, map.file);
 	to as i64
+}
+
+/// Holes in the guest address space can contain translator mappings. Never
+/// pass those to the host, and keep the ledger current even on partial failure.
+fn unmap_guest(mem: &mut Mem, start: u64, end: u64) -> Result<(), i64> {
+	for range in mem.ranges(start, end) {
+		let ret = raw(
+			libc::SYS_munmap as u64,
+			[range.start, range.end - range.start, 0, 0, 0, 0],
+		);
+		if ret != 0 {
+			return Err(ret);
+		}
+		mem.remove(range.start, range.end);
+	}
+	Ok(())
 }
 
 fn brk(d: &mut Dbt, want: u64) -> i64 {
@@ -2723,7 +2934,10 @@ fn brk(d: &mut Dbt, want: u64) -> i64 {
 	if want < m.brk_start {
 		return m.brk as i64;
 	}
-	let (old, new) = (mem::up(m.brk), mem::up(want));
+	let old = mem::try_up(m.brk).expect("previously accepted brk");
+	let Some(new) = mem::try_up(want) else {
+		return m.brk as i64;
+	};
 	let rw = libc::PROT_READ | libc::PROT_WRITE;
 	if new > old {
 		if mem::map_new(old, new - old, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).is_err() {
@@ -2736,10 +2950,8 @@ fn brk(d: &mut Dbt, want: u64) -> i64 {
 			.filter(|(s, map)| *s >= m.brk_start && map.prot == rw)
 			.map_or(old, |(s, _)| s);
 		m.insert(start, new, rw, None);
-	} else if new < old {
-		// SAFETY: the guest's own heap pages.
-		unsafe { libc::munmap(new as *mut _, (old - new) as usize) };
-		m.remove(new, old);
+	} else if new < old && unmap_guest(m, new, old).is_err() {
+		return m.brk as i64;
 	}
 	m.brk = want;
 	want as i64

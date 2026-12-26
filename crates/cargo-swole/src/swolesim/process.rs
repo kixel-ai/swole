@@ -134,7 +134,7 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 	signal::forked();
 	d.forked();
 	if let Some(at) = child_tid {
-		assert!(d.mem.covers(at, at + 4), "thread id pointer outside guest memory");
+		// The dispatcher checked the TID outputs before cloning.
 		// SAFETY: the guest's four-byte id, in the child's copy of its memory.
 		unsafe { (at as *mut u32).write_unaligned(pid as u32) };
 	}
@@ -145,22 +145,26 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 }
 
 /// The guest strings an `argv` or `envp` array at `at` points to.
-fn strings(d: &Dbt, mut at: u64) -> Vec<CString> {
+fn strings(d: &Dbt, mut at: u64, mut room: usize) -> Result<Vec<CString>, i64> {
 	let mut out = Vec::new();
 	if at == 0 {
-		return out;
+		return Ok(out);
 	}
 	loop {
-		assert!(d.mem.covers(at, at + 8), "execve array outside guest memory");
+		d.mem.access(at, 8, libc::PROT_READ)?;
 		// SAFETY: a pointer in the guest's array, checked above.
 		let item = unsafe { (at as *const u64).read_unaligned() };
 		if item == 0 {
-			return out;
+			return Ok(out);
 		}
-		assert!(d.mem.covers(item, item + 1), "execve string outside guest memory");
-		// SAFETY: a NUL-terminated string in guest memory.
-		out.push(unsafe { std::ffi::CStr::from_ptr(item as *const libc::c_char) }.to_owned());
-		at += 8;
+		let value = d.mem.string(item, super::state::ENV_STRIDE, libc::E2BIG)?;
+		// A single overlong string is Linux E2BIG. The aggregate bound here is
+		// SwoleSim's own limit, so crossing it must fail the measurement.
+		room = room
+			.checked_sub(8 + value.to_bytes_with_nul().len())
+			.expect("execve exceeds SwoleSim's argument or environment budget");
+		out.push(value.to_owned());
+		at = at.checked_add(8).ok_or(-(libc::EFAULT as i64))?;
 	}
 }
 
@@ -184,6 +188,8 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 		});
 		let len = read.map_err(|e| -(e.raw_os_error().unwrap_or(libc::EIO) as i64))?;
 		let head = &head[..len];
+		// Let the worker's ELF loader reject unsupported images. A shell can
+		// otherwise treat an ENOEXEC from us as a request to run a script.
 		if head.starts_with(b"\x7fELF") {
 			return Ok((path, argv, scripts));
 		}
@@ -199,12 +205,12 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 		if interpreter.is_empty() {
 			return Err(-(libc::ENOEXEC as i64));
 		}
-		let cstring = |bytes: &[u8]| CString::new(bytes).expect("a line holds no NUL");
-		let mut new = vec![cstring(interpreter)];
+		let cstring = |bytes: &[u8]| CString::new(bytes).map_err(|_| -(libc::ENOEXEC as i64));
+		let mut new = vec![cstring(interpreter)?];
 		if !arg.is_empty() {
-			new.push(cstring(arg));
+			new.push(cstring(arg)?);
 		}
-		new.push(cstring(path.as_os_str().as_bytes()));
+		new.push(cstring(path.as_os_str().as_bytes())?);
 		new.extend(argv.into_iter().skip(1));
 		argv = new;
 		scripts.push(std::mem::replace(
@@ -219,13 +225,22 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 /// new one in this process.
 pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 	d.reactor.check_exec();
-	let name = super::dispatch::path_bytes(&d.mem, a[0]);
+	let name = match super::dispatch::path_bytes(&d.mem, a[0]) {
+		Ok(name) => name,
+		Err(err) => return err,
+	};
 	let real = d.launched(name);
 	let name = real.as_ref().map_or(name, |real| real.to_bytes());
 	let path = d.observe.path(libc::AT_FDCWD, name);
 	assert!(d.mode == 0, "its measured call called execve on {}", path.display());
-	let argv = strings(d, a[1]);
-	let envp = strings(d, a[2]);
+	let argv = match strings(d, a[1], super::loader::STACK_BUDGET) {
+		Ok(value) => value,
+		Err(err) => return err,
+	};
+	let envp = match strings(d, a[2], super::state::STACK_SIZE as usize / 4) {
+		Ok(value) => value,
+		Err(err) => return err,
+	};
 	let (program, argv, scripts) = match image(path.clone(), argv) {
 		Ok(found) => found,
 		Err(err) => {
@@ -233,6 +248,10 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 			return err;
 		}
 	};
+	let exe = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
+	if !super::loader::fits(Pin::show(d.launch.pin.as_ref(), &exe.to_string_lossy()), &argv, &envp) {
+		panic!("execve arguments exceed SwoleSim's 1 MiB stack limit");
+	}
 	d.observe.file("execve", 0, 0, &path, crate::inputs::Detail::None);
 	for script in &scripts {
 		d.observe.library(script, script);

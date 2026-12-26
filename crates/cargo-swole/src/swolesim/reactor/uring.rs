@@ -293,8 +293,10 @@ impl Ring {
 	fn new(sq_entries: u32, cq_entries: u32, sqarray: bool) -> (Self, OwnedFd) {
 		let cqes_end = at::CQES + cq_entries * CQE;
 		let array = sqarray.then_some(cqes_end);
-		let rings = mem::up(u64::from(cqes_end) + array.map_or(0, |_| 4 * u64::from(sq_entries)));
-		let (memory, fd) = Memory::new(rings, mem::up(SQE * u64::from(sq_entries)));
+		let rings = mem::try_up(u64::from(cqes_end) + array.map_or(0, |_| 4 * u64::from(sq_entries)))
+			.expect("io_uring ring size overflow");
+		let sqe_bytes = mem::try_up(SQE * u64::from(sq_entries)).expect("io_uring SQE size overflow");
+		let (memory, fd) = Memory::new(rings, sqe_bytes);
 		for (offset, value) in [
 			(at::SQ_MASK, sq_entries - 1),
 			(at::CQ_MASK, cq_entries - 1),
@@ -410,17 +412,20 @@ impl Ring {
 	fn submit(&self, d: &mut Dbt, count: u32) -> i64 {
 		let head = self.word(at::SQ_HEAD).load(Ordering::Relaxed);
 		let queued = self.word(at::SQ_TAIL).load(Ordering::Acquire).wrapping_sub(head);
-		let count = count.min(queued);
+		let count = count.min(queued).min(self.sq_entries);
 		for n in 0..count {
 			let slot = head.wrapping_add(n) & (self.sq_entries - 1);
 			let index = match self.array {
 				Some(array) => self.word(array + 4 * slot).load(Ordering::Relaxed),
 				None => slot,
 			};
-			assert!(
-				index < self.sq_entries,
-				"io_uring submission names SQE {index} past the ring"
-			);
+			if index >= self.sq_entries {
+				// Consume the bad slot exactly once. A valid prefix is already in flight.
+				self.word(at::SQ_DROPPED).fetch_add(1, Ordering::Relaxed);
+				self.word(at::SQ_HEAD)
+					.store(head.wrapping_add(n + 1), Ordering::Release);
+				return if n == 0 { INVALID } else { i64::from(n) };
+			}
 			let sqe = self.memory.bytes(self.memory.rings + SQE * u64::from(index));
 			self.issue(d, &sqe);
 		}
@@ -669,6 +674,9 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 
 fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	const PARAMS: usize = 120;
+	if let Err(e) = d.mem.access(params, PARAMS as u64, libc::PROT_READ | libc::PROT_WRITE) {
+		return e;
+	}
 	let mut p: [u8; PARAMS] = inet::load(d, params);
 	let word = |p: &[u8; PARAMS], at: usize| u32::from_ne_bytes(p[at..at + 4].try_into().unwrap());
 	let flags = word(&p, 8);
@@ -804,7 +812,7 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 	if ring.word(at::CQ_TAIL).load(Ordering::Relaxed) != tail {
 		wake(d);
 	}
-	if flags & ENTER_GETEVENTS == 0 {
+	if submitted < 0 || flags & ENTER_GETEVENTS == 0 {
 		return Outcome::Return(submitted);
 	}
 	let original = s.sigmask;
@@ -882,3 +890,6 @@ fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 		_ => panic!("unsupported io_uring_register opcode {op}"),
 	}
 }
+
+#[cfg(test)]
+mod test;

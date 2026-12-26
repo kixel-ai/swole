@@ -15,9 +15,10 @@ pub enum Fn {
 	Free,
 	PosixMemalign,
 	AlignedAlloc,
+	ReallocArray,
 }
 
-const NAMES: [(&str, Fn); 7] = [
+const NAMES: [(&str, Fn); 13] = [
 	("malloc", Fn::Malloc),
 	("calloc", Fn::Calloc),
 	("realloc", Fn::Realloc),
@@ -25,6 +26,12 @@ const NAMES: [(&str, Fn); 7] = [
 	("posix_memalign", Fn::PosixMemalign),
 	("aligned_alloc", Fn::AlignedAlloc),
 	("memalign", Fn::AlignedAlloc),
+	("reallocarray", Fn::ReallocArray),
+	("__libc_reallocarray", Fn::ReallocArray),
+	("valloc", Fn::Malloc),
+	("__libc_valloc", Fn::Malloc),
+	("pvalloc", Fn::Malloc),
+	("__libc_pvalloc", Fn::Malloc),
 ];
 
 /// An allocator call in flight, which one guest thread made.
@@ -73,18 +80,19 @@ impl Heap {
 		self.live_map.contains_key(&ptr)
 	}
 
-	/// Registers the allocator of the libc at `path`, mapped at `base`.
-	pub fn note_map(&mut self, path: &str, base: u64) {
-		let Some(data) = super::symbols::map(path) else { return };
-		let Ok(file) = object::File::parse(data) else { return };
-		if !super::observe::is_glibc(&file) {
+	/// Registers the allocator of the libc image, mapped at `base`.
+	pub fn note_map(&mut self, file: &object::File<'_>, base: u64) {
+		if !super::observe::is_glibc(file) {
 			return;
 		}
-		for s in file.dynamic_symbols() {
+		for s in file.dynamic_symbols().filter(|s| !s.is_undefined()) {
 			let Ok(name) = s.name() else { continue };
 			let name = name.split('@').next().unwrap_or(name);
 			if let Some((_, f)) = NAMES.iter().find(|(n, _)| *n == name) {
-				self.hooks.insert(base + s.address(), *f);
+				let Some(addr) = base.checked_add(s.address()) else {
+					continue;
+				};
+				self.hooks.insert(addr, *f);
 			}
 		}
 	}
@@ -145,13 +153,14 @@ impl Heap {
 			return None;
 		}
 		// SAFETY: a call just pushed its return address at rsp.
-		let ret = unsafe { *(rsp as *const u64) };
+		let ret = unsafe { (rsp as *const u64).read_unaligned() };
 		let (size, arg) = match f {
 			Fn::Malloc => (rdi, 0),
 			Fn::Calloc => (rdi.saturating_mul(rsi), 0),
 			Fn::Realloc => (rsi, rdi),
 			Fn::PosixMemalign => (rdx, rdi),
 			Fn::AlignedAlloc => (rsi, 0),
+			Fn::ReallocArray => (rsi.saturating_mul(rdx), rdi),
 			Fn::Free => unreachable!(),
 		};
 		self.pending = Some(Pending {
@@ -183,7 +192,7 @@ impl Heap {
 			.map(|(_, stack)| stack);
 		let rax = gpr[0];
 		match p.f {
-			Fn::Realloc => {
+			Fn::Realloc | Fn::ReallocArray => {
 				if p.arg != 0 && (rax != 0 || p.size == 0) {
 					self.free(p.arg, stack.is_some());
 				}
@@ -192,7 +201,7 @@ impl Heap {
 			Fn::PosixMemalign => {
 				if rax == 0 {
 					// SAFETY: posix_memalign succeeded and wrote its out pointer.
-					let ptr = unsafe { *(p.arg as *const u64) };
+					let ptr = unsafe { (p.arg as *const u64).read_unaligned() };
 					self.alloc(ptr, p.size, stack);
 				}
 			}

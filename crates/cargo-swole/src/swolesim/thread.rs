@@ -191,8 +191,7 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 		(flag(libc::CLONE_CHILD_SETTID), clone.child_tid),
 	] {
 		if set {
-			assert!(d.mem.covers(at, at + 4), "thread id pointer outside guest memory");
-			d.output(at, 4);
+			// The dispatcher checked the TID outputs before cloning.
 			// SAFETY: a four-byte id in guest memory, which the new thread shares.
 			unsafe { (at as *mut u32).write_unaligned(tid as u32) };
 		}

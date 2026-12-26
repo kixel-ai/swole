@@ -72,7 +72,10 @@ impl Socket {
 		if port == 0 {
 			return INVALID;
 		}
-		let (segment, tos) = self.control(d, io.control);
+		let (segment, tos) = match self.control(d, io.control) {
+			Ok(values) => values,
+			Err(e) => return e,
+		};
 		if len > if self.ip.is_ipv4() { 65507 } else { 65527 } {
 			return -(libc::EMSGSIZE as i64);
 		}
@@ -126,22 +129,21 @@ impl Socket {
 		len as i64
 	}
 
-	fn control(&self, d: &Dbt, (mut ptr, mut len): (u64, usize)) -> (u16, u8) {
+	fn control(&self, d: &Dbt, (mut ptr, mut len): (u64, usize)) -> Result<(u16, u8), i64> {
 		let mut segment = self.option(libc::SOL_UDP, libc::UDP_SEGMENT) as u16;
 		let mut tos = if self.ip.is_ipv4() {
 			self.option(libc::IPPROTO_IP, libc::IP_TOS)
 		} else {
 			self.option(libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
 		} as u8;
-		check(d, ptr, len);
+		d.mem.access(ptr, len as u64, libc::PROT_READ)?;
 		while len >= size_of::<libc::cmsghdr>() {
 			// SAFETY: the full control range is in guest memory and at least one
 			// header remains. Linux's cmsghdr contains only integers.
 			let hdr = unsafe { (ptr as *const libc::cmsghdr).read_unaligned() };
-			assert!(
-				(size_of::<libc::cmsghdr>()..=len).contains(&hdr.cmsg_len),
-				"invalid socket control length"
-			);
+			if !(size_of::<libc::cmsghdr>()..=len).contains(&hdr.cmsg_len) {
+				return Err(INVALID);
+			}
 			let data = ptr + size_of::<libc::cmsghdr>() as u64;
 			let size = hdr.cmsg_len - size_of::<libc::cmsghdr>();
 			match (hdr.cmsg_level, hdr.cmsg_type, size) {
@@ -163,13 +165,19 @@ impl Socket {
 						"non-loopback socket address {source}"
 					);
 				}
+				(libc::SOL_UDP, libc::UDP_SEGMENT, _)
+				| (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_PKTINFO, _)
+				| (libc::IPPROTO_IPV6, libc::IPV6_TCLASS | libc::IPV6_PKTINFO, _) => return Err(INVALID),
 				other => panic!("unsupported socket control {other:?}"),
 			}
-			let step = hdr.cmsg_len.next_multiple_of(8).min(len);
+			let Some(step) = hdr.cmsg_len.checked_add(7).map(|n| n / 8 * 8) else {
+				return Err(INVALID);
+			};
+			let step = step.min(len);
 			ptr += step as u64;
 			len -= step;
 		}
-		(segment, tos)
+		Ok((segment, tos))
 	}
 
 	fn metadata(&self, d: &mut Dbt, io: &Transfer, packet: &Packet, truncated: bool) {

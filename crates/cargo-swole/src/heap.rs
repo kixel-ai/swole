@@ -364,7 +364,7 @@ pub fn label(measures: &[Measure], side: &mut Map<String, Value>) {
 /// What counts `sim`'s allocations, SwoleSim's libc allocator hooks, which a `sim` allocation
 /// series names beside its fingerprint: change it whenever how they count changes, so counts from
 /// before and after never share a series, whatever else changes in `bench`'s interposer.
-pub const SIM_HOOKS: &str = "SwoleSim libc allocator hooks, from process start v1";
+pub const SIM_HOOKS: &str = "SwoleSim libc allocator hooks, from process start v2";
 
 /// The label of allocation counts taken beside a measure of `fingerprint` in `mode`, with what
 /// counted them after it, since how they count can move them as the mode's environment does its

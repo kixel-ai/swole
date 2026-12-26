@@ -139,6 +139,7 @@ pub struct Jit {
 	pub infos: Vec<BlockInfo>,
 	info: InstructionInfoFactory,
 	pub translated: u64,
+	pub generation: u64,
 }
 
 /// The bytes being emitted into a cache at a known final address.
@@ -493,6 +494,7 @@ impl Jit {
 			infos: Vec::new(),
 			info: InstructionInfoFactory::new(),
 			translated: 0,
+			generation: 0,
 		}
 	}
 
@@ -569,24 +571,30 @@ impl Jit {
 		e.load(RDX, s2);
 		e.load(RAX, slot::S0);
 		e.jmp_slot(s3);
-		Self::commit(c, e);
+		Self::commit(c, e).expect("an empty cache fits its indirect branch lookup");
 	}
 
-	fn commit(c: &mut Cache, e: Emit) -> u64 {
+	// The emitter encodes PC-relative instructions and exit stubs for this exact cursor.
+	// On exhaustion the dispatcher must invalidate all links and emit again at the new base.
+	fn commit(c: &mut Cache, e: Emit) -> Option<u64> {
 		assert_eq!(e.base, c.cursor);
 		let len = e.buf.len() as u64;
-		assert!(c.cursor + len <= c.end, "code cache full");
+		let next = e.ip().next_multiple_of(16);
+		if next > c.end {
+			return None;
+		}
 		let write_at = c.writable + (c.cursor - c.start);
 		// SAFETY: the write view covers the unused space reserved above.
 		unsafe { std::ptr::copy_nonoverlapping(e.buf.as_ptr(), write_at as *mut u8, len as usize) };
 		let at = c.cursor;
-		c.cursor = (c.cursor + len + 15) & !15;
-		at
+		c.cursor = next;
+		Some(at)
 	}
 
 	/// Drops every translation, after the guest unmapped code, and the indirect branch tables of
 	/// every guest thread's scratch at `bases`, none of which runs translated code meanwhile.
 	pub fn flush(&mut self, bases: impl Iterator<Item = u64>) {
+		self.generation += 1;
 		for (m, c) in self.caches.iter_mut().enumerate() {
 			c.cursor = c.start;
 			Self::emit_ibl(c, m);
@@ -641,8 +649,15 @@ impl Jit {
 	/// `writable` on, memory the guest can write, ends the block before it, or after it when it
 	/// comes first: a store there then ends its block with the block's trace whole, before any
 	/// instruction translated from what it rewrote runs.
-	pub fn translate(&mut self, key: u64, rip: u64, mode: usize, bytes: &[u8], writable: Option<u64>) -> (u64, u64) {
-		self.translated += 1;
+	pub fn translate(
+		&mut self,
+		key: u64,
+		rip: u64,
+		mode: usize,
+		bytes: &[u8],
+		writable: Option<u64>,
+	) -> Option<(u64, u64)> {
+		let exits = self.exits.len();
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
 		let mut plans: Vec<Vec<Planned>> = Vec::new();
@@ -781,11 +796,20 @@ impl Jit {
 		}
 		let first = self.infos[block as usize].first_event;
 		self.infos[block as usize].events = (self.events.len() - first as usize - 1) as u32;
-		(Self::commit(&mut self.caches[mode], e), last_i.next_ip())
+		let Some(code) = Self::commit(&mut self.caches[mode], e) else {
+			// Keep metadata for buffered traces and active calls, dropping only this
+			// unpublished block. The ensuing flush clears the fault points.
+			self.exits.truncate(exits);
+			self.events.truncate(first as usize);
+			self.infos.pop();
+			return None;
+		};
+		self.translated += 1;
+		Some((code, last_i.next_ip()))
 	}
 
 	/// A block that only exits to the dispatcher to run `f`'s hook, then continues at the body.
-	pub fn translate_hook(&mut self, rip: u64, mode: usize, kind: Special) -> u64 {
+	pub fn translate_hook(&mut self, rip: u64, mode: usize, kind: Special) -> Option<u64> {
 		let c = &self.caches[mode];
 		let mut e = Emit {
 			entries: 0,
@@ -794,12 +818,13 @@ impl Jit {
 		};
 		let id = self.exits.len() as u32;
 		e.exit(id, false);
+		let code = Self::commit(&mut self.caches[mode], e)?;
 		self.new_exit(Exit::Special {
 			kind,
 			next: rip | BODY,
 			mode,
 		});
-		Self::commit(&mut self.caches[mode], e)
+		Some(code)
 	}
 
 	/// Records the guest's stack pointer as a [`Kind::Stack`] event, leaving registers and flags.

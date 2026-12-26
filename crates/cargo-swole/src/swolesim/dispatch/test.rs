@@ -167,11 +167,13 @@ fn a_signal_during_a_yield_cannot_restart_a_completed_sleep() {
 		.insert(base, base + 8192, libc::PROT_READ | libc::PROT_WRITE, None);
 	d.jit.blocks[0].insert(0x4000, state::CODE);
 	let ts = [0u64, 10_000_000];
+	let ts_addr = ts.as_ptr() as u64;
+	d.mem.insert(ts_addr, ts_addr + 16, libc::PROT_READ, None);
 	for flags in [libc::SA_RESTART, 0] {
 		d.sigactions[libc::SIGUSR1 as usize - 1] = [0x4000, flags as u64, 0x5000, 0];
 		s.gpr[reg::RSP] = base + 8192;
 		s.gpr[reg::RAX] = libc::SYS_nanosleep as u64;
-		s.gpr[reg::RDI] = ts.as_ptr() as u64;
+		s.gpr[reg::RDI] = ts_addr;
 		let before = d.clock;
 		let Outcome::Block(blocked) = syscall(&mut d, s, 0x3000) else {
 			panic!()
@@ -659,6 +661,150 @@ fn growing_the_heap_keeps_a_reprotected_top() {
 }
 
 #[test]
+fn invalid_guest_syscall_buffers_return_efault() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
+	let read_only = page.as_ptr() as u64;
+	d.mem.insert(read_only, read_only + mem::PAGE, libc::PROT_READ, None);
+	let fault = -(libc::EFAULT as i64);
+	assert_eq!(call(&mut d, s, libc::SYS_getrandom, [read_only, 1, 0, 0, 0, 0]), fault);
+	assert_eq!(
+		call(&mut d, s, libc::SYS_clock_gettime, [0, read_only, 0, 0, 0, 0]),
+		fault
+	);
+	assert_eq!(
+		call(&mut d, s, libc::SYS_nanosleep, [0xdead_beef, 0, 0, 0, 0, 0]),
+		fault
+	);
+	assert_eq!(
+		call(
+			&mut d,
+			s,
+			libc::SYS_rt_sigprocmask,
+			[libc::SIG_SETMASK as u64, 0, read_only, 8, 0, 0]
+		),
+		fault
+	);
+}
+
+#[test]
+fn zero_length_memory_calls_and_overflowing_brk_are_bounded() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
+	let at = page.as_ptr() as u64;
+	d.mem
+		.insert(at, at + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
+	assert_eq!(
+		call(&mut d, s, libc::SYS_mprotect, [at, 0, libc::PROT_READ as u64, 0, 0, 0]),
+		0
+	);
+	assert_eq!(
+		call(
+			&mut d,
+			s,
+			libc::SYS_madvise,
+			[at, 0, libc::MADV_DONTNEED as u64, 0, 0, 0]
+		),
+		0
+	);
+	assert_eq!(
+		call(&mut d, s, libc::SYS_munmap, [at, 0, 0, 0, 0, 0]),
+		-(libc::EINVAL as i64)
+	);
+	d.mem.brk_start = state::BRK;
+	d.mem.brk = state::BRK;
+	assert_eq!(brk(&mut d, u64::MAX), state::BRK as i64);
+}
+
+#[test]
+fn unmap_and_advise_apply_to_mapped_pieces_around_a_hole() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let start = state::ANON + 0x20_0000;
+	let len = 3 * mem::PAGE;
+	mem::map_new(
+		start,
+		len,
+		libc::PROT_READ | libc::PROT_WRITE,
+		libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+		-1,
+		0,
+	)
+	.unwrap();
+	d.mem
+		.insert(start, start + len, libc::PROT_READ | libc::PROT_WRITE, None);
+	let middle = start + mem::PAGE;
+	assert_eq!(call(&mut d, s, libc::SYS_munmap, [middle, mem::PAGE, 0, 0, 0, 0]), 0);
+	assert_eq!(
+		call(
+			&mut d,
+			s,
+			libc::SYS_madvise,
+			[start, len, libc::MADV_DONTNEED as u64, 0, 0, 0]
+		),
+		-(libc::ENOMEM as i64)
+	);
+	assert_eq!(call(&mut d, s, libc::SYS_munmap, [start, len, 0, 0, 0, 0]), 0);
+	assert!(d.mem.ranges(start, start + len).is_empty());
+}
+
+#[test]
+fn mremap_of_a_covered_subrange_stays_fail_loud() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let page = memmap2::MmapMut::map_anon((2 * mem::PAGE) as usize).unwrap();
+	let at = page.as_ptr() as u64;
+	d.mem
+		.insert(at, at + 2 * mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		call(
+			&mut d,
+			s,
+			libc::SYS_mremap,
+			[at, mem::PAGE, 2 * mem::PAGE, libc::MREMAP_MAYMOVE as u64, 0, 0],
+		)
+	}));
+	assert!(result.is_err());
+}
+
+#[test]
+fn reallocarray_updates_live_allocation_tracking() {
+	use crate::swolesim::heap::Fn;
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let ret = 0x4000u64;
+	s.gpr[reg::RSP] = (&raw const ret).addr() as u64;
+	s.gpr[reg::RDI] = 0;
+	d.heap.enter(Fn::ReallocArray, &s.gpr, None);
+	s.gpr[reg::RSP] += 8;
+	s.gpr[reg::RAX] = 0x7000;
+	d.heap.returned(ret, &s.gpr);
+	assert!(d.heap.contains(0x7000));
+	s.gpr[reg::RSP] -= 8;
+	s.gpr[reg::RDI] = 0x7000;
+	s.gpr[reg::RSI] = 3;
+	s.gpr[reg::RDX] = 7;
+	d.heap.enter(Fn::ReallocArray, &s.gpr, None);
+	s.gpr[reg::RSP] += 8;
+	s.gpr[reg::RAX] = 0x8000;
+	d.heap.returned(ret, &s.gpr);
+	assert!(!d.heap.contains(0x7000));
+	assert!(d.heap.contains(0x8000));
+}
+
+#[test]
 fn serves_only_its_own_command_line() {
 	for own in [
 		&b"/proc/self/cmdline"[..],
@@ -675,4 +821,27 @@ fn serves_only_its_own_command_line() {
 	] {
 		assert!(!own_cmdline(other, 42), "{}", String::from_utf8_lossy(other));
 	}
+}
+
+#[test]
+fn getenv_null_returns_to_the_caller_without_a_lookup() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let body = [0xc3u8];
+	let ret = body.as_ptr() as u64;
+	let rsp = (&raw const ret).addr() as u64;
+	d.mem.insert(ret, ret + 1, libc::PROT_READ | libc::PROT_EXEC, None);
+	d.mem.insert(rsp, rsp + 8, libc::PROT_READ, None);
+	s.gpr[reg::RSP] = rsp;
+	s.gpr[reg::RAX] = 1;
+	s.gpr[reg::RDI] = 0;
+	let hook = Special::Environment(observe::EnvCall::Getenv);
+	assert!(matches!(special(&mut d, s, hook, jit::BODY), Step::Resume));
+	assert_eq!(s.gpr[reg::RAX], 0);
+	assert_eq!(s.gpr[reg::RSP], rsp + 8);
+	assert_eq!(s.next, d.jit.blocks[0][&ret]);
+	assert!(d.observe.lookup.is_none());
 }

@@ -405,7 +405,7 @@ fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Op
 }
 
 /// Ends the process by `signal`, as its default action does natively.
-fn die(d: &mut Dbt, s: &mut State, signal: i32, rip: u64, addr: Option<u64>) -> ! {
+pub(super) fn die(d: &mut Dbt, s: &mut State, signal: i32, rip: u64, addr: Option<u64>) -> ! {
 	let addr = addr.map_or_else(String::new, |addr| format!(" accessing {addr:#x}"));
 	eprintln!("swole: SwoleSim's guest died of signal {signal} at {rip:#x}{addr}");
 	// What it measured before still counts, as Callgrind's dumps outlive a process a program
@@ -467,24 +467,32 @@ fn frame(
 	let on = on_altstack(s, sp);
 	let switch = flags & libc::SA_ONSTACK as u64 != 0 && s.altstack[1] & libc::SS_DISABLE as u64 == 0 && !on;
 	let top = if switch {
-		s.altstack[0] + s.altstack[2]
+		s.altstack[0].checked_add(s.altstack[2])
 	} else {
-		sp - RED_ZONE
+		sp.checked_sub(RED_ZONE)
 	};
-	let fpstate = (top - d.xsave_size) & !63;
-	let frame = ((fpstate - (8 + UC_SIZE + INFO_SIZE)) & !15) - 8;
+	let Some(top) = top else {
+		die(d, s, libc::SIGSEGV, rip, None)
+	};
+	let Some(fpstate) = top.checked_sub(d.xsave_size).map(|v| v & !63) else {
+		die(d, s, libc::SIGSEGV, rip, None)
+	};
+	let Some(frame) = fpstate
+		.checked_sub(8 + UC_SIZE + INFO_SIZE)
+		.and_then(|v| (v & !15).checked_sub(8))
+	else {
+		die(d, s, libc::SIGSEGV, rip, None)
+	};
 	let uc = frame + 8;
 	// The handler's ret leaves RSP at uc for the restorer. An indirect jump
 	// beyond it, or off the alternate stack, abandoned this frame instead.
 	let bottom = if switch || on { s.altstack[0] } else { 0 };
+	if frame < bottom || d.prepare_output(frame, top - frame).is_err() {
+		die(d, s, libc::SIGSEGV, rip, Some(frame));
+	}
 	d.park(s, Some(bottom..=uc));
 	jit::Jit::clear_ibl(s.base());
 	let info_at = uc + UC_SIZE;
-	assert!(
-		d.mem.covers(frame, top),
-		"signal {signal}'s frame at {frame:#x} lies outside guest memory"
-	);
-	d.output(frame, top - frame);
 	write(frame, restorer);
 	write(uc, 0u64);
 	write(uc + 8, 0u64);
@@ -570,10 +578,9 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 	d.drain(s);
 	d.unpark(s);
 	let uc = s.gpr[reg::RSP];
-	assert!(
-		d.mem.covers(uc, uc + UC_SIZE),
-		"rt_sigreturn's frame at {uc:#x} lies outside guest memory"
-	);
+	if d.mem.access(uc, UC_SIZE, libc::PROT_READ).is_err() {
+		die(d, s, libc::SIGSEGV, uc, Some(uc));
+	}
 	let mc = uc + UC_MCONTEXT;
 	for (k, &r) in SIGCONTEXT.iter().enumerate() {
 		s.gpr[r] = read(mc + 8 * k as u64);
@@ -590,10 +597,9 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 			*((xsave + 24) as *mut u32) = 0x1f80;
 		}
 	} else {
-		assert!(
-			d.mem.covers(fpstate, fpstate + d.xsave_size),
-			"rt_sigreturn's vector state lies outside guest memory"
-		);
+		if d.mem.access(fpstate, d.xsave_size, libc::PROT_READ).is_err() {
+			die(d, s, libc::SIGSEGV, rip, Some(fpstate));
+		}
 		let (features, compacted): (u64, u64) = (read(fpstate + 512), read(fpstate + 520));
 		let permitted = super::xcr0() & !(1 << XTILEDATA);
 		if features & !permitted != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
@@ -615,8 +621,34 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 /// `sigaltstack`, for the calling guest thread.
 pub fn altstack(d: &mut Dbt, s: &mut State, new: u64, old: u64) -> i64 {
 	let on = on_altstack(s, s.gpr[reg::RSP]);
+	if old != 0
+		&& let Err(e) = d.mem.access(old, 24, libc::PROT_WRITE)
+	{
+		return e;
+	}
+	let replacement = if new != 0 {
+		if let Err(e) = d.mem.access(new, 24, libc::PROT_READ) {
+			return e;
+		}
+		let (sp, flags, size): (u64, u32, u64) = (read(new), read(new + 8), read(new + 16));
+		if on {
+			return -(libc::EPERM as i64);
+		}
+		let flags = u64::from(flags);
+		if flags & !(libc::SS_DISABLE as u64 | SS_AUTODISARM) != 0 {
+			return -(libc::EINVAL as i64);
+		}
+		Some(if flags & libc::SS_DISABLE as u64 != 0 {
+			[0, libc::SS_DISABLE as u64, 0]
+		} else if size < libc::MINSIGSTKSZ as u64 {
+			return -(libc::ENOMEM as i64);
+		} else {
+			[sp, flags, size]
+		})
+	} else {
+		None
+	};
 	if old != 0 {
-		assert!(d.mem.covers(old, old + 24), "sigaltstack outside guest memory");
 		d.output(old, 24);
 		let mut current = s.altstack;
 		if on {
@@ -626,23 +658,8 @@ pub fn altstack(d: &mut Dbt, s: &mut State, new: u64, old: u64) -> i64 {
 		write(old + 8, current[1] as u32);
 		write(old + 16, current[2]);
 	}
-	if new != 0 {
-		assert!(d.mem.covers(new, new + 24), "sigaltstack outside guest memory");
-		let (sp, flags, size): (u64, u32, u64) = (read(new), read(new + 8), read(new + 16));
-		if on {
-			return -(libc::EPERM as i64);
-		}
-		let flags = u64::from(flags);
-		if flags & !(libc::SS_DISABLE as u64 | SS_AUTODISARM) != 0 {
-			return -(libc::EINVAL as i64);
-		}
-		s.altstack = if flags & libc::SS_DISABLE as u64 != 0 {
-			[0, libc::SS_DISABLE as u64, 0]
-		} else if size < libc::MINSIGSTKSZ as u64 {
-			return -(libc::ENOMEM as i64);
-		} else {
-			[sp, flags, size]
-		};
+	if let Some(replacement) = replacement {
+		s.altstack = replacement;
 	}
 	0
 }

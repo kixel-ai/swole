@@ -18,7 +18,7 @@ pub struct Loaded {
 
 struct Elf {
 	path: String,
-	data: &'static [u8],
+	data: memmap2::Mmap,
 	file: std::fs::File,
 }
 
@@ -41,34 +41,58 @@ struct Phdr {
 	memsz: u64,
 }
 
+fn header(bytes: &[u8]) -> bool {
+	bytes.len() >= size_of::<libc::Elf64_Ehdr>() && bytes.starts_with(b"\x7fELF\x02\x01\x01")
+}
+
 impl Elf {
-	fn open(path: &str) -> Elf {
-		let data = super::symbols::map(path).unwrap_or_else(|| panic!("cannot read {path}"));
-		assert!(&data[..4] == b"\x7fELF" && data[4] == 2, "{path} is not a 64-bit ELF");
-		let file = std::fs::File::open(path).unwrap();
-		Elf {
+	fn open(path: &str) -> Result<Elf, String> {
+		let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+		// SAFETY: the loaded executable is immutable during simulation.
+		let data = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {path}: {e}"))?;
+		let invalid = || format!("{path} is not a valid 64-bit ELF");
+		if !header(&data) {
+			return Err(invalid());
+		}
+		let off = u64_at(&data, 32);
+		let size = u16_at(&data, 54);
+		let n = u16_at(&data, 56);
+		if size != 56 || n == 0 || off.checked_add(size * n).is_none_or(|end| end > data.len() as u64) {
+			return Err(invalid());
+		}
+		let elf = Elf {
 			path: path.to_owned(),
 			data,
 			file,
+		};
+		for p in elf.phdrs().iter().filter(|p| matches!(p.kind, 1 | 3)) {
+			if p.off
+				.checked_add(p.filesz)
+				.is_none_or(|end| end > elf.data.len() as u64)
+				|| p.kind == 1 && (p.filesz > p.memsz || p.off % PAGE != p.vaddr % PAGE)
+			{
+				return Err(invalid());
+			}
 		}
+		Ok(elf)
 	}
 
 	fn kind(&self) -> u64 {
-		u16_at(self.data, 16)
+		u16_at(&self.data, 16)
 	}
 
 	fn phdrs(&self) -> Vec<Phdr> {
-		let (off, size, n) = (u64_at(self.data, 32), u16_at(self.data, 54), u16_at(self.data, 56));
+		let (off, size, n) = (u64_at(&self.data, 32), u16_at(&self.data, 54), u16_at(&self.data, 56));
 		(0..n)
 			.map(|i| {
 				let o = (off + i * size) as usize;
 				Phdr {
-					kind: u32_at(self.data, o),
-					flags: u32_at(self.data, o + 4),
-					off: u64_at(self.data, o + 8),
-					vaddr: u64_at(self.data, o + 16),
-					filesz: u64_at(self.data, o + 32),
-					memsz: u64_at(self.data, o + 40),
+					kind: u32_at(&self.data, o),
+					flags: u32_at(&self.data, o + 4),
+					off: u64_at(&self.data, o + 8),
+					vaddr: u64_at(&self.data, o + 16),
+					filesz: u64_at(&self.data, o + 32),
+					memsz: u64_at(&self.data, o + 40),
 				}
 			})
 			.collect()
@@ -82,23 +106,24 @@ impl Elf {
 	}
 
 	/// Maps every PT_LOAD at `base`, returning the end of the image.
-	fn map(&self, base: u64, mem: &mut Mem) -> u64 {
+	fn map(&self, base: u64, mem: &mut Mem) -> Result<u64, String> {
 		use std::os::fd::AsRawFd;
-		assert!(
-			matches!(self.kind(), 2 | 3),
-			"{} is not an x86-64 executable or shared object",
-			self.path
-		);
+		if !matches!(self.kind(), 2 | 3) || u16_at(&self.data, 18) != u64::from(libc::EM_X86_64) {
+			return Err(format!("{} is not an x86-64 executable or shared object", self.path));
+		}
 		let mut end = 0;
 		for p in self.phdrs().iter().filter(|p| p.kind == 1) {
 			assert_ne!(p.flags & 3, 3, "{} has a writable executable segment", self.path);
 			let prot = (if p.flags & 4 != 0 { libc::PROT_READ } else { 0 })
 				| (if p.flags & 2 != 0 { libc::PROT_WRITE } else { 0 })
 				| (if p.flags & 1 != 0 { libc::PROT_EXEC } else { 0 });
-			let start = mem::down(base + p.vaddr);
+			let overflow = || format!("{}: ELF segment address overflow", self.path);
+			let addr = base.checked_add(p.vaddr).ok_or_else(overflow)?;
+			let start = mem::down(addr);
 			let off = mem::down(p.off);
-			let file_end = base + p.vaddr + p.filesz;
-			let map_end = mem::up(file_end);
+			let file_end = addr.checked_add(p.filesz).ok_or_else(overflow)?;
+			let map_end = mem::try_up(file_end).ok_or_else(overflow)?;
+			let mem_end = addr.checked_add(p.memsz).and_then(mem::try_up).ok_or_else(overflow)?;
 			if p.filesz > 0 {
 				let tail = p.memsz > p.filesz && file_end < map_end;
 				mem::map_new(
@@ -109,7 +134,7 @@ impl Elf {
 					self.file.as_raw_fd(),
 					off,
 				)
-				.unwrap();
+				.map_err(|e| format!("cannot map {}: {e}", self.path))?;
 				// Zero the tail of the last file page that belongs to .bss.
 				if tail {
 					// SAFETY: just mapped writable.
@@ -122,16 +147,47 @@ impl Elf {
 				}
 				mem.insert(start, map_end, prot, Some((self.path.clone(), off)));
 			}
-			let mem_end = mem::up(base + p.vaddr + p.memsz);
-			if mem_end > map_end {
+			if p.memsz != 0 && (p.filesz == 0 || mem_end > map_end) {
 				let lo = if p.filesz > 0 { map_end } else { start };
-				mem::map_new(lo, mem_end - lo, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
+				mem::map_new(lo, mem_end - lo, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+					.map_err(|e| format!("cannot map {}: {e}", self.path))?;
 				mem.insert(lo, mem_end, prot, None);
 			}
 			end = end.max(mem_end);
 		}
-		end
+		Ok(end)
 	}
+}
+
+pub const STACK_BUDGET: usize = 1 << 20;
+const AUX_ENTRIES: usize = 18;
+
+/// The stack contains argc, two terminated vectors, auxv including AT_NULL,
+/// AT_RANDOM and the platform, executable and argument strings. Environment
+/// strings occupy separate fixed slots.
+pub(super) fn fits(exe: &str, argv: &[CString], envp: &[CString]) -> bool {
+	let fixed = 8 * (3 + 2 * (AUX_ENTRIES + 1)) + 16 + c"x86_64".to_bytes_with_nul().len();
+	let Some(used) = fixed.checked_add(exe.len()).and_then(|n| n.checked_add(1)) else {
+		return false;
+	};
+	let Some(room) = STACK_BUDGET.checked_sub(used) else {
+		return false;
+	};
+	// Each pointer takes one word. This bound also keeps all the fixed
+	// environment slots below the stack, even with no argv.
+	const _: () = assert!(ENV + ENV_STRIDE * (STACK_BUDGET as u64 / 8) <= STACK_TOP - STACK_SIZE);
+	let Some(pointers) = argv.len().checked_add(envp.len()).and_then(|n| n.checked_mul(8)) else {
+		return false;
+	};
+	let Some(room) = room.checked_sub(pointers) else {
+		return false;
+	};
+	argv.iter()
+		.try_fold(room, |left, arg| left.checked_sub(arg.as_bytes_with_nul().len()))
+		.is_some()
+		&& envp
+			.iter()
+			.all(|var| var.as_bytes_with_nul().len() as u64 <= ENV_STRIDE)
 }
 
 pub struct Auxv {
@@ -140,37 +196,53 @@ pub struct Auxv {
 }
 
 /// Loads `exe`, its interpreter, and the initial stack, naming the image as `pin` shows it.
-pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Option<&Pin>, mem: &mut Mem) -> Loaded {
+pub fn load(
+	exe: &str,
+	argv: &[CString],
+	envp: &[CString],
+	aux: Auxv,
+	pin: Option<&Pin>,
+	mem: &mut Mem,
+) -> Result<Loaded, String> {
 	let exe = std::fs::canonicalize(exe)
-		.unwrap_or_else(|e| panic!("cannot find {exe}: {e}"))
+		.map_err(|e| format!("cannot find {exe}: {e}"))?
 		.to_string_lossy()
 		.into_owned();
-	let elf = Elf::open(&exe);
+	let shown = Pin::show(pin, &exe);
+	if !fits(shown, argv, envp) {
+		return Err("arguments and environment exceed the guest exec limits (1 MiB stack)".into());
+	}
+	let elf = Elf::open(&exe)?;
 	let base = if elf.kind() == 2 { 0 } else { FILES };
-	let end = elf.map(base, mem);
+	let end = elf.map(base, mem)?;
 	let phdrs = elf.phdrs();
-	let entry = base + u64_at(elf.data, 24);
+	let entry = base.checked_add(u64_at(&elf.data, 24)).ok_or("ELF entry overflow")?;
 	let phdr = phdrs
 		.iter()
 		.find(|p| p.kind == 6)
-		.map(|p| base + p.vaddr)
+		.and_then(|p| base.checked_add(p.vaddr))
 		.or_else(|| {
-			let off = u64_at(elf.data, 32);
-			let len = u16_at(elf.data, 54) * u16_at(elf.data, 56);
+			let off = u64_at(&elf.data, 32);
+			let len = u16_at(&elf.data, 54) * u16_at(&elf.data, 56);
 			phdrs.iter().filter(|p| p.kind == 1).find_map(|p| {
 				let delta = off.checked_sub(p.off)?;
-				(delta.checked_add(len)? <= p.filesz).then_some(base + p.vaddr + delta)
+				(delta.checked_add(len)? <= p.filesz).then_some(base.checked_add(p.vaddr)?.checked_add(delta)?)
 			})
 		})
-		.unwrap_or_else(|| panic!("{} does not map its ELF program headers", elf.path));
+		.ok_or_else(|| format!("{} does not map its ELF program headers", elf.path))?;
 
 	let interpreter_path = elf.interp();
 	let (interp_base, start, interpreter) = match &interpreter_path {
 		Some(path) => {
-			let interp = Elf::open(path);
-			let ib = mem::up(end.max(FILES)) + 16 * PAGE;
-			let end = interp.map(ib, mem);
-			(ib, ib + u64_at(interp.data, 24), ib..end)
+			let interp = Elf::open(path)?;
+			let ib = end.max(FILES).checked_add(16 * PAGE).ok_or("ELF image end overflow")?;
+			let end = interp.map(ib, mem)?;
+			(
+				ib,
+				ib.checked_add(u64_at(&interp.data, 24))
+					.ok_or("ELF interpreter entry overflow")?,
+				ib..end,
+			)
 		}
 		None => (0, entry, 0..0),
 	};
@@ -188,7 +260,7 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Optio
 		-1,
 		0,
 	)
-	.unwrap();
+	.map_err(|e| format!("cannot map the guest stack: {e}"))?;
 	mem.insert(lo, STACK_TOP, libc::PROT_READ | libc::PROT_WRITE, None);
 
 	// Strings go at the top; the pointer block starts at a fixed address 1 MiB below, so every
@@ -211,7 +283,7 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Optio
 		top
 	};
 	let platform = push_str(b"x86_64");
-	let execfn = push_str(Pin::show(pin, &exe).as_bytes());
+	let execfn = push_str(shown.as_bytes());
 	let args: Vec<u64> = argv.iter().map(|a| push_str(a.as_bytes())).collect();
 	let env_len = ENV_STRIDE * envp.len() as u64;
 	if env_len != 0 {
@@ -223,7 +295,7 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Optio
 			-1,
 			0,
 		)
-		.expect("cannot map the guest environment");
+		.map_err(|e| format!("cannot map the guest environment: {e}"))?;
 		mem.insert(ENV, ENV + env_len, libc::PROT_READ | libc::PROT_WRITE, None);
 	}
 	let envs: Vec<u64> = envp
@@ -232,22 +304,13 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Optio
 		.map(|(index, var)| {
 			let address = ENV + ENV_STRIDE * index as u64;
 			let bytes = var.as_bytes_with_nul();
-			assert!(
-				bytes.len() as u64 <= ENV_STRIDE,
-				"environment variable exceeds Linux's exec limit"
-			);
 			// SAFETY: this string's complete slot was mapped above.
 			unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()) };
 			address
 		})
 		.collect();
-	let sp = STACK_TOP - (1 << 20);
-	assert!(
-		top > sp + 8 * (args.len() + envs.len() + 64) as u64,
-		"arguments and environment exceed 1 MiB"
-	);
-
-	let auxv: [(u64, u64); 18] = [
+	let sp = STACK_TOP - STACK_BUDGET as u64;
+	let auxv: [(u64, u64); AUX_ENTRIES] = [
 		(libc::AT_PHDR, phdr),
 		(libc::AT_PHENT, 56),
 		(libc::AT_PHNUM, phdrs.len() as u64),
@@ -282,12 +345,15 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Optio
 		// SAFETY: within the stack mapping, checked above.
 		unsafe { *((sp + 8 * i as u64) as *mut u64) = *w };
 	}
-	Loaded {
+	Ok(Loaded {
 		entry: start,
 		sp,
 		exe,
 		environ: env_start..env_end,
 		interpreter,
 		interpreter_path,
-	}
+	})
 }
+
+#[cfg(test)]
+mod test;

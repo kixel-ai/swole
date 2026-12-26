@@ -1,7 +1,7 @@
 //! Host inputs observed by the translated process.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -179,39 +179,56 @@ impl Observations {
 		}
 	}
 
-	pub fn note_map(&mut self, path: &str, base: u64) {
-		let Some(data) = super::symbols::map(path) else { return };
-		let Ok(file) = object::File::parse(data) else { return };
+	pub fn note_map(&mut self, file: &object::File<'_>, base: u64) {
 		for s in file.dynamic_symbols().filter(|s| !s.is_undefined()) {
 			let kind = match s.name() {
 				Ok("getenv" | "secure_getenv" | "__secure_getenv") => EnvCall::Getenv,
 				Ok("setenv" | "unsetenv" | "putenv" | "clearenv") => EnvCall::Change,
 				_ => continue,
 			};
-			self.hooks.insert(base + s.address(), kind);
+			let Some(addr) = base.checked_add(s.address()) else {
+				continue;
+			};
+			self.hooks.insert(addr, kind);
 		}
 	}
 
 	fn env(&mut self, measured: bool, name: &[u8], hash: Option<String>) {
-		let name = std::str::from_utf8(name).expect("non-UTF-8 guest environment name");
-		assert!(!measured, "its measured call read the environment variable {name}");
+		assert!(
+			!measured,
+			"its measured call read the environment variable {}",
+			String::from_utf8_lossy(name)
+		);
+		let Ok(name) = std::str::from_utf8(name) else {
+			// Pin the complete raw launch environment rather than merging lossy names.
+			self.enumerated = true;
+			return;
+		};
 		self.inputs.variable(name, hash);
 	}
 
-	pub fn enter(&mut self, call: EnvCall, gpr: &[u64; 16], measured: bool) -> Option<u64> {
+	pub fn enter(
+		&mut self,
+		call: EnvCall,
+		gpr: &[u64; 16],
+		measured: bool,
+		mem: &super::mem::Mem,
+	) -> Result<Option<u64>, i64> {
 		if matches!(call, EnvCall::Change) {
 			assert!(!measured, "its measured call changed the environment");
 			// What the guest then reads of its environment may come from a variable the launch
 			// passed but no lookup named, so every variable becomes an input.
 			self.enumerated = true;
-			return None;
+			return Ok(None);
 		}
 		if self.lookup.is_some() {
-			return None;
+			return Ok(None);
 		}
 		let [arg, rsp] = [gpr[state::reg::RDI], gpr[state::reg::RSP]];
-		// SAFETY: getenv receives a C string, and the call pushed its return address.
-		let (name, target) = unsafe { (CStr::from_ptr(arg as *const _).to_bytes(), *(rsp as *const u64)) };
+		// Only read the guest name through its terminating NUL.
+		let name = mem.string(arg, isize::MAX as u64, libc::E2BIG)?.to_bytes();
+		// SAFETY: the dispatcher checked the return address.
+		let target = unsafe { (rsp as *const u64).read_unaligned() };
 		if measured {
 			panic!(
 				"its measured call read the environment variable {}",
@@ -223,7 +240,7 @@ impl Observations {
 			rsp: rsp + 8,
 			name: name.to_vec(),
 		});
-		Some(target)
+		Ok(Some(target))
 	}
 
 	pub fn watching(&self, target: u64) -> bool {
@@ -236,12 +253,18 @@ impl Observations {
 			.is_some_and(|lookup| lookup.target == target && lookup.rsp == rsp)
 	}
 
-	pub fn returned(&mut self, gpr: &[u64; 16]) {
+	pub fn returned(&mut self, gpr: &[u64; 16], mem: &super::mem::Mem) {
 		let lookup = self.lookup.take().expect("matched getenv return");
 		let value = gpr[state::reg::RAX];
-		// SAFETY: a non-null getenv result points to a NUL-terminated value.
-		let hash =
-			(value != 0).then(|| crate::inputs::traced_hash(unsafe { CStr::from_ptr(value as *const _) }.to_bytes()));
+		let hash = if value == 0 {
+			None
+		} else {
+			let Ok(value) = mem.string(value, isize::MAX as u64, libc::E2BIG) else {
+				self.enumerated = true;
+				return;
+			};
+			Some(crate::inputs::traced_hash(value.to_bytes()))
+		};
 		self.env(false, &lookup.name, hash);
 	}
 

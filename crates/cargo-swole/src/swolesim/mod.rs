@@ -492,7 +492,9 @@ pub(crate) fn worker() -> Result<(), String> {
 		d.sim.detail = Some(Default::default());
 	}
 	signal::ignore(&mut d, ignored);
-	let loaded = loader::load(&program, &argv, &envp, aux, d.launch.pin.as_ref(), &mut d.mem);
+	// The worker's panic hook records the failure even if the parent ignores this exit.
+	let loaded = loader::load(&program, &argv, &envp, aux, d.launch.pin.as_ref(), &mut d.mem)
+		.unwrap_or_else(|err| panic!("{err}"));
 	d.observe = observe::Observations::new(&envp, &loaded, &d.launch);
 	if exec {
 		// The runner's own launch is the build's; an image a guest exec'd is the host's.
@@ -506,12 +508,11 @@ pub(crate) fn worker() -> Result<(), String> {
 		d.observe.library(Path::new(&path), Path::new(&path));
 	}
 	for (start, map) in &d.mem.maps {
-		if let Some((path, off)) = &map.file {
-			d.syms.note_map(path, *start, *off);
-			if *off == 0 {
-				d.heap.note_map(path, *start);
-				d.observe.note_map(path, *start);
-			}
+		if let Some((path, off)) = &map.file
+			&& let Some(file) = d.syms.note_map(path, *start, *off)
+		{
+			d.heap.note_map(&file, *start);
+			d.observe.note_map(&file, *start);
 		}
 	}
 	// SAFETY: scratch is installed on this thread and starts zeroed.

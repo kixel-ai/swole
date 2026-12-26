@@ -204,3 +204,42 @@ fn every_planned_event_fits_a_block() {
 		assert!(2 + kind.entries() as u64 <= MAX_ENTRIES);
 	}
 }
+
+/// Keep the first block buffered when its successor forces a cache flush. Both
+/// translations must still describe the same trace after the storage is reused.
+#[test]
+fn exhaustion_keeps_buffered_events_and_repeats_the_count() {
+	use crate::swolesim::{Cpuid, Dbt, process::Launch, sim::Costs};
+	let guest = [0x8bu8, 7, 0x0f, 5, 0x8b, 6, 0x0f, 5];
+	let rip = guest.as_ptr() as u64;
+	let run = |exhaust: bool| {
+		// No translated code runs here. Only the writable view is needed.
+		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+		let mut d = Dbt::new(
+			Cpuid::default(),
+			Launch::new(None, None, String::new(), false),
+			code.as_mut_ptr() as u64,
+		);
+		d.mem.insert(rip, rip + 8, libc::PROT_READ | libc::PROT_EXEC, None);
+		let mut trace = Vec::new();
+		for at in [rip, rip + 4, rip] {
+			if exhaust {
+				let c = &mut d.jit.caches[1];
+				c.cursor = c.end;
+			}
+			d.code_for(at, 1);
+			let block = d.jit.infos.iter().rev().find(|i| i.addr == at).unwrap();
+			trace.extend([u64::from(block.first_event), 0x1000]);
+		}
+		assert_eq!(d.jit.infos.len(), if exhaust { 3 } else { 2 });
+		d.sim.process(&trace, &d.jit.events, &d.jit.infos);
+		let mut total = Costs::default();
+		for (_, cost) in d.sim.block_costs(&d.jit.infos) {
+			total.add(&cost);
+		}
+		total.0
+	};
+	let baseline = run(false);
+	assert_eq!(baseline[0], 6);
+	assert_eq!(baseline, run(true));
+}

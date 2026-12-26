@@ -1089,9 +1089,9 @@ in `setup_bytes`, which counts from just before setup to the first request. A `r
 an allocation of its new size and a free of the old block.
 
 - `sim` counts them in the same SwoleSim pass as its instructions: SwoleSim traps glibc's
-  allocator entry points (`malloc`, `calloc`, `realloc`, `free`, `posix_memalign`,
-  `aligned_alloc`, and `memalign`) as the guest calls them, reading each call's arguments and
-  result without running code of its own in the guest, so they add nothing to any count. It
+  allocator entry points (`malloc`, `calloc`, `realloc`, `reallocarray`, `free`, `posix_memalign`,
+  `aligned_alloc`, `memalign`, `valloc`, and `pvalloc`) as the guest calls them, reading each call's
+  arguments and result without running code of its own in the guest, so they add nothing to any count. It
   tracks every block from the start of the process, so a free during the counted call knows the
   size of a block from before it.
 - `bench` counts them in a pass of its own, under an interposer of glibc's allocator (`malloc`,

@@ -49,6 +49,17 @@ fn fixture() {
 		"the program inherited SWOLE_TIME"
 	);
 	match list.as_str() {
+		"exec-args" | "exec-stack" => {
+			// Each string fits Linux's per-string limit. With the pointers, the
+			// arguments either exceed 1 MiB or leave no space for the auxiliary vector.
+			let bytes = (1 << 20) / 16 - if list == "exec-stack" { size_of::<usize>() } else { 0 };
+			let arg = std::ffi::CString::new(vec![b'x'; bytes - 1]).unwrap();
+			let mut args = [arg.as_ptr(); 17];
+			args[16] = std::ptr::null();
+			// SAFETY: both arrays and all their strings are NUL-terminated and live.
+			unsafe { libc::execve(c"/bin/sh".as_ptr(), args.as_ptr(), [std::ptr::null()].as_ptr()) };
+			panic!("execve returned {}", std::io::Error::last_os_error());
+		}
 		"chdir-parent" | "fchdir-parent" => {
 			use std::os::fd::AsRawFd;
 			use std::os::unix::process::CommandExt;
@@ -239,6 +250,7 @@ fn fixture() {
 			return;
 		}
 		"runtime" => {
+			runtime::memory();
 			runtime::queries();
 			runtime::maps();
 			runtime::spawn();
@@ -4374,6 +4386,7 @@ mod uring;
 
 #[test]
 fn linux_runtime() {
+	runtime::memory();
 	runtime::pipe();
 	runtime::queries();
 	runtime::maps();
@@ -4674,19 +4687,42 @@ fn swolesim_runs_shell_pipes_from_a_directory_each_run_writes() {
 /// to one that measures.
 #[test]
 fn swolesim_fails_a_program_whose_process_it_cannot_run() {
+	use std::os::unix::fs::PermissionsExt;
 	let dir = scratch("swolesim-program-failed");
 	let me = std::env::current_exe().unwrap();
 	let me = me.to_str().unwrap().replace('\'', r"'\''");
-	let program = format!("sh -c 'kill -STOP $$'; {FIXTURE}=a=1000 '{me}'");
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["sim", "--program", &program])
-		.current_dir(&dir)
-		.env_remove("GITHUB_STEP_SUMMARY")
-		.output()
-		.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{stderr}");
-	assert!(stderr.contains("unsupported guest stop by signal 19"), "{stderr}");
+	let elf = dir.join("truncated");
+	std::fs::write(&elf, b"\x7fELF\x02").unwrap();
+	std::fs::set_permissions(&elf, std::fs::Permissions::from_mode(0o700)).unwrap();
+	for (helper, reason) in [
+		(
+			"sh -c 'kill -STOP $$'".to_owned(),
+			"unsupported guest stop by signal 19",
+		),
+		("./truncated".to_owned(), "truncated is not a valid 64-bit ELF"),
+		(
+			format!("{FIXTURE}=exec-args '{me}'"),
+			"execve exceeds SwoleSim's argument or environment budget",
+		),
+		(
+			format!("{FIXTURE}=exec-stack '{me}'"),
+			"execve arguments exceed SwoleSim's 1 MiB stack limit",
+		),
+	] {
+		let program = format!("{helper} || true; {FIXTURE}=a=1000 '{me}'");
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--program", &program])
+			.current_dir(&dir)
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{helper}: {stderr}");
+		assert!(
+			stderr.contains("SwoleSim running") && stderr.contains(reason),
+			"{helper}: {stderr}"
+		);
+	}
 }
 
 #[test]

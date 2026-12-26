@@ -29,4 +29,3 @@ Implementation guidance:
 
 - [audit-deps](/quest/m3/audit-deps.md) - tracks the `object 0.40`/`0.41` duplicate
 - [audit-cost](/quest/m3/audit-cost.md) - measures cold build and cross-clippy impact
-- [swolesim-syscall-mem-safety](/quest/m2/swolesim-syscall-mem-safety.md) - shares `swolesim/symbols.rs`

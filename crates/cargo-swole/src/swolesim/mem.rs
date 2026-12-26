@@ -29,8 +29,8 @@ pub const PAGE: u64 = 4096;
 /// Where a system installs its libraries, at paths no checkout or cache directory moves.
 const INSTALLED: [&str; 4] = ["/nix/store/", "/usr/", "/lib/", "/lib64/"];
 
-pub fn up(x: u64) -> u64 {
-	(x + PAGE - 1) & !(PAGE - 1)
+pub fn try_up(x: u64) -> Option<u64> {
+	x.checked_add(PAGE - 1).map(|x| x & !(PAGE - 1))
 }
 
 pub fn down(x: u64) -> u64 {
@@ -40,13 +40,63 @@ pub fn down(x: u64) -> u64 {
 impl Mem {
 	/// Whether the entire range belongs to the guest, including its inaccessible pages.
 	pub fn covers(&self, start: u64, end: u64) -> bool {
+		self.covers_prot(start, end, 0)
+	}
+
+	/// Whether the entire non-empty range is mapped with all of `prot` permissions.
+	pub fn covers_prot(&self, start: u64, end: u64, prot: i32) -> bool {
+		if start >= end {
+			return false;
+		}
 		let mut at = start;
 		while at < end {
 			let Some((_, map)) = self.find(at) else { return false };
+			if map.prot & prot != prot {
+				return false;
+			}
 			at = map.end;
 		}
-		start < end
+		true
 	}
+
+	/// Syscalls accept empty buffers without accessing their pointers.
+	pub fn access(&self, start: u64, len: u64, prot: i32) -> Result<(), i64> {
+		if len == 0
+			|| start
+				.checked_add(len)
+				.is_some_and(|end| self.covers_prot(start, end, prot))
+		{
+			Ok(())
+		} else {
+			Err(-(libc::EFAULT as i64))
+		}
+	}
+
+	/// Scan only readable guest memory. Stop at the first NUL, including one in an
+	/// adjacent mapping, or report the caller's length error at its limit.
+	pub fn string(&self, start: u64, limit: u64, too_long: i32) -> Result<&std::ffi::CStr, i64> {
+		let mut at = start;
+		let mut consumed = 0;
+		while consumed < limit {
+			let (_, map) = self
+				.find(at)
+				.filter(|(_, m)| m.prot & libc::PROT_READ != 0)
+				.ok_or(-(libc::EFAULT as i64))?;
+			let len = (map.end - at).min(limit - consumed);
+			// SAFETY: this chunk is readable, and the guest cannot change it during dispatch.
+			let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+			if let Some(n) = bytes.iter().position(|&b| b == 0) {
+				// SAFETY: the entire contiguous range through the first NUL was checked above.
+				let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, consumed as usize + n + 1) };
+				return Ok(unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(bytes) });
+			}
+			// len is bounded by both the remaining limit and the mapping end.
+			consumed += len;
+			at += len;
+		}
+		Err(-i64::from(too_long))
+	}
+
 	/// Records [start, end) with `prot`, splitting whatever it overlaps, and drops the
 	/// translations of the code it covers, which is translated afresh after each change of `prot`.
 	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
@@ -152,6 +202,15 @@ impl Mem {
 			.map(|(s, m)| (*s, m))
 	}
 
+	/// The mapped pieces of [start, end), in address order. Holes are omitted so
+	/// Linux operations such as `munmap` can apply to each owned VMA safely.
+	pub fn ranges(&self, start: u64, end: u64) -> Vec<std::ops::Range<u64>> {
+		self.maps
+			.range(..end)
+			.filter_map(|(s, map)| (map.end > start && *s < end).then_some((*s).max(start)..map.end.min(end)))
+			.collect()
+	}
+
 	/// The lowest free gap of `len` bytes in [lo, hi): first fit, so the same requests always land
 	/// at the same addresses.
 	pub fn gap(&self, lo: u64, hi: u64, len: u64) -> Option<u64> {
@@ -161,12 +220,12 @@ impl Mem {
 			None => lo,
 		};
 		for (s, m) in self.maps.range(lo..hi) {
-			if *s >= at + len {
+			if *s >= at.checked_add(len)? {
 				return Some(at);
 			}
 			at = at.max(m.end);
 		}
-		(at + len <= hi).then_some(at)
+		(at.checked_add(len)? <= hi).then_some(at)
 	}
 
 	/// The path of each mapped file a host installed.

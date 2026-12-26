@@ -13,7 +13,7 @@ const UNKNOWN: &str = "???";
 struct Symbols {
 	absolute: bool,
 	/// (start, end, mangled name), sorted; names demangle once per translated block.
-	funcs: Vec<(u64, u64, &'static str)>,
+	funcs: Vec<(u64, u64, Box<str>)>,
 	/// The PLT stubs' ranges, which Callgrind skips: a call through one is a call of its target.
 	plt: Vec<(u64, u64)>,
 }
@@ -30,6 +30,7 @@ pub struct Place {
 
 #[derive(Default)]
 pub struct Symbolizer {
+	images: HashMap<String, memmap2::Mmap>,
 	objects: HashMap<String, Option<Symbols>>,
 	/// Each object's load base: the start of its mapping at file offset 0.
 	pub bases: HashMap<String, u64>,
@@ -39,32 +40,11 @@ pub struct Symbolizer {
 	lines: HashMap<String, Option<addr2line::Loader>>,
 }
 
-/// `path`'s bytes, mapped rather than read, so only the pages the symbol tables occupy fault in.
-pub fn map(path: &str) -> Option<&'static [u8]> {
-	use std::os::fd::AsRawFd;
-	let file = std::fs::File::open(path).ok()?;
-	let len = file.metadata().ok()?.len() as usize;
-	// SAFETY: a private read-only mapping of a file nothing writes while it is counted; leaked,
-	// as the DBT reads it until exit.
-	unsafe {
-		let p = libc::mmap(
-			std::ptr::null_mut(),
-			len,
-			libc::PROT_READ,
-			libc::MAP_PRIVATE,
-			file.as_raw_fd(),
-			0,
-		);
-		(p != libc::MAP_FAILED).then(|| std::slice::from_raw_parts(p as *const u8, len))
-	}
-}
-
-fn read(path: &str) -> Option<Symbols> {
-	let data = map(path)?;
+fn read(data: &[u8]) -> Option<Symbols> {
 	let file = object::File::parse(data).ok()?;
 	// Of the aliases at one address, the name Valgrind prefers: a global one, then the fewest
 	// leading underscores, then the shortest, so glibc's `malloc` over `__GI___libc_malloc`.
-	let mut named: Vec<(u64, bool, usize, usize, &'static str, u64)> = file
+	let mut named: Vec<(u64, bool, usize, usize, &str, u64)> = file
 		.symbols()
 		.chain(file.dynamic_symbols())
 		.filter(|s| s.kind() == SymbolKind::Text && s.size() > 0)
@@ -78,12 +58,12 @@ fn read(path: &str) -> Option<Symbols> {
 	named.dedup_by_key(|f| f.0);
 	let funcs = named
 		.into_iter()
-		.map(|(address, .., name, size)| (address, address + size, name))
+		.filter_map(|(address, .., name, size)| Some((address, address.checked_add(size)?, name.into())))
 		.collect();
 	let plt = file
 		.sections()
 		.filter(|s| matches!(s.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")))
-		.map(|s| (s.address(), s.address() + s.size()))
+		.filter_map(|s| Some((s.address(), s.address().checked_add(s.size())?)))
 		.collect();
 	Some(Symbols {
 		absolute: file.kind() == object::ObjectKind::Executable,
@@ -93,10 +73,26 @@ fn read(path: &str) -> Option<Symbols> {
 }
 
 impl Symbolizer {
-	pub fn note_map(&mut self, path: &str, start: u64, offset: u64) {
-		if offset == 0 {
-			self.bases.entry(path.to_owned()).or_insert(start);
+	/// Share one read-only image between both hooks and lazy symbolication. Do not
+	/// retain the mapping of a data file just because the guest mapped its first page.
+	pub fn note_map(&mut self, path: &str, start: u64, offset: u64) -> Option<object::File<'_>> {
+		if offset != 0 {
+			return None;
 		}
+		self.bases.entry(path.to_owned()).or_insert(start);
+		let data = match self.images.entry(path.to_owned()) {
+			std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+			std::collections::hash_map::Entry::Vacant(entry) => {
+				let file = std::fs::File::open(path).ok()?;
+				// SAFETY: as with the loader, executable images stay unchanged while counted.
+				let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+				if !data.starts_with(b"\x7fELF") {
+					return None;
+				}
+				entry.insert(data)
+			}
+		};
+		object::File::parse(&data[..]).ok()
 	}
 
 	/// The object file `addr` belongs to and its address as that file lays it out.
@@ -106,9 +102,12 @@ impl Symbolizer {
 		let Some(base) = self.bases.get(path).copied() else {
 			return Some((path, None));
 		};
-		let syms = self.objects.entry(path.clone()).or_insert_with(|| read(path));
+		let syms = self
+			.objects
+			.entry(path.clone())
+			.or_insert_with(|| read(self.images.get(path)?));
 		let absolute = syms.as_ref().is_some_and(|syms| syms.absolute);
-		Some((path, Some(if absolute { addr } else { addr - base })))
+		Some((path, if absolute { Some(addr) } else { addr.checked_sub(base) }))
 	}
 
 	/// The function the block at `addr` belongs to.
@@ -125,7 +124,7 @@ impl Symbolizer {
 					(vaddr < f.1).then_some(f)
 				});
 				let (name, entry) = match func {
-					Some(f) => (format!("{:#}", rustc_demangle::demangle(f.2)), f.0 == vaddr),
+					Some(f) => (format!("{:#}", rustc_demangle::demangle(&f.2)), f.0 == vaddr),
 					None => (format!("{vaddr:#x}"), false),
 				};
 				(crate::callgrind::object(path), name, entry, skip)
