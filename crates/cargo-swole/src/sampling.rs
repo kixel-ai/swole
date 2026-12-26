@@ -166,7 +166,7 @@ pub struct Site {
 	pub function: Function,
 	/// The file mapped there, as the kernel names it, such as `[vdso]` for one of no file.
 	pub path: Option<String>,
-	/// Its address in that ELF file, as `objdump` lists it.
+	/// Its virtual address in that ELF file.
 	pub address: Option<u64>,
 	/// Its source file and line, as [`Object::locate`] finds them.
 	pub line: Option<(String, u64)>,

@@ -51,6 +51,26 @@ fn swole(dir: &Path) -> Command {
 	command
 }
 
+/// Give swole only its build and checkout tools, without objdump. Cargo and rustc still need
+/// their own PATH to find the host linker and its helpers.
+fn without_objdump(dir: &Path) -> impl Fn() -> Command + '_ {
+	let bin = dir.join("bin");
+	std::fs::create_dir(&bin).unwrap();
+	for tool in ["cargo", "rustc", "git", "cp"] {
+		common::script(
+			&bin.join(tool),
+			&format!("#!/bin/sh\nPATH=\"$BUILD_PATH\" exec {tool} \"$@\"\n"),
+		);
+	}
+	move || {
+		let mut command = swole(dir);
+		command
+			.env("BUILD_PATH", std::env::var_os("PATH").unwrap())
+			.env("PATH", &bin);
+		command
+	}
+}
+
 fn workspace(repo: &Path) {
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
@@ -93,7 +113,7 @@ fn commit_base(repo: &Path) {
 }
 
 #[test]
-fn names_the_lines_instructions_and_code_a_change_moved() {
+fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 	let dir = scratch("inspect");
 	let repo = dir.join("repo");
 	workspace(&repo);
@@ -102,7 +122,8 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
 
 	// A part of a name is enough when it names one benchmark.
-	let alone = swole(&dir).args(["inspect", "sum"]).output().unwrap();
+	let inspect = without_objdump(&dir);
+	let alone = inspect().args(["inspect", "sum"]).output().unwrap();
 	let stderr = String::from_utf8_lossy(&alone.stderr);
 	assert!(alone.status.success(), "{stderr}");
 	let out = String::from_utf8(alone.stdout).unwrap();
@@ -113,7 +134,7 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 	assert!(out.contains("| loops::sum |"), "{out}");
 	assert!(out.contains("loops::sum ("), "{out}");
 
-	let paired = swole(&dir)
+	let paired = inspect()
 		.args(["inspect", "benches/loops.rs::sum", "HEAD"])
 		.output()
 		.unwrap();
@@ -297,7 +318,8 @@ fn samples_a_stall_on_the_instruction_that_stalls() {
 	std::fs::write(repo.join("benches/loops.rs"), source).unwrap();
 	// Its own repository, so its paths show from it even where the scratch directory is in swole's.
 	commit_base(&repo);
-	let native = swole(&dir).args(["inspect", "--native", bench]).output().unwrap();
+	let inspect = without_objdump(&dir);
+	let native = inspect().args(["inspect", "--native", bench]).output().unwrap();
 	let stderr = String::from_utf8_lossy(&native.stderr);
 	// A host with no precise sampling, or none a user may take, is refused rather than sampled imprecisely.
 	if !stderr.contains("swole: sampling with cycles:pp by ") {

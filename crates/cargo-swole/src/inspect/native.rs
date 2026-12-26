@@ -11,12 +11,12 @@
 //! the wrong instruction, and a PMU such as Arm's opens `cycles:pp` as imprecise cycles without a
 //! word.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use super::{DISASSEMBLED, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, disassembler, group, objdump, pick};
+use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, group, pick};
 use crate::callgrind::Function;
 use crate::perf::Sampler;
 use crate::sampling::Site;
@@ -42,7 +42,6 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	if cfg!(target_os = "linux") {
 		supported(Path::new(perf::PMUS), vendor().as_deref())?;
 	}
-	disassembler()?;
 	let (pmu, sampling) = precise(perf::Sampling::precise().map_err(perf::Unsampled::why))?;
 	eprintln!(
 		"swole: sampling with {} by {} on PMU {}{}, every {} cycles, or {} while the kernel throttles it",
@@ -239,10 +238,15 @@ impl Profile {
 			.collect();
 		hottest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
 		let mut listings = Vec::new();
+		let mut files = BTreeMap::new();
 		for (cycles, held) in hottest.into_iter().take(DISASSEMBLED) {
 			let (path, start, size) = held;
 			let sites = &symbols[held];
-			let insns = objdump(Path::new(path), *start, *size)?;
+			let elf = match files.entry(path) {
+				Entry::Occupied(entry) => entry.into_mut(),
+				Entry::Vacant(entry) => entry.insert(Elf::load(Path::new(path))?),
+			};
+			let insns = elf.decode(*start, *size)?;
 			// By address, which two mappings of one file share.
 			let mut sampled: BTreeMap<u64, (u64, Option<(String, u64)>)> = BTreeMap::new();
 			for site in sites {
@@ -250,15 +254,14 @@ impl Profile {
 					sampled.entry(address).or_insert_with(|| (0, site.line.clone())).0 += site.cycles;
 				}
 			}
-			// A sample's address that starts no instruction objdump lists was misread.
+			// A sample that starts no decoded instruction was misread.
 			if let Some(stray) = sampled
 				.keys()
-				.find(|&&address| !insns.iter().any(|insn| insn.address == address))
+				.find(|&&address| insns.binary_search_by_key(&address, |insn| insn.address).is_err())
 			{
 				return Err(format!(
-					"a sample of {} lies at {stray:#x}, where {} lists no instruction of {path}",
-					sites[0].function.name,
-					super::OBJDUMP
+					"a sample of {} lies at {stray:#x}, where no instruction of {path} starts",
+					sites[0].function.name
 				));
 			}
 			let (_, _, name) = sites[0].symbol.as_ref().expect("grouped by symbol");
@@ -517,6 +520,10 @@ mod tests {
 			.iter()
 			.position(|site| site.function.name == "swole_profile_bare")
 			.unwrap();
+		// The byte before ret is inside the four-byte lea. A sample there cannot be attributed.
+		let mut stray = sites[at].clone();
+		*stray.address.as_mut().unwrap() -= 1;
+		assert!(Profile::new(vec![stray], &taken, &tree).is_err_and(|e| e.contains("where no instruction")));
 		sites[at].cycles = 2 * period;
 		sites.push(crate::sampling::Site {
 			cycles: period,

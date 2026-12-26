@@ -43,8 +43,7 @@
           linux = pkgs.stdenv.hostPlatform.isLinux;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           quest-cli = quest.packages.${system}.default;
-          # The runner, both of its binaries, with the binutils `swole inspect` disassembles with on
-          # Linux; it counts on x86_64 Linux and times anywhere.
+          # Both runner binaries count on x86_64 Linux and time anywhere.
           cargo-swole =
             (pkgs.makeRustPlatform {
               cargo = toolchain;
@@ -71,12 +70,6 @@
                 # does not pull in rustc, rust-src, clippy, rust-analyzer, and cross targets (~1.4 GiB).
                 RUSTFLAGS = "--remap-path-prefix=${toolchain}=/rustc";
                 disallowedReferences = [ toolchain ];
-                nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-                postInstall = lib.optionalString linux ''
-                  for bin in swole cargo-swole; do
-                    wrapProgram $out/bin/$bin --prefix PATH : ${pkgs.binutils-unwrapped}/bin
-                  done
-                '';
                 # The tests run swole end to end: `just test` runs them.
                 doCheck = false;
                 meta.mainProgram = "swole";
@@ -105,11 +98,8 @@
                 tombi
                 nixfmt
               ]
-              # `swole inspect` disassembles with objdump, and a test turns off ASLR with setarch.
-              ++ lib.optionals linux [
-                binutils
-                util-linux
-              ];
+              # A test turns off ASLR with setarch.
+              ++ lib.optionals linux [ util-linux ];
             # The toolchain above shadows the Cargo shim `mbx setup` installs, so put the shim back
             # in front: every build, and each fixture build a test runs through swole, then shares
             # mbx's cache. `setup --status` names the shim on its first line; its exit code also

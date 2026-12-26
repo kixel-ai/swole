@@ -70,7 +70,7 @@ cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
 Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
-`nix run github:kixel-ai/swole --`. Keep the runner and harness on one wire protocol (the runner names the side to upgrade on a mismatch); outside Nix, `inspect` needs `objdump` on `PATH`.
+`nix run github:kixel-ai/swole --`. Keep the runner and harness on one wire protocol (the runner names the side to upgrade on a mismatch).
 
 ```toml
 # Cargo.toml

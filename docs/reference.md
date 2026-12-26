@@ -41,8 +41,8 @@ harness speaking another protocol, which only changes when their contract breaks
 names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
 Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
 requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
-move the harness. `sim` and `inspect` (but not `inspect --native`) run on x86_64 Linux alone, where
-SwoleSim runs, and need nothing else installed; outside Nix, put `objdump` on `PATH` for `inspect`.
+move the harness. `sim` and both forms of `inspect` run on x86_64 Linux alone.
+The runner includes SwoleSim and the disassembler.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand
 also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
@@ -830,7 +830,7 @@ themselves use, and changes nothing: it takes no bench lock, writes no cache, an
 builds or runs no benchmark. It names the executable it probed and, on Linux, whether that holds `CAP_PERFMON`,
 and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
-hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
+hardware or kernel lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
 `sysctl`, `setcap` or a NixOS wrapper, `ulimit -s`,
 or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
@@ -843,11 +843,10 @@ test sandbox through the executable batches run through, whose confinement decid
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
 | `stack_limit` | `bench` | room for a padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
-| `objdump` | `inspect` | the disassembler |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
-`--json` prints the same as one object: `schema_version` (2), `executable` (`path`, `cap_perfmon`,
+`--json` prints the same as one object: `schema_version` (3), `executable` (`path`, `cap_perfmon`,
 and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
@@ -1242,8 +1241,9 @@ check, or bloated code reads off one command. It builds the benchmarks with symb
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
 under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
 leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
-fails on a name only the host lists. It is x86_64 Linux's, like `sim`, and disassembles with
-`objdump`, which the flake's wrapper and dev shell carry. It fails, as `sim` does, if a measured call reads the environment or files. It prints:
+fails on a name only the host lists. As in `sim`, a measured call that reads the environment or
+files fails the run. Both forms of `inspect` disassemble x86_64 ELF code in process with
+`iced-x86` and print AT&T syntax. A simulated run prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
@@ -1285,11 +1285,12 @@ the spike that measured both vendors' samples.
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
 each hot function both sides have, a diff of its disassembly: each instruction only one side
-has, with its cycles and source line. Instructions compare by their text, less absolute
-addresses and displacements from the instruction pointer, which a function's moving shifts, so
-only a changed instruction reads as changed; source lines compare by file and number, so a line
-the change moved reads as changed. A run counts once, so a benchmark that ran another thread
-beside it says its costs can move.
+has, with its cycles and source line. The diff compares decoded instructions and operands.
+It ignores shifts in branch targets and instruction-pointer-relative addresses, keeping the
+names of the symbols they reference when available. A branch inside a function counts as
+changed if its destination no longer matches the same instruction in the diff. Source lines
+compare by file and number, so a line the change moved reads as changed. A run counts once,
+so a benchmark that ran another thread beside it says its costs can move.
 
 Every `--report` of `sim` and `bench` also records `text_bytes`, the size of the
 `.text` of the executable each benchmark ran in, by side, read after the run, so a regression
@@ -1488,9 +1489,9 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
 `reason` on `change` (and pairs with harness wire protocol 2). `sim` v3
 renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
-whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
-`sim_cpu_features`. `bench` v3 and
+counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 3.
+Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
+`valgrind_cpu_features` to `sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`
 also reads its interval alone, with no `cutoff` or `noise`. In `bench` v2, AMD IBS function

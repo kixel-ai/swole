@@ -16,16 +16,17 @@ usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
 changing nothing: perf counters, inspect --native's sampling, the CPU features SwoleSim
-hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
-hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
-and each that is not available says what it would unlock and the commands that grant it. Exits 0
-whatever is missing, and fails only when a probe itself errs.
+hides, the stack limit, an executable /tmp, and swole test's sandbox and io_uring. Each check is
+available, denied (a permission or setting grants it), unsupported (the hardware or kernel lacks
+it), or indeterminate (a probe it needs could not run). Each unavailable check says what it
+would unlock and the commands that grant it. Exits 0 whatever is missing, and fails only when
+a probe itself errs.
 
 options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
 
 /// The version of the JSON [`document`] writes, raised on any change a reader must handle.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +34,7 @@ pub enum State {
 	Available,
 	/// A permission or setting the host can grant.
 	Denied,
-	/// The hardware, the kernel, or a missing tool lacks it.
+	/// The hardware or kernel lacks it.
 	Unsupported,
 	/// A probe it needs could not run, as one another refusal blocks.
 	Indeterminate,
@@ -183,7 +184,6 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	checks.push(sim_cpu_features());
 	checks.push(stack());
 	checks.push(tmp());
-	checks.push(objdump(LINUX));
 	checks.extend(test()?);
 	if json {
 		println!("{:#}", document(Some(&exe), &checks));
@@ -440,20 +440,6 @@ fn tmp() -> Check {
 	check.found(State::Unsupported, "sim needs Linux")
 }
 
-/// Whether `inspect` can disassemble, which it does on `linux` alone.
-fn objdump(linux: bool) -> Check {
-	let check = Check::new("objdump", &["inspect"], "inspect's annotated disassembly");
-	if !linux {
-		return check.found(State::Unsupported, "swole inspect runs on Linux alone");
-	}
-	match crate::inspect::disassembler() {
-		Ok(()) => check.found(State::Available, "objdump runs"),
-		Err(why) => check
-			.found(State::Unsupported, why)
-			.fix(["install binutils (a swole checkout's `nix develop` provides it)".to_owned()]),
-	}
-}
-
 /// Whether `swole test` can sandbox each batch, and set up an io_uring inside it.
 #[cfg(target_os = "linux")]
 fn test() -> Result<[Check; 2], String> {
@@ -681,14 +667,6 @@ mod tests {
 	}
 
 	#[test]
-	fn off_linux_objdump_is_unsupported_with_nothing_to_install() {
-		let check = objdump(false);
-		assert_eq!(check.state, State::Unsupported, "{check:?}");
-		assert!(check.fix.is_empty(), "{check:?}");
-		assert!(check.detail.contains("Linux alone"), "{check:?}");
-	}
-
-	#[test]
 	fn hidden_cpu_features_degrade_sim_with_nothing_to_grant() {
 		assert_eq!(hidden(&[]).state, State::Available);
 		let check = hidden(&["sha", "gfni"]);
@@ -710,7 +688,7 @@ mod tests {
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");
 		assert!(hint.contains("`swole doctor`"), "{hint}");
 		let document = document(None, &checks);
-		assert_eq!(document["schema_version"], 2);
+		assert_eq!(document["schema_version"], 3);
 		assert_eq!(document["degraded"], json!(["sim_cpu_features"]));
 		assert_eq!(document["checks"][1]["state"], "unsupported");
 		assert!(document.get("executable").is_none(), "{document}");

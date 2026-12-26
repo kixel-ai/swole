@@ -47,9 +47,9 @@ serde.workspace = true
 serde_json = "1.0.157"
 toml = "1.2.3"
 
-# What SwoleSim decodes and re-encodes a benchmark's code with as it translates it.
+# SwoleSim translates x86_64 code and inspect disassembles it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "encoder", "instr_info", "std"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "encoder", "gas", "instr_info", "std"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 # The io_uring the reactor tests drive, natively and under SwoleSim, as moq-uring does.

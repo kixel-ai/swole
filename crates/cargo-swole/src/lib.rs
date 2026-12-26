@@ -158,7 +158,7 @@ builds and lints them as test does without running any (swole check --help). doc
 reports what this host lets swole measure and test, and how to grant what it lacks; a run this
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 
-inspect runs one benchmark under SwoleSim (x86_64 Linux, with objdump) and prints its hottest source
+inspect runs one benchmark under SwoleSim (x86_64 Linux) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
 it instead samples the benchmark's calls on this host, aiming for 20,000 samples within 10 s,

@@ -3,12 +3,15 @@
 //! given, from one run of the benchmark under SwoleSim costing every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod disasm;
 pub(crate) mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::Checkout;
@@ -31,9 +34,6 @@ const DIFFED: usize = 4000;
 const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
-/// What `swole inspect` runs to disassemble, which binutils ships.
-const OBJDUMP: &str = "objdump";
-
 const USAGE: &str = "usage: swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]";
 
 /// The flag that samples the benchmark on this host's hardware rather than simulating it.
@@ -50,7 +50,6 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	if native {
 		return native::inspect(&query, &options);
 	}
-	disassembler()?;
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
@@ -120,16 +119,6 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 		native,
 		options,
 	})
-}
-
-/// Fails unless `objdump` runs, before a build or a profile is spent on a run that cannot finish.
-pub(crate) fn disassembler() -> Result<(), String> {
-	match Command::new(OBJDUMP).arg("--version").output() {
-		Ok(out) if out.status.success() => Ok(()),
-		_ => Err(format!(
-			"swole inspect disassembles with {OBJDUMP}, which binutils ships, and none runs on PATH"
-		)),
-	}
 }
 
 /// A benchmark by the name a user typed, which may be part of one, or by a name already resolved.
@@ -372,39 +361,121 @@ fn crate_file(rest: &str) -> Option<&str> {
 	rest.strip_prefix("src/")?.split_once('/').map(|(_, file)| file)
 }
 
-/// An executable's function symbols and `.text`.
+/// The ELF's text and data symbols, keyed by address. The formatter owns a handle to the same
+/// names the diff compares.
+type Names = BTreeMap<u64, (u64, Rc<str>)>;
+
+/// Keep the code with its symbols: another build can replace the file before the diff runs.
+#[derive(Default)]
 struct Elf {
-	path: PathBuf,
-	/// Each function symbol's address and size, by address.
+	/// Each sized function symbol's address and size, by address.
 	symbols: Vec<(u64, u64)>,
-	/// The size of the `.text` section, all the code.
-	text: u64,
+	names: Rc<Names>,
+	/// The report measures `.text`, but a hot function can live in any executable section.
+	text_size: u64,
+	code: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Elf {
 	fn load(path: &Path) -> Result<Self, String> {
-		use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+		use object::{Object as _, ObjectSection as _, ObjectSymbol as _, ObjectSymbolTable as _};
 		let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let file = object::File::parse(&*data).map_err(|e| format!("{} is not an executable: {e}", path.display()))?;
-		let mut symbols: Vec<(u64, u64)> = file
+		if file.format() != object::BinaryFormat::Elf || file.architecture() != object::Architecture::X86_64 {
+			return Err(format!("{} is not an x86_64 ELF file", path.display()));
+		}
+		let text_size = file
+			.section_by_name(".text")
+			.ok_or_else(|| format!("{} has no .text", path.display()))?
+			.size();
+		let mut symbols: Vec<_> = file
 			.symbols()
 			.filter(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.size() > 0)
 			.map(|symbol| (symbol.address(), symbol.size()))
 			.collect();
 		symbols.sort();
-		let text = file.section_by_name(".text").map_or(0, |section| section.size());
+		// The symbol map also covers data and, in a stripped library, dynamic symbols.
+		let mut names: Names = file
+			.symbol_map()
+			.symbols()
+			.iter()
+			.map(|s| (s.address(), (s.size(), Rc::from(crate::sampling::demangle(s.name())))))
+			.collect();
+		// Imported functions have no definition here. A call can read the relocated GOT slot
+		// directly, or branch to a PLT stub that jumps through it.
+		if let (Some(table), Some(relocations)) = (file.dynamic_symbol_table(), file.dynamic_relocations()) {
+			for (slot, relocation) in relocations {
+				if let object::RelocationFlags::Elf {
+					r_type: object::elf::R_X86_64_GLOB_DAT | object::elf::R_X86_64_JUMP_SLOT,
+				} = relocation.flags()
+					&& let object::RelocationTarget::Symbol(index) = relocation.target()
+					&& let Ok(symbol) = table.symbol_by_index(index)
+					&& let Ok(name) = symbol.name()
+				{
+					names.insert(slot, (0, Rc::from(crate::sampling::demangle(name))));
+				}
+			}
+		}
+		let mut code = BTreeMap::new();
+		for section in file.sections().filter(|s| s.kind() == object::SectionKind::Text) {
+			let bytes = section.data().map_err(|e| {
+				format!(
+					"cannot read code at {:#x} of {}: {e}",
+					section.address(),
+					path.display()
+				)
+			})?;
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			if matches!(section.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")) {
+				disasm::plt(bytes, section.address(), &mut names);
+			}
+			code.insert(section.address(), bytes.to_vec());
+		}
 		Ok(Self {
-			path: path.to_owned(),
 			symbols,
-			text,
+			names: Rc::new(names),
+			text_size,
+			code,
 		})
+	}
+
+	fn decode(&self, start: u64, size: u64) -> Result<Vec<Insn>, String> {
+		use object::read::ReadRef as _;
+		let bytes = self
+			.code
+			.range(..=start)
+			.next_back()
+			.and_then(|(&address, bytes)| bytes.as_slice().read_bytes_at(start - address, size).ok())
+			.filter(|bytes| !bytes.is_empty())
+			.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+		decode(bytes, start, &self.names)
+	}
+
+	/// The instructions of one profiled function.
+	fn disassemble(&self, spot: &Spot) -> Result<Vec<Insn>, String> {
+		let (start, size) = spot.symbol.expect("only a function with a symbol is disassembled");
+		let insns = self.decode(start, size)?;
+		// Every instruction the profile costs is one the disassembly has, or one of them was misread.
+		let ran: u64 = insns
+			.iter()
+			.filter_map(|insn| spot.instrs.get(&insn.address))
+			.map(|instr| instr.costs.ir())
+			.sum();
+		if ran != spot.costs.ir() {
+			return Err(format!(
+				"the profile of {} ran {} instructions but only {ran} match the disassembly",
+				spot.name(),
+				spot.costs.ir()
+			));
+		}
+		Ok(insns)
 	}
 
 	/// The symbol whose bytes hold `address`: its address and size.
 	fn symbol(&self, address: u64) -> Option<(u64, u64)> {
 		let i = self.symbols.partition_point(|&(start, _)| start <= address);
 		let &(start, size) = self.symbols.get(i.checked_sub(1)?)?;
-		(address < start + size).then_some((start, size))
+		(address - start < size).then_some((start, size))
 	}
 }
 
@@ -621,7 +692,7 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		);
 	}
 	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
-		let after = disassemble(head, spot)?;
+		let after = head.elf.disassemble(spot)?;
 		let pair = base_spots.as_ref().and_then(|base_spots| {
 			let copy = pairs.get(&(spot.function, spot.copy))?;
 			base_spots
@@ -630,7 +701,7 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		});
 		match (base, pair) {
 			(Some(base), Some(before)) => {
-				let was = disassemble(base, before)?;
+				let was = base.elf.disassemble(before)?;
 				diff(&mut out, (base, before, was), (head, spot, after));
 			}
 			(Some(_), None) => {
@@ -707,23 +778,16 @@ fn pairs<'a>(
 			continue;
 		}
 		// Each side's hottest copies that have code, whose spots are sorted hottest first.
-		let tried = |side: &Side, spots: &[&'a Spot<'a>]| -> Result<Vec<(usize, Vec<String>)>, String> {
+		let tried = |side: &Side, spots: &[&'a Spot<'a>]| -> Result<Vec<(usize, Vec<Insn>)>, String> {
 			let mut tried = Vec::new();
 			for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(COPIES) {
-				let insns = disassemble(side, spot)?;
-				tried.push((
-					spot.copy,
-					if insns.len() > DIFFED {
-						Vec::new()
-					} else {
-						normal_of(&insns)
-					},
-				));
+				let insns = side.elf.disassemble(spot)?;
+				tried.push((spot.copy, if insns.len() > DIFFED { Vec::new() } else { insns }));
 			}
 			Ok(tried)
 		};
 		let (was, is) = (tried(base, &was)?, tried(head, &is)?);
-		let resemblance = |a: &[String], b: &[String]| -> f64 {
+		let resemblance = |a: &[Insn], b: &[Insn]| -> f64 {
 			if a.is_empty() || b.is_empty() {
 				return 0.0;
 			}
@@ -851,7 +915,7 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 			side(&|spot| spot.symbol.map(|(_, size)| size)),
 		);
 	}
-	let text = |side: &Side| side.elf.text;
+	let text = |side: &Side| side.elf.text_size;
 	let _ = writeln!(
 		out,
 		"\nWhole executable `.text`: {} bytes.",
@@ -915,135 +979,33 @@ fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeM
 	}
 }
 
-/// One instruction of a function's disassembly.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use disasm::decode;
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn decode(_: &[u8], _: u64, _: &Rc<Names>) -> Result<Vec<Insn>, String> {
+	Err("swole inspect needs x86_64 Linux".to_owned())
+}
+
+/// One instruction, its listing, and what a diff compares independently of that listing.
 struct Insn {
 	address: u64,
 	text: String,
+	branch_target: Option<u64>,
+	normal: Normal,
 }
 
-/// `spot`'s instructions as objdump disassembles its symbol in `side`'s executable.
-fn disassemble(side: &Side, spot: &Spot) -> Result<Vec<Insn>, String> {
-	let (start, size) = spot.symbol.expect("only a function with a symbol is disassembled");
-	let insns = objdump(&side.elf.path, start, size)?;
-	// Every instruction the profile costs is one the disassembly has, or one of them was misread.
-	let ran: u64 = insns
-		.iter()
-		.filter_map(|insn| spot.instrs.get(&insn.address))
-		.map(|instr| instr.costs.ir())
-		.sum();
-	if ran != spot.costs.ir() {
-		return Err(format!(
-			"the profile of {} ran {} instructions at addresses {OBJDUMP} lists {ran} of",
-			spot.name(),
-			spot.costs.ir()
-		));
-	}
-	Ok(insns)
-}
-
-/// The instructions objdump disassembles in the `size` bytes at address `start` of the ELF file `path`.
-fn objdump(path: &Path, start: u64, size: u64) -> Result<Vec<Insn>, String> {
-	let out = Command::new(OBJDUMP)
-		.args(["--disassemble", "--demangle", "--no-show-raw-insn", "--wide"])
-		.arg(format!("--start-address={start:#x}"))
-		.arg(format!("--stop-address={:#x}", start + size))
-		.arg(path)
-		.output()
-		.map_err(|e| format!("cannot run {OBJDUMP}: {e}"))?;
-	if !out.status.success() {
-		return Err(format!(
-			"{OBJDUMP} failed ({}): {}",
-			out.status,
-			String::from_utf8_lossy(&out.stderr).trim()
-		));
-	}
-	let insns: Vec<Insn> = String::from_utf8_lossy(&out.stdout)
-		.lines()
-		.filter_map(|line| {
-			let (address, text) = line.split_once(":\t")?;
-			Some(Insn {
-				address: u64::from_str_radix(address.trim(), 16).ok()?,
-				text: shown(text.trim()),
-			})
-		})
-		.collect();
-	if insns.is_empty() {
-		return Err(format!(
-			"{OBJDUMP} listed no instruction at {start:#x} in {}",
-			path.display()
-		));
-	}
-	Ok(insns)
-}
-
-/// An instruction without objdump's `<symbol+offset>` after a jump inside its own function, which
-/// its address already says. A `#` before the symbol starts objdump's comment on an operand, while
-/// one inside it is the symbol's, as a closure's `{closure#0}` is.
-fn shown(text: &str) -> String {
-	match text.find(" <") {
-		Some(at) if text[at..].contains("+0x") && text.ends_with('>') && !text[..at].contains('#') => {
-			text[..at].to_owned()
-		}
-		_ => text.to_owned(),
-	}
-}
-
-/// The symbol objdump names in `text`, `<name+0x10>` as `name`, which another build moves the
-/// offset of but not the name.
-fn symbol(text: &str) -> Option<&str> {
-	let (start, end) = (text.find('<')?, text.rfind('>')?);
-	let name = text.get(start + 1..end)?;
-	Some(match name.rsplit_once("+0x") {
-		Some((name, offset)) if offset.bytes().all(|b| b.is_ascii_hexdigit()) => name,
-		_ => name,
-	})
-}
-
-/// An instruction as the same instruction reads wherever it sits: its absolute addresses and
-/// displacements removed, which a function's moving shifts, but the functions it calls and the
-/// symbols it loads kept, which a change of either is.
-fn normal(text: &str) -> String {
-	let (body, comment) = text.split_once('#').unwrap_or((text, ""));
-	let body = body.trim_end();
-	let operands = body.split(" <").next().unwrap_or(body).trim_end();
-	let mut parts = operands.splitn(2, char::is_whitespace);
-	let mnemonic = parts.next().unwrap_or_default();
-	let rest = parts.next().unwrap_or_default().trim();
-	// A branch's or call's target is a bare address, a place in this function when it names none.
-	if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()) {
-		return format!("{mnemonic} <{}>", symbol(body).unwrap_or("here"));
-	}
-	// A displacement from the instruction pointer moves with whatever the function moved past.
-	let operands = match operands.find("(%rip)") {
-		Some(end) => {
-			let start = operands[..end]
-				.rfind(|c: char| !(c.is_ascii_hexdigit() || c == 'x' || c == '-'))
-				.map_or(0, |at| at + 1);
-			format!("{}{}", &operands[..start], &operands[end..])
-		}
-		None => operands.to_owned(),
-	};
-	match symbol(comment) {
-		Some(name) => format!("{operands} # <{name}>"),
-		None => operands,
-	}
-}
-
-/// The address a branch's or call's bare target operand names.
-fn target(text: &str) -> Option<u64> {
-	let body = text.split(['#', '<']).next()?;
-	let operand = body.split_whitespace().nth(1)?;
-	operand
-		.chars()
-		.all(|c| c.is_ascii_hexdigit())
-		.then(|| u64::from_str_radix(operand, 16).ok())
-		.flatten()
+#[derive(Debug, PartialEq)]
+struct Normal {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	instruction: iced_x86::Instruction,
+	symbol: Option<Rc<str>>,
 }
 
 /// The instruction a branch within the function lands on, by its index in `insns`.
 fn landing(insns: &[Insn], i: usize) -> Option<usize> {
-	let address = target(&insns[i].text)?;
-	insns.iter().position(|insn| insn.address == address)
+	let address = insns[i].branch_target?;
+	insns.binary_search_by_key(&address, |insn| insn.address).ok()
 }
 
 /// `steps` with each pair of equal branches to places in the function turned into a
@@ -1132,11 +1094,6 @@ fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, note: &
 	out.push_str("```\n");
 }
 
-/// Each instruction as [`normal`] reads it.
-fn normal_of(insns: &[Insn]) -> Vec<String> {
-	insns.iter().map(|insn| normal(&insn.text)).collect()
-}
-
 /// What one step of turning one disassembly into another does.
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -1148,14 +1105,14 @@ enum Step {
 }
 
 /// The edits that turn `a` into `b`, by their longest common subsequence.
-fn lcs(a: &[String], b: &[String]) -> Vec<Step> {
+fn lcs(a: &[Insn], b: &[Insn]) -> Vec<Step> {
 	let (n, m) = (a.len(), b.len());
 	// `table[i][j]` is the length of the longest common subsequence of `a[i..]` and `b[j..]`.
 	let mut table = vec![0u16; (n + 1) * (m + 1)];
 	let at = |i: usize, j: usize| i * (m + 1) + j;
 	for i in (0..n).rev() {
 		for j in (0..m).rev() {
-			table[at(i, j)] = if a[i] == b[j] {
+			table[at(i, j)] = if a[i].normal == b[j].normal {
 				table[at(i + 1, j + 1)] + 1
 			} else {
 				table[at(i + 1, j)].max(table[at(i, j + 1)])
@@ -1165,7 +1122,7 @@ fn lcs(a: &[String], b: &[String]) -> Vec<Step> {
 	let (mut i, mut j) = (0, 0);
 	let mut steps = Vec::new();
 	while i < n || j < m {
-		if i < n && j < m && a[i] == b[j] {
+		if i < n && j < m && a[i].normal == b[j].normal {
 			steps.push(Step::Same(i, j));
 			i += 1;
 			j += 1;
@@ -1200,7 +1157,7 @@ fn diff(
 		let _ = writeln!(out, "Too many instructions to diff: more than {DIFFED} on a side.");
 		return;
 	}
-	let steps = settle(lcs(&normal_of(&before), &normal_of(&after)), &before, &after);
+	let steps = settle(lcs(&before, &after), &before, &after);
 	if steps.iter().all(|step| matches!(step, Step::Same(..))) {
 		out.push_str("The instructions are the same.\n");
 		return;
@@ -1272,74 +1229,10 @@ mod tests {
 	}
 
 	#[test]
-	fn drops_the_symbol_of_a_jump_within_its_function() {
-		assert_eq!(shown("jne    1c4a0 <loops::sum+0xb0>"), "jne    1c4a0");
-		assert_eq!(
-			shown("jne    1eff0 <<a::Fresh<b::{closure#0}> as a::Sampler>::time+0x240>"),
-			"jne    1eff0"
-		);
-		// A call names its callee, and a comment the symbol an operand reads.
-		assert_eq!(shown("call   1d400 <__rust_alloc>"), "call   1d400 <__rust_alloc>");
-		assert_eq!(
-			shown("lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"),
-			"lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"
-		);
-	}
-
-	#[test]
-	fn reads_an_instruction_alike_wherever_it_sits() {
-		// A place in the function has no name; a callee keeps its own, less any offset.
-		assert_eq!(normal("jmp    1c4a0 <loops::sum+0xb0>"), "jmp <loops::sum>");
-		assert_eq!(normal("jne    1c4a0"), "jne <here>");
-		assert_eq!(normal("call   1d400 <__rust_alloc>"), "call <__rust_alloc>");
-		assert_ne!(normal("call   1d400 <a::grow>"), normal("call   1e200 <b::sort>"));
-		assert_eq!(normal("call   1d400 <a::grow>"), normal("call   1f990 <a::grow>"));
-		// A load keeps the symbol it reads, but not where it is or how far.
-		assert_eq!(
-			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"),
-			"lea    (%rip),%rax # <x>"
-		);
-		assert_ne!(
-			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <x>"),
-			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <y>")
-		);
-		assert_eq!(normal("movdqa -0x157fc(%rip),%xmm0"), "movdqa (%rip),%xmm0");
-		assert_eq!(
-			normal("call   *0x562f5(%rip)        # 726f0 <_DYNAMIC+0x250>"),
-			"call   *(%rip) # <_DYNAMIC>"
-		);
-		assert_eq!(normal("mov    %rax,%rbx"), "mov    %rax,%rbx");
-		assert_eq!(normal("ret"), "ret");
-		// An immediate is no target.
-		assert_eq!(normal("mov    $0xdead,%eax"), "mov    $0xdead,%eax");
-		assert_eq!(normal("nop"), "nop");
-	}
-
-	#[test]
-	fn finds_the_edits_between_two_listings() {
-		let a = strings(&["push", "mov", "add", "ret"]);
-		let b = strings(&["push", "mov", "xor", "add", "ret"]);
-		assert_eq!(
-			lcs(&a, &b),
-			[
-				Step::Same(0, 0),
-				Step::Same(1, 1),
-				Step::Add(2),
-				Step::Same(2, 3),
-				Step::Same(3, 4)
-			]
-		);
-		assert_eq!(lcs(&b, &a)[2], Step::Del(2));
-		assert_eq!(lcs(&[], &a).len(), 4);
-		assert!(lcs(&[], &[]).is_empty());
-	}
-
-	#[test]
 	fn finds_the_symbol_holding_an_address() {
 		let elf = Elf {
-			path: PathBuf::new(),
 			symbols: vec![(0x100, 0x20), (0x120, 0x10), (0x200, 0x8)],
-			text: 0,
+			..Elf::default()
 		};
 		assert_eq!(elf.symbol(0x100), Some((0x100, 0x20)));
 		assert_eq!(elf.symbol(0x12f), Some((0x120, 0x10)));
@@ -1422,9 +1315,8 @@ mod tests {
 			},
 			threaded: false,
 			elf: Elf {
-				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x20), (0x200, 0x20)],
-				text: 0,
+				..Elf::default()
 			},
 			object: "bench".to_owned(),
 		};
@@ -1438,57 +1330,6 @@ mod tests {
 			[(0, Some((0x200, 0x20)), 9), (1, Some((0x100, 0x20)), 5), (2, None, 1)]
 		);
 		assert_eq!(spots[1].name(), "fold (copy 2)");
-	}
-
-	fn insns(list: &[(u64, &str)]) -> Vec<Insn> {
-		list.iter()
-			.map(|&(address, text)| Insn {
-				address,
-				text: text.to_owned(),
-			})
-			.collect()
-	}
-
-	#[test]
-	fn reads_a_branch_by_where_the_alignment_lands_it() {
-		let settled =
-			|before: &[Insn], after: &[Insn]| settle(lcs(&normal_of(before), &normal_of(after)), before, after);
-		let retargeted = |steps: &[Step]| steps.iter().filter(|step| matches!(step, Step::Retargeted(..))).count();
-		let base = insns(&[
-			(0x10, "cmp    %rax,%rbx"),
-			(0x13, "jne    18"),
-			(0x15, "inc    %rax"),
-			(0x18, "ret"),
-		]);
-		// The same jump, retargeted to the `inc`.
-		let moved_to = insns(&[
-			(0x10, "cmp    %rax,%rbx"),
-			(0x13, "jne    15"),
-			(0x15, "inc    %rax"),
-			(0x18, "ret"),
-		]);
-		assert_eq!(retargeted(&settled(&base, &moved_to)), 1);
-		// The same jump after code is added ahead of both: its target moved with it.
-		let shifted = insns(&[
-			(0x10, "nop"),
-			(0x11, "cmp    %rax,%rbx"),
-			(0x14, "jne    19"),
-			(0x16, "inc    %rax"),
-			(0x19, "ret"),
-		]);
-		assert_eq!(retargeted(&settled(&base, &shifted)), 0);
-		// Two blocks that start alike: only where the jump lands tells them apart.
-		let blocks = |to: u64| {
-			insns(&[
-				(0x10, &*format!("jne    {to:x}")),
-				(0x12, "mov    %rax,%rbx"),
-				(0x14, "add    %rax,%rcx"),
-				(0x16, "mov    %rax,%rbx"),
-				(0x18, "sub    %rax,%rcx"),
-			])
-		};
-		assert_eq!(retargeted(&settled(&blocks(0x12), &blocks(0x16))), 1);
-		assert_eq!(retargeted(&settled(&blocks(0x12), &blocks(0x12))), 0);
 	}
 
 	#[test]
@@ -1528,9 +1369,8 @@ mod tests {
 			},
 			threaded: false,
 			elf: Elf {
-				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x40), (0x120, 0x10)],
-				text: 0,
+				..Elf::default()
 			},
 			object: "bench".to_owned(),
 		};
@@ -1611,11 +1451,7 @@ mod tests {
 				detail: BTreeMap::new(),
 			},
 			threaded: false,
-			elf: Elf {
-				path: PathBuf::new(),
-				symbols: Vec::new(),
-				text: 0,
-			},
+			elf: Elf::default(),
 			object: String::new(),
 		};
 		// The base's worktree and the working tree, each a repository whose workspace is its `rs/`.

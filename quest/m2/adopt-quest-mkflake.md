@@ -16,10 +16,10 @@ Implementation guidance:
   - Bump `flake.lock`'s `quest` input if needed to a tagged release carrying `quest.lib.mkFlake` and `.github/actions/setup-nix` (verified present at `kixel-ai/quest` `v0.39.33`).
   - Keep `inputs` minimal (`quest.url = "github:kixel-ai/quest"` and `nixpkgs.follows = "quest/nixpkgs"`), dropping direct `flake-utils` and `rust-overlay` inputs and the inline `mbx setup --status` `shellHook` (which `quest.lib.mkFlake` already provides via `quest.lib.mbxShellHook`).
   - In `perSystem`:
-    - Build `cargo-swole` identically (`pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml`, `RUSTFLAGS = "--remap-path-prefix=${toolchain}=/rustc"`, `disallowedReferences = [ toolchain ]`, and Linux `binutils-unwrapped` wrapper unless [inspect-iced-x86-disasm](/quest/m2/inspect-iced-x86-disasm.md) has already removed it).
+    - Build `cargo-swole` identically (`pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml`, `RUSTFLAGS = "--remap-path-prefix=${toolchain}=/rustc"` and `disallowedReferences = [ toolchain ]`).
     - Keep `packages = { default = cargo-swole; inherit cargo-swole; quest = quest.packages.${system}.default; }` so `.github/workflows/nix-cache.yml`'s `nix run .#quest` and external consumers keep working.
     - Keep `checks.quest-tree` alongside `mkFlake`'s `checks.quest` if external tooling reads it (per [audit-code](/quest/m3/audit-code.md)), or verify no consumer references `checks.quest-tree` before retiring the alias.
-    - Pass `rust = { extensions = [ ]; tools = false; }` (so `rust-toolchain.toml` stays authoritative without adding unused `llvm-tools`, `cargo-nextest`, `cargo-deny`, or `cargo-sort` to CI dev shells) and provide swole-specific dev-shell packages not already in `mkFlake`'s base/lint presets (`cargo-shear`, `release-plz`, `yq-go`, `tombi`, and Linux `binutils` until `inspect-iced-x86-disasm` lands) via `shell.packages`.
+    - Pass `rust = { extensions = [ ]; tools = false; }` (so `rust-toolchain.toml` stays authoritative without adding unused `llvm-tools`, `cargo-nextest`, `cargo-deny`, or `cargo-sort` to CI dev shells) and provide swole-specific dev-shell packages not already in `mkFlake`'s base/lint presets (`cargo-shear`, `release-plz`, `yq-go`, and `tombi`) via `shell.packages`.
   - Run `nix flake lock` and verify `flake.lock` contains only one `rust-overlay` node (no `rust-overlay_2`).
 - **Replace `.github/actions/nix` with `kixel-ai/quest/.github/actions/setup-nix`:**
   - Replace `./.github/actions/nix` in `.github/workflows/check.yml` (both `macos` and `kodecs`'s `./swole/.github/actions/nix`), `.github/workflows/nix-cache.yml`, and `.github/workflows/release.yml` with `kixel-ai/quest/.github/actions/setup-nix@<40-char-sha> # v0.39.x` (matching `justfile`'s pinned-action tag rule).
@@ -33,5 +33,4 @@ Implementation guidance:
 
 ## Related
 
-- [inspect-iced-x86-disasm](/quest/m2/inspect-iced-x86-disasm.md) - also updates `flake.nix` to remove `binutils-unwrapped`
 - [audit-code](/quest/m3/audit-code.md) - tracks kept `flake.nix` outputs and `.github/actions/nix` exclusion

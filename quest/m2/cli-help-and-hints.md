@@ -10,7 +10,7 @@ Non-goals: duplicating [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ split `USAGE` into focused per-subcommand `--help` pages for `sim`, `bench`, `inspect`, `list`, and `fingerprint`, neutralize `--out`'s help description so `--report` is clearly the primary structured JSON interface, and add targeted recovery hints on invalid `<base>` commit resolution, off-Linux `sim` invocation, and all-non-swole benchmark discovery (rejected: keeping one global `USAGE` blob across all benchmarking subcommands).
 
-Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md), [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md), [cli-json-stdout](/quest/m2/cli-json-stdout.md), and [inspect-iced-x86-disasm](/quest/m2/inspect-iced-x86-disasm.md) so per-subcommand `--help` and error hints settle once against the final CLI flags (`-p`/`--bench`/`--features`, `--filter`, `--json`, no `objdump`) with no `"if landed"` hedges (rejected: writing interim help pages that immediately rewrite when those flags land).
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md), [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md), [cli-json-stdout](/quest/m2/cli-json-stdout.md), and [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) so per-subcommand `--help` and error hints settle once against the final CLI flags (`-p`/`--bench`/`--features`, `--filter`, `--json`, no `objdump`) with no `"if landed"` hedges (rejected: writing interim help pages that immediately rewrite when those flags land).
 
 Implementation guidance:
 
@@ -34,4 +34,3 @@ Implementation guidance:
 - [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md) - settles direct Cargo selector flags documented in per-subcommand `--help`
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) - adds `--filter` named in per-subcommand `--help` and the invalid-`<base>` recovery hint
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md) - adds `--json` documented in per-subcommand `--help`
-- [inspect-iced-x86-disasm](/quest/m2/inspect-iced-x86-disasm.md) - removes external `objdump` prerequisite from `inspect --help`
