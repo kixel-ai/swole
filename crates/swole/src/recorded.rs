@@ -3,16 +3,30 @@
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
-/// A count your benchmark records alongside swole's own measurements.
+enum Aggregation {
+	Sum,
+	Max,
+}
+
+enum Unit {
+	Count,
+	Ns,
+	Bytes,
+}
+
+/// A measure your benchmark records alongside swole's own measurements.
 ///
 /// Declare a static counter and call [`add`](Self::add) inside the measured function.
 ///
 /// ```
 /// static TURNS: swole::Counter = swole::Counter::new("worker_turns");
+/// static DELAY: swole::Counter = swole::Counter::max("delay").in_ns();
 ///
 /// #[swole::bench]
 /// fn turns() {
 ///     TURNS.add(3);
+///     DELAY.add(45);
+///     DELAY.add(12); // The peak stays at 45 ns.
 /// }
 ///
 /// fn main() {
@@ -20,13 +34,23 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 /// }
 /// ```
 ///
-/// swole reports the total per call in units of `count`. A call that skips the counter
-/// contributes zero. Names must be unique, use only `[a-z0-9_]`, and fit in 1 to 28 bytes.
-/// Avoid built-in measure names such as `instructions`. A static checks length and characters
-/// at compile time.
+/// [`Counter::new`] sums the values and [`Counter::max`] keeps the largest. Both default to
+/// `count`. Use [`Counter::in_ns`] or [`Counter::in_bytes`] to label the values without converting
+/// them. A sample that never adds to a benchmark's counter counts as zero.
+///
+/// Names must be unique. A static checks at compile time that the name uses 1 to 28 bytes
+/// of `[a-z0-9_]` and avoids swole's reserved names.
 ///
 /// ```compile_fail
 /// static TURNS: swole::Counter = swole::Counter::new("worker-turns");
+/// ```
+///
+/// ```compile_fail
+/// static INSTRUCTIONS: swole::Counter = swole::Counter::new("instructions");
+/// ```
+///
+/// ```compile_fail
+/// static ALLOCS: swole::Counter = swole::Counter::max("alloc_count");
 /// ```
 ///
 /// An add fails the benchmark, naming the counter, when no call is being measured: in setup, a
@@ -37,6 +61,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 pub struct Counter {
 	name: &'static str,
 	count: AtomicU64,
+	aggregation: Aggregation,
+	unit: Unit,
 	/// Whether an add touched it since [`reset`], so a benchmark reports only the counters it adds
 	/// to, never another's that the same process ran before it.
 	touched: AtomicBool,
@@ -47,8 +73,32 @@ pub struct Counter {
 }
 
 impl Counter {
-	/// Creates a counter named with 1 to 28 bytes of lowercase ASCII letters, digits, or `_`.
+	/// Sums values over the measured call. In `bench`, each sample reports its sum per iteration.
+	/// Use 1 to 28 bytes of lowercase ASCII letters, digits, or `_` for the name.
 	pub const fn new(name: &'static str) -> Self {
+		Self::make(name, Aggregation::Sum)
+	}
+
+	/// Keeps the largest value recorded across all calls in the sample, even in `bench`.
+	pub const fn max(name: &'static str) -> Self {
+		Self::make(name, Aggregation::Max)
+	}
+
+	/// Declares that this counter's values are nanoseconds.
+	#[must_use]
+	pub const fn in_ns(mut self) -> Self {
+		self.unit = Unit::Ns;
+		self
+	}
+
+	/// Declares that this counter's values are bytes.
+	#[must_use]
+	pub const fn in_bytes(mut self) -> Self {
+		self.unit = Unit::Bytes;
+		self
+	}
+
+	const fn make(name: &'static str, aggregation: Aggregation) -> Self {
 		let bytes = name.as_bytes();
 		if bytes.is_empty() {
 			panic!("a swole::Counter's name is empty");
@@ -65,16 +115,32 @@ impl Counter {
 			}
 			i += 1;
 		}
+		if matches!(
+			bytes,
+			b"instructions"
+				| b"time" | b"throughput"
+				| b"alloc_churn"
+				| b"alloc_count"
+				| b"alloc_bytes"
+				| b"peak_bytes"
+				| b"peak_live_bytes"
+				| b"retained_bytes"
+				| b"setup_bytes"
+		) {
+			panic!("a swole::Counter's name is reserved by swole");
+		}
 		Self {
 			name,
 			count: AtomicU64::new(0),
+			aggregation,
+			unit: Unit::Count,
 			touched: AtomicBool::new(false),
 			claimed: AtomicBool::new(false),
 			next: AtomicPtr::new(std::ptr::null_mut()),
 		}
 	}
 
-	/// Adds `n` to what the call being measured counted.
+	/// Records `n` in the measured call, adding it to the sum or raising the maximum.
 	#[inline]
 	pub fn add(&'static self, n: u64) {
 		if !self.claimed.load(Ordering::Relaxed) {
@@ -83,9 +149,16 @@ impl Counter {
 		if !OPEN.load(Ordering::Relaxed) {
 			misuse(Misuse::Outside, self);
 		}
-		let previous = self.count.fetch_add(n, Ordering::Relaxed);
-		if previous.checked_add(n).is_none() {
-			misuse(Misuse::Overflow, self);
+		match self.aggregation {
+			Aggregation::Sum => {
+				let previous = self.count.fetch_add(n, Ordering::Relaxed);
+				if previous.checked_add(n).is_none() {
+					misuse(Misuse::Overflow, self);
+				}
+			}
+			Aggregation::Max => {
+				self.count.fetch_max(n, Ordering::Relaxed);
+			}
 		}
 		// Read first, so threads adding at once share the line rather than each writing it.
 		if !self.touched.load(Ordering::Relaxed) {
@@ -184,13 +257,37 @@ pub(crate) fn reset() {
 	}
 }
 
+/// A snapshot taken before the sampler drops, formatted the same for counted and timed runs.
+pub(crate) struct Reading {
+	counter: &'static Counter,
+	value: u64,
+}
+
+impl std::fmt::Display for Reading {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let aggregation = match self.counter.aggregation {
+			Aggregation::Sum => "sum",
+			Aggregation::Max => "max",
+		};
+		let unit = match self.counter.unit {
+			Unit::Count => "count",
+			Unit::Ns => "ns",
+			Unit::Bytes => "bytes",
+		};
+		write!(f, "{aggregation} {unit} {} {}", self.value, self.counter.name)
+	}
+}
+
 /// Each counter added to since [`reset`], by name, and what it counted.
-pub(crate) fn values() -> Vec<(&'static str, u64)> {
+pub(crate) fn values() -> Vec<Reading> {
 	let mut values: Vec<_> = each()
 		.filter(|counter| counter.touched.load(Ordering::Relaxed))
-		.map(|counter| (counter.name, counter.count.load(Ordering::Relaxed)))
+		.map(|counter| Reading {
+			counter,
+			value: counter.count.load(Ordering::Relaxed),
+		})
 		.collect();
-	values.sort_unstable();
+	values.sort_unstable_by_key(|reading| reading.counter.name);
 	values
 }
 

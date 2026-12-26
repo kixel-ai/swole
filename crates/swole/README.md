@@ -163,19 +163,33 @@ turns a call took. Add to it inside the measured function.
 
 ```rust
 static TURNS: swole::Counter = swole::Counter::new("worker_turns");
+static DELAY: swole::Counter = swole::Counter::max("delay").in_ns();
+static PAYLOAD: swole::Counter = swole::Counter::new("payload").in_bytes();
 
 #[swole::bench]
 fn turns() {
 	TURNS.add(3);
+	DELAY.add(45);
+	DELAY.add(12);
+	PAYLOAD.add(256);
 }
 ```
 
-swole reports the [total per call](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#recorded-counts)
-under the counter's name in units of `count`. A call that skips the counter contributes zero.
-The static checks at compile time that the name uses only `[a-z0-9_]` and is 1 to 28 bytes
-long. Names reserved for built-in measures such as `instructions` and `alloc_count` fail the
-run. Recording allocates nothing, but the atomic add itself counts toward both instructions
-and time. Add once per call when possible.
+`Counter::new` sums the values passed to `add`. In `bench`, swole divides each sample's
+sum by its iteration count. `Counter::max` keeps the largest value across all calls in
+the sample. In the example, a sample of ten calls reports 3 worker turns, a peak delay
+of 45 ns and 256 bytes of payload. A sample that skips a counter contributes zero.
+The default unit is `count`. The const builders
+`.in_ns()` and `.in_bytes()` label the values you supply without converting them.
+See [Recorded counts](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#recorded-counts)
+for how each mode summarizes samples.
+
+A static checks the name at compile time. It takes 1 to 28 bytes of `[a-z0-9_]`.
+The reserved names are `instructions`, `time`, `throughput`, `alloc_churn`, `alloc_count`,
+`alloc_bytes`, `peak_bytes`, `peak_live_bytes`, `retained_bytes` and `setup_bytes`.
+Each update is atomic and the first links the counter into the harness's list without
+locking or allocating. Recording costs time in `bench` and instructions in `sim`, so
+collect values locally and record once per call when possible.
 
 The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
 second counter takes the same name, or if an add lands while no call is measured: in setup, a

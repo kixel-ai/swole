@@ -137,8 +137,15 @@ impl Throughput {
 				("alloc_count", "allocations", false) => "allocations/item",
 				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", true) => "bytes/byte",
 				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", false) => "bytes/item",
-				(_, crate::recorded::UNIT, true) => "count/byte",
-				(_, crate::recorded::UNIT, false) => "count/item",
+				(_, unit, _) if measure.recorded == Some(crate::recorded::Aggregation::Sum) => match (unit, bytes) {
+					("count", true) => "count/byte",
+					("count", false) => "count/item",
+					("ns", true) => "ns/byte",
+					("ns", false) => "ns/item",
+					("bytes", true) => "bytes/byte",
+					("bytes", false) => "bytes/item",
+					_ => unreachable!("the harness declared a known counter unit"),
+				},
 				_ => continue,
 			};
 			let mut derived = Measure::new(&format!("{}/{per}", measure.name), measure.value / amount, unit);
@@ -214,8 +221,7 @@ impl File {
 				units.insert(series.clone(), unit);
 				measures.insert(series, Point::of(found)?);
 			}
-			for (series, found) in crate::recorded::series(details, &env.label(&counts.fingerprint)) {
-				units.insert(series.clone(), crate::recorded::UNIT);
+			for (series, found) in crate::recorded::series(details, &env.label(&counts.fingerprint), &mut units)? {
 				measures.insert(series, Point::of(found)?);
 			}
 			values.insert(name.clone(), measures);
@@ -1406,11 +1412,11 @@ mod tests {
 	fn names_a_recorded_count_as_the_headline_beside_it() {
 		let mut counts = counts(&[("a", 10)]);
 		let name = "x".repeat(28);
-		counts
-			.details
-			.get_mut("a")
-			.unwrap()
-			.push(Measure::new(&name, 3.0, crate::recorded::UNIT));
+		counts.details.get_mut("a").unwrap().push(
+			crate::recorded::record(&format!("sum count 3 {name} a"), None)
+				.unwrap()
+				.1,
+		);
 		// A benchmark that read a variable, on the longest architecture's fingerprint.
 		counts.fingerprint = "aarch64-0123456789ab".to_owned();
 		let env = crate::inputs::Env {

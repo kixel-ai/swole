@@ -126,6 +126,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		after.environment = before.environment.clone();
 		after.host = before.host.clone();
 	}
+	crate::recorded::compare(&before.details, &after.details)?;
 	let (rendered, order) = table(&before, &after)?;
 	print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
 	let mut caveats = Counts::none(&counter);

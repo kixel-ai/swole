@@ -90,6 +90,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "swole",
  "tokio",
  "toml",
  "ureq",

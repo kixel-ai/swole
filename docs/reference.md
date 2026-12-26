@@ -1154,26 +1154,37 @@ not bytes.
 
 ## Recorded counts
 
-A benchmark's own [counts](../crates/swole/README.md#recorded-counts), such as worker turns, come
-beside swole's measures in every mode, unit `count`, and divide by a declared
-[throughput](../crates/swole/README.md#throughput) as other counts do, such as `turns/item`. They
-enter no fingerprint: they are the benchmark's output, as its instructions are.
+A benchmark's own [counters](../crates/swole/README.md#recorded-counts) appear beside
+swole's measures. `Counter::new` sums the values passed to `add`, and `Counter::max`
+keeps the largest. Both default to `count`. The const builders `.in_ns()` and
+`.in_bytes()` declare the unit of the supplied values. A static declaration rejects
+swole's reserved measure names at compile time.
 
-- `sim` reads them from the SwoleSim run. A call alone repeats exactly under its pinned inputs, so its
-  counts are exact; one beside which another thread ran counts five times, each the median of the
-  five with their least and most (`~`), as its instructions are.
-- `bench` reads each timed sample's total over its calls, a call's share each, and reports each
-  side's median with its interval, never as exact, since native counts can move. A paired run
-  pairs them, and their shares of a byte or an item, as it pairs times: the change is the median of
-  each pair's head over base with its interval, or, where a base sample counted none, the change of
-  the medians, marked within or beyond their intervals.
+- `sim` reads the sum or maximum for one measured call. A call alone repeats exactly
+  under pinned inputs. A call beside which another thread ran counts five times,
+  and each measure is the median of the five with their least and most (`~`).
+- `bench` divides each timed sample's sum by its iteration count. A maximum is the
+  peak over all iterations in that sample. For example, if two calls record 10 ns
+  and 30 ns, the sample contributes 20 ns for a sum and 30 ns for a maximum.
+  Each side reports the median of the sample values with its interval, including
+  for peaks. Paired changes use the median of each pair's head over base with its
+  interval. If any base sample recorded zero, the change compares the medians,
+  marked within or beyond their intervals.
 
-The harness prints only the counters a call or sample added to, so a counter added to only on some
-path counts as zero in each run or sample of that side that lacks it. `--out` holds each
+Sums also have a share per byte or item of declared
+[throughput](../crates/swole/README.md#throughput), such as `turns/item` in `count/item`.
+Peaks have no such share. A counter present in some samples of a side contributes
+zero in samples of that side that lack it. Reusing a counter name for a different
+aggregation or unit within a benchmark, including across a comparison, fails the run.
+
+The runner checks each [wire declaration](#wire-protocol)
+and rejects duplicate or reserved names. The table, `--report` and `--out` use the
+declared unit, with plain counts shown as bare numbers in the table. `--out` holds each
 as `<counter> (<fingerprint>)` beside the headline, with the
-[environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
-one's or `bench`'s with its `lower_value` and `upper_value`. `sim` fails if any recorded
-count reaches `9,000,000,000,000,000`, the limit for reporting exact counts.
+[environment's hash](#what-a-benchmark-reads) where the headline has it and
+`lower_value` and `upper_value` for sampled values. All benchmarks sharing a series
+in one metrics file must agree on its unit. Counters enter no fingerprint.
+`sim` fails if any recorded value reaches `9,000,000,000,000,000`, the exact count limit.
 
 ## Diagnostics
 
@@ -1316,7 +1327,7 @@ can contain spaces and always occupies the rest of its line.
 
 ### Listing and selection
 
-The runner sets `SWOLE_PROTOCOL` to its protocol number (currently `2`) and selects one
+The runner sets `SWOLE_PROTOCOL` to its protocol number (currently `3`) and selects one
 of two operations. The harness rejects a missing or mismatched version before either operation.
 
 - `SWOLE_LIST=1` prints `swole protocol <n>` followed by `swole ran <name>` for each case in
@@ -1327,8 +1338,8 @@ of two operations. The harness rejects a missing or mismatched version before ei
 
 With neither variable set, the harness runs every case once in name order, as for
 `cargo bench` and `cargo test --benches`. After a normal run or a simulated count, it prints
-`swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call
-added to, then `swole throughput <bytes|items> <n> <name>` if declared, then `swole ran <name>`.
+`swole recorded <sum|max> <count|ns|bytes> <value> <counter> <name>` for each
+[counter](#recorded-counts) the call added to, then `swole throughput <bytes|items> <n> <name>` if declared, then `swole ran <name>`.
 `--quiet` suppresses the final `swole ran` record. A runner-driven count also reports
 `swole timer own <name>` for a self-timed benchmark, since it counts the whole function,
 including work outside the benchmark's timer.
@@ -1363,8 +1374,8 @@ Linux reports the process's mapped libc identity once as `swole libc <record>`. 
    and kernel CPU nanoseconds, peak working set bytes, page faults, and process cycles.
 2. Only for the `sample` window on these hosts, `swole wall <nanoseconds>` gives the wall
    time covered by the usage measurement.
-3. A `swole recorded <value> <counter> <name>` line gives each counter's total over the
-   sample's calls, omitting counters untouched in that sample.
+3. A `swole recorded <sum|max> <count|ns|bytes> <value> <counter> <name>` line gives
+   each counter's sum or maximum over the sample's calls. The harness omits untouched counters.
 4. `swole sample <nanoseconds>` ends the reply with the total measured duration.
 
 On Linux, `SWOLE_PROFILE=1` alongside `SWOLE_TIME=1` enables the runner's perf events with
@@ -1456,7 +1467,8 @@ name that side's build fingerprint. The comparison table marks paired rows
 `--report <file>` writes every measure of every benchmark, by side, as JSON: its
 `schema_version`, the mode, the
 fingerprint and its inputs, the base's commit when there is one, and for each benchmark, each
-side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
+side's measures by name, each a `value` and a `unit` (in `bench`, a call's share for sums and a
+sample peak for maxima), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
 another thread ran beside it, `"self_timed": true` for a benchmark that times itself (whose
@@ -1528,7 +1540,7 @@ Added and removed benchmarks have only their measured side.
 
 `schema_version` is 3 for `sim` and 4 for `bench`. `bench` v4 adds top-level `clock_resolution_ns`,
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
-`reason` on `change` (and pairs with harness wire protocol 2). `sim` v3
+`reason` on `change`. `sim` v3
 renamed `skipped_by_valgrind` to `skipped_by_sim` and
 counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 3.
 Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed

@@ -41,7 +41,9 @@ fn read(path: &Path) -> Value {
 		);
 		match name {
 			"time" | "own time" => assert_eq!(unit, "ns", "{series}"),
-			"spins" | "timer" => (),
+			"spins" | "timer" => assert_eq!(unit, "count", "{series}"),
+			"delay" => assert_eq!(unit, "ns", "{series}"),
+			"payload" => assert_eq!(unit, "bytes", "{series}"),
 			_ => {
 				others.insert(name);
 			}
@@ -375,7 +377,9 @@ fn spins(work: u64, extra: &str) -> String {
 		 use swole::bench;\n\
 		 fn spin(n: u64) -> u64 {{ let mut sum = 0u64; for i in 0..n {{ sum = black_box(sum.wrapping_add(i)); }} sum }}\n\
 		 static SPINS: swole::Counter = swole::Counter::new(\"spins\");\n\
-		 #[bench] fn work() -> u64 {{ SPINS.add({work}); spin({work}) }}\n\
+		 static DELAY: swole::Counter = swole::Counter::max(\"delay\").in_ns();\n\
+		 static PAYLOAD: swole::Counter = swole::Counter::new(\"payload\").in_bytes();\n\
+		 #[bench] fn work() -> u64 {{ SPINS.add({work}); DELAY.add({work}); DELAY.add(2); PAYLOAD.add(24); spin({work}) }}\n\
 		 #[bench] fn same() -> u64 {{ spin(1000) }}\n\
 		 #[bench] fn {extra}() -> u64 {{ spin(1000) }}\n\
 		 fn main() {{ swole::main(); }}\n"
@@ -676,20 +680,27 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		),
 		"{table}"
 	);
-	let spins = |sample: &Value| {
-		let metrics = sample["metrics"]["benches/spin.rs::work"].as_object().unwrap();
-		metrics
-			.iter()
-			.find(|(name, _)| name.starts_with("spins ("))
-			.unwrap()
-			.1
-			.clone()
-	};
-	let head = spins(&samples[1]);
-	for field in ["value", "lower_value", "upper_value"] {
-		assert_eq!(head[field].as_f64(), Some(8000.0), "{head}");
+	assert!(
+		table.contains("| benches/spin.rs::work | delay | ~1000 ns (1000 ns to 1000 ns) | ~8000 ns (8000 ns to 8000 ns) | +700.00% (+700.00% to +700.00%) |"),
+		"{table}"
+	);
+	for (i, side, peak) in [(0, "base", 1000.0), (1, "head", 8000.0)] {
+		for (name, value, unit) in [
+			("delay", peak, "ns"),
+			("payload", 24.0, "bytes"),
+			("spins", peak, "count"),
+		] {
+			let estimate = &report["benchmarks"][&work][side][name];
+			assert_eq!(estimate["unit"], unit);
+			let series = format!("{name} ({})", report["fingerprint"].as_str().unwrap());
+			assert_eq!(metrics["units"][&series], unit);
+			let point = &samples[i]["metrics"][&work][&series];
+			for (field, bound) in [("value", "value"), ("lower", "lower_value"), ("upper", "upper_value")] {
+				assert_eq!(estimate[field].as_f64(), Some(value), "{estimate}");
+				assert_eq!(point[bound].as_f64(), Some(value), "{point}");
+			}
+		}
 	}
-	assert_eq!(spins(&samples[0])["value"].as_f64(), Some(1000.0));
 	assert!(report["benchmarks"][&work].get("functions").is_none(), "{report}");
 
 	// Add rustflags only to the working tree. Each paired side should export the same series as it

@@ -895,6 +895,8 @@ pub(crate) struct Measure {
 	/// The median of its samples, or its one value.
 	pub value: f64,
 	pub unit: &'static str,
+	/// A benchmark's own counter. Some share units with the clock or heap.
+	pub recorded: Option<recorded::Aggregation>,
 	/// The least and most of its samples, when it took several, which marks it sampled.
 	pub spread: Option<(f64, f64)>,
 }
@@ -905,6 +907,7 @@ impl Measure {
 			name: name.to_owned(),
 			value,
 			unit,
+			recorded: None,
 			spread: None,
 		}
 	}
@@ -1610,36 +1613,40 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 
 /// Each measure's median and observed spread, a sample's own spread included.
 /// A ratio of counters a sample may leave undefined, as an IPC when no cycle counted, is kept only
-/// when every sample defines it; any other measure every sample must have.
+/// when every sample defines it. An untouched benchmark counter is zero. Every sample must
+/// include all other measures.
 pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
-	let mut names: Vec<(&str, &'static str)> = Vec::new();
+	let mut names: Vec<&Measure> = Vec::new();
 	for measure in samples.iter().flatten() {
-		if !names.iter().any(|(name, _)| *name == measure.name) {
-			names.push((&measure.name, measure.unit));
+		if !names.iter().any(|first| first.name == measure.name) {
+			names.push(measure);
 		}
 	}
 	let mut measures = Vec::new();
-	'measure: for (name, unit) in names {
+	'measure: for first in names {
+		let name = &first.name;
 		let mut values = Vec::with_capacity(samples.len());
 		// The least and most any sample held, its own spread included.
 		let mut bounds: Option<(f64, f64)> = None;
 		for details in samples {
-			match details.iter().find(|other| other.name == name) {
+			match details.iter().find(|other| other.name == *name) {
 				Some(other) => {
+					recorded::agree(first, other)?;
 					values.push(other.value);
 					if let Some((least, most)) = other.spread {
 						bounds = Some(bounds.map_or((least, most), |(l, m)| (l.min(least), m.max(most))));
 					}
 				}
 				// A counter registers at its first add, so a run that never added to it lacks it.
-				None if unit == recorded::UNIT => values.push(0.0),
+				None if first.recorded.is_some() => values.push(0.0),
 				None if perf::derived(name) => continue 'measure,
 				None => return Err(format!("a sample lacks its {name}")),
 			}
 		}
 		values.sort_by(f64::total_cmp);
 		let (least, most) = (values[0], values[values.len() - 1]);
-		let mut measure = Measure::new(name, values[values.len() / 2], unit);
+		let mut measure = first.clone();
+		measure.value = values[values.len() / 2];
 		measure.spread = match bounds {
 			Some((l, m)) => Some((least.min(l), most.max(m))),
 			None => (values.len() > 1).then_some((least, most)),
@@ -2030,7 +2037,7 @@ mod tests {
 		// A lone sample that is itself a spread stays one, and widens a median of several.
 		let spread = |value, spread| Measure {
 			spread,
-			..Measure::new("turns", value, recorded::UNIT)
+			..Measure::new("turns", value, "count")
 		};
 		let lone = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
 		assert_eq!(lone[0].spread, Some((3.0, 5.0)));

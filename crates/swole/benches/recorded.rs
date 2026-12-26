@@ -7,6 +7,9 @@ use swole::{Counter, bench};
 static TURNS: Counter = Counter::new("turns");
 static PASSES: Counter = Counter::new("passes");
 static WORKER: Counter = Counter::new("worker_adds");
+static DELAY: Counter = Counter::max("delay").in_ns();
+static PAYLOAD: Counter = Counter::new("payload").in_bytes();
+static QUEUE: Counter = Counter::max("queue");
 static ZERO: Counter = Counter::new("zero");
 
 /// Three turns and two passes a call, each call of four items.
@@ -15,13 +18,22 @@ fn steady() -> u64 {
 	TURNS.add(3);
 	PASSES.add(2);
 	ZERO.add(0);
+	DELAY.add(17);
+	DELAY.add(5);
+	PAYLOAD.add(32);
+	PAYLOAD.add(16);
 	(0..1000u64).map(black_box).sum()
 }
 
 /// Five adds a call, from a thread the call starts and joins.
 #[bench]
 fn threaded() {
-	std::thread::spawn(|| WORKER.add(5)).join().unwrap();
+	let worker = std::thread::spawn(|| {
+		WORKER.add(5);
+		QUEUE.add(7);
+	});
+	QUEUE.add(2);
+	worker.join().unwrap();
 }
 
 // Only the CLI rejection test lists this deliberately invalid case.

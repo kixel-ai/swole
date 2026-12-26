@@ -1058,6 +1058,25 @@ fn carries_recorded_counts_through_sim() {
 			"{mode}"
 		);
 		assert_eq!(head("steady")["passes"]["value"], 2, "{mode}");
+		for (name, value, unit) in [
+			("delay", 17, "ns"),
+			("payload", 48, "bytes"),
+			("payload/item", 12, "bytes/item"),
+		] {
+			assert!(
+				table.contains(&format!("| {file}steady | {name} | {value} {unit} |")),
+				"{table}"
+			);
+			assert_eq!(
+				head("steady")[name],
+				serde_json::json!({ "value": value, "unit": unit })
+			);
+		}
+		assert!(head("steady").get("delay/item").is_none());
+		assert_eq!(
+			head("threaded")["queue"],
+			serde_json::json!({ "value": 7, "unit": "count", "lower": 7, "upper": 7 })
+		);
 		assert_eq!(
 			head("steady")["zero"],
 			serde_json::json!({ "value": 0, "unit": "count" }),
@@ -1076,6 +1095,14 @@ fn carries_recorded_counts_through_sim() {
 		let turns = units.keys().find(|name| name.starts_with("turns (")).unwrap();
 		assert_eq!(units[turns], "count");
 		let values = &metrics["samples"][0]["metrics"];
+		for (name, value, unit) in [("delay", 17, "ns"), ("payload", 48, "bytes")] {
+			let series = turns.replacen("turns", name, 1);
+			assert_eq!(units[&series], unit);
+			assert_eq!(
+				values[format!("{file}steady")][&series],
+				serde_json::json!({ "value": value })
+			);
+		}
 		let zero = units.keys().find(|name| name.starts_with("zero (")).unwrap();
 		assert_eq!(
 			values[format!("{file}steady")][zero],
@@ -1680,7 +1707,7 @@ fn main() {
 		return;
 	}
 	swole::main();
-	println!("swole recorded 1 turns unmeasured");
+	println!("swole recorded sum count 1 turns unmeasured");
 }
 "#,
 	)
@@ -3471,8 +3498,8 @@ fn main() {
 	// A runner of another protocol, or one that predates them, fails a listing or a run before
 	// it lists or runs anything.
 	for (only, protocol) in [
-		("SWOLE_BENCH", Some("3")),
-		("SWOLE_LIST", Some("1")),
+		("SWOLE_BENCH", Some("4")),
+		("SWOLE_LIST", Some("2")),
 		("SWOLE_LIST", None),
 	] {
 		let mut command = Command::new(executable(&first));
@@ -3490,7 +3517,7 @@ fn main() {
 		let out = command.output().unwrap();
 		let stderr = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{stderr}");
-		assert!(stderr.contains("protocol 2"), "{stderr}");
+		assert!(stderr.contains("protocol 3"), "{stderr}");
 		assert!(!String::from_utf8_lossy(&out.stdout).contains("swole "), "{stderr}");
 	}
 

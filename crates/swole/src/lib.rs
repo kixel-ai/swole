@@ -52,7 +52,7 @@ const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
 /// The version of the environment and stdout contract between this harness and swole's runner,
 /// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 
 /// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
 /// equal its own.
@@ -84,8 +84,8 @@ const PROFILE: &str = "SWOLE_PROFILE";
 /// harness's clock and stops them there, so what they record lies within its time.
 const WINDOW: &str = "swole window ";
 
-/// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
-/// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
+/// What a run prints before a [`Counter`]'s aggregation, unit, value, name and benchmark name,
+/// once per counter touched in a measured call or sample.
 const RECORDED: &str = "swole recorded ";
 
 /// The number of iterations to run in a benchmark that times itself.
@@ -435,8 +435,8 @@ fn run() -> Result<(), String> {
 			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 			record(format_args!("{SETUP}{} {name}", allocs.setup))?;
 		}
-		for (counter, value) in values {
-			record(format_args!("{RECORDED}{value} {counter} {name}"))?;
+		for reading in values {
+			record(format_args!("{RECORDED}{reading} {name}"))?;
 		}
 		// What each call processes is a measurement's input, not listing noise, so `--quiet` keeps
 		// it. `cases` refused any amount but a positive one.
@@ -781,7 +781,7 @@ fn serve(
 		};
 		let recorded: String = values
 			.into_iter()
-			.map(|(counter, value)| format!("\n{RECORDED}{value} {counter} {name}"))
+			.map(|reading| format!("\n{RECORDED}{reading} {name}"))
 			.collect();
 		// One write, which takes stdout's lock once, so a thread the benchmark left printing
 		// cannot write between the records.
@@ -1634,16 +1634,16 @@ mod tests {
 
 	#[test]
 	fn runs_only_for_a_runner_of_its_own_protocol() {
-		assert_eq!(PROTOCOL, 2);
-		assert!(same_protocol(Some("2".into())).is_ok());
-		let older = same_protocol(Some("1".into())).unwrap_err();
-		assert!(older.contains("speaks protocol 1"), "{older}");
+		assert_eq!(PROTOCOL, 3);
+		assert!(same_protocol(Some("3".into())).is_ok());
+		let older = same_protocol(Some("2".into())).unwrap_err();
+		assert!(older.contains("speaks protocol 2"), "{older}");
 		assert!(
 			older.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
 			"{older}"
 		);
-		let newer = same_protocol(Some("3".into())).unwrap_err();
-		assert!(newer.contains("speaks protocol 3"), "{newer}");
+		let newer = same_protocol(Some("4".into())).unwrap_err();
+		assert!(newer.contains("speaks protocol 4"), "{newer}");
 		assert!(newer.contains("cargo update -p swole"), "{newer}");
 		let garbled = same_protocol(Some("two".into())).unwrap_err();
 		assert!(garbled.contains("speaks protocol two"), "{garbled}");
@@ -2018,11 +2018,15 @@ mod tests {
 		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
 		recorded::reset();
 		sampler.count(&Meter::new("a", false).unwrap());
-		assert!(recorded::values().contains(&("test_turns", 3)));
+		assert!(
+			recorded::values()
+				.iter()
+				.any(|r| r.to_string() == "sum count 3 test_turns")
+		);
 		// A counter registered before, but added to by no call since, is no later benchmark's.
 		recorded::reset();
 		nothing().count(&Meter::new("b", false).unwrap());
-		assert!(!recorded::values().iter().any(|(name, _)| *name == "test_turns"));
+		assert!(recorded::values().is_empty());
 		recorded::check().unwrap();
 
 		// A sample's line holds its calls' total, before the sample's own.
@@ -2030,10 +2034,32 @@ mod tests {
 		serve("a", sampler, String::new(), "2\n4\n".as_bytes(), &mut out, false).unwrap();
 		let out = String::from_utf8(out).unwrap();
 		let recorded: Vec<&str> = out.lines().filter(|line| line.starts_with(RECORDED)).collect();
-		assert!(recorded.contains(&"swole recorded 6 test_turns a"), "{out}");
-		assert!(recorded.contains(&"swole recorded 12 test_turns a"), "{out}");
+		assert!(recorded.contains(&"swole recorded sum count 6 test_turns a"), "{out}");
+		assert!(recorded.contains(&"swole recorded sum count 12 test_turns a"), "{out}");
 		let at = |needle: &str| out.find(needle).unwrap();
-		assert!(at("swole recorded 6 ") < at("swole sample "), "{out}");
+		assert!(at("swole recorded sum count 6 ") < at("swole sample "), "{out}");
+		// Decreasing readings put the peak in the first call. The second sample starts fresh.
+		static PEAK: Counter = Counter::max("test_peak").in_bytes();
+		let sampler = kept(
+			u64::MAX,
+			|n: &mut u64| {
+				PEAK.add(*n);
+				*n -= 1;
+			},
+			None,
+			None,
+		);
+		let mut out = Vec::new();
+		serve("a", sampler, String::new(), "3\n2\n".as_bytes(), &mut out, false).unwrap();
+		let out = String::from_utf8(out).unwrap();
+		let peaks: Vec<_> = out.lines().filter(|line| line.starts_with(RECORDED)).collect();
+		assert_eq!(
+			peaks,
+			[
+				format!("swole recorded max bytes {} test_peak a", u64::MAX),
+				format!("swole recorded max bytes {} test_peak a", u64::MAX - 3),
+			]
+		);
 		// A benchmark that times itself records over its own iterations.
 		let sampler = kept_timed((), |_: &mut (), iterations: Iterations| {
 			TURNS.add(iterations.get());
@@ -2044,7 +2070,7 @@ mod tests {
 		assert!(
 			String::from_utf8(out)
 				.unwrap()
-				.contains("swole recorded 5 test_turns a")
+				.contains("swole recorded sum count 5 test_turns a")
 		);
 	}
 

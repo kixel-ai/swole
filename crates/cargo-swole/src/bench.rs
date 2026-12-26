@@ -15,7 +15,7 @@ use serde_json::Number;
 
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
-use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, work};
+use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, recorded, work};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
 /// resolution vanish in it, short enough that a pair's two samples see the same host and that a
@@ -350,12 +350,15 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						// A zero sample cuts sampling short, before the usage estimates have enough samples.
 						let timed = Times::pairs(timer, windows, iterations, &nanos, clock_resolution_ns)
 							.map_err(|err| format!("{name}: {err}"))?;
+						let before = recorded::samples(pairs.iter().map(|(b, _)| b.recorded.as_slice()))
+							.map_err(|err| format!("{name} (base): {err}"))?;
+						let after = recorded::samples(pairs.iter().map(|(_, h)| h.recorded.as_slice()))
+							.map_err(|err| format!("{name} (head): {err}"))?;
+						changes.insert(name.clone(), recorded::paired(&before, &after, declared));
 						let used = [
-							measured(pairs.iter().map(|(b, _)| b), iterations),
-							measured(pairs.iter().map(|(_, h)| h), iterations),
+							measured(usage(pairs.iter().map(|(b, _)| b), iterations), before),
+							measured(usage(pairs.iter().map(|(_, h)| h), iterations), after),
 						];
-						let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
-						changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
 						(timed, used)
 					};
 					(timed, used, threaded, declared, cpus)
@@ -556,6 +559,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	};
 	// Every process exited cleanly, so the run's output is no longer evidence.
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
+	recorded::compare(&details[0], &details[1])?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
 	print!("{}", crate::fingerprint_line(&head_host));
@@ -705,15 +709,12 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	Some(measures)
 }
 
-/// What a side `used` over its timed `samples`, with what its benchmark recorded over them beside
-/// it, a call's share of each.
-fn measured<'a>(samples: impl Iterator<Item = &'a Sample> + Clone, iterations: u64) -> Option<Vec<Measure>> {
-	let used = usage(samples.clone(), iterations);
-	let recorded = crate::recorded::side(samples.map(|sample| &sample.recorded), iterations);
-	if recorded.is_empty() {
+/// What a side used, with its recorded sums per call and sample peaks beside it.
+fn measured(used: Option<Vec<Measure>>, samples: recorded::Samples<'_>) -> Option<Vec<Measure>> {
+	if samples.is_empty() {
 		return used;
 	}
-	Some(used.into_iter().flatten().chain(recorded).collect())
+	Some(used.into_iter().flatten().chain(recorded::side(samples)).collect())
 }
 
 /// What counting a benchmark found: each counter's share of a call, of the calling thread alone,
@@ -1112,7 +1113,7 @@ struct Sample {
 	usage: Option<perf::Usage>,
 	window: Option<Duration>,
 	/// What each of the benchmark's counters recorded over the sample's calls.
-	recorded: crate::recorded::Totals,
+	recorded: Vec<Measure>,
 }
 
 /// A benchmark set up in a process of one side, which runs a sample when asked.
@@ -1254,7 +1255,11 @@ fn time_one(side: &mut Process) -> Result<Single, String> {
 		each(iterations, samples.iter().map(|sample| sample.nanos)).map_err(|err| format!("{}: {err}", side.label))?;
 	Ok(Single {
 		time: Time::median(side.timer, side.window(), iterations, nanos),
-		used: measured(samples.iter(), iterations),
+		used: measured(
+			usage(samples.iter(), iterations),
+			recorded::samples(samples.iter().map(|sample| sample.recorded.as_slice()))
+				.map_err(|err| format!("{}: {err}", side.label))?,
+		),
 	})
 }
 
@@ -2136,9 +2141,8 @@ fn file(
 				units.insert(series.clone(), unit);
 				measures.insert(series, metrics::Point::of(found)?);
 			}
-			// A count a call, a sample's total over its calls, which need not be whole.
-			for (series, found) in crate::recorded::series(allocs, host) {
-				units.insert(series.clone(), crate::recorded::UNIT);
+			// Native estimates need not be whole.
+			for (series, found) in recorded::series(allocs, host, &mut units)? {
 				let point = metrics::Point {
 					value: number(found.value),
 					spread: found.spread.map(|(lower, upper)| (number(lower), number(upper))),
@@ -2505,7 +2509,7 @@ impl Side for Process {
 		let mut usage = None;
 		let mut window = None;
 		let mut threaded = false;
-		let mut recorded = Vec::new();
+		let mut recorded: Vec<Measure> = Vec::new();
 		loop {
 			line.clear();
 			match self.stdout.read_until(b'\n', &mut line) {
@@ -2553,16 +2557,16 @@ impl Side for Process {
 				continue;
 			}
 			if let Some(rest) = line
-				.strip_prefix(crate::recorded::RECORDED.as_bytes())
+				.strip_prefix(recorded::RECORDED.as_bytes())
 				.and_then(|rest| rest.strip_suffix(b"\n"))
 			{
 				let rest = String::from_utf8_lossy(rest);
-				let (value, counter, name) =
-					crate::recorded::record(&rest).map_err(|err| format!("{}: {err}", self.label))?;
-				if name != self.label || recorded.iter().any(|(of, _)| of == counter) {
+				let (name, counter) =
+					recorded::record(&rest, Some(iterations)).map_err(|err| format!("{}: {err}", self.label))?;
+				if name != self.label || recorded.iter().any(|other| other.name == counter.name) {
 					return Err(format!("{}: recorded {rest}", self.label));
 				}
-				recorded.push((counter.to_owned(), value));
+				recorded.push(counter);
 				continue;
 			}
 			if let Some(fields) = line
