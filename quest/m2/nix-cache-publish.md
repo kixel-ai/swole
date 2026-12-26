@@ -37,11 +37,6 @@ Decided 2026-12-25 (`/quest-import` triage): ✅ track [#455](https://github.com
   - Note in PR `## Validation` that `nix-cache.yml` runs only on `main` (not in the merge queue), so the PR's queue run does not execute `nix-cache-publish.yml`.
   - After landing, watch the `main` push run of `nix-cache` and trigger one manual dispatch (`gh workflow run nix-cache.yml --ref main`) so `verify: true` confirms publishing and fresh-store signed substitution on both `ubuntu-24.04` and `ubuntu-24.04-arm`, keeping a revert ready if `nix.kixel.quest` returns `403`.
 
-## Waiting
-
-- kixel-ai/quest: deploy `packages/cache` with [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) so `nix.kixel.quest` accepts `kixel-ai/quest/.github/workflows/nix-cache-publish.yml`'s `job_workflow_ref` (pushes return 403 beforehand); confirm via the cache deploy status or a migrated public repository's green `nix-cache` run
-- kixel-ai/quest: a tagged release newer than `v0.39.33` carrying `.github/workflows/nix-cache-publish.yml` ([kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582)); check `gh release list --repo kixel-ai/quest` and verify `.github/workflows/nix-cache-publish.yml` at that tag's commit
-
 ## Closes
 
 - [#455](https://github.com/kixel-ai/swole/issues/455)

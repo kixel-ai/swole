@@ -14,10 +14,6 @@ Decided 2026-12-25 (`/quest-import` triage): ✅ track this as its own blocked `
 - Keep `name: Check`: the `Quest land` ruleset requires `Queue / Check`.
 - **Validation:** run `just ci` (`actionlint` and the pinned-action check). The merge queue runs `queue-build.yml` from `main`, so this pull request's own queue run does not execute the new pin. Say so in its `## Validation`, watch the first candidate run after it lands, and keep a revert ready.
 
-## Waiting
-
-- kixel-ai/quest: a tagged release containing .github/actions/queue-run (https://github.com/kixel-ai/quest/pull/2583); check `gh release list --repo kixel-ai/quest` and verify `.github/actions/queue-run/action.yml` at that tag
-
 ## Closes
 
 - [#453](https://github.com/kixel-ai/swole/issues/453)
