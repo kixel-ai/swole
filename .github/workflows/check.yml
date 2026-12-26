@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/nix
+      - uses: kixel-ai/quest/.github/actions/setup-nix@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
       # Dependencies are a small part of the build, but the tests' fixtures build in target
       # directories of their own under it. Only main saves, so a manual run on another branch
       # reads the cache and can't write what later runs build on.
@@ -105,7 +105,7 @@ jobs:
           repository: moq-dev/kodecs
           persist-credentials: false
           path: kodecs
-      - uses: ./swole/.github/actions/nix
+      - uses: kixel-ai/quest/.github/actions/setup-nix@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
       - name: Build swole
         working-directory: swole
         run: nix develop --command cargo build --locked --release --bin swole

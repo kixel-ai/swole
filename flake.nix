@@ -7,47 +7,32 @@
   };
 
   inputs = {
-    # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
-    # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
-    flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    quest = {
-      url = "github:kixel-ai/quest";
-      inputs.flake-utils.follows = "flake-utils";
-    };
+    quest.url = "github:kixel-ai/quest";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      flake-utils,
-      rust-overlay,
       quest,
-      ...
     }:
-    flake-utils.lib.eachSystem
-      [
-        "x86_64-linux"
-        "aarch64-linux"
-        # No x86_64-darwin: nixpkgs no longer evaluates it.
-        "aarch64-darwin"
-      ]
-      (
-        system:
+    quest.lib.mkFlake {
+      inherit self nixpkgs;
+      rust = {
+        extensions = [ ];
+        tools = false;
+      };
+      # Keep `nix fmt` limited to Nix files. The workspace runs `cargo fmt` separately.
+      fmt = {
+        programs.rustfmt.enable = false;
+        programs.shfmt.enable = false;
+      };
+      perSystem =
+        { pkgs, system, ... }:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ (import rust-overlay) ];
-          };
           inherit (pkgs) lib;
-          linux = pkgs.stdenv.hostPlatform.isLinux;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          quest-cli = quest.packages.${system}.default;
           # Both runner binaries count on x86_64 Linux and time anywhere.
           cargo-swole =
             (pkgs.makeRustPlatform {
@@ -85,43 +70,16 @@
           packages = {
             default = cargo-swole;
             inherit cargo-swole;
-            quest = quest-cli;
+            quest = quest.packages.${system}.default;
           };
-          devShells.default = pkgs.mkShell {
-            packages =
-              with pkgs;
-              [
-                toolchain
-                just
-                jq
-                git
-                gh
-                release-plz
-                cargo-shear
-                actionlint
-                yq-go
-                tombi
-                nixfmt
-              ]
-              # A test turns off ASLR with setarch.
-              ++ lib.optionals linux [ util-linux ];
-            # The toolchain above shadows the Cargo shim `mbx setup` installs, so put the shim back
-            # in front: every build, and each fixture build a test runs through swole, then shares
-            # mbx's cache. `setup --status` names the shim on its first line; its exit code also
-            # covers unrelated setup, so only the shim existing decides. Hosts without mbx, such
-            # as CI's, keep the toolchain's cargo.
-            shellHook = ''
-              shim=$(mbx setup --status 2>/dev/null | sed -n '1s/.*: //p' || true)
-              if [ -x "$shim" ]; then
-                export PATH="$(dirname "$shim"):$PATH"
-              fi
-            '';
-          };
-          formatter = pkgs.nixfmt;
-          checks.quest-tree = pkgs.runCommand "quest-tree" { nativeBuildInputs = [ quest-cli ]; } ''
-            quest --root ${self} check
-            touch "$out"
-          '';
-        }
-      );
+          # Keep the original check name as an alias for external tooling.
+          checks.quest-tree = self.checks.${system}.quest;
+          shell.packages = with pkgs; [
+            cargo-shear
+            release-plz
+            yq-go
+            tombi
+          ];
+        };
+    };
 }
