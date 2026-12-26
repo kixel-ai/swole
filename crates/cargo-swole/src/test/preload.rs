@@ -1,5 +1,5 @@
 //! What loads the deterministic preload into a native batch, on Linux inside its sandbox and on
-//! macOS alone: the loader's variable, the seeds, and the witness its constructor writes to prove
+//! macOS alone: the loader's variable, the seed, and the witness its constructor writes to prove
 //! it loaded.
 
 use std::fs::File;
@@ -24,7 +24,6 @@ pub(super) const WITNESS: &str = "loaded";
 pub(super) fn scrub(command: &mut Command) {
 	for name in [
 		"SWOLE_TEST_SEED",
-		"SWOLE_TEST_WARP",
 		"SWOLE_TEST_LOADED_FD",
 		"SWOLE_TEST_TRACE_FD",
 		"SWOLE_TEST_TRACE_ID",
@@ -45,8 +44,7 @@ pub(super) fn witness(batch: &Path, library: &str) -> Result<Option<File>, Strin
 
 /// Loads `library` into `command`, which runs `executable` with `args`, passing it `marker` to
 /// write to. A batch that `shares` the host's scratch and ports gets a random stream of its own,
-/// distinct from other batches' and replayed by its own; `warp`, when not empty, seeds the
-/// time warp.
+/// distinct from other batches' and replayed by its own.
 pub(super) fn load(
 	command: &mut Command,
 	marker: &File,
@@ -54,7 +52,6 @@ pub(super) fn load(
 	executable: &str,
 	args: &[String],
 	shares: bool,
-	warp: &str,
 ) -> Result<(), String> {
 	let fd = marker.as_raw_fd();
 	// SAFETY: a live writable descriptor, inherited only until the preload constructor closes it.
@@ -68,9 +65,6 @@ pub(super) fn load(
 		args.hash(&mut seed);
 		command.env("SWOLE_TEST_SEED", seed.finish().to_string());
 	}
-	if !warp.is_empty() {
-		command.env("SWOLE_TEST_WARP", warp);
-	}
 	Ok(())
 }
 
@@ -78,7 +72,7 @@ pub(super) fn load(
 #[cfg(not(target_os = "linux"))]
 pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	use std::os::unix::process::CommandExt;
-	let [batch, workspace, library, warp, trace, executable, args @ ..] = args else {
+	let [batch, workspace, library, trace, executable, args @ ..] = args else {
 		return Err("invalid native test batch".into());
 	};
 	if !workspace.is_empty() || !trace.is_empty() {
@@ -89,7 +83,7 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	scrub(&mut command);
 	let marker = witness(Path::new(batch), library)?;
 	if let Some(marker) = &marker {
-		load(&mut command, marker, library, executable, args, true, warp)?;
+		load(&mut command, marker, library, executable, args, true)?;
 	}
 	let error = command.exec();
 	Err(format!("cannot execute test {executable}: {error}"))

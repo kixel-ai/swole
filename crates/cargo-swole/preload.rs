@@ -301,7 +301,6 @@ pub unsafe extern "C" fn time(out: *mut i64) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn epoll_wait(epfd: c_int, events: *mut c_void, max: c_int, timeout: c_int) -> c_int {
 	let real = real!("epoll_wait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int) -> c_int);
-	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout) };
 	if timeout > 0 && ready == 0 {
@@ -320,7 +319,6 @@ pub unsafe extern "C" fn epoll_pwait(
 	mask: *const c_void,
 ) -> c_int {
 	let real = real!("epoll_pwait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int, *const c_void) -> c_int);
-	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout, mask) };
 	if timeout > 0 && ready == 0 {
@@ -333,7 +331,6 @@ pub unsafe extern "C" fn epoll_pwait(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn poll(fds: *mut c_void, n: u64, timeout: c_int) -> c_int {
 	let real = real!("poll": unsafe extern "C" fn(*mut c_void, u64, c_int) -> c_int);
-	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(fds, n, timeout) };
 	if timeout > 0 && ready == 0 {
@@ -394,20 +391,9 @@ fn deadline(clock: c_int, at: *const Timespec) -> Option<Timespec> {
 	Some(host_deadline(clock, ahead))
 }
 
-/// Perturbs contended and uncontended pthread locks in time-warp runs.
-#[cfg(test_shim)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut c_void) -> c_int {
-	pinned::perturb();
-	let lock = real!("pthread_mutex_lock": unsafe extern "C" fn(*mut c_void) -> c_int);
-	// SAFETY: the caller's mutex goes directly to glibc.
-	unsafe { lock(mutex) }
-}
-
 #[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int {
-	pinned::perturb();
 	let real = real!("pthread_cond_timedwait" @ "GLIBC_2.3.2": unsafe extern "C" fn(*mut c_void, *mut c_void, *const Timespec) -> c_int);
 	// A condition variable's clock is its attribute's, which the call does not say: tell them
 	// apart by where this library starts each, decades apart.
@@ -418,21 +404,6 @@ pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c
 	};
 	// SAFETY: the caller's condition and mutex, with the deadline on the same clock.
 	until(b"pthread_cond_timedwait", clock, at, |at| unsafe { real(cond, mutex, at) }, returned_timeout)
-}
-
-/// Waits as `until!`'s do, but perturbs first, as std's `Condvar` waits are where threads meet.
-#[cfg(test_shim)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_cond_clockwait(
-	cond: *mut c_void,
-	mutex: *mut c_void,
-	clock: c_int,
-	at: *const Timespec,
-) -> c_int {
-	pinned::perturb();
-	let real = real!("pthread_cond_clockwait": unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const Timespec) -> c_int);
-	// SAFETY: the caller's condition and mutex, with the deadline on the same clock.
-	until(b"pthread_cond_clockwait", clock, at, |at| unsafe { real(cond, mutex, clock, at) }, returned_timeout)
 }
 
 /// Runs `wait`, the call `name`, with its absolute deadline `at`, on `clock`, moved onto the
@@ -479,6 +450,7 @@ macro_rules! until {
 
 #[cfg(test_shim)]
 until! {
+	fn pthread_cond_clockwait(cond: *mut c_void, mutex: *mut c_void, clock: c_int) -> c_int, clock, returned_timeout;
 	fn sem_timedwait(sem: *mut c_void) -> c_int, CLOCK_REALTIME, set_timeout;
 	fn sem_clockwait(sem: *mut c_void, clock: c_int) -> c_int, clock, set_timeout;
 	fn pthread_mutex_timedlock(mutex: *mut c_void) -> c_int, CLOCK_REALTIME, returned_timeout;
@@ -543,9 +515,6 @@ pub unsafe extern "C" fn syscall(
 	f: c_long,
 ) -> c_long {
 	let real = real!("syscall": Syscall);
-	if n == SYS_FUTEX {
-		pinned::perturb();
-	}
 	match n {
 		n if test_shim::intercepts(n) => unsafe { test_shim::syscall(real, n, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.

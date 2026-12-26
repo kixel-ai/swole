@@ -1,11 +1,10 @@
 //! The pinned clock and randomness of the libraries `swole test` inserts, preload.rs's on Linux
 //! and test_interpose.rs's on macOS, each of which declares it as a module and supplies `refuse`:
 //! randomness comes from a fixed-seed SplitMix64 stream, and time from a clock that starts at the
-//! same instant in every process and advances only as the process reads it. A time-warp run seeds
-//! the clock's steps, and yields at a seeded share of the points threads meet.
+//! same instant in every process and advances only as the process reads it.
 
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::refuse;
 
@@ -15,7 +14,6 @@ unsafe extern "C" {
 	fn unsetenv(name: *const c_char) -> c_int;
 	fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
 	fn close(fd: c_int) -> c_int;
-	fn sched_yield() -> c_int;
 }
 
 pub const NS: u64 = 1_000_000_000;
@@ -33,9 +31,6 @@ pub const REALTIME: u64 = 1_767_225_600 * NS;
 /// The stream's seed; any constant does, but it must not be a constant stream, which hangs
 /// code that draws until two values differ, such as QUIC's connection IDs.
 const SEED: u64 = 0x7275_7374_3262_656e;
-
-/// Keeps the scheduler's draws from repeating the clock's under one seed.
-const PERTURB_SALT: u64 = 0xd1b5_4a32_d192_ed03;
 
 /// SplitMix64's step between outputs.
 const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -104,15 +99,9 @@ pub unsafe fn fill(buf: *mut u8, len: usize) {
 
 static ELAPSED: AtomicU64 = AtomicU64::new(0);
 
-/// Reads the clock that starts at `base`, moving it forward a tick, or a seeded step in a
-/// time-warp run.
+/// Reads the clock that starts at `base`, advancing it by one tick.
 pub fn read(base: u64) -> u64 {
-	let tick = if WARP.load(Relaxed) {
-		1 + draw(&TICK_STEP) % (2 * TICK)
-	} else {
-		TICK
-	};
-	base + ELAPSED.fetch_add(tick, Relaxed) + tick
+	base + ELAPSED.fetch_add(TICK, Relaxed) + TICK
 }
 
 /// How far ahead of this clock, starting at `base`, `deadline` is, without moving it.
@@ -120,27 +109,7 @@ pub fn ahead(base: u64, deadline: &Timespec) -> Option<u64> {
 	Some(deadline.ns()?.saturating_sub(base + ELAPSED.load(Relaxed)))
 }
 
-// Time warp: the clock's and the scheduler's draws advance separate counters, so how often
-// threads contend on a lock never changes the steps the clock takes.
-
-static WARP: AtomicBool = AtomicBool::new(false);
-static TICK_STEP: AtomicU64 = AtomicU64::new(0);
-static PERTURB_STEP: AtomicU64 = AtomicU64::new(0);
-
-fn draw(step: &AtomicU64) -> u64 {
-	mix(step.fetch_add(GAMMA, Relaxed))
-}
-
-/// Yields, in a time-warp run, at a quarter of the points threads meet, so each seed tries
-/// another interleaving.
-pub fn perturb() {
-	if WARP.load(Relaxed) && draw(&PERTURB_STEP) & 3 == 0 {
-		// SAFETY: takes nothing.
-		unsafe { sched_yield() };
-	}
-}
-
-// Start-up: the runner's witness, the stream's seed, and the time warp's.
+// Start-up: the runner's witness and the stream's seed.
 
 pub fn decimal(bytes: &[u8]) -> Option<u64> {
 	if bytes.is_empty() {
@@ -162,12 +131,7 @@ fn var(name: &core::ffi::CStr) -> Option<&'static [u8]> {
 	(!value.is_null()).then(|| unsafe { core::ffi::CStr::from_ptr(value) }.to_bytes())
 }
 
-fn seed(name: &core::ffi::CStr) -> Option<u64> {
-	var(name).map(|bytes| decimal(bytes).unwrap_or_else(|| refuse(b"swole test: invalid preload seed\n")))
-}
-
-/// Confirms to the runner that the library loaded, and seeds the stream and the time warp, as the
-/// library's constructor runs.
+/// Confirms to the runner that the library loaded and seeds the random stream.
 pub fn init() {
 	// Only the initial exec inherits the witness. Child execs inherit the library, while the
 	// descriptor number can then belong to something else.
@@ -185,12 +149,8 @@ pub fn init() {
 			}
 		}
 	}
-	if let Some(seed) = seed(c"SWOLE_TEST_SEED") {
+	if let Some(bytes) = var(c"SWOLE_TEST_SEED") {
+		let seed = decimal(bytes).unwrap_or_else(|| refuse(b"swole test: invalid preload seed\n"));
 		DRAWN.store(seed, Relaxed);
-	}
-	if let Some(seed) = seed(c"SWOLE_TEST_WARP") {
-		TICK_STEP.store(seed, Relaxed);
-		PERTURB_STEP.store(seed ^ PERTURB_SALT, Relaxed);
-		WARP.store(true, Relaxed);
 	}
 }

@@ -374,7 +374,7 @@ impl Child {
 					self.truncated |= truncated;
 				}
 				Message::Exited => {
-					// A wrapper such as `simctl spawn` or cross's docker client may exit on SIGTERM
+					// A wrapper such as `simctl spawn` may exit on SIGTERM
 					// while what it passed the signal to still winds down, so its group keeps the
 					// grace: the watcher's while swole is interrupted, else the bound's.
 					yield_to_interrupt();
@@ -416,15 +416,6 @@ impl Drop for Child {
 			let _ = self.child.wait();
 		}
 		GROUPS[self.slot].store(0, Ordering::SeqCst);
-	}
-}
-
-/// The status a shell's `$?` of `code` stands for: 128 plus a signal for a process it killed.
-pub fn exited(code: i32) -> ExitStatus {
-	use std::os::unix::process::ExitStatusExt;
-	match code {
-		129..=192 => ExitStatus::from_raw(code - 128),
-		_ => ExitStatus::from_raw((code & 0xff) << 8),
 	}
 }
 

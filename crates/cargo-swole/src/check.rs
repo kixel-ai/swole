@@ -26,15 +26,13 @@ options:
   --allow-warnings  let a build that warns pass
   --no-cache        neither look up a recorded build nor remap the workspace's path, as
                     swole test builds without its cache (--no-cache, --no-sandbox,
-                    --real-time, --time-warp or --shuffle)
-  --cross           build through cross (needs --target)";
+                    --real-time or --shuffle)";
 
 /// What decides how `swole check` and `swole test` compile, so both make the same `rustc`
 /// invocations and so share every compiled artifact.
 pub(crate) struct BuildConfig {
 	pub(crate) clippy: bool,
 	pub(crate) allow_warnings: bool,
-	pub(crate) cross: bool,
 	/// The workspace's root, which everything rustc writes names by a placeholder instead, so
 	/// another checkout builds the same bytes; only for a native Linux build whose host tests run
 	/// without a configured runner, as the test cache keys only those.
@@ -48,7 +46,6 @@ impl BuildConfig {
 		Self {
 			clippy: true,
 			allow_warnings: false,
-			cross: false,
 			remap: None,
 			cargo: Vec::new(),
 		}
@@ -59,7 +56,6 @@ impl BuildConfig {
 		match arg {
 			"--no-clippy" => self.clippy = false,
 			"--allow-warnings" => self.allow_warnings = true,
-			"--cross" => self.cross = true,
 			_ => return false,
 		}
 		true
@@ -75,9 +71,6 @@ impl BuildConfig {
 			};
 			return Err(format!("cargo test {arg}: {refused}"));
 		}
-		if self.cross && targets(&self.cargo).is_empty() {
-			return Err("--cross builds for another target: name it with -- --target <triple>".to_owned());
-		}
 		Ok(())
 	}
 
@@ -87,7 +80,7 @@ impl BuildConfig {
 	}
 
 	/// The Cargo build of the workspace in `dir`, with `targets` selecting what it builds where the
-	/// caller selects nothing: `cargo test`, or `cross test`, with every flag and variable that
+	/// caller selects nothing: `cargo test`, with every flag and variable that
 	/// moves what it compiles, before what only one command adds. With `no_run`, Cargo runs none
 	/// of what it builds, which moves nothing it compiles.
 	pub(crate) fn build(&self, dir: &Path, targets: Vec<String>, no_run: bool) -> Result<Build, String> {
@@ -123,33 +116,26 @@ impl BuildConfig {
 				"Cargo's configuration already wraps rustc in {wrapper}, which clippy-driver would replace: pass --no-clippy"
 			));
 		}
-		let (rustc, triples) = if self.cross {
-			let rustc = PathBuf::from(env.get("RUSTC").map(String::as_str).unwrap_or("rustc"));
-			(rustc, self::targets(&self.cargo))
-		} else {
-			let probed = cargo::probe(dir, &self.cargo, &env)
-				.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?;
-			(
-				probed[0].rustc.clone(),
-				probed.iter().map(|target| target.target.clone()).collect(),
-			)
-		};
-		let host = cargo::host_triple(&rustc).map_err(|e| format!("cannot tell the host's target: {e}"))?;
+		let probed = cargo::probe(dir, &self.cargo, &env)
+			.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?;
+		let rustc = &probed[0].rustc;
+		let host = cargo::host_triple(rustc).map_err(|e| format!("cannot tell the host's target: {e}"))?;
+		let mut launched: Vec<_> = probed.iter().map(|target| target.target.clone()).collect();
+		let builds_host = launched.contains(&host);
 		// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
-		let mut launched = triples.clone();
-		if !triples.contains(&host) {
+		if !builds_host {
 			launched.push(host.clone());
 		}
 		let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
 		for triple in &launched {
-			let runner = cargo::runner(dir, &self.cargo, &env, triple, &rustc)
+			let runner = cargo::runner(dir, &self.cargo, &env, triple, rustc)
 				.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?;
 			runners.insert(triple.to_owned(), runner);
 		}
 		let mut shared = targets;
-		self.lints(&rustc, &mut shared)?;
+		self.lints(rustc, &mut shared)?;
 		// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
-		let mut command = Command::new(if self.cross { "cross" } else { "cargo" });
+		let mut command = Command::new("cargo");
 		command.arg("test");
 		if no_run {
 			command.arg("--no-run");
@@ -158,8 +144,7 @@ impl BuildConfig {
 		// Only a native Linux test without a runner is cached, so a build for no such target leaves
 		// the rustflags to Cargo. A proc-macro's host tests in a build for another target then miss
 		// across checkouts.
-		let cacheable =
-			cfg!(target_os = "linux") && triples.contains(&host) && runners.get(&host).is_some_and(Vec::is_empty);
+		let cacheable = cfg!(target_os = "linux") && builds_host && runners.get(&host).is_some_and(Vec::is_empty);
 		#[cfg(unix)]
 		let (remapped, linked) = match self.remap.as_deref().filter(|_| cacheable) {
 			Some(root) => (
@@ -179,10 +164,8 @@ impl BuildConfig {
 			absolute,
 			env,
 			host,
-			triples,
 			launched,
 			runners,
-			shared,
 			remapped,
 			linked,
 		})
@@ -192,12 +175,7 @@ impl BuildConfig {
 	/// unless `--no-clippy`, and warnings denied, unless `--allow-warnings`.
 	fn lints(&self, rustc: &Path, args: &mut Vec<String>) -> Result<(), String> {
 		if self.clippy {
-			// Under cross, the container's toolchain has its own.
-			let driver = if self.cross {
-				PathBuf::from("clippy-driver")
-			} else {
-				clippy_driver(rustc)?
-			};
+			let driver = clippy_driver(rustc)?;
 			let driver = driver.to_str().ok_or("clippy-driver's path is not UTF-8")?;
 			args.push("--config".to_owned());
 			args.push(format!("build.rustc-workspace-wrapper={}", toml::Value::from(driver)));
@@ -218,7 +196,7 @@ impl BuildConfig {
 	expect(dead_code, reason = "only swole test, which needs Unix, reads more than the command")
 )]
 pub(crate) struct Build {
-	/// `cargo test` or `cross test`, with JSON messages on stdout, every flag and variable that
+	/// `cargo test` with JSON messages on stdout, every flag and variable that
 	/// moves what it compiles, and the caller's arguments.
 	pub(crate) command: Command,
 	/// The directory the build runs from, resolved.
@@ -226,14 +204,10 @@ pub(crate) struct Build {
 	/// The caller's environment, where UTF-8.
 	pub(crate) env: BTreeMap<String, String>,
 	pub(crate) host: String,
-	/// The targets the build is for.
-	pub(crate) triples: Vec<String>,
 	/// The targets whose runners launch its tests: its own, and the host's for a proc-macro's.
 	pub(crate) launched: Vec<String>,
 	/// Each launched target's configured runner, empty where none is.
 	pub(crate) runners: BTreeMap<String, Vec<OsString>>,
-	/// What swole adds to the caller's arguments: target selection and lints.
-	pub(crate) shared: Vec<String>,
 	/// The `CARGO_ENCODED_RUSTFLAGS` the remap set, if it set them.
 	pub(crate) remapped: Option<String>,
 	/// The linker variables the remap changed, with their new values.
@@ -306,7 +280,7 @@ impl Options {
 	/// Whether the build looks up `swole test`'s recorded builds and remaps the workspace's path
 	/// as `swole test` does when it caches.
 	fn caches(&self) -> bool {
-		cfg!(target_os = "linux") && self.cache && !self.build.cross
+		cfg!(target_os = "linux") && self.cache
 	}
 }
 

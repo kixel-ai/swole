@@ -53,8 +53,8 @@ swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>
 swole inspect [--json] [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]
 swole list [--json] [<selectors>] [-- <cargo bench args>]   # by default, each benchmark's name a line, as --benchmarks reads them
 swole fingerprint sim|bench
-swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--time-warp] [--shuffle <seed>] [--ignored] [--no-cache] [--cross] [-- <cargo test args>]
-swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>]
+swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--shuffle <seed>] [--ignored] [--no-cache] [-- <cargo test args>]
+swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>]
 swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
 swole --version
 ```
@@ -95,11 +95,9 @@ is for.
 | `--allow-warnings` | off | let a build that warns run its tests |
 | `--no-sandbox` | off | use the host network, filesystem, and environment on native Linux |
 | `--real-time` | off | use the host clock and randomness, allowing sleeps and elapsed waits |
-| `--time-warp` | off | vary virtual clock steps and yield around waits, seeded by `--shuffle` |
 | `--shuffle <seed>` | off | shuffle batch membership and dispatch order |
 | `--ignored` | off | run only the libtest tests marked `#[ignore]`, such as those needing hardware; a binary whose harness is not libtest's still runs whole |
 | `--no-cache` | off | neither replay nor record passing batches |
-| `--cross` | off | build and run through `cross` (needs `--target`) |
 
 `--timeout` bounds each test of a libtest binary, and each test of a libtest harness a test
 runs on the same stdout; a binary whose harness is not libtest's (`harness = false`) runs whole,
@@ -191,11 +189,8 @@ before its timeout passes, so `#[tokio::test(start_paused = true)]` and loopback
 safety `tokio::time::timeout` run cleanly. A native test the preload should load into but that
 never loaded it, such as a statically linked one or a macOS one signed with the hardened
 runtime, fails, naming the fix or `--real-time`.
-`--time-warp` varies how far the virtual clock steps and yields around waits, seeded by
-`--shuffle`, to shake out tests that assume an order; it needs the virtual clock.
-
-A batch on macOS gets the preload alone, and one `cross` or a configured runner launches, or
-one on another host, runs with its own environment, clock, and randomness.
+A batch on macOS gets the preload alone. A configured runner or a test on another host runs with
+its own environment, clock, and randomness.
 
 ### Target runners
 
@@ -206,17 +201,11 @@ directory, with the environment Cargo gives it. A runner may run the binary else
 the loader's variables, as `simctl spawn` does, so a binary a runner launches gets no sandbox or
 preload and is never cached.
 
-`--cross` builds with `cross test` and runs each binary through a `cross test` of the same build
-whose runner runs only that binary, so each launch selects the packages and features the build
-did. swole adds `--init` to `CROSS_CONTAINER_OPTS`, so a signal reaches the test rather than a
-shell that ignores it, and refuses a runner Cargo's configuration sets that it cannot chain
-under `cross`: a target's, which would replace the image's own, and the host's once the build
-made a proc-macro's tests.
 
 ### Test cache
 
 A batch whose every test passed natively on Linux, in the sandbox, under the preload's clock and
-randomness, unshuffled and unwarped, with no runner and no `--cross` or `--no-cache`, is
+randomness, unshuffled, with no runner and no `--no-cache`, is
 recorded with the workspace files its processes read, and replays while those files hold what
 they held, and `RUST_LOG` what it held, from any checkout of the workspace. `RUST_BACKTRACE`,
 which prints only on a failure, never misses. A batch is keyed by the test binary's loaded ELF
@@ -249,14 +238,13 @@ without it. The run says how many batches replayed.
 
 ### Check
 
-`swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>...]`
+`swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>...]`
 runs that same build, with `--no-run`, on Linux, macOS, and Windows: the same lints, targets,
-profile defaults, and, on native Linux without `--no-cache` or `--cross`, the same remap of the
+profile defaults, and, on native Linux without `--no-cache`, the same remap of the
 workspace's path. It runs no test, bench, or example, so a `swole test` after a check that ran Cargo,
 with the same options, compiles nothing. `swole test` remaps only when it caches, so check before a `swole test`
-with `--no-sandbox`, `--real-time`, `--time-warp`, `--shuffle`, or `--no-cache` with
-`swole check --no-cache`. It refuses what `swole test` refuses (`--doc`,
-`--message-format`, `--cross` without `--target`) and arguments after a second `--`; `--no-run`
+with `--no-sandbox`, `--real-time`, `--shuffle`, or `--no-cache` with
+`swole check --no-cache`. It refuses what `swole test` refuses (`--doc` and `--message-format`) and arguments after a second `--`; `--no-run`
 is accepted and ignored. On native Linux it first looks up the pre-build cache read-only: when
 a `swole test` of the same request recorded a build whose every package still holds, it says so
 and exits without running Cargo, leaving `target/` as it is; `--no-cache` skips the lookup and

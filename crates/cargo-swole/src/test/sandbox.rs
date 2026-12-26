@@ -16,7 +16,7 @@ use landlock::{
 };
 
 pub(super) fn exec(args: &[String]) -> Result<(), String> {
-	let [batch, workspace, preload, warp, trace, executable, args @ ..] = args else {
+	let [batch, workspace, preload, trace, executable, args @ ..] = args else {
 		return Err("invalid native test batch".into());
 	};
 	let batch = Path::new(batch);
@@ -85,15 +85,7 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	}
 	if let Some(marker) = &marker {
 		// A batch outside the sandbox shares the host's scratch and ports.
-		super::preload::load(
-			&mut command,
-			marker,
-			preload,
-			executable,
-			args,
-			workspace.is_empty(),
-			warp,
-		)?;
+		super::preload::load(&mut command, marker, preload, executable, args, workspace.is_empty())?;
 	}
 	let error = command.exec();
 	Err(format!("cannot execute test {executable}: {error}"))

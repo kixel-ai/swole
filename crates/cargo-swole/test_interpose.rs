@@ -20,7 +20,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 mod pinned;
 
-use pinned::{MONOTONIC, NS, REALTIME, Timespec, ahead, fill, perturb, read};
+use pinned::{MONOTONIC, NS, REALTIME, Timespec, ahead, fill, read};
 
 // <time.h>'s clocks on Darwin.
 const CLOCK_REALTIME: c_int = 0;
@@ -89,7 +89,6 @@ unsafe extern "C" {
 		flags: c_uint,
 		timeout: *const Timespec,
 	) -> c_int;
-	fn pthread_mutex_lock(mutex: *mut c_void) -> c_int;
 	fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int;
 	fn pthread_cond_timedwait_relative_np(cond: *mut c_void, mutex: *mut c_void, span: *const Timespec) -> c_int;
 	fn dispatch_semaphore_wait(semaphore: *mut c_void, timeout: u64) -> isize;
@@ -265,7 +264,6 @@ unsafe extern "C" fn strict_nanosleep(span: *const Timespec, rest: *mut Timespec
 }
 
 unsafe extern "C" fn strict_poll(fds: *mut c_void, n: c_uint, timeout: c_int) -> c_int {
-	perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { poll(fds, n, timeout) };
 	if timeout > 0 && ready == 0 {
@@ -293,7 +291,6 @@ unsafe extern "C" fn strict_kevent(
 	nevents: c_int,
 	timeout: *const Timespec,
 ) -> c_int {
-	perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { kevent(kq, changes, nchanges, events, nevents, timeout) };
 	// SAFETY: the kernel read the timeout, so it is a timespec or null.
@@ -312,7 +309,6 @@ unsafe extern "C" fn strict_kevent64(
 	flags: c_uint,
 	timeout: *const Timespec,
 ) -> c_int {
-	perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { kevent64(kq, changes, nchanges, events, nevents, flags, timeout) };
 	// SAFETY: the kernel read the timeout, so it is a timespec or null.
@@ -322,16 +318,9 @@ unsafe extern "C" fn strict_kevent64(
 	ready
 }
 
-unsafe extern "C" fn perturbed_mutex_lock(mutex: *mut c_void) -> c_int {
-	perturb();
-	// SAFETY: the caller's mutex goes directly to libSystem.
-	unsafe { pthread_mutex_lock(mutex) }
-}
-
 /// A condition variable's deadline is on the wall clock, which this library starts in the past,
 /// so the wait runs for what remains of it on this clock, relative to now, as the host measures.
 unsafe extern "C" fn strict_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int {
-	perturb();
 	// SAFETY: when not null, the caller hands a timespec to read.
 	let woke = match unsafe { at.as_ref() }.and_then(|at| ahead(REALTIME, at)) {
 		Some(ahead) => {
@@ -354,7 +343,6 @@ unsafe extern "C" fn strict_cond_timedwait_relative(
 	mutex: *mut c_void,
 	span: *const Timespec,
 ) -> c_int {
-	perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let woke = unsafe { pthread_cond_timedwait_relative_np(cond, mutex, span) };
 	if woke == ETIMEDOUT {
@@ -365,7 +353,6 @@ unsafe extern "C" fn strict_cond_timedwait_relative(
 
 /// What std's `thread::park_timeout`, and so `mpsc`'s `recv_timeout`, waits on.
 unsafe extern "C" fn strict_semaphore_wait(semaphore: *mut c_void, timeout: u64) -> isize {
-	perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let woke = unsafe { dispatch_semaphore_wait(semaphore, timeout) };
 	if woke != 0 && timeout != DISPATCH_TIME_NOW && timeout != DISPATCH_TIME_FOREVER {
@@ -382,7 +369,7 @@ struct Interpose {
 }
 
 #[expect(dead_code, reason = "dyld reads it, from its link section")]
-struct Interposes([Interpose; 17]);
+struct Interposes([Interpose; 16]);
 
 // SAFETY: only dyld reads it, before the process runs.
 unsafe impl Sync for Interposes {}
@@ -412,7 +399,6 @@ static INTERPOSE: Interposes = interposes! {
 	strict_poll => poll,
 	strict_kevent => kevent,
 	strict_kevent64 => kevent64,
-	perturbed_mutex_lock => pthread_mutex_lock,
 	strict_cond_timedwait => pthread_cond_timedwait,
 	strict_cond_timedwait_relative => pthread_cond_timedwait_relative_np,
 	strict_semaphore_wait => dispatch_semaphore_wait,

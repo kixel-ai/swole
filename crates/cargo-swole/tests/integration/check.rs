@@ -110,10 +110,10 @@ fn refuses_what_it_cannot_build() {
 	let dir = fixture("swole-check-refuses", ABORTS);
 	for (args, says) in [
 		(&["--bogus"][..], "unknown argument --bogus"),
+		(&["--cross"], "unknown argument --cross"),
 		(&["it"], "unknown argument it"),
 		(&["--", "--doc"], "doc tests"),
 		(&["--", "--", "--nocapture"], "runs no test binary"),
-		(&["--cross"], "--target"),
 	] {
 		let (ok, report) = run(&dir, "check", args);
 		assert!(!ok && report.contains(says), "{args:?}: {report}");

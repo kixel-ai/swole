@@ -476,13 +476,6 @@ mod tests_late {
 	}
 
 	#[test]
-	fn o_prints_a_cross_exit_then_fails() {
-		// What `--cross`'s runner prints once a binary exited zero, in a native run's output.
-		println!("\u{1}swole: exited 0\u{1}");
-		panic!("failed after printing an exit");
-	}
-
-	#[test]
 	fn n_prints_progress() {
 		// A child's progress, unended, on the stdout libtest then ends this test's line on.
 		let status = std::process::Command::new("sh").args(["-c", "printf 50%%"]).status().unwrap();
@@ -520,13 +513,6 @@ fn trusts_the_exit_over_what_a_hidden_run_printed() {
 	let (passed, text) = run(&["j_runs", "m_slow", "n_prints"]);
 	assert!(passed, "{text}");
 	assert!(text.contains("swole: 6 passed, 0 failed, 0 ignored in "), "{text}");
-	// Only cross's runner says how a binary ended.
-	let (passed, text) = run(&["a_passes", "o_prints_a_cross_exit"]);
-	assert!(!passed, "{text}");
-	assert!(
-		failure(&text, "tests_late::o_prints_a_cross_exit_then_fails").contains("failed after printing an exit"),
-		"{text}"
-	);
 }
 
 #[test]
@@ -745,67 +731,6 @@ fn chains_the_configured_runner_and_signals_through_it() {
 }
 
 #[test]
-fn runs_each_binary_through_cross_with_init() {
-	let dir = fixture("swole-test-cross", "");
-	// cross runs Cargo in a container; this one runs it here, recording what it was given.
-	let bin = dir.join("bin");
-	std::fs::create_dir_all(&bin).unwrap();
-	common::script(
-		&bin.join("cross"),
-		// Its build reports each manifest under `/project`, where cross 0.2.5 mounts the workspace.
-		"#!/usr/bin/env bash\nset -o pipefail\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\ncase \" $* \" in\n*\" --no-run \"*) cargo \"$@\" | sed \"s#\\\"manifest_path\\\":\\\"$(pwd -P)#\\\"manifest_path\\\":\\\"/project#g\" ;;\n*) exec cargo \"$@\" ;;\nesac\n",
-	);
-	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
-	let host = String::from_utf8(rustc.stdout).unwrap();
-	let host = host
-		.lines()
-		.find_map(|line| line.strip_prefix("host: "))
-		.unwrap()
-		.to_owned();
-	let path =
-		std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
-			.unwrap();
-	let log = dir.join("cross.log");
-	// Two batches, so d_dirties and e_needs_clean never share a process.
-	let out = swole(
-		&dir,
-		&[
-			"--cross",
-			"--no-clippy",
-			"--no-fail-fast",
-			"--jobs",
-			"2",
-			"--",
-			"--target",
-			&host,
-		],
-	)
-	.env("PATH", path)
-	.env("FX_LOG", &log)
-	.env("FX_FAIL", "1")
-	.env("FX_ABORT", "1")
-	.output()
-	.unwrap();
-	let text = text(&out);
-	assert!(!out.status.success(), "{text}");
-	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
-	// Cargo exits 101 for the crash too, but the runner says how the binary ended.
-	assert!(
-		failure(&text, "tests::c_aborts").contains("crashed: signal 6 (SIGABRT)"),
-		"{text}"
-	);
-	assert!(text.contains("swole: 10 passed, 2 failed, 1 ignored in "), "{text}");
-	let log = std::fs::read_to_string(&log).unwrap();
-	let (build, runs) = log.split_once('\n').unwrap();
-	assert!(build.starts_with("opts=[] test --no-run "), "{log}");
-	// Each list and batch runs in a container whose first process passes signals on.
-	assert!(
-		runs.lines().all(|line| line.starts_with("opts=[--init] test ")),
-		"{log}"
-	);
-}
-
-#[test]
 fn shuffles_batch_membership_and_supported_libtest_order_by_seed() {
 	let mut source = String::from(
 		r#"
@@ -851,6 +776,47 @@ mod order {
 	let one = run("7", "1", true);
 	assert_eq!(one, run("7", "1", true));
 	assert_ne!(one, run("8", "1", true));
+}
+
+#[cfg(any(
+	target_os = "macos",
+	all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	)
+))]
+fn check_randomness_and_clock(dir: &Path) {
+	let run = |args: &[&str]| {
+		let mut command = installed(
+			Path::new(env!("CARGO_BIN_EXE_swole")),
+			dir,
+			&["--no-clippy", "--no-sandbox"],
+		);
+		command.args(args);
+		command
+	};
+	let sample = || {
+		let path = dir.join("sample");
+		let out = run(&["--shuffle", "7", "random_clock"])
+			.env("FX_SAMPLE", &path)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", text(&out));
+		std::fs::read_to_string(path).unwrap()
+	};
+	let fixed = sample();
+	assert!(fixed.ends_with(" 1000"), "{fixed}");
+	assert_eq!(fixed, sample());
+	let batches = run(&["--jobs", "2", "random_batch"])
+		.env("FX_BATCH_SAMPLES", dir)
+		.output()
+		.unwrap();
+	assert!(batches.status.success(), "{}", text(&batches));
+	assert_ne!(
+		std::fs::read(dir.join("a")).unwrap(),
+		std::fs::read(dir.join("b")).unwrap()
+	);
 }
 
 #[cfg(target_os = "macos")]
@@ -1036,28 +1002,9 @@ mod clock {
 			dir.join("Cargo.lock"),
 		)
 		.unwrap();
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
-		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
-		// sampled by a harness of one thread.
 		std::fs::write(
-			dir.join("tests/warp.rs"),
-			r#"use std::time::Instant;
-fn main() {
-	let a = Instant::now();
-	if std::env::var_os("FX_LOCK").is_some() {
-		// A lock draws a scheduling perturbation, which must not move the clock's steps.
-		unsafe {
-			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
-			libc::pthread_mutex_lock(&mut mutex);
-			libc::pthread_mutex_unlock(&mut mutex);
-		}
-	}
-	let b = Instant::now();
-	let step = b.duration_since(a).as_nanos();
-	assert!(step > 0);
-	std::fs::write(std::env::var_os("FX_SAMPLE").unwrap(), step.to_string()).unwrap();
-}
-"#,
+			dir.join("Cargo.toml"),
+			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n"),
 		)
 		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--jobs", "1", "clock::"])
@@ -1101,49 +1048,7 @@ fn main() {
 			"{}",
 			text(&out)
 		);
-		let sample = |warp: bool, seed: &str| {
-			let path = dir.join("sample");
-			let mut args = vec!["--no-clippy", "--shuffle", seed, "random_clock"];
-			if warp {
-				args.push("--time-warp");
-			}
-			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
-			assert!(out.status.success(), "{}", text(&out));
-			std::fs::read_to_string(path).unwrap()
-		};
-		let batches = strict(&dir, &["--no-clippy", "--jobs", "2", "random_batch"])
-			.env("FX_BATCH_SAMPLES", &*dir)
-			.output()
-			.unwrap();
-		assert!(batches.status.success(), "{}", text(&batches));
-		assert_ne!(
-			std::fs::read(dir.join("a")).unwrap(),
-			std::fs::read(dir.join("b")).unwrap()
-		);
-		let fixed = sample(false, "7");
-		assert!(fixed.ends_with(" 1000"), "{fixed}");
-		// The randomness replays under libtest's threads; the clock's steps only without them, and
-		// follow the seed.
-		let entropy = |sample: &str| sample.rsplit_once(' ').unwrap().0.to_owned();
-		let warped = sample(true, "7");
-		assert_eq!(entropy(&warped), entropy(&sample(true, "7")));
-		assert_eq!(entropy(&fixed), entropy(&warped));
-		let steps = |seed: &str, lock: bool| {
-			let path = dir.join("steps");
-			let mut command = strict(&dir, &["--no-clippy", "--shuffle", seed, "warp", "--time-warp"]);
-			command.env("FX_SAMPLE", &path);
-			if lock {
-				command.env("FX_LOCK", "1");
-			}
-			let out = command.output().unwrap();
-			assert!(out.status.success(), "{}", text(&out));
-			std::fs::read_to_string(path).unwrap()
-		};
-		let stepped = steps("7", false);
-		assert_eq!(stepped, steps("7", false));
-		assert_ne!(stepped, steps("8", false));
-		// A lock between the reads draws from the scheduler's counter alone.
-		assert_eq!(stepped, steps("7", true));
+		check_randomness_and_clock(&dir);
 		// A configured runner, as `xcrun simctl spawn` is, may run the test elsewhere, so the test
 		// runs without the interposer, and its sleep passes.
 		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
@@ -1395,28 +1300,9 @@ mod clock {
 			dir.join("Cargo.lock"),
 		)
 		.unwrap();
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
-		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
-		// sampled by a harness of one thread.
 		std::fs::write(
-			dir.join("tests/warp.rs"),
-			r#"use std::time::Instant;
-fn main() {
-	let a = Instant::now();
-	if std::env::var_os("FX_LOCK").is_some() {
-		// A lock draws a scheduling perturbation, which must not move the clock's steps.
-		unsafe {
-			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
-			libc::pthread_mutex_lock(&mut mutex);
-			libc::pthread_mutex_unlock(&mut mutex);
-		}
-	}
-	let b = Instant::now();
-	let step = b.duration_since(a).as_nanos();
-	assert!(step > 0);
-	std::fs::write(std::env::var_os("FX_SAMPLE").unwrap(), step.to_string()).unwrap();
-}
-"#,
+			dir.join("Cargo.toml"),
+			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n"),
 		)
 		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
@@ -1460,52 +1346,7 @@ fn main() {
 			"{}",
 			text(&out)
 		);
-		let sample = |warp: bool, seed: &str| {
-			let path = dir.join("sample");
-			let mut args = vec!["--no-clippy", "--no-sandbox", "--shuffle", seed, "random_clock"];
-			if warp {
-				args.push("--time-warp");
-			}
-			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
-			assert!(out.status.success(), "{}", text(&out));
-			std::fs::read_to_string(path).unwrap()
-		};
-		let batches = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "2", "random_batch"])
-			.env("FX_BATCH_SAMPLES", &*dir)
-			.output()
-			.unwrap();
-		assert!(batches.status.success(), "{}", text(&batches));
-		assert_ne!(
-			std::fs::read(dir.join("a")).unwrap(),
-			std::fs::read(dir.join("b")).unwrap()
-		);
-		let fixed = sample(false, "7");
-		assert!(fixed.ends_with(" 1000"), "{fixed}");
-		// The entropy replays under libtest's threads; the clock's steps only without them, and
-		// follow the seed.
-		let entropy = |sample: &str| sample.rsplit_once(' ').unwrap().0.to_owned();
-		let warped = sample(true, "7");
-		assert_eq!(entropy(&warped), entropy(&sample(true, "7")));
-		assert_eq!(entropy(&fixed), entropy(&warped));
-		let steps = |seed: &str, lock: bool| {
-			let path = dir.join("steps");
-			let mut command = strict(
-				&dir,
-				&["--no-clippy", "--no-sandbox", "--shuffle", seed, "warp", "--time-warp"],
-			);
-			command.env("FX_SAMPLE", &path);
-			if lock {
-				command.env("FX_LOCK", "1");
-			}
-			let out = command.output().unwrap();
-			assert!(out.status.success(), "{}", text(&out));
-			std::fs::read_to_string(path).unwrap()
-		};
-		let stepped = steps("7", false);
-		assert_eq!(stepped, steps("7", false));
-		assert_ne!(stepped, steps("8", false));
-		// A lock between the reads draws from the scheduler's counter alone.
-		assert_eq!(stepped, steps("7", true));
+		check_randomness_and_clock(&dir);
 	}
 
 	#[test]

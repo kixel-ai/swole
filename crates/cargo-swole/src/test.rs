@@ -59,7 +59,7 @@ environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG.
 and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
 tests and native macOS tests, and the programs they launch (on macOS, those SIP does not strip
 DYLD_INSERT_LIBRARIES from), inherit a deterministic clock and RNG. Sleeps, armed timers (on
-Linux) and expired timed waits (including background library waits) abort that process. Cross, configured target runners and other hosts use their own environment, as
+Linux) and expired timed waits (including background library waits) abort that process. Configured target runners and other hosts use their own environment, as
 macOS's tests do apart from that clock and RNG.
 
 A batch that passed in Linux's sandbox is cached with the workspace files its processes read, in swole's
@@ -82,13 +82,10 @@ options:
   --allow-warnings  let a build that warns run its tests
   --no-sandbox      use the host network, filesystem and environment on native Linux
   --real-time       use the host clock and randomness, allowing sleeps and elapsed waits
-  --time-warp       vary virtual clock steps and yield around waits (seeded by --shuffle)
   --shuffle <seed>  shuffle batch membership and dispatch order; nightly libtest also
                     shuffles within batches (stable libtest runs exact matches by name)
   --ignored         run only the tests marked #[ignore], such as those needing hardware
-  --no-cache        neither replay nor record passing batches
-  --cross           build and run through cross, whose containers get --init so a signal
-                    reaches the test (needs --target)";
+  --no-cache        neither replay nor record passing batches";
 
 /// What to test, and how.
 struct Options {
@@ -102,7 +99,6 @@ struct Options {
 	ignored: bool,
 	sandbox: bool,
 	strict: bool,
-	warp: bool,
 	shuffle: Option<u64>,
 	cache: bool,
 }
@@ -125,7 +121,6 @@ impl Options {
 			ignored: false,
 			sandbox: true,
 			strict: true,
-			warp: false,
 			shuffle: None,
 			cache: true,
 		};
@@ -147,7 +142,6 @@ impl Options {
 				"--ignored" => options.ignored = true,
 				"--no-sandbox" => options.sandbox = false,
 				"--real-time" => options.strict = false,
-				"--time-warp" => options.warp = true,
 				"--no-cache" => options.cache = false,
 				"--shuffle" => {
 					options.shuffle = Some(
@@ -171,9 +165,6 @@ impl Options {
 			return Err("swole passes the test binaries their arguments itself: name tests with filters".to_owned());
 		}
 		options.build.validate()?;
-		if options.warp && !options.strict {
-			return Err("--time-warp needs the virtual clock: remove --real-time".into());
-		}
 		Ok(options)
 	}
 
@@ -181,13 +172,7 @@ impl Options {
 	/// host's moves them, on native Linux in the sandbox under the preload's clock and randomness,
 	/// in an order no seed varies. A binary a configured runner launches is not cached either.
 	fn caches(&self) -> bool {
-		cfg!(target_os = "linux")
-			&& self.cache
-			&& self.sandbox
-			&& self.strict
-			&& !self.warp
-			&& self.shuffle.is_none()
-			&& !self.build.cross
+		cfg!(target_os = "linux") && self.cache && self.sandbox && self.strict && self.shuffle.is_none()
 	}
 }
 
@@ -229,8 +214,6 @@ enum Launch {
 		dir: PathBuf,
 		env: BTreeMap<String, String>,
 	},
-	/// `cross test` with these arguments, which run only this binary.
-	Cross { args: Vec<String> },
 }
 
 /// Cargo's rebuilt artifacts sort first, then the most recently written in each group.
@@ -308,13 +291,6 @@ impl Run<'_> {
 				argv.push(executable.into());
 				(argv, Some(dir))
 			}
-			Launch::Cross { args } => {
-				let mut argv: Vec<OsString> = std::iter::once("cross".into())
-					.chain(args.iter().map(Into::into))
-					.collect();
-				argv.push("--".into());
-				(argv, None)
-			}
 		};
 		argv.extend(args.iter().map(Into::into));
 		let mut scratch = None;
@@ -330,11 +306,6 @@ impl Run<'_> {
 				batch_dir.into(),
 				self.workspace.as_deref().unwrap_or(Path::new("")).into(),
 				self.preload.as_deref().unwrap_or(Path::new("")).into(),
-				if self.options.warp {
-					self.options.shuffle.unwrap_or(0).to_string().into()
-				} else {
-					OsString::new()
-				},
 				if trace { "trace".into() } else { OsString::new() },
 			];
 			prefix.append(&mut argv);
@@ -367,13 +338,6 @@ impl Run<'_> {
 					std::fs::write(path, bytes).map_err(|e| format!("cannot write batch environment: {e}"))?;
 				} else {
 					command.env_clear().envs(env);
-				}
-			}
-			Launch::Cross { .. } => {
-				// A container's first process is otherwise a shell that ignores SIGTERM.
-				let opts = std::env::var("CROSS_CONTAINER_OPTS").unwrap_or_default();
-				if !opts.split_whitespace().any(|opt| opt == "--init") {
-					command.env("CROSS_CONTAINER_OPTS", format!("{opts} --init").trim_start());
 				}
 			}
 		}
@@ -441,7 +405,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	let mut since = SystemTime::now();
 	let dir = Path::new(".");
 	let default_targets = !options.build.selects_targets();
-	let mut metadata = (options.caches() || default_targets || options.build.cross)
+	let mut metadata = (options.caches() || default_targets)
 		.then(|| cargo::workspace_metadata(dir, &options.build.cargo))
 		.transpose()?;
 	let mut layout = metadata
@@ -470,7 +434,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		units.note_planned(metadata, &targets)?;
 	}
 	options.build.remap = layout.as_ref().map(|(workspace, _)| workspace.clone());
-	let mut binaries = build(dir, &options, metadata.as_ref(), targets, &mut units)?;
+	let mut binaries = build(dir, &options, targets, &mut units)?;
 	let built = started.elapsed();
 	let local = binaries.iter().any(Binary::native_linux);
 	let preloaded = binaries.iter().any(Binary::preloads);
@@ -1002,17 +966,11 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool
 fn build(
 	dir: &Path,
 	options: &Options,
-	metadata: Option<&Value>,
 	targets: Vec<String>,
 	units: &mut packages::Built,
 ) -> Result<Vec<Binary>, String> {
 	eprintln!("swole: building tests in {}", dir.display());
-	// Cross builds alone; natively, Cargo launches each binary through swole's capturing runner.
-	let build = options.build.build(dir, targets, options.build.cross)?;
-	if options.build.cross {
-		let metadata = metadata.expect("cross needs host workspace metadata");
-		return cross(options, build, metadata);
-	}
+	let build = options.build.build(dir, targets, false)?;
 	let Build {
 		mut command,
 		absolute,
@@ -1174,143 +1132,6 @@ fn build(
 	Ok(binaries)
 }
 
-/// Builds the tests through `cross`, and returns how to launch each test binary: a `cross test`
-/// of the whole build, whose runner runs only that binary, so each launch selects the packages
-/// and features the build did. Its launched targets add the host, whose runner a proc-macro's
-/// tests take.
-fn cross(options: &Options, build: Build, metadata: &Value) -> Result<Vec<Binary>, String> {
-	let (host, triples) = (&build.host, &build.triples);
-	let configured: BTreeSet<String> = build
-		.runners
-		.iter()
-		.filter(|(_, runner)| !runner.is_empty())
-		.map(|(triple, _)| triple.clone())
-		.collect();
-	unchainable(host, triples, &configured, false)?;
-	let (workspace, target) = cargo::metadata_layout(Path::new("."), &options.build.cargo, metadata)?;
-	let members = members(metadata, &workspace)?;
-	let built = artifacts(build.command, &mut packages::Built::default())?;
-	unchainable(
-		host,
-		triples,
-		&configured,
-		built.iter().any(|artifact| artifact.kind == "proc-macro"),
-	)?;
-	let mut binaries = Vec::new();
-	let mut manifests = BTreeMap::new();
-	for mut artifact in built {
-		if !artifact.runs(options) {
-			continue;
-		}
-		// The container's Cargo reports each path under its own mount of the workspace, such as
-		// cross's `/project`. The executable runs there, but swole reads the manifest here.
-		artifact.manifest = on_host(&artifact.manifest, &members)
-			.ok_or(format!(
-				"cross built a test binary of {}, which is no member of the workspace here",
-				artifact.manifest.display()
-			))?
-			.to_owned();
-		let (package, libtest) = manifest(&mut manifests, &artifact)?;
-		let executable = artifact
-			.executable
-			.to_str()
-			.ok_or("cross built a test binary at a path not UTF-8")?;
-		let mut args: Vec<String> = std::iter::once("test".to_owned())
-			.chain(build.shared.iter().cloned())
-			.chain(options.build.cargo.iter().cloned())
-			.collect();
-		for triple in &build.launched {
-			// The runner cross's image sets, which the triple's key here replaces, is still in
-			// the environment, so the script chains it, word-split as Cargo splits it.
-			let variable = cargo::runner_variable(triple);
-			// Cargo exits 101 however a test binary failed, so the script says how this one ended:
-			// a shell's 128 plus the signal, for a crash.
-			let script = format!(
-				"case \"$1\" in {}) ;; *) exit 0 ;; esac; ${{{variable}}} \"$@\"; status=$?; printf '\\n{}%s\\001\\n' \"$status\"; exit \"$status\"",
-				quote(executable),
-				libtest::EXITED.replace('\u{1}', "\\001"),
-			);
-			let runner = toml::Value::Array(["sh", "-c", &script, "sh"].into_iter().map(toml::Value::from).collect());
-			args.push("--config".to_owned());
-			args.push(format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())));
-		}
-		let priority = options.shuffle.is_none().then(|| {
-			let local = cross_artifact_on_host(&artifact.executable, &workspace, &target);
-			BuildPriority::new(artifact.fresh, &local)
-		});
-		binaries.push(Binary {
-			label: label(&package, &artifact),
-			priority: priority.unwrap_or_default(),
-			libtest,
-			shuffle: false,
-			launch: Launch::Cross { args },
-		});
-	}
-	Ok(binaries)
-}
-
-/// Refuses a runner Cargo's configuration sets that swole cannot chain under cross: a target's,
-/// which cross's image would run in place of its own, and the host's once the build made a
-/// proc-macro's tests, which run on the host through it.
-fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, proc_macro: bool) -> Result<(), String> {
-	if let Some(triple) = triples.iter().find(|triple| configured.contains(*triple)) {
-		return Err(format!(
-			"Cargo's configuration sets a runner for {triple}, which cross's image would run in place of its own"
-		));
-	}
-	if proc_macro && !triples.iter().any(|triple| triple == host) && configured.contains(host) {
-		return Err(format!(
-			"Cargo's configuration sets a runner for {host}, which a proc-macro's tests run through, and swole's own runner for them would conflict with"
-		));
-	}
-	Ok(())
-}
-
-/// The host's path of each workspace member's manifest and its path relative to the workspace.
-fn members(metadata: &Value, root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-	metadata["packages"]
-		.as_array()
-		.ok_or("cargo metadata listed no packages")?
-		.iter()
-		.map(|package| {
-			let path = PathBuf::from(
-				package["manifest_path"]
-					.as_str()
-					.ok_or("cargo metadata listed a package without a manifest")?,
-			);
-			let relative = path
-				.strip_prefix(root)
-				.map_err(|_| format!("{} is outside the workspace", path.display()))?
-				.to_owned();
-			Ok((path, relative))
-		})
-		.collect()
-}
-
-/// Translates cross's build-output mount, or its legacy project mount for an explicit target dir.
-fn cross_artifact_on_host(executable: &Path, workspace: &Path, target: &Path) -> PathBuf {
-	if executable.starts_with(target) || executable.starts_with(workspace) {
-		return executable.to_owned();
-	}
-	if let Ok(relative) = executable.strip_prefix("/target") {
-		target.join(relative)
-	} else if let Ok(relative) = executable.strip_prefix("/project") {
-		workspace.join(relative)
-	} else {
-		executable.to_owned()
-	}
-}
-
-/// The host's path of a member's `manifest`, wherever the workspace was mounted: the member whose
-/// path within the workspace it ends with, the longest when several do.
-fn on_host<'a>(manifest: &Path, members: &'a [(PathBuf, PathBuf)]) -> Option<&'a Path> {
-	members
-		.iter()
-		.filter(|(_, relative)| manifest.ends_with(relative))
-		.max_by_key(|(_, relative)| relative.components().count())
-		.map(|(path, _)| path.as_path())
-}
-
 /// A launch's environment as the caller gave it, without the build session mbx's Cargo shim
 /// overlays, which has closed by the time the test runs: as mbx itself launches `cargo run`
 /// (`application_environment` in mbx's `cli/launch.rs`), restoring each value it overwrote,
@@ -1361,11 +1182,6 @@ fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<Str
 		env.insert("PATH".to_owned(), path);
 	}
 	Ok(env)
-}
-
-/// `text` quoted for a POSIX shell.
-fn quote(text: &str) -> String {
-	format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// The least time listing a binary's tests gets: a short `--timeout` bounds each test, but a
@@ -1652,7 +1468,7 @@ impl Attempt {
 	fn tail(&self) -> String {
 		let out: String = String::from_utf8_lossy(&self.parser.tail)
 			.split_inclusive('\n')
-			.filter(|line| *line != format!("{}\n", libtest::GRANTED) && !line.starts_with(libtest::EXITED))
+			.filter(|line| *line != format!("{}\n", libtest::GRANTED))
 			.collect();
 		match self.errors.is_empty() {
 			true => out,
@@ -1696,8 +1512,7 @@ fn verify_preload(run: &Run, binary: &Binary, scratch: Option<&cargo::Scratch>) 
 /// preload tracing what the process observes when `trace`.
 fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<Attempt, String> {
 	let mut args: Vec<String> = if binary.libtest {
-		// Pretty, whatever `--quiet` a Cargo under cross passes on, since it names each test, and
-		// plain, though a runner may give the test a terminal.
+		// Name each test and keep its output plain even when a runner gives it a terminal.
 		["--test-threads=1", "--format=pretty", "--color=never", "--exact"]
 			.into_iter()
 			.chain(run.options.ignored.then_some("--ignored"))
@@ -1725,8 +1540,6 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 	let mut nested = false;
 	let mut errors = Vec::new();
 	let mut timed_out = false;
-	// How the test binary itself ended, which `--cross`'s runner says.
-	let mut exited = None;
 	let (status, truncated) = loop {
 		// No bound while waiting for mbx: a day stands in for none.
 		let deadline = if granted {
@@ -1739,17 +1552,10 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 				let now = Instant::now();
 				for event in parser.feed(&bytes) {
 					// A binary not libtest's is bounded whole.
-					if !binary.libtest && !matches!(event, Event::Granted | Event::Exited(_)) {
+					if !binary.libtest && !matches!(event, Event::Granted) {
 						continue;
 					}
 					match event {
-						// Only `--cross`'s runner prints the binary's exit, last: a native test's
-						// output that resembles it is not.
-						Event::Exited(code) => {
-							if matches!(binary.launch, Launch::Cross { .. }) {
-								exited = Some(code);
-							}
-						}
 						Event::Granted => {
 							granted = true;
 							mark = now;
@@ -1807,10 +1613,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 			process::Next::Done { status, truncated } => break (status, truncated),
 		}
 	};
-	let status = match exited {
-		Some(code) if !timed_out => process::exited(code),
-		_ => status,
-	};
+
 	if status.success() {
 		verify_preload(run, binary, scratch.as_ref())?;
 	}
@@ -2173,15 +1976,14 @@ fn dispatch(
 	// The library and program directories the launch searches hold the host's toolchain, which a
 	// test reaches without naming it; a directory holding the checkout would let anything in.
 	let mut host = Vec::new();
-	if let Launch::Native { env, .. } = &binary.launch {
-		for name in ["LD_LIBRARY_PATH", "PATH"] {
-			for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
-				if !dir.is_absolute() || cache.roots().checkout().iter().any(|root| root.starts_with(&dir)) {
-					continue;
-				}
-				host.extend(dir.canonicalize().ok());
-				host.push(dir);
+	let Launch::Native { env, .. } = &binary.launch;
+	for name in ["LD_LIBRARY_PATH", "PATH"] {
+		for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
+			if !dir.is_absolute() || cache.roots().checkout().iter().any(|root| root.starts_with(&dir)) {
+				continue;
 			}
+			host.extend(dir.canonicalize().ok());
+			host.push(dir);
 		}
 	}
 	let pass = cache::Pass {
@@ -2489,7 +2291,15 @@ mod tests {
 			priority: BuildPriority::default(),
 			libtest: true,
 			shuffle: false,
-			launch: Launch::Cross { args: Vec::new() },
+			launch: Launch::Native {
+				executable: PathBuf::from("fx"),
+				triple: String::new(),
+				manifest: PathBuf::new(),
+				local: false,
+				runner: Vec::new(),
+				dir: PathBuf::from("."),
+				env: BTreeMap::new(),
+			},
 		};
 		let mut first = Some(first);
 		let mut unclean = false;
@@ -2712,14 +2522,12 @@ mod tests {
 			&["--", "--no-run"],
 			&["--", "--message-format=short"],
 			&["--", "-p", "a", "--", "--nocapture"],
-			&["--cross"],
 			&["--bogus"],
+			&["--cross"],
+			&["--time-warp"],
 		] {
 			assert!(Options::parse(&args(refused)).is_err(), "{refused:?}");
 		}
-		let cross = Options::parse(&args(&["--cross", "--", "--target=aarch64-linux-android"])).unwrap();
-		assert!(cross.build.cross);
-		assert_eq!(crate::check::targets(&cross.build.cargo), ["aarch64-linux-android"]);
 	}
 
 	fn names(n: usize) -> Vec<String> {
@@ -2784,57 +2592,6 @@ mod tests {
 		let mut all: Vec<_> = of(1, 0).concat();
 		all.sort();
 		assert_eq!(all, names(400));
-	}
-
-	#[test]
-	fn refuses_only_a_runner_cross_cannot_chain() {
-		let host = "x86_64-unknown-linux-gnu";
-		let target = args(&["aarch64-linux-android"]);
-		let configured = |triples: &[&str]| triples.iter().map(|triple| (*triple).to_owned()).collect();
-		// The host's runner matters only once a proc-macro's tests were built, which run on it.
-		assert!(unchainable(host, &target, &configured(&[host]), false).is_ok());
-		assert!(unchainable(host, &target, &configured(&[host]), true).is_err());
-		assert!(unchainable(host, &target, &configured(&[]), true).is_ok());
-		// The target's own is cross's image's to set.
-		assert!(unchainable(host, &target, &configured(&["aarch64-linux-android"]), false).is_err());
-		// Building for the host, the host's runner is the target's.
-		assert!(unchainable(host, &args(&[host]), &configured(&[host]), false).is_err());
-	}
-
-	#[test]
-	fn finds_a_mounted_manifest_on_the_host() {
-		let members = vec![
-			(PathBuf::from("/home/me/ws/Cargo.toml"), PathBuf::from("Cargo.toml")),
-			(PathBuf::from("/home/me/ws/a/Cargo.toml"), PathBuf::from("a/Cargo.toml")),
-			(
-				PathBuf::from("/home/me/ws/x/a/Cargo.toml"),
-				PathBuf::from("x/a/Cargo.toml"),
-			),
-		];
-		let found = |path: &str| on_host(Path::new(path), &members).map(Path::to_owned);
-		// Under cross's `/project`, and where a newer cross mounts it, at the same path.
-		assert_eq!(found("/project/Cargo.toml"), Some("/home/me/ws/Cargo.toml".into()));
-		assert_eq!(found("/project/a/Cargo.toml"), Some("/home/me/ws/a/Cargo.toml".into()));
-		assert_eq!(
-			found("/project/x/a/Cargo.toml"),
-			Some("/home/me/ws/x/a/Cargo.toml".into())
-		);
-		assert_eq!(
-			found("/home/me/ws/x/a/Cargo.toml"),
-			Some("/home/me/ws/x/a/Cargo.toml".into())
-		);
-		assert_eq!(found("/project/b/Cargo.lock"), None);
-
-		let workspace = Path::new("/home/me/ws");
-		let target = Path::new("/home/me/build");
-		assert_eq!(
-			cross_artifact_on_host(Path::new("/target/triple/debug/deps/test"), workspace, target),
-			target.join("triple/debug/deps/test")
-		);
-		assert_eq!(
-			cross_artifact_on_host(Path::new("/project/custom/debug/deps/test"), workspace, target),
-			workspace.join("custom/debug/deps/test")
-		);
 	}
 
 	#[test]

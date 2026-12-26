@@ -24,7 +24,3 @@ Implementation guidance:
 - **Verification:**
   - Confirm `just ci` passes with zero preload compiler warnings (recall `justfile` fails on `warning: cargo-swole@`), including the Windows cross-clippy check (`--target x86_64-pc-windows-msvc`).
   - Confirm `bench` thread detection, `bench` heap allocation pass, and `swole test` preload integration tests pass unchanged.
-
-## Related
-
-- [drop-unused-test-cross-and-time-warp](/quest/m2/drop-unused-test-cross-and-time-warp.md)
