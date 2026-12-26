@@ -8,6 +8,9 @@ use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
 use crate::{Counter, Counts, Options, measure, metrics, missing};
 
+#[cfg(test)]
+mod manifest_test;
+
 /// The repository and shared compare worktree resolved for one `base` commit.
 struct Repo {
 	top: PathBuf,
@@ -240,7 +243,7 @@ impl Sides {
 		let top = canonical(Path::new("."))?;
 		let moved = base_options(options, &top, &dir)?;
 		// Cargo could walk up from an empty folder and silently build the head twice.
-		let manifest = dir.join(crate::cargo::manifest_path(&moved.cargo).unwrap_or("Cargo.toml"));
+		let manifest = dir.join(crate::cargo::manifest_path(&moved.cargo)?.unwrap_or("Cargo.toml"));
 		let path = manifest
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve --base-dir manifest {}: {e}", manifest.display()))?;
@@ -792,7 +795,7 @@ fn pick_in(
 	sim_tree: Option<&Path>,
 ) -> Result<Selection, String> {
 	// A manifest only one side has selects nothing on the other.
-	if let Some(manifest) = crate::cargo::manifest_path(&options.cargo).filter(|manifest| !dir.join(manifest).exists())
+	if let Some(manifest) = crate::cargo::manifest_path(&options.cargo)?.filter(|manifest| !dir.join(manifest).exists())
 	{
 		return none(args, side, format!("--manifest-path {manifest}"));
 	}
@@ -1008,6 +1011,7 @@ fn worktree(top: &Path, common: &Path) -> Result<PathBuf, String> {
 /// moves to the same file under `tree`, and one outside it, which would count the same
 /// workspace twice, is refused.
 fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, String> {
+	crate::cargo::manifest_path(args)?;
 	let mut out = Vec::with_capacity(args.len());
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {

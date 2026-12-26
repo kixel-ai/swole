@@ -15,6 +15,8 @@ use serde_json::Value;
 use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
+#[cfg(test)]
+mod manifest_test;
 mod test_targets;
 pub(crate) use test_targets::default_test_targets;
 
@@ -1715,7 +1717,7 @@ pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
 fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
 	let mut cargo = Command::new("cargo");
 	cargo.args(command);
-	if let Some(manifest) = manifest_path(args) {
+	if let Some(manifest) = manifest_path(args)? {
 		cargo.args(["--manifest-path", manifest]);
 	}
 	let mut rest = args.iter();
@@ -2235,8 +2237,28 @@ fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&
 }
 
 /// The manifest Cargo args select, when they name one.
-pub fn manifest_path(args: &[String]) -> Option<&str> {
-	arg_value(args, "--manifest-path")
+pub fn manifest_path(args: &[String]) -> Result<Option<&str>, String> {
+	let mut manifest = None;
+	let mut args = args.iter();
+	while let Some(arg) = args.next() {
+		// The first `--` in this list is Cargo's delimiter before arguments to the
+		// benchmark or test binary. Nothing after it can select Cargo's manifest.
+		if arg == "--" {
+			break;
+		}
+		if arg == "--manifest-path" {
+			manifest = args.next().map(String::as_str);
+			continue;
+		}
+		if let Some(path) = arg.strip_prefix("--manifest-path=") {
+			manifest = Some(path);
+			continue;
+		}
+		if short_manifest(arg) {
+			return Err(format!("unknown argument {arg}: {}", crate::args::SHORT_MANIFEST_HINT));
+		}
+	}
+	Ok(manifest)
 }
 
 fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
@@ -2253,6 +2275,21 @@ fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
 		}
 	}
 	None
+}
+
+/// Whether a short-flag cluster reaches Cargo's `-m` after only boolean flags.
+fn short_manifest(arg: &str) -> bool {
+	let Some(shorts) = arg.strip_prefix('-').filter(|arg| !arg.starts_with('-')) else {
+		return false;
+	};
+	for flag in shorts.bytes() {
+		match flag {
+			b'q' | b'v' | b'r' => {}
+			b'm' => return true,
+			_ => return false,
+		}
+	}
+	false
 }
 
 /// Builds every benchmark target and returns each with how Cargo launches it: `cargo bench` runs each through this executable as
@@ -3764,13 +3801,13 @@ mod tests {
 		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		assert_eq!(
 			manifest_path(&args(&["-p", "a", "--manifest-path", "x/Cargo.toml"])),
-			Some("x/Cargo.toml")
+			Ok(Some("x/Cargo.toml"))
 		);
 		assert_eq!(
 			manifest_path(&args(&["--manifest-path=y/Cargo.toml"])),
-			Some("y/Cargo.toml")
+			Ok(Some("y/Cargo.toml"))
 		);
-		assert_eq!(manifest_path(&args(&["--bench", "v"])), None);
+		assert_eq!(manifest_path(&args(&["--bench", "v"])), Ok(None));
 	}
 
 	#[test]

@@ -189,7 +189,7 @@ impl Request {
 	/// `clippy` and with warnings denied unless `warnings`, or `None` where no manifest is found.
 	pub(crate) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
 		let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-		let start = match crate::cargo::manifest_path(args) {
+		let start = match crate::cargo::manifest_path(args)? {
 			Some(path) => cwd
 				.join(path)
 				.parent()

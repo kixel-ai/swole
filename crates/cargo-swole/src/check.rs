@@ -63,6 +63,7 @@ impl BuildConfig {
 
 	/// Refuses Cargo arguments neither command builds with, before any `--`.
 	pub(crate) fn validate(&self) -> Result<(), String> {
+		crate::cargo::manifest_path(&self.cargo)?;
 		for arg in self.cargo.iter().take_while(|arg| *arg != "--") {
 			let refused = match arg.as_str() {
 				"--doc" => "doc tests are no libtest binary swole can run",

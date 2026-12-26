@@ -414,7 +414,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		.map(|metadata| cargo::metadata_layout(dir, &options.build.cargo, metadata))
 		.transpose()?;
 	if let Some((workspace, target)) = &layout
-		&& settle(dir, &options.build.cargo, workspace, target)
+		&& settle(dir, &options.build.cargo, workspace, target)?
 	{
 		// First-run writes can move missing target directories' observations. Start
 		// again after those writes so metadata and the build share the same inputs.
@@ -931,16 +931,16 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 /// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
 /// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
 /// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
-fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool {
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> Result<bool, String> {
 	let created = !target.is_dir() && std::fs::create_dir_all(target).is_ok();
 	let args = || cargo.iter().take_while(|arg| *arg != "--");
 	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
-		return created;
+		return Ok(created);
 	}
 	// Resolves as the build does, without downloading any crate it may not build.
 	let mut command = Command::new("cargo");
 	command.arg("generate-lockfile");
-	if let Some(path) = cargo::manifest_path(cargo) {
+	if let Some(path) = cargo::manifest_path(cargo)? {
 		command.args(["--manifest-path", path]);
 	}
 	let mut rest = args();
@@ -957,7 +957,7 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
 		.status();
-	created || workspace.join("Cargo.lock").exists()
+	Ok(created || workspace.join("Cargo.lock").exists())
 }
 
 /// Builds the tests of the workspace in `dir`, with `targets` selecting what it builds where the

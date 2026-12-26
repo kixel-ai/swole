@@ -70,6 +70,9 @@ order with `<benchmark>` and `<base>`: `-p`/`--package <name>`, `--bench <name>`
 in `swole sim main -p moq-net --bench varint`. Cargo's other flags go after `--`, following the
 selectors: one given before it fails, naming what to pass instead.
 
+After `--`, use `--manifest-path <path>` for the manifest. Swole refuses Cargo's short `-m`
+spellings there so its metadata and Cargo's build always select the same manifest.
+
 `swole test` and `swole check` [build and run the workspace's tests](#test) rather than its
 benchmarks.
 

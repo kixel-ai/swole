@@ -46,6 +46,8 @@ const AFTER: &[(&str, bool)] = &[
 	("-Z", true),
 ];
 
+pub(crate) const SHORT_MANIFEST_HINT: &str = "name the manifest with --manifest-path <path>";
+
 /// Takes `arg` into `cargo` when it is Cargo's, saying whether it was: a selector, with its value
 /// from `rest`, or `--` and all of `rest`. Any other flag of Cargo's fails with a hint, whose
 /// example is of `command`, the subcommand with what it requires.
@@ -102,7 +104,7 @@ fn hint(command: &str, arg: &str, flag: &str, attached: bool) -> Option<String> 
 		"--message-format" => return Some("swole reads Cargo's messages itself".to_owned()),
 		"--no-run" => return Some("swole list builds the benchmarks without running them".to_owned()),
 		// After `--`, swole would not find the manifest by its short flag.
-		"-m" => return Some("name the manifest with --manifest-path <path>".to_owned()),
+		"-m" => return Some(SHORT_MANIFEST_HINT.to_owned()),
 		_ => {}
 	}
 	let (_, valued) = AFTER.iter().find(|(name, _)| *name == flag)?;
