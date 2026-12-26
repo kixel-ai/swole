@@ -19,3 +19,4 @@ version_group = "swole"
 [[package]]
 name = "cargo-swole"
 version_group = "swole"
+git_release_enable = true

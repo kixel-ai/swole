@@ -3,12 +3,14 @@ name = "swole-macros"
 version.workspace = true
 edition.workspace = true
 description = "The #[bench] attribute of swole"
+documentation = "https://docs.rs/swole-macros"
 # Its own docs are a line; the harness's say what the attribute takes.
 readme = "../swole/README.md"
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords = ["benchmark"]
-categories = ["development-tools::profiling"]
+keywords = ["benchmark", "proc-macro", "profiling"]
+categories = ["development-tools::profiling", "development-tools::testing"]
 
 [lib]
 proc-macro = true

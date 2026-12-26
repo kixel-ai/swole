@@ -3,10 +3,13 @@ name = "swole"
 version.workspace = true
 edition.workspace = true
 description = "Benchmarks as plain functions marked #[bench], counted under swole's simulator and timed by swole"
+documentation = "https://docs.rs/swole"
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords = ["benchmark", "instructions", "perf", "simulator"]
-categories = ["development-tools::profiling"]
+keywords = ["benchmark", "instructions", "perf", "profiling", "simulator"]
+categories = ["development-tools::profiling", "development-tools::testing"]
+exclude = ["benches/**"]
 
 [[bench]]
 harness = false

@@ -2,12 +2,15 @@
 name = "cargo-swole"
 version.workspace = true
 edition.workspace = true
-description = "Count each benchmark's instructions under its own x86_64 simulator, in parallel, and time them with basic perf counters, paired with a base commit's"
+description = "Deterministic Rust benchmarks under SwoleSim (x86_64 simulator), paired wall-clock timing, and assembly diffing"
+documentation = "https://docs.rs/cargo-swole"
 readme = "../../README.md"
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 keywords = ["benchmark", "cargo", "instructions", "perf", "simulator"]
-categories = ["development-tools::cargo-plugins", "development-tools::profiling"]
+categories = ["development-tools::cargo-plugins", "development-tools::profiling", "development-tools::testing"]
+exclude = ["tests/**"]
 
 # Where Crabx's pipeline (binaries.yml) attaches each release's archives, `.tgz` on Windows too.
 [package.metadata.binstall]
