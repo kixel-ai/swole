@@ -123,9 +123,11 @@ pub(super) fn exchange() {
 	cancel(&mut ring, &b);
 	futex(&mut ring);
 	timeouts(&mut ring);
-	overflow();
+	// Run before dropping any other ring. On Linux its teardown can leave the next
+	// blocking syscall interrupted with EINTR.
 	hangup();
 	eof();
+	overflow();
 }
 
 /// Finishing a receive on a closed socket must also complete a pending read of the peer's EOF.
@@ -174,7 +176,7 @@ fn hangup() {
 			.user_data(1),
 	);
 	assert_eq!(ring.submit().unwrap(), 1);
-	// SAFETY: ep and b stay open for both waits, with room for one event.
+	// SAFETY: ep and b stay open for all waits, with room for one event.
 	unsafe {
 		let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
 		let mut event = libc::epoll_event {
@@ -190,7 +192,14 @@ fn hangup() {
 		let mut done = reap(&mut ring);
 		done.sort_unstable();
 		assert_eq!(done, [(1, -libc::ECANCELED, 0), (2, 0, 0)]);
-		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 60_000), 1);
+		let ready = libc::epoll_wait(ep, &mut event, 1, 60_000);
+		assert_ne!(
+			ready,
+			-1,
+			"epoll_wait after cancellation: {}",
+			std::io::Error::last_os_error()
+		);
+		assert_eq!(ready, 1);
 		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
 		assert_eq!(libc::close(ep), 0);
 	}
