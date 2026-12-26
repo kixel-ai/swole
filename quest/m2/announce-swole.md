@@ -18,6 +18,8 @@ Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ also gate announcement on th
 
 Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ add [swolesim-syscall-mem-safety](https://github.com/kixel-ai/swole/pull/462) (fixes guest `brk(u64::MAX)` memory unmapping and translator SIGSEGVs), [remap-cargo-registry](https://github.com/kixel-ai/swole/pull/470) (ships the single pre-announcement `sim` fingerprint shift alongside `sim-function-scoped-counting`), and [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) (`--filter` and fail-loud `harness = true`, now required by `agent-skill`) to `## Required` while preserving [#449](https://github.com/kixel-ai/swole/pull/449)'s decision to keep [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) independent of announcement and keeping the remaining `m2` polish, benchmark, eval, and Nix quests unblocked (rejected: announcing with a known `brk(u64::MAX)` memory-safety bug or shifting `sim` fingerprints again right after announcement; overriding `#449`'s settled independence of `inspect-iced-x86-disasm`).
 
+Decided 2026-12-26 (PR #482 review, W8-P6): ✅ gate announcement on the two pre-announcement breaking cleanup quests ([drop-unused-test-cross-and-time-warp](/quest/m2/drop-unused-test-cross-and-time-warp.md) and [collapse-harness-protocol-and-timer-window](/quest/m2/collapse-harness-protocol-and-timer-window.md)) so `--cross`/`--time-warp` removal, the timed `PROTOCOL` cleanup, and bench report schema v5 (`"timers"` removal) ship before announcing, while keeping the two internal cleanups (`split-preload-sources-and-simplify-build` and `collapse-test-cache-and-build-inputs`) unblocked (rejected: announcing before removing redundant `"timers"` JSON and unused test modes).
+
 Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
 
 - `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
@@ -46,4 +48,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md)
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [counter-max-units-const](/quest/m2/counter-max-units-const.md)
+- [drop-unused-test-cross-and-time-warp](/quest/m2/drop-unused-test-cross-and-time-warp.md)
+- [collapse-harness-protocol-and-timer-window](/quest/m2/collapse-harness-protocol-and-timer-window.md)
 - [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)
