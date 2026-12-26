@@ -215,9 +215,14 @@ pub fn paired(base: &Samples<'_>, head: &Samples<'_>, throughput: [Option<Throug
 /// The paired change from `base` to `head`, a value each pair, as [`paired`] gives it.
 fn change(base: &[f64], head: &[f64]) -> Paired {
 	if base.iter().all(|&b| b > 0.0) {
-		// In logs, so a pair twice as many weighs as one half as many.
-		let ratios = base.iter().zip(head).map(|(b, h)| (h / b).ln()).collect();
-		let ratio = Estimate::median(ratios, ALPHA).map(f64::exp);
+		let ratios = base.iter().zip(head).map(|(b, h)| h / b);
+		let ratio = if head.contains(&0.0) {
+			// In logs, a midpoint between zero and a positive ratio collapses to zero.
+			Estimate::median(ratios.collect(), ALPHA)
+		} else {
+			// In logs, doubling and halving carry equal weight.
+			Estimate::median(ratios.map(f64::ln).collect(), ALPHA).map(f64::exp)
+		};
 		let percent = |ratio: f64| format!("{:+.2}%", (ratio - 1.0) * 100.0);
 		return Paired {
 			change: format!(

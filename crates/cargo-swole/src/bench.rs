@@ -1121,18 +1121,21 @@ trait Side {
 	fn sample(&mut self, iterations: u64) -> Result<Sample, String>;
 }
 
-/// The iterations each sample takes: doubled from one until the timed part of a sample of either
-/// side takes a slice, or the whole sample its most. The samples it takes warm both sides up, and
-/// are dropped.
+/// Double the batch size from one until either side fills a sample on two consecutive passes.
+/// These probes warm up both sides and are discarded.
 fn calibrate(sides: &mut [&mut dyn Side]) -> Result<u64, String> {
-	let mut iterations = 1;
-	loop {
+	let mut fills_sample = |iterations| -> Result<bool, String> {
 		let mut full = false;
 		for side in sides.iter_mut() {
 			let sample = side.sample(iterations)?;
 			full |= Duration::from_nanos(sample.nanos) >= SLICE || sample.wall >= WALL;
 		}
-		if full {
+		Ok(full)
+	};
+	let mut iterations = 1;
+	loop {
+		// Confirm only a full batch. A single preemption can stretch either clock.
+		if fills_sample(iterations)? && fills_sample(iterations)? {
 			return Ok(iterations);
 		}
 		if iterations >= MAX_ITERATIONS {
@@ -1285,7 +1288,7 @@ fn paired(
 }
 
 /// Both processes are set up before either timed sample. Each has already run one call at
-/// startup. Replay calibration through the full batch, as the counter pass does. Draw the timing
+/// startup. Warm up by doubling through the full batch, as the counter pass does. Draw the timing
 /// order independently of the launch order so neither side consistently runs on the warmer CPU.
 fn sample_pair(
 	base: &mut dyn Side,
@@ -2808,6 +2811,25 @@ mod tests {
 		assert!(calibrate(&mut [&mut nothing]).unwrap_err().contains("does nothing"));
 	}
 
+	#[test]
+	fn calibration_recovers_from_a_single_full_probe() {
+		let log = Default::default();
+		let mut spiky = Fake {
+			name: "spiky",
+			nanos: |index| if index == 0 { 2_000_000 } else { 10_000 },
+			step: 0,
+			log: &log,
+		};
+		assert_eq!(calibrate(&mut [&mut spiky]).unwrap(), 128);
+		assert_eq!(
+			log.borrow()
+				.iter()
+				.map(|(_, iterations)| *iterations)
+				.collect::<Vec<_>>(),
+			[1, 1, 2, 4, 8, 16, 32, 64, 128, 128]
+		);
+	}
+
 	/// A time of about a millisecond that a hash of `index` moves by up to half either way.
 	fn noisy(index: usize) -> u64 {
 		let hash = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -2893,8 +2915,8 @@ mod tests {
 		// after it, 80, stops them far short of the cap.
 		assert_eq!(pairs.len(), 80);
 		let log = log.borrow();
-		// Skip calibration and each fresh pair's warm-up.
-		let measured = log[2..].chunks(4).map(|requests| &requests[2..]);
+		// Skip calibration, its confirmation and each fresh pair's warm-up.
+		let measured = log[4..].chunks(4).map(|requests| &requests[2..]);
 		let firsts: Vec<&str> = measured.clone().map(|pair| pair[0].0).collect();
 		assert!(firsts.contains(&"base") && firsts.contains(&"head"), "{firsts:?}");
 		for pair in measured {

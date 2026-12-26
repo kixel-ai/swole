@@ -932,7 +932,7 @@ Windows, each runs its original executable, so a DLL beside it still loads.
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree.
 Both sides' harnesses must speak the runner's wire protocol, as for `sim`. When both sides have
 a benchmark and use the same kind of timer, they calibrate together, doubling until either
-side fills a sample. Then **each pair gets two fresh processes**, one per side. Each runs
+side fills a sample and then confirming that size once. Then **each pair gets two fresh processes**, one per side. Each runs
 one startup call, then warm-up batches doubling from one through the calibrated size,
 even when that size is one. Once both are warm, each takes one measured sample and both
 exit. The runner randomizes launch order, the order of each warm-up batch and measurement
@@ -1170,8 +1170,9 @@ swole's reserved measure names at compile time.
   and 30 ns, the sample contributes 20 ns for a sum and 30 ns for a maximum.
   Each side reports the median of the sample values with its interval, including
   for peaks. Paired changes use the median of each pair's head over base with its
-  interval. If any base sample recorded zero, the change compares the medians,
-  marked within or beyond their intervals.
+  interval. Positive base samples with a zero head use linear paired ratios. If any
+  base sample recorded zero, the change compares the medians, marked within or beyond
+  their intervals.
 
 Sums also have a share per byte or item of declared
 [throughput](../crates/swole/README.md#throughput), such as `turns/item` in `count/item`.

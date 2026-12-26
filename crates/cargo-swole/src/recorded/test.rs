@@ -175,3 +175,20 @@ fn pairs_each_counter_both_sides_recorded() {
 	assert_eq!(late[0].value, 2.0);
 	assert_eq!(late[0].spread, Some((0.0, 4.0)));
 }
+
+#[test]
+fn zero_head_uses_the_linear_midpoint_of_paired_ratios() {
+	let gone = change(&[4.0; 10], &[0.0; 10]);
+	assert_eq!(gone.change, "-100.00% (-100.00% to -100.00%)");
+	assert!(!gone.held);
+
+	// Half the pairs drop to zero, half hold. Comparing the two medians would give -80%.
+	let base = [4.0, 1.0].repeat(5);
+	let half = change(&base, &[0.0, 1.0].repeat(5));
+	assert_eq!(half.change, "-50.00% (-100.00% to +0.00%)");
+	assert!(half.held);
+
+	// With all ratios positive the midpoint between halving and doubling stays at one.
+	let positive = change(&base, &[2.0, 2.0].repeat(5));
+	assert_eq!(positive.change, "+0.00% (-50.00% to +100.00%)");
+}

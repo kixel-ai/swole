@@ -326,6 +326,9 @@ fn read(fd: &OwnedFd) -> Result<u64, String> {
 		.map_err(|e| format!("cannot read a perf counter: {e}"))?;
 	let [count, enabled, running] =
 		std::array::from_fn(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
+	if enabled == 0 {
+		return Err("a perf counter was never enabled (enabled == 0)".to_owned());
+	}
 	// A counter the kernel shared among more events than the PMU holds counted part of the
 	// time, and one on a CPU of another PMU counted none of it: neither is scaled up.
 	if enabled != running {
@@ -371,6 +374,12 @@ mod tests {
 		);
 		// On a CPU of another PMU, so it ran none of it.
 		assert!(read(&counter(&record(0, 500, 0))).is_err());
+	}
+
+	#[test]
+	fn a_counter_that_was_never_enabled_fails_the_run() {
+		let err = read(&counter(&record(0, 0, 0))).unwrap_err();
+		assert!(err.contains("never enabled") && err.contains("enabled == 0"), "{err}");
 	}
 
 	#[test]
