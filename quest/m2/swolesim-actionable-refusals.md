@@ -31,7 +31,3 @@ Implementation guidance:
 - **Tests (`crates/cargo-swole/src/swolesim/dispatch/test.rs`, `tests/integration/run.rs`):**
   - Verify intentional refusals (measured-call `getenv`, measured-call file read, unsupported syscall, non-loopback address, and AVX-512 instruction) do not contain `panicked at crates/`, include the symbolic syscall name where applicable, include a guest symbol when unstripped, and include the targeted recovery hint.
   - Verify existing `dispatch/test.rs` refusal coverage stays green and internal panic formatting remains intact for unexpected translator assertions.
-
-## Related
-
-- [swolesim-stdio-nonblock](/quest/m2/swolesim-stdio-nonblock.md) - also edits `swolesim/dispatch.rs`

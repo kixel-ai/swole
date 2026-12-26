@@ -392,6 +392,11 @@ alone, and a measured call may use it. It stays nonblocking, reports that capaci
 is a `SOCK_SEQPACKET` `socketpair`, over which Rust's `Command` learns of a child's failed exec:
 processes share them, each read or write waits its turn, and a measured call may read neither.
 
+Setup may make an inherited standard stream nonblocking (`FIONBIO` or `F_SETFL`), as libuv does before
+it writes there. `F_GETFL` reports the flag through every copy of the stream, across `dup`, `fork`, and
+`exec`, but the host's pipe stays blocking, so each write goes whole whatever the host's timing.
+Changing the flag in a measured call, or on any other host pipe or socket, fails the run.
+
 These sockets, rings, and nonblocking pipes, and their `epoll`, `eventfd`, `socketpair`, and
 `inotify` files stay with the process that opened them. A forked child may close its copy of each descriptor (one by one
 or with `close_range`), read or set its close-on-exec flag, and exec once every copy is

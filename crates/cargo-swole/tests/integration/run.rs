@@ -227,9 +227,10 @@ fn fixture() {
 			}
 			return;
 		}
-		"nonblocking" => {
-			// SAFETY: FIONBIO reads one int.
-			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
+		"unread" => {
+			let mut unread = 0;
+			// SAFETY: FIONREAD writes one int.
+			unsafe { libc::ioctl(1, libc::FIONREAD, &mut unread) };
 			return;
 		}
 		"uring" | "uring-parked" => {
@@ -275,6 +276,7 @@ fn fixture() {
 			return;
 		}
 		case if case.starts_with("uring-") => return uring::refuse(case),
+		case if case.starts_with("stdio-") => return stdio::fixture(case),
 		case if case.starts_with("order-") => return case["order-".len()..].bytes().for_each(ordered),
 		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
@@ -4885,6 +4887,7 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 
 mod reactor;
 mod runtime;
+mod stdio;
 mod throughput;
 mod uring;
 
@@ -5206,13 +5209,56 @@ fn reject_epoll(case: &str, expected: &str) {
 
 #[test]
 fn swolesim_refuses_nonterminal_ioctls() {
-	let dir = scratch("swolesim-nonblocking");
-	let out = command(&dir, "nonblocking", "", &[]).output().unwrap();
+	let dir = scratch("swolesim-unread");
+	let out = command(&dir, "unread", "", &[]).output().unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
-		!out.status.success() && err.contains("unsupported ioctl request 0x5421"),
+		!out.status.success() && err.contains("unsupported ioctl request 0x541b"),
 		"{err}"
 	);
+}
+
+/// A guest's standard streams take `O_NONBLOCK` as Linux's do, and what it prints and its exit
+/// status match a native run's, though each write there goes whole.
+#[test]
+fn swolesim_emulates_nonblocking_standard_streams() {
+	let dir = scratch("swolesim-stdio");
+	for case in ["stdio-shared", "stdio-whole"] {
+		let out = bench(&dir, case, "", &[]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		let kept = err
+			.split_once("its output kept in ")
+			.and_then(|(_, rest)| rest.lines().next())
+			.unwrap_or_else(|| panic!("{case}: {err}"));
+		assert!(err.contains("SwoleSim failed (exit status: 7)"), "{case}: {err}");
+		let [stdout, stderr] = ["stdout", "stderr"].map(|name| std::fs::read(Path::new(kept).join(name)).unwrap());
+		if case == "stdio-whole" {
+			assert_eq!(stdout.len(), stdio::WHOLE);
+			continue;
+		}
+		let native = Command::new(std::env::current_exe().unwrap())
+			.env(FIXTURE, case)
+			.output()
+			.unwrap();
+		assert_eq!(native.status.code(), Some(7), "{native:?}");
+		assert_eq!(
+			String::from_utf8_lossy(&stdout),
+			String::from_utf8_lossy(&native.stdout)
+		);
+		assert_eq!(
+			String::from_utf8_lossy(&stderr),
+			String::from_utf8_lossy(&native.stderr)
+		);
+	}
+}
+
+#[test]
+fn swolesim_refuses_other_nonblocking_descriptors() {
+	reject_epoll("stdio-measured", "its measured call made descriptor 1 nonblocking");
+	reject_epoll("stdio-measured-fcntl", "its measured call queried descriptor 1");
+	reject_epoll("stdio-append", "unsupported status flags on standard stream 1");
+	reject_epoll("stdio-closed", "which is not a standard stream");
+	reject_epoll("stdio-closed-fcntl", "which is not a file");
 }
 
 /// A program's shell forks and execs `env`, which execs one process, then execs a shell in its

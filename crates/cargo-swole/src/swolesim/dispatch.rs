@@ -680,6 +680,24 @@ impl Dbt {
 		self.socket_fds.remove(&fd);
 		self.virtual_fds.remove(&fd);
 		self.launch.pipes.remove(&fd);
+		self.launch.stdio.remove(&fd);
+	}
+
+	/// Tracks `new` as the copy of `old` the host just made, sharing its open file.
+	fn duplicated(&mut self, old: i32, new: i32, flags: i32) {
+		self.forget(new);
+		self.reactor.duplicate(old, new, flags);
+		if let Some(&pipe) = self.launch.pipes.get(&old) {
+			self.launch.pipes.insert(new, pipe);
+		}
+		if self.launch.stdio.contains(&old) {
+			self.launch.stdio.insert(new);
+		}
+		for set in [&mut self.file_fds, &mut self.written_fds, &mut self.socket_fds] {
+			if set.contains(&old) {
+				set.insert(new);
+			}
+		}
 	}
 
 	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
@@ -1568,6 +1586,23 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			return Ok(yielded(s, next));
 		}
 		libc::SYS_sched_yield => return Ok(yielded(s, next)),
+		// A guest thread runs under Linux's default policy, whose only priority is zero, whatever the
+		// runner's. V8's mutexes ask when threads contend for one.
+		libc::SYS_sched_getscheduler | libc::SYS_sched_getparam => {
+			let pid = a[0] as i32;
+			if pid < 0 || nr as i64 == libc::SYS_sched_getparam && a[1] == 0 {
+				return Err(-(libc::EINVAL as i64));
+			}
+			if pid != 0 && pid as u64 != vpid && !d.threads.contains_key(&(pid as u64)) {
+				return Err(-(libc::ESRCH as i64));
+			}
+			if nr as i64 == libc::SYS_sched_getparam {
+				d.prepare_output(a[1], 4)?;
+				// SAFETY: a sched_param holds one int, checked above.
+				unsafe { (a[1] as *mut i32).write_unaligned(0) };
+			}
+			i64::from(libc::SCHED_OTHER)
+		}
 		libc::SYS_sched_getaffinity => {
 			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
 				return Err(-(libc::ESRCH as i64));
@@ -1972,6 +2007,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					.chain(d.socket_fds.iter().copied())
 					.chain(d.virtual_fds.keys().copied())
 					.chain(d.launch.pipes.keys().copied())
+					.chain(d.launch.stdio.iter().copied())
 					.filter(|&fd| within(fd))
 					.collect();
 				for fd in closed {
@@ -2019,16 +2055,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			};
 			let new = ret as i32;
 			if ret >= 0 && old != new {
-				d.forget(new);
-				d.reactor.duplicate(old, new, flags);
-				if let Some(&pipe) = d.launch.pipes.get(&old) {
-					d.launch.pipes.insert(new, pipe);
-				}
-				for set in [&mut d.file_fds, &mut d.written_fds, &mut d.socket_fds] {
-					if set.contains(&old) {
-						set.insert(new);
-					}
-				}
+				d.duplicated(old, new, flags);
 			}
 			ret
 		}
@@ -2044,6 +2071,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		// The guest copies through its own reads and writes instead, which carry the same bytes.
 		libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice => -(libc::ENOSYS as i64),
 		libc::SYS_lseek | libc::SYS_pread64 if d.launch.pipes.contains_key(&(a[0] as i32)) => -(libc::ESPIPE as i64),
+		libc::SYS_lseek if d.launch.stdio.contains(&(a[0] as i32)) => -(libc::ESPIPE as i64),
 		libc::SYS_read | libc::SYS_recvfrom if d.launch.pipes.contains_key(&(a[0] as i32)) => {
 			assert!(d.mode == 0, "its measured call read from a pipe");
 			assert!(
@@ -2197,8 +2225,13 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		// The guest leads its own process group and session.
 		libc::SYS_getpgrp => vpid as i64,
 		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
-		libc::SYS_write | libc::SYS_writev if matches!(a[0], 1 | 2) => raw(nr, a),
-		libc::SYS_write | libc::SYS_writev | libc::SYS_pwrite64 => written(d, nr, a),
+		libc::SYS_write | libc::SYS_writev if matches!(a[0], 1 | 2) || d.launch.stdio.contains(&(a[0] as i32)) => {
+			match write_whole(d, nr, a)? {
+				Written { done: 0, stopped, .. } => stopped,
+				Written { done, .. } => done,
+			}
+		}
+		libc::SYS_write | libc::SYS_writev | libc::SYS_pwrite64 => written(d, nr, a)?,
 		libc::SYS_ftruncate => {
 			let fd = a[0] as i32;
 			let path = observe::fd_path(fd);
@@ -2321,18 +2354,45 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
 			let fd = a[0] as i32;
 			match a[1] as i32 {
+				libc::F_GETFL if d.launch.stdio.contains(&fd) => stdio_flags(fd),
+				libc::F_SETFL if d.launch.stdio.contains(&fd) => {
+					let flags = a[2] as i32;
+					assert_eq!(
+						flags & (libc::O_APPEND | libc::O_ASYNC | libc::O_DIRECT | libc::O_NOATIME),
+						0,
+						"unsupported status flags on standard stream {fd}"
+					);
+					set_stdio_nonblock(fd, flags & libc::O_NONBLOCK != 0)
+				}
 				// Close-on-exec decides only what an exec passes on, which the host applies as
 				// Linux would.
-				libc::F_GETFD | libc::F_SETFD | libc::F_GETFL => {}
+				libc::F_GETFD | libc::F_SETFD | libc::F_GETFL => raw(nr, a),
 				// A non-blocking pipe or socket would return what the host's timing left in it; a
 				// file's reads return the same bytes either way.
-				libc::F_SETFL => assert!(
-					d.file_fds.contains(&fd) || d.written_fds.contains(&fd),
-					"unsupported F_SETFL on guest descriptor {fd}, which is not a file"
-				),
+				libc::F_SETFL => {
+					assert!(
+						d.file_fds.contains(&fd) || d.written_fds.contains(&fd),
+						"unsupported F_SETFL on guest descriptor {fd}, which is not a file"
+					);
+					raw(nr, a)
+				}
+				libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => {
+					assert!(
+						!d.virtual_fds.contains_key(&fd),
+						"unsupported dup of a virtual guest file"
+					);
+					// The guest's limit, not the host's, bounds the lowest number it may ask for.
+					if u64::from(a[2] as u32) >= d.launch.nofile_soft {
+						return Err(-(libc::EINVAL as i64));
+					}
+					let ret = raw(nr, a);
+					if ret >= 0 {
+						d.duplicated(fd, ret as i32, 0);
+					}
+					ret
+				}
 				op => panic!("unsupported fcntl operation {op}"),
 			}
-			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
 			// No guest descriptor is a terminal, whatever the runner's are.
@@ -2343,6 +2403,18 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			| libc::TIOCGPGRP
 			| libc::TIOCSCTTY
 			| libc::TIOCSPGRP => -(libc::ENOTTY as i64),
+			// libuv makes a standard stream nonblocking before it writes there.
+			libc::FIONBIO => {
+				let fd = a[0] as i32;
+				assert!(d.mode == 0, "its measured call made descriptor {fd} nonblocking");
+				assert!(
+					d.launch.stdio.contains(&fd),
+					"unsupported FIONBIO on guest descriptor {fd}, which is not a standard stream"
+				);
+				d.mem.access(a[2], 4, libc::PROT_READ)?;
+				// SAFETY: FIONBIO takes one guest int, checked above.
+				set_stdio_nonblock(fd, unsafe { (a[2] as *const i32).read_unaligned() } != 0)
+			}
 			_ => panic!("unsupported ioctl request {:#x}", a[1]),
 		},
 		libc::SYS_set_robust_list => 0,
@@ -2430,6 +2502,28 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		}
 		_ => panic!("unsupported syscall {nr}"),
 	}))
+}
+
+/// The host flag that records a standard stream's `O_NONBLOCK`. The host's pipe stays blocking, so
+/// its reader's timing never cuts a write short, and the flag lives in the pipe's open file, which
+/// the kernel shares with every copy a dup, a fork, or an `execve` makes, as Linux shares the
+/// guest's own. A pipe ignores `O_APPEND`, and the runner's end has flags of its own.
+const STDIO_NONBLOCK: i32 = libc::O_APPEND;
+
+/// `F_GETFL` of the standard stream `fd`.
+fn stdio_flags(fd: i32) -> i64 {
+	let flags = raw(libc::SYS_fcntl as u64, [fd as u64, libc::F_GETFL as u64, 0, 0, 0, 0]);
+	assert!(flags >= 0, "cannot read the flags of standard stream {fd}: {flags}");
+	let marked = flags as i32 & STDIO_NONBLOCK != 0;
+	flags & !i64::from(STDIO_NONBLOCK) | i64::from(libc::O_NONBLOCK * i32::from(marked))
+}
+
+fn set_stdio_nonblock(fd: i32, nonblock: bool) -> i64 {
+	let flags = STDIO_NONBLOCK * i32::from(nonblock);
+	raw(
+		libc::SYS_fcntl as u64,
+		[fd as u64, libc::F_SETFL as u64, flags as u64, 0, 0, 0],
+	)
 }
 
 /// Makes a host pipe or socketpair, whose two descriptors the kernel writes at `out`.
@@ -2622,7 +2716,7 @@ fn uninterrupted(nr: u64, args: [u64; 6]) -> i64 {
 
 /// A write, which only setup makes, to a file it opened to write, whole or failing the run: how
 /// much a write took is no input the series names.
-fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
+fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> Result<i64, i64> {
 	let fd = a[0] as i32;
 	let path = observe::fd_path(fd);
 	assert!(d.mode == 0, "its measured call wrote {}", path.display());
@@ -2630,17 +2724,35 @@ fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
 		d.written_fds.contains(&fd),
 		"unsupported write to guest descriptor {fd}"
 	);
+	let Written { done, len, stopped } = write_whole(d, nr, a)?;
+	assert_eq!(
+		done,
+		len,
+		"setup's write to {} stopped after {done} of {len} bytes ({stopped})",
+		path.display()
+	);
+	Ok(done)
+}
+
+/// How much of a write's `len` bytes the host took, and what its last call returned.
+struct Written {
+	done: i64,
+	len: i64,
+	stopped: i64,
+}
+
+/// Writes all of the guest's bytes, however the host's signals and timing split them, until the
+/// host refuses the rest.
+fn write_whole(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<Written, i64> {
 	let mut vectors = Vec::new();
 	if nr as i64 == libc::SYS_writev {
 		if a[2] > libc::UIO_MAXIOV as u64 {
-			return -(libc::EINVAL as i64);
+			return Err(-(libc::EINVAL as i64));
 		}
 		let Some(bytes) = a[2].checked_mul(size_of::<libc::iovec>() as u64) else {
-			return -(libc::EINVAL as i64);
+			return Err(-(libc::EINVAL as i64));
 		};
-		if let Err(e) = d.mem.access(a[1], bytes, libc::PROT_READ) {
-			return e;
-		}
+		d.mem.access(a[1], bytes, libc::PROT_READ)?;
 		for i in 0..a[2] as usize {
 			// SAFETY: checked the entire guest iovec array. Advance only our private copy.
 			vectors.push(unsafe { (a[1] as *const libc::iovec).add(i).read_unaligned() });
@@ -2654,18 +2766,17 @@ fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
 	let mut len = 0i64;
 	for v in &vectors {
 		let Ok(size) = i64::try_from(v.iov_len) else {
-			return -(libc::EINVAL as i64);
+			return Err(-(libc::EINVAL as i64));
 		};
 		let Some(total) = len.checked_add(size) else {
-			return -(libc::EINVAL as i64);
+			return Err(-(libc::EINVAL as i64));
 		};
 		len = total;
-		if let Err(e) = d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ) {
-			return e;
-		}
+		d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
 	}
 	let mut pending = vectors.as_mut_slice();
 	let mut done = 0;
+	let mut stopped = 0;
 	while done < len {
 		let mut args = a;
 		if nr as i64 == libc::SYS_writev {
@@ -2676,17 +2787,16 @@ fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
 			args[2] = pending[0].iov_len as u64;
 			if nr as i64 == libc::SYS_pwrite64 {
 				let Some(offset) = a[3].checked_add(done as u64) else {
-					return -(libc::EOVERFLOW as i64);
+					return Err(-(libc::EOVERFLOW as i64));
 				};
 				args[3] = offset;
 			}
 		}
 		let ret = uninterrupted(nr, args);
-		assert!(
-			ret > 0,
-			"setup's write to {} stopped after {done} of {len} bytes ({ret})",
-			path.display()
-		);
+		stopped = ret;
+		if ret <= 0 {
+			break;
+		}
 		done += ret;
 		let mut n = ret as usize;
 		while let Some(v) = pending.first_mut() {
@@ -2699,7 +2809,7 @@ fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
 			pending = &mut pending[1..];
 		}
 	}
-	done
+	Ok(Written { done, len, stopped })
 }
 
 /// The name an `AF_UNIX` address holds, and whether it is abstract.

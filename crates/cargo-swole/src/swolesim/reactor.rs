@@ -261,11 +261,15 @@ impl Reactor {
 
 	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
 		let fd = fd as i32;
-		let Some(target) = self.get(fd) else {
-			panic!("epoll_ctl on host descriptor {fd}")
-		};
 		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
 			return INVALID;
+		};
+		let Some(target) = self.get(fd) else {
+			// libuv drops each stream it closes, watched or not, and no epoll watches the host's.
+			if op as i32 == libc::EPOLL_CTL_DEL && d.launch.stdio.contains(&fd) {
+				return -(libc::ENOENT as i64);
+			}
+			panic!("epoll_ctl on host descriptor {fd}")
 		};
 		assert!(!matches!(target.file.kind, Kind::Poll(_)), "unsupported nested epoll");
 		let mut watches = watches.borrow_mut();

@@ -350,6 +350,24 @@ fn startup_queries_answer_from_the_guest() {
 		0,
 	];
 	assert_eq!(call(&mut d, s, libc::SYS_prctl, name), -(libc::EINVAL as i64));
+	// SAFETY: the page is this test's.
+	unsafe { (out as *mut i32).write_volatile(-1) };
+	assert_eq!(call(&mut d, s, libc::SYS_sched_getparam, [0, out, 0, 0, 0, 0]), 0);
+	assert_eq!(words()[0] as i32, 0, "the default policy's only priority");
+	for (args, expected) in [
+		([1, 0, 0, 0, 0, 0], i64::from(libc::SCHED_OTHER)),
+		([d.vpid(), 0, 0, 0, 0, 0], i64::from(libc::SCHED_OTHER)),
+		([2, 0, 0, 0, 0, 0], -i64::from(libc::ESRCH)),
+		([-1i64 as u64, 0, 0, 0, 0, 0], -i64::from(libc::EINVAL)),
+	] {
+		assert_eq!(call(&mut d, s, libc::SYS_sched_getscheduler, args), expected);
+	}
+	let limit = [out, libc::F_DUPFD as u64, 1024, 0, 0, 0];
+	assert_eq!(
+		call(&mut d, s, libc::SYS_fcntl, limit),
+		-i64::from(libc::EINVAL),
+		"the guest's limit"
+	);
 	let pidfd = [d.vpid(), 0, 0, 0, 0, 0];
 	assert_eq!(call(&mut d, s, libc::SYS_pidfd_open, pidfd), -(libc::ENOSYS as i64));
 }
