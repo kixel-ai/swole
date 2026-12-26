@@ -4,7 +4,7 @@
 
 `cargo-swole` builds only one version of `object` (`0.41.1`), parses each ELF once instead of twice in `sampling` and `swolesim::symbols`, compiles `addr2line` and `rustc-demangle` on Linux alone, and limits `object` on each OS to its native binary format (`elf` on Linux, `macho` on macOS, `pe` on Windows) while keeping `swole bench --report`'s `text_bytes` working on every host.
 
-Non-goals: dropping `text_bytes` (`inspect::Texts`) from macOS or Windows `swole bench --report`; dropping compressed DWARF support if distro `libc` debuginfo uses compressed sections; removing `swole test` dependencies (owned by [retire-swole-test](/quest/m2/retire-swole-test.md)).
+Non-goals: dropping `text_bytes` (`inspect::Texts`) from macOS or Windows `swole bench --report`; dropping compressed DWARF support if distro `libc` debuginfo uses compressed sections; removing `swole test` dependencies.
 
 ## Plan
 

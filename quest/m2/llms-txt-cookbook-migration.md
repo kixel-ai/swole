@@ -47,4 +47,3 @@ Implementation guidance:
 ## Related
 
 - [cold-start-llm-eval](/quest/m2/cold-start-llm-eval.md) - empirically tests these docs against fresh agents
-- [retire-swole-test](/quest/m2/retire-swole-test.md) - later removes the demoted `## Test`/`## Check` sections

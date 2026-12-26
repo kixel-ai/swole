@@ -29,7 +29,7 @@ Baseline: 2026-12-22, main at `662d6d4` (with the fixes landed in this audit).
   - Narrowing `tokio` dev-dependency features from `"full"`: `tokio` builds in `2.60 s` off the critical path behind `cargo-swole`'s `5.90 s` + `7.39 s` units.
 - Check first:
   - Verify post-merge `Queue` (`queue-build.yml`), `Check` (`macos`), and `nix-cache` timings reflect the unit-test (`~20 s`), `swolesim` integration (`~10-14 s`), and Nix closure (`1.4 GiB` -> `101.9 MiB`) wins, plus `#422` (`nix-cache` scoping + `Release` glibc 2.28 fix) and `#423` (`tombi`).
-  - Whether `just test` still stays on plain `cargo test` (decided 2026-12-12 in [kixel-ai/swole#325](https://github.com/kixel-ai/swole/pull/325)) and whether [retire-swole-test](/quest/m2/retire-swole-test.md) has landed to shed `swole test` binaries/deps (`ureq`, `landlock`, `mbx-cache-protocol`, `test-preload.so` `64 KB`) and test time.
+  - Whether `just test` still stays on plain `cargo test` (decided 2026-12-12 in [kixel-ai/swole#325](https://github.com/kixel-ai/swole/pull/325)) and whether `swole test` dependencies (`ureq`, `landlock`, `mbx-cache-protocol`, `test-preload.so` `64 KB`) still contribute materially to build and test cost.
   - Whether `nix develop --command bash -c 'command -v cargo'` is still `mbx`'s shim and fixture builds still hit `mbx`'s cache without recurring `504` pack-upload timeouts.
 
 ## Role

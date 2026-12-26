@@ -2,13 +2,13 @@
 
 ## Goal
 
-Fix the verified correctness and resilience bugs in the live `swole test` bridge currently used by `moq` and `rind` (remote blob upload `409`/`412` cache disablement, interrupt-vs-spawn orphan process groups, unlocked local manifest updates, opaque sandbox `EACCES` errors, `EINTR` trace-write aborts, and Linux `getentropy(NULL)` segfaults) without investing in structural refactors that [retire-swole-test](/quest/m2/retire-swole-test.md) will delete.
+Fix the verified correctness and resilience bugs in the live `swole test` runner currently used by `moq` and `rind` (remote blob upload `409`/`412` cache disablement, interrupt-vs-spawn orphan process groups, unlocked local manifest updates, opaque sandbox `EACCES` errors, `EINTR` trace-write aborts, and Linux `getentropy(NULL)` segfaults) without expanding scope into structural refactors.
 
-Non-goals: replacing `landlock` with raw syscalls or optimizing `swole test`/`swole check` startup subprocesses (`cargo::probe`, `mbx settings`, redundant `workspace_root`/`io_uring`), which are dropped because `retire-swole-test` deletes `swole test` once `vango test` reaches parity.
+Non-goals: replacing `landlock` with raw syscalls or optimizing `swole test`/`swole check` startup subprocesses (`cargo::probe`, `mbx settings`, redundant `workspace_root`/`io_uring`), which stay out of scope for this correctness pass (`retire-swole-test` was dropped on 2026-12-26 after `kixel-ai/rust2` was archived; file separate quests if startup or `landlock` work is prioritized later).
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-plan`, delegated): ✅ fix only concrete live correctness bugs in `swole test` affecting active `moq`/`rind` runs today, while dropping `swole test` startup optimizations and `landlock` replacement ahead of [retire-swole-test](/quest/m2/retire-swole-test.md) (rejected: leaving concurrent `mbx` cache-disabling and Ctrl-C orphan process bugs unfixed while `vango test` is still unbuilt; rewriting `landlock` or `check.rs` startup for a retiring bridge).
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated; updated 2026-12-26 when `retire-swole-test` was dropped after `kixel-ai/rust2` was archived): ✅ fix only concrete live correctness bugs in `swole test` affecting active `moq`/`rind` runs today, keeping startup optimizations and `landlock` replacement out of scope for this PR (rejected: leaving concurrent `mbx` cache-disabling and Ctrl-C orphan process bugs unfixed; folding unrelated startup/sandbox rewrites into this bug-fix quest).
 
 Implementation guidance:
 
@@ -25,7 +25,3 @@ Implementation guidance:
   - Retry `EINTR` in `test_shim::cache::Record::emit` (`test_shim.rs:501`) instead of fatally aborting on an interrupted trace `write()`.
   - Add the missing `buf.is_null() && len > 0` check returning `EFAULT` in Linux `preload.rs`'s `getentropy` (`preload.rs:220-231`, matching `getrandom` and macOS `test_interpose.rs:150`).
 - **Tests:** Add unit/integration tests covering `put_blob` `409`/`412` responses, concurrent local manifest merges, sandbox error path reporting, and Linux `getentropy(NULL, 16)` returning `EFAULT`.
-
-## Related
-
-- [retire-swole-test](/quest/m2/retire-swole-test.md) - will later remove `swole test` once `vango test` reaches parity

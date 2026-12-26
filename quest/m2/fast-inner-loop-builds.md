@@ -26,4 +26,3 @@ Implementation guidance:
 ## Related
 
 - [audit-cost](/quest/m3/audit-cost.md) - records baseline build/CI timings
-- [retire-swole-test](/quest/m2/retire-swole-test.md) - will later delete the `test_shim`/`test_interpose` entries from `build.rs`
