@@ -15,7 +15,7 @@ use serde_json::Number;
 
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
-use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, recorded, work};
+use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, perf, recorded, select, work};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
 /// resolution vanish in it, short enough that a pair's two samples see the same host and that a
@@ -133,7 +133,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			Some(by_name(cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?))
+			Some(by_name(cargo::jobs(&checkout.dir, &options.build_args(&cargo, false))?))
 		}
 		Some((checkout, None)) => {
 			eprintln!(
@@ -147,7 +147,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let after = match head {
 		Some(cargo) => {
 			eprintln!("swole: building the working tree");
-			by_name(cargo::jobs(Path::new("."), &cargo::Build { args: &cargo })?)
+			by_name(cargo::jobs(Path::new("."), &options.build_args(&cargo, true))?)
 		}
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so times none");
@@ -233,9 +233,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut changes: BTreeMap<String, BTreeMap<String, metrics::Paired>> = BTreeMap::new();
 	// The benchmarks beside which another thread ran, on either side, whose counters, when the
 	// host has them, every thread inherited.
-	let mut threaded = std::collections::BTreeSet::new();
+	let mut threaded = BTreeSet::new();
 	// The benchmarks whose counters every thread inherited, on either side.
-	let mut every = std::collections::BTreeSet::new();
+	let mut every = BTreeSet::new();
 	// Whether another thread ran beside each benchmark, where every side was watched or one
 	// was seen threaded.
 	let mut seen = BTreeMap::new();
@@ -1087,21 +1087,6 @@ fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 			(cargo::key(name), job)
 		})
 		.collect()
-}
-
-/// The benchmarks of `names` whose `key` one of `wanted` has, or all without `wanted`, failing
-/// naming each wanted benchmark none is.
-fn select(
-	mut names: BTreeSet<String>,
-	wanted: Option<&BTreeSet<String>>,
-	key: fn(&str) -> String,
-) -> Result<BTreeSet<String>, String> {
-	if let Some(wanted) = wanted {
-		missing(wanted, |name| names.contains(&key(name)))?;
-		let wanted: BTreeSet<String> = wanted.iter().map(|name| key(name)).collect();
-		names.retain(|name| wanted.contains(name));
-	}
-	Ok(names)
 }
 
 /// One sample of one side.
@@ -3199,19 +3184,20 @@ mod tests {
 	#[test]
 	fn selects_a_benchmark_named_with_backslashes() {
 		let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+		let exact = |names: &[&str]| crate::Benchmarks::Exact(set(names));
 		let portable = |name: &str| name.replace('\\', "/");
 		let names = set(&["benches/a.rs::f", "benches/b.rs::f"]);
 		assert_eq!(
-			select(names.clone(), Some(&set(&[r"benches\a.rs::f"])), portable),
+			select(names.clone(), Some(&exact(&[r"benches\a.rs::f"])), portable),
 			Ok(set(&["benches/a.rs::f"]))
 		);
 		assert_eq!(select(names.clone(), None, portable), Ok(names.clone()));
 		assert_eq!(
-			select(names.clone(), Some(&set(&[r"benches\c.rs::f"])), portable),
+			select(names.clone(), Some(&exact(&[r"benches\c.rs::f"])), portable),
 			Err(r"no benchmark is named benches\c.rs::f".to_owned())
 		);
 		// Off Windows, a backslash is part of the name.
-		assert!(select(names, Some(&set(&[r"benches\a.rs::f"])), str::to_owned).is_err());
+		assert!(select(names, Some(&exact(&[r"benches\a.rs::f"])), str::to_owned).is_err());
 	}
 
 	#[test]

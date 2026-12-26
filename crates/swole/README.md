@@ -251,7 +251,9 @@ run each case once, in name order, as a native check. For measurements, `swole s
 each case in its own SwoleSim process on x86_64 Linux. `swole bench` times repeated calls
 on the host and collects the hardware counters it can access.
 
-Use `swole list` to see case names without running setup or the benchmarks. To run a subset,
-pass `--benchmarks <file>` to `sim` or `bench` with one name per line. The runner handles
+Use `swole list` to see case names without running setup or the benchmarks. On `list`,
+`sim` and `bench`, repeat `--filter <pattern>` to select names containing any pattern,
+or use `--benchmarks <file|->` for exact names, one per line from a file or stdin.
+The runner handles
 the [wire protocol](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#wire-protocol)
 and tells you which crate to upgrade if the versions are incompatible.

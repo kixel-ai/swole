@@ -118,7 +118,7 @@ pub(crate) fn default_test_targets(dir: &Path, args: &[String], metadata: &Value
 }
 
 /// Cargo tree accepts Cargo test's package and feature selectors, with `--all` spelled `--workspace`.
-fn selectors(args: &[String]) -> Vec<String> {
+pub(super) fn selectors(args: &[String]) -> Vec<String> {
 	let mut selectors = Vec::new();
 	let mut rest = args.iter();
 	while let Some(arg) = rest.next() {

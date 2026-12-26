@@ -48,11 +48,11 @@ Run `swole --help` for the installed runner's full command and option list; ever
 also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
 
 ```text
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--json | --all-details] [<selectors>] [-- <cargo bench args>]
+swole sim [<base>] [--filter <pattern>... | --benchmarks <file|->] [--allow-missing] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
+swole bench [<base>] [<selectors>] [--filter <pattern>... | --benchmarks <file|->] [--out metrics.json] [--report <file>] [--json | --all-details] [-- <cargo bench args>]
 swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]
 swole inspect [--json] --native <benchmark> [<selectors>] [-- <cargo bench args>]
-swole list [--json] [<selectors>] [-- <cargo bench args>]   # by default, each benchmark's name a line, as --benchmarks reads them
+swole list [--json] [--filter <pattern>... | --benchmarks <file|->] [<selectors>] [-- <cargo bench args>]   # one name per line, none run
 swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--shuffle <seed>] [--ignored] [--no-cache] [-- <cargo test args>]
 swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>]
@@ -77,6 +77,40 @@ spellings there so its metadata and Cargo's build always select the same manifes
 benchmarks.
 
 `cargo swole <command>` is the same as `swole <command>`.
+
+## Selecting benchmarks
+
+`sim`, `bench`, and `list` take either repeatable `--filter <pattern>` (also `--filter=<pattern>`)
+or `--benchmarks <file>`. A filter selects **every** name containing its literal, case-sensitive
+pattern. Multiple filters select their union. The file selects exact names, one per line, ignoring
+blank lines and surrounding whitespace. Use `--benchmarks -` to read that list once from stdin.
+If you repeat `--benchmarks`, the last list selects the benchmarks.
+
+```sh
+swole list --filter benches/encode.rs:: --filter=decode
+swole sim HEAD --filter encode
+printf '%s\n' 'crates/net/benches/encode.rs::packet' | swole bench --benchmarks -
+```
+
+Each pattern or exact name must match at least once, on either side for a comparison.
+Standalone `sim --allow-missing` reports missing selectors and counts the rest. Selecting
+nothing fails even with that flag. Use exact names for a bisect.
+
+When every selector starts with a known benchmark source path followed by `::`, swole
+uses Cargo metadata in each checkout to narrow the build. Exact names use the full
+workspace-relative path. A filter such as `benches/encode.rs::` keeps targets in **every**
+default member whose source path ends that way. An unknown path, a matching submodule file
+under another benchmark directory or a plain substring keeps normal discovery. For sources
+included from outside the benchmark directories, pass `-- --benches` to force full discovery.
+Explicit Cargo package, workspace or target selectors take precedence.
+Before dropping packages, swole checks that `cargo tree` resolves the same features for
+all retained dependencies. Otherwise it keeps the default packages. Swole leaves
+`required-features` to Cargo and never enables features to satisfy a selector.
+
+`sim --out` keeps the full Cargo build so a bisect's subset has the same metric series as
+the full run. The [environment hash](#what-a-benchmark-reads) includes variables read by
+every compiled unit. A narrower build can therefore change the `env` and `build_variables`
+reported by `sim --report` and the environment note in a comparison.
 
 ## Test
 
@@ -298,8 +332,11 @@ request. A breaking change to the environment, stdout or client requests raises 
 once between published releases. Releases that keep it pair freely. Then each benchmark runs alone in
 its own SwoleSim process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
-args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run
-left with no benchmark at all fails.
+args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr.
+In a package depending on `swole`, a target with Cargo's default `harness = true` that prints
+no swole protocol fails discovery in the working tree. Add `harness = false` to its `[[bench]]`
+entry in `Cargo.toml` and call `swole::main()`. On a comparison's base, including `--base-dir`,
+swole names the target on stderr and skips it. A run left with no benchmark at all fails.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the
@@ -309,7 +346,7 @@ runner a config or the environment sets for a target being built, by its triple 
 for any other target, such as a `wasm32-unknown-unknown` runner on a native build, is left
 alone. Once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint reads from the
 environment, fails the run too, as does an argument for the targets after Cargo's own `--`, which
-the harness does not take: `--benchmarks` chooses benchmarks.
+the harness does not take. Choose benchmarks with `--filter` or `--benchmarks`.
 
 Elsewhere, `sim` counts the programs `--program` names, each a shell command whose program brackets its
 benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
@@ -351,7 +388,7 @@ added, or after a rename, keeps its other suspects' counts, and Kixel Quest read
 `metrics.json` lacks as unmeasured. rust2's [`sim` workflow](https://github.com/kixel-ai/rust2/blob/main/.github/workflows/valgrind.yml)
 passes it with the benchmarks a bisect dispatches it with. A compare fails on such a
 name only when neither side has it, since a change may add or remove a benchmark. A program's benchmarks all
-run even when `--benchmarks` names only some; a Cargo benchmark runs only when named.
+run even when a filter or exact list selects only some. Only selected Cargo benchmarks run.
 
 One process may dump several benchmarks. Each `DUMP_STATS_AT` empties the
 [simulated caches](#simulated-cycles) and forgets the predictor's branches, so the next starts cold
@@ -713,7 +750,7 @@ library's AVX-512 IFMA kernel, counts its fallback; code built to require one fa
 it reaches an instruction SwoleSim cannot trace. A harness benchmark whose args check one lists
 natively and not under SwoleSim, so `sim` lists each harness target under SwoleSim too, and
 counts what that lists. A whole-workspace `sim` skips a benchmark only the host lists, naming it
-on stderr with the features SwoleSim hides; one `--benchmarks` names fails the run, a compare's
+on stderr with the features SwoleSim hides. One selected by `--benchmarks` or `--filter` fails the run, a compare's
 once both sides are counted, unless `--allow-missing`, which skips it with the same warning. A
 `sim` report holds both as `hidden_cpu_features` and `skipped_by_sim`. A benchmark only SwoleSim
 lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.

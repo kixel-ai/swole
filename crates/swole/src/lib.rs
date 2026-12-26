@@ -239,7 +239,7 @@ fn run() -> Result<(), String> {
 			"--quiet" => quiet = true,
 			_ => {
 				return Err(format!(
-					"unknown argument {arg}: a benchmark target takes none, and swole's --benchmarks chooses benchmarks"
+					"unknown argument {arg}: a benchmark target takes none. Select benchmarks with swole's --filter or --benchmarks"
 				));
 			}
 		}

@@ -4,7 +4,7 @@
 
 Every benchmarking subcommand (`sim`, `bench`, `inspect`, `list`, `fingerprint`) prints tailored `--help` text listing only its own valid options and two copyable examples, swole's value-taking flags accept `--flag=value`, `swole inspect` fails immediately off x86_64 Linux instead of checking out `<base>` and building first, and the most frequent cold-start CLI mistakes fail with targeted recovery hints.
 
-Non-goals: duplicating cargo-flag-passthrough (direct `-p`/`--bench`/`--features` forwarding and flexible `<base>` ordering, already landed in [#460](https://github.com/kixel-ai/swole/pull/460)) or [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) (`--filter` and fail-loud `harness = true`); rewriting `swole help <subcommand>`, `-j`/`-p` shorthand messages, `inspect::pick` truncation, or protocol-mismatch prose.
+Non-goals: duplicating cargo-flag-passthrough (direct `-p`/`--bench`/`--features` forwarding and flexible `<base>` ordering, already landed in [#460](https://github.com/kixel-ai/swole/pull/460)) or [inline-filter-target-prune](https://github.com/kixel-ai/swole/pull/463) (`--filter` and fail-loud `harness = true`); rewriting `swole help <subcommand>`, `-j`/`-p` shorthand messages, `inspect::pick` truncation, or protocol-mismatch prose.
 
 ## Plan
 
@@ -28,7 +28,3 @@ Implementation guidance:
   - `crates/cargo-swole/src/cargo.rs` / `lib.rs` / `bench.rs`: when discovery skips one or more non-swole `[[bench]]` targets and the run ends with zero swole benchmarks, name the skipped targets in the error and hint `harness = false` + `swole::main()`.
 - **Tests (`crates/cargo-swole/tests/integration/help.rs`, `run.rs`, `test.rs`):**
   - Assert `swole bench --help` omits `--program`/`--allow-missing`, `swole inspect --help` mentions `--native` and `--json` without `objdump`, each subcommand starts with `usage: swole <cmd>`, `--flag=value` parses across `sim`/`bench`/`test`, the off-Linux `inspect` guard triggers before checkout/build, and invalid-`<base>` / all-non-swole-target hints appear.
-
-## Required
-
-- [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) - adds `--filter` named in per-subcommand `--help` and the invalid-`<base>` recovery hint

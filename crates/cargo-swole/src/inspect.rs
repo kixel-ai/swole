@@ -68,15 +68,21 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		let label = format!("{} ({}) in {}", checkout.base, checkout.short(), checkout.dir.display());
 		(Some((checkout.dir.as_path(), label, sides.base)), sides.head)
 	} else {
-		(None, Some(options.cargo))
+		(None, Some(options.cargo.clone()))
 	};
 	let head = head.ok_or("the working tree has nothing the cargo args select")?;
 	eprintln!("swole: building the working tree");
-	let (name, after, exe) = measure(Path::new("."), &head, Name::Part(&query), base_dir.is_some())?;
+	let prepared = base_dir.is_some();
+	let (name, after, exe) = measure(
+		Path::new("."),
+		options.build_args(&head, true),
+		Name::Part(&query),
+		prepared,
+	)?;
 	let before = if let Some((dir, label, cargo)) = before {
 		let cargo = cargo.ok_or_else(|| format!("{label} has nothing the cargo args select, so no {name}"))?;
 		// The caller might already build the head in the prepared directory's target, even via a symlink.
-		if base_dir.is_some()
+		if prepared
 			&& let Ok(target) = dir.join("target").canonicalize()
 			&& exe
 				.canonicalize()
@@ -89,7 +95,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 			));
 		}
 		eprintln!("swole: building {label}");
-		Some(measure(dir, &cargo, Name::Whole(&name), base_dir.is_some())?.1)
+		Some(measure(dir, options.build_args(&cargo, false), Name::Whole(&name), prepared)?.1)
 	} else {
 		None
 	};
@@ -225,12 +231,17 @@ fn profile(_: &Job, _: &Path) -> Result<(crate::Found, Costs, crate::callgrind::
 }
 
 /// Profile the benchmark `query` names, retaining its executable path to check for a shared target.
-fn measure(dir: &Path, cargo: &[String], query: Name, prepared: bool) -> Result<(String, Side, PathBuf), String> {
+fn measure(
+	dir: &Path,
+	build: cargo::Build<'_>,
+	query: Name,
+	prepared: bool,
+) -> Result<(String, Side, PathBuf), String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	// Listed under SwoleSim, as `sim` lists, so a name its report holds is one this profiles.
-	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo })?;
+	let mut found = cargo::discover(&dir, &build)?;
 	let skipped = relist(&mut found)?;
 	// A whole name only the host lists, before any that holds it could be picked in its place.
 	let (Name::Part(whole) | Name::Whole(whole)) = query;
@@ -256,7 +267,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name, prepared: bool) -> Result<
 	};
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let side = Side {
-		tree: Tree::find(&dir, cargo, prepared)?,
+		tree: Tree::find(&dir, build.args, prepared)?,
 		benchmark,
 		threaded,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),

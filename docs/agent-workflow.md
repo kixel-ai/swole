@@ -25,6 +25,10 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    the hardware with Intel PEBS or AMD IBS; it needs `perf_event_paranoid` at most 0 or
    `CAP_PERFMON`, and takes no `<base>`.
 4. Edit the code.
+   For a focused iteration, preview names with `swole list --filter benches/encode.rs::`
+   and run `swole sim <base> --filter benches/encode.rs::`. Repeat `--filter` to include
+   more substrings. Each must match on at least one side. A file prefix lets swole
+   narrow Cargo's build when dependency features stay the same.
 5. `swole sim <base>` after each edit and before proposing the change: exact counts (or, marked `~`, sampled ones), the `likely cause` of each
    regression, and the functions and allocation sites that moved. `swole inspect <benchmark>
    <base>` diffs the hot code.
@@ -36,7 +40,8 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    `short_per_call_window`) and `windows`. When identical sources time apart on Unix, compare the
    two `executable_blake3` digests to check whether the builds produced identical files.
 
-Report the `sim <base>` table in the PR. When a regression's commit is unknown, start from a clean
+Report the `sim <base>` table in the PR. For an exact selection, pipe one full name per line
+to `swole sim --benchmarks -` or save that list in a file. When a regression's commit is unknown, start from a clean
 working tree and `git bisect run` a script that deletes `report.json`, runs `swole sim --benchmarks
 <file> --allow-missing --report report.json`, and reads the measure that regressed:
 `benchmarks.<name>.head.instructions`, or `benchmarks.<name>.head["estimated cycles"]` when only the

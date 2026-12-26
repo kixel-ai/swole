@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
-use crate::{Counter, Counts, Options, measure, metrics, missing};
+use crate::{Counter, Counts, Options, measure, metrics};
 
 #[cfg(test)]
 mod manifest_test;
@@ -100,7 +100,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	);
 	let picked = pick(&dir, &both, &args, base, Some(&tree))?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
-	let mut before = count(&dir, &both, &counter, &picked, base)?;
+	let mut before = count(&dir, &both, &counter, &picked, base, false)?;
 	checkout(&top, &tree, &head)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
@@ -109,21 +109,15 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	);
 	let head_picked = pick(&dir, &both, &args, "the working tree", Some(&tree))?;
 	neither(base, &picked, &head_picked)?;
-	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
+	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree", true)?;
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
 		// Even where the other side counted it, which would otherwise read as added or removed.
-		let vanished: Vec<&str> = wanted
-			.iter()
-			.filter(|name| before.skipped.contains(*name) || after.skipped.contains(*name))
-			.map(String::as_str)
-			.collect();
+		let vanished: Vec<&str> = before.skipped.union(&after.skipped).map(String::as_str).collect();
 		if !vanished.is_empty() {
 			return Err(counter.vanished(&vanished));
 		}
-		missing(wanted, |name| {
-			before.counts.contains_key(name) || after.counts.contains_key(name)
-		})?;
+		wanted.absent(before.counts.keys().chain(after.counts.keys()), false)?;
 	}
 	if before.counts.is_empty() && after.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
@@ -615,10 +609,10 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 			Arg::Bench(name) => {
 				let mut verdicts = Vec::new();
 				for (package, member) in &builds {
-					let Some(required) = member.benches.get(name) else {
+					let Some(bench) = member.benches.get(name) else {
 						continue;
 					};
-					let verdict = match unmet(package, required) {
+					let verdict = match unmet(package, &bench.required) {
 						None => Verdict::On,
 						// Features other members' dependencies unify into it may turn on the rest.
 						Some(off) => {
@@ -860,6 +854,7 @@ fn count(
 	counter: &Counter,
 	selection: &Selection,
 	side: &str,
+	fail_harness: bool,
 ) -> Result<Counts, String> {
 	let Some(args) = &selection.args else {
 		eprintln!("swole: {side} has nothing the cargo args select, so counts none");
@@ -867,7 +862,7 @@ fn count(
 	};
 	let mut options = options.clone();
 	options.cargo = args.clone();
-	measure(dir, &options, counter, false)
+	measure(dir, &options, counter, false, fail_harness)
 }
 
 /// The working tree of the repository at `top` as a commit: `HEAD` when nothing differs from
@@ -1551,7 +1546,13 @@ mod tests {
 		let member = Member {
 			benches: benches
 				.iter()
-				.map(|(bench, required)| ((*bench).to_owned(), strings(required)))
+				.map(|(bench, required)| {
+					let target = crate::cargo::Bench {
+						required: strings(required),
+						..Default::default()
+					};
+					((*bench).to_owned(), target)
+				})
 				.collect(),
 			features: features
 				.iter()
@@ -1569,6 +1570,7 @@ mod tests {
 					)
 				})
 				.collect(),
+			..Member::default()
 		};
 		(name.to_owned(), member)
 	}

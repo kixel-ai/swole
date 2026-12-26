@@ -143,7 +143,7 @@ usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
        swole bench [<base>] [options] [selectors] [-- cargo bench args...]
        swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [selectors] [-- cargo bench args...]
        swole inspect [--json] --native <benchmark> [selectors] [-- cargo bench args...]
-       swole list [--json] [selectors] [-- cargo bench args...]
+       swole list [--json] [--filter <pattern>... | --benchmarks <file|->] [selectors] [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole check [options] [-- cargo test args...]
        swole fingerprint sim|bench
@@ -178,11 +178,13 @@ selectors, Cargo's own flags (sim, bench, inspect, and list; its others go after
   --manifest-path <path>  the Cargo.toml to build
 
 options:
-  --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
-                       benchmark has, or that only the host and not sim's SwoleSim lists, fails
-                       the run
-  --allow-missing      with --benchmarks, report each name no benchmark has and measure the
-                       rest, failing only when none is there, as a bisect step needs (sim, no <base>)
+  --filter <pattern>   select names containing the pattern (sim, bench, list). Repeat to match
+                       any pattern. Each must match, across both sides when comparing.
+  --benchmarks <file|->  select exact names, one per line, from a file or stdin (-). Each must
+                       match. Use this or --filter. File prefixes like benches/foo.rs:: let
+                       swole build just the matching targets when safe.
+  --allow-missing      report missing names or patterns and count the rest, failing when none
+                       matched (sim, no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        and estimated cycles for sim, time for bench, with heap allocations
                        and recorded counts (sim: no <base>)
@@ -323,7 +325,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, Some(base)) => compare::compare(base, &options),
 			(_, None) => {
 				let counter = Counter::new()?;
-				let counts = measure(Path::new("."), &options, &counter, true)?;
+				let counts = measure(Path::new("."), &options, &counter, true, true)?;
 				// Write every benchmark before standalone trims the Markdown to the costliest.
 				if let Some(path) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(path)?;
@@ -346,16 +348,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		"inspect" => inspect::inspect(rest),
 		"doctor" => doctor::doctor(rest),
 		"list" => {
-			let mut json = false;
-			let mut cargo = Vec::new();
-			let mut rest = rest.iter();
-			while let Some(arg) = rest.next() {
-				if arg == "--json" {
-					json = true;
-				} else if !args::take("list", arg, &mut rest, &mut cargo)? {
-					return Err(format!("unknown argument {arg}\n\n{USAGE}"));
-				}
-			}
+			let options = Options::arguments(rest, true)?;
 			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
 			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
@@ -363,13 +356,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
 			#[cfg(windows)]
 			let dir = windows::ordinary(&dir)?;
-			let listing = cargo::discover(&dir, &cargo::Build { args: &cargo })?;
-			let names = listing.names();
+			let build = options.build_args(&options.cargo, true);
+			let listing = cargo::discover(&dir, &build)?;
+			let names = listing.names(build.benchmarks)?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
 			}
-			if json {
+			if options.json {
 				return print_json(&listing.document(&names));
 			}
 			use std::io::Write;
@@ -435,7 +429,7 @@ fn write_stdout(text: &str) -> Result<(), String> {
 #[derive(Clone, Default)]
 pub(crate) struct Options {
 	/// The only benchmarks to measure, when given.
-	benchmarks: Option<BTreeSet<String>>,
+	benchmarks: Option<Benchmarks>,
 	/// Whether a wanted benchmark no benchmark is gets reported rather than failing the run.
 	allow_missing: bool,
 	out: Option<PathBuf>,
@@ -451,7 +445,19 @@ pub(crate) struct Options {
 	cargo: Vec<String>,
 }
 
+fn argument_value<'a>(args: &mut std::slice::Iter<'a, String>, arg: &str) -> Result<&'a String, String> {
+	args.next().ok_or_else(|| format!("{arg} takes a value\n\n{USAGE}"))
+}
+
 impl Options {
+	fn build_args<'a>(&'a self, args: &'a [String], fail_harness: bool) -> cargo::Build<'a> {
+		cargo::Build {
+			args,
+			benchmarks: self.benchmarks.as_ref(),
+			fail_harness,
+		}
+	}
+
 	fn writes_report(&self) -> bool {
 		self.json || self.report.is_some()
 	}
@@ -464,44 +470,15 @@ impl Options {
 		Ok(())
 	}
 
-	/// Reads what follows `sim` or `bench`: the base, when given, and the options, in any order.
+	fn arguments(args: &[String], list: bool) -> Result<Self, String> {
+		Self::read(args, None, list).map(|(_, options)| options)
+	}
+
 	fn parse(args: &[String], mode: Mode) -> Result<(Option<&str>, Self), String> {
+		let (base, options) = Self::read(args, Some(mode), false)?;
 		let name = mode.name();
-		let mut options = Options::default();
-		let mut base = None;
-		let mut args = args.iter();
-		while let Some(arg) = args.next() {
-			let mut value = || args.next().ok_or(format!("{arg} takes a value\n\n{USAGE}"));
-			match arg.as_str() {
-				"--benchmarks" => {
-					let path = value()?;
-					let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-					options.benchmarks = Some(names(&text));
-				}
-				"--allow-missing" => options.allow_missing = true,
-				"--out" => options.out = Some(PathBuf::from(value()?)),
-				"--report" => options.report = Some(PathBuf::from(value()?)),
-				"--json" => options.json = true,
-				"--all-details" => options.all_details = true,
-				"--jobs" => {
-					let jobs = value()?;
-					options.jobs = Some(
-						jobs.parse()
-							.ok()
-							.filter(|&n| n > 0)
-							.ok_or(format!("--jobs {jobs} is not a count"))?,
-					);
-				}
-				"--build" => options.build = Some(value()?.clone()),
-				"--program" => options.programs.push(value()?.clone()),
-				_ if args::take(name, arg, &mut args, &mut options.cargo)? => {}
-				// A base is a commit, and no commit's name starts with a dash.
-				_ if base.is_none() && !arg.starts_with('-') => base = Some(arg.as_str()),
-				_ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
-			}
-		}
 		if options.allow_missing && options.benchmarks.is_none() {
-			return Err("--allow-missing tolerates names --benchmarks lists: give it one".to_owned());
+			return Err("--allow-missing needs --benchmarks or --filter".to_owned());
 		}
 		if options.programs.is_empty() && options.build.is_some() {
 			return Err("--build builds programs: name them with --program".to_owned());
@@ -528,9 +505,7 @@ impl Options {
 			);
 		}
 		if mode == Mode::Bench && options.allow_missing {
-			return Err(
-				"bench fails on any name --benchmarks lists that no benchmark has: --allow-missing is sim's".to_owned(),
-			);
+			return Err("--allow-missing is for standalone sim".to_owned());
 		}
 		if options.json && options.all_details {
 			return Err(
@@ -539,6 +514,120 @@ impl Options {
 		}
 		Ok((base, options))
 	}
+
+	fn read(args: &[String], mode: Option<Mode>, list: bool) -> Result<(Option<&str>, Self), String> {
+		let mut options = Options::default();
+		let mut files = Vec::new();
+		let mut filters = BTreeSet::new();
+		let mut base = None;
+		let command = mode.map_or("list", Mode::name);
+		let mut args = args.iter();
+		while let Some(arg) = args.next() {
+			match arg.as_str() {
+				"--benchmarks" => files.push(argument_value(&mut args, arg)?),
+				"--filter" => {
+					let pattern = argument_value(&mut args, arg)?;
+					if pattern.starts_with('-') {
+						return Err("--filter needs a pattern (use --filter=<pattern> for a leading dash)".to_owned());
+					}
+					filters.insert(cargo::key(pattern));
+				}
+				_ if arg.starts_with("--filter=") => {
+					filters.insert(cargo::key(&arg["--filter=".len()..]));
+				}
+				"--allow-missing" if !list => options.allow_missing = true,
+				"--out" if !list => options.out = Some(PathBuf::from(argument_value(&mut args, arg)?)),
+				"--report" if !list => options.report = Some(PathBuf::from(argument_value(&mut args, arg)?)),
+				"--json" => options.json = true,
+				"--all-details" if !list => options.all_details = true,
+				"--jobs" if !list => {
+					let jobs = argument_value(&mut args, arg)?;
+					options.jobs = Some(
+						jobs.parse()
+							.ok()
+							.filter(|&n| n > 0)
+							.ok_or(format!("--jobs {jobs} is not a count"))?,
+					);
+				}
+				"--build" if !list => options.build = Some(argument_value(&mut args, arg)?.clone()),
+				"--program" if !list => options.programs.push(argument_value(&mut args, arg)?.clone()),
+				_ if args::take(command, arg, &mut args, &mut options.cargo)? => {}
+				_ if list => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
+				_ if !list && base.is_none() && !arg.starts_with('-') => base = Some(arg.as_str()),
+				_ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
+			}
+		}
+		if filters.contains("") {
+			return Err("--filter needs a nonempty pattern".to_owned());
+		}
+		for path in files {
+			if !filters.is_empty() {
+				return Err("use either --filter or --benchmarks, not both".to_owned());
+			}
+			let text = if path == "-" {
+				std::io::read_to_string(std::io::stdin()).map_err(|e| format!("cannot read stdin: {e}"))?
+			} else {
+				std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?
+			};
+			// Repeated lists intentionally use the last list, preserving the existing CLI behavior.
+			options.benchmarks = Some(Benchmarks::Exact(names(&text)));
+		}
+		if !filters.is_empty() {
+			options.benchmarks = Some(Benchmarks::Filters(filters));
+		}
+		Ok((base, options))
+	}
+}
+
+#[derive(Clone)]
+enum Benchmarks {
+	Exact(BTreeSet<String>),
+	Filters(BTreeSet<String>),
+}
+
+impl Benchmarks {
+	fn contains(&self, name: &str) -> bool {
+		match self {
+			Self::Exact(names) => names.contains(name),
+			Self::Filters(patterns) => patterns.iter().any(|pattern| name.contains(pattern)),
+		}
+	}
+
+	/// Validate each query independently, even when another already selected the same name.
+	/// A comparison checks the union of both sides.
+	fn absent<'a>(&self, names: impl Iterator<Item = &'a String>, allow: bool) -> Result<Vec<&str>, String> {
+		let known: BTreeSet<_> = names.collect();
+		match self {
+			Self::Exact(wanted) => absent(wanted, |name| known.contains(name), allow, "is named"),
+			Self::Filters(patterns) => absent(
+				patterns,
+				|pattern| known.iter().any(|name| name.contains(pattern)),
+				allow,
+				"matches --filter",
+			),
+		}
+	}
+}
+
+/// The benchmarks of `names` whose `key` one of `wanted` has, or all without `wanted`, failing
+/// naming each wanted benchmark none is.
+fn select(
+	mut names: BTreeSet<String>,
+	wanted: Option<&Benchmarks>,
+	key: fn(&str) -> String,
+) -> Result<BTreeSet<String>, String> {
+	match wanted {
+		Some(Benchmarks::Exact(wanted)) => {
+			absent(wanted, |name| names.contains(&key(name)), false, "is named")?;
+			return Ok(wanted.iter().map(|name| key(name)).collect());
+		}
+		Some(filters) => {
+			filters.absent(names.iter(), false)?;
+			names.retain(|name| filters.contains(name));
+		}
+		None => {}
+	}
+	Ok(names)
 }
 
 /// The benchmark names a list holds, one a line, ignoring blank lines.
@@ -1343,7 +1432,7 @@ struct Prepared {
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs. Under `sim`, a
 /// harness target lists under SwoleSim too.
-fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
+fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
 		.canonicalize()
@@ -1355,7 +1444,13 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared,
 	)]
 	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo })?;
+		let mut build = options.build_args(&options.cargo, check_harness);
+		// Each metrics.json series hashes the variables read by *all* compiled
+		// units. Keep the same build as an unfiltered gate for a bisect's subset.
+		if options.out.is_some() {
+			build.benchmarks = None;
+		}
+		let mut found = cargo::discover(dir, &build)?;
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		{
 			skipped = crate::swolesim::relist(&mut found, &counter.probe.cpu)?;
@@ -1416,14 +1511,20 @@ pub(crate) fn vanished(names: &[&str], hidden: &[&str]) -> String {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job `options`
 /// wants. When `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across
 /// both trees.
-pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-	let Prepared { dir, jobs, skipped } = prepare(dir, options, counter)?;
+pub(crate) fn measure(
+	dir: &Path,
+	options: &Options,
+	counter: &Counter,
+	strict: bool,
+	check_harness: bool,
+) -> Result<Counts, String> {
+	let Prepared { dir, jobs, skipped } = prepare(dir, options, counter, check_harness)?;
 	let dir = &dir;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	// A benchmark the host lists and SwoleSim does not is skipped with a warning unless named.
 	let skipped: BTreeSet<String> = skipped
 		.iter()
-		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
+		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(name)))
 		.cloned()
 		.collect();
 	if !skipped.is_empty() {
@@ -1439,12 +1540,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
 		if strict && jobs.iter().all(|job| job.expect.is_some()) {
-			let known: BTreeSet<&String> = jobs.iter().filter_map(|job| job.expect.as_ref()).collect();
-			absent(
-				wanted,
-				|name| known.contains(name) || skipped.contains(name),
-				options.allow_missing,
-			)?;
+			let known = jobs.iter().filter_map(|job| job.expect.as_ref());
+			wanted.absent(known.chain(&skipped), options.allow_missing)?;
 		}
 		// A job that runs one known benchmark runs only when wanted; a program runs
 		// whichever it holds.
@@ -1628,13 +1725,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
-			let absent = absent(
-				wanted,
-				|name| counts.counts.contains_key(name) || skipped.contains(name),
-				options.allow_missing,
-			)?;
+			let absent = wanted.absent(counts.counts.keys().chain(&skipped), options.allow_missing)?;
 			if !absent.is_empty() {
-				report(&absent)?;
+				report(&absent, matches!(wanted, Benchmarks::Filters(_)))?;
 			}
 		}
 		counts.retain(|name| wanted.contains(name));
@@ -1693,33 +1786,37 @@ pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String
 	Ok(measures)
 }
 
-/// Fails naming each wanted benchmark `has` says no benchmark is, so a bisect step never
-/// reads a suspect it could not count as clean.
-pub(crate) fn missing(wanted: &BTreeSet<String>, has: impl Fn(&String) -> bool) -> Result<(), String> {
-	absent(wanted, has, false).map(drop)
-}
-
 /// The wanted benchmarks `has` says no benchmark is. Any fails the run unless `allow`, when
 /// only all of them does: Kixel Quest reads a benchmark `metrics.json` lacks as unmeasured,
 /// never as clean, so a bisect step keeps the suspects it can count.
-fn absent(wanted: &BTreeSet<String>, has: impl Fn(&String) -> bool, allow: bool) -> Result<Vec<&str>, String> {
+fn absent<'a>(
+	wanted: &'a BTreeSet<String>,
+	has: impl Fn(&String) -> bool,
+	allow: bool,
+	what: &str,
+) -> Result<Vec<&'a str>, String> {
 	let absent: Vec<&str> = wanted.iter().filter(|name| !has(name)).map(String::as_str).collect();
 	if absent.is_empty() || (allow && absent.len() < wanted.len()) {
 		Ok(absent)
 	} else {
-		Err(format!("no benchmark is named {}", absent.join(", ")))
+		Err(format!("no benchmark {what} {}", absent.join(", ")))
 	}
 }
 
 /// Reports the wanted benchmarks a run lacks on stderr, and in the GitHub Actions job's
 /// summary when it runs in one.
-fn report(absent: &[&str]) -> Result<(), String> {
+fn report(absent: &[&str], filters: bool) -> Result<(), String> {
 	use std::io::Write;
-	eprintln!("swole: no benchmark is named {}; counted the rest", absent.join(", "));
+	let what = if filters { "matches --filter" } else { "is named" };
+	eprintln!("swole: no benchmark {what} {}; counted the rest", absent.join(", "));
 	let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) else {
 		return Ok(());
 	};
-	let mut text = String::from("swole counted no benchmark named:\n\n");
+	let mut text = if filters {
+		String::from("swole counted no benchmark matching:\n\n")
+	} else {
+		String::from("swole counted no benchmark named:\n\n")
+	};
 	for name in absent {
 		text.push_str(&format!("- `{name}`\n"));
 	}
@@ -2092,13 +2189,12 @@ mod tests {
 
 	#[test]
 	fn allowing_absent_names_fails_only_when_all_are() {
-		let wanted = names("a\nb\n");
-		let has = |names: &'static [&str]| move |name: &String| names.contains(&name.as_str());
-		assert_eq!(absent(&wanted, has(&["a", "b"]), false), Ok(vec![]));
-		assert!(absent(&wanted, has(&["a"]), false).is_err());
-		assert_eq!(absent(&wanted, has(&["a"]), true), Ok(vec!["b"]));
+		let wanted = Benchmarks::Exact(names("a\nb\n"));
+		assert_eq!(wanted.absent(names("a\nb").iter(), false), Ok(vec![]));
+		assert!(wanted.absent(names("a").iter(), false).is_err());
+		assert_eq!(wanted.absent(names("a").iter(), true), Ok(vec!["b"]));
 		assert_eq!(
-			absent(&wanted, has(&[]), true),
+			wanted.absent(names("").iter(), true),
 			Err("no benchmark is named a, b".to_owned())
 		);
 	}

@@ -800,6 +800,24 @@ fn counts_only_the_benchmarks_a_list_names() {
 }
 
 #[test]
+fn filters_program_results_and_reports_each_unmatched_pattern() {
+	let dir = scratch("filter-programs");
+	let args = ["--filter=foo", "--filter", "gone", "--filter=absent"];
+	let out = bench(&dir, "foo=10,foobar=20,bar=30", "", &args);
+	assert!(!out.status.success());
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("no benchmark matches --filter absent, gone"), "{err}");
+	let out = command(&dir, "foo=10,foobar=20,bar=30", "", &args)
+		.args(["--allow-missing", "--report", "report.json"])
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success() && err.contains("absent, gone"), "{err}");
+	let names: Vec<_> = counted(&dir.join("report.json")).into_iter().map(|row| row.0).collect();
+	assert_eq!(names, ["foo", "foobar"]);
+}
+
+#[test]
 fn fails_on_a_listed_benchmark_no_program_has() {
 	let dir = scratch("missing");
 	std::fs::write(dir.join("list"), "a\nsuspect\n").unwrap();
@@ -1795,6 +1813,204 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 	.unwrap();
 }
 
+/// A workspace with same-named targets makes selecting only the benchmark name
+/// insufficient. The two compile errors require both package and target pruning.
+#[test]
+fn filters_cargo_targets_per_checkout() {
+	let dir = scratch("filter-targets");
+	let repo = dir.join("repo");
+	std::fs::create_dir(&repo).unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	package(&repo, "b", "x", &[]);
+	let a = "a/benches/x.rs::spin";
+	let b = "b/benches/x.rs::spin";
+	let bad = "compile_error!(\"built an unrelated benchmark\");\n";
+	std::fs::write(repo.join("a/benches/other.rs"), bad).unwrap();
+	std::fs::write(repo.join("b/benches/x.rs"), bad).unwrap();
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-targets-build"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.stdin(std::fs::File::open(dir.join("names")).unwrap())
+			.output()
+			.unwrap()
+	};
+	let ok = |args: &[&str]| {
+		let out = run(args);
+		assert!(
+			out.status.success(),
+			"{args:?}: {}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+		String::from_utf8(out.stdout).unwrap()
+	};
+	std::fs::write(dir.join("names"), format!("\n{a}\n{a}\n")).unwrap();
+	assert_eq!(ok(&["list", "--benchmarks", "-"]), format!("{a}\n"));
+	assert!(ok(&["sim", "--filter", a]).contains(a));
+	// The same source now has a different Cargo target name. Each side must
+	// infer its own --bench, and stdin must be read only once.
+	let manifest = repo.join("a/Cargo.toml");
+	let contents = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(
+		&manifest,
+		contents.replace("name = \"x\"", "name = \"renamed\"\npath = \"benches/x.rs\""),
+	)
+	.unwrap();
+	assert!(ok(&["sim", "HEAD", "--benchmarks", "-"]).contains(a));
+	std::fs::copy(repo.join("a/benches/x.rs"), repo.join("b/benches/x.rs")).unwrap();
+	assert_eq!(ok(&["list", "--filter=benches/x.rs::"]), format!("{a}\n{b}\n"));
+	let table = ok(&["bench", "--filter", a, "--filter=b/benches/x.rs::"]);
+	assert!(table.contains(a) && table.contains(b), "{table}");
+	// Explicit target selection wins. A partial file match in an exact list
+	// must never turn into a successful substring match.
+	let out = run(&["list", "--filter", a, "--", "--bench=x"]);
+	assert!(!out.status.success());
+	assert!(String::from_utf8_lossy(&out.stderr).contains("no benchmark matches --filter"));
+	std::fs::remove_file(repo.join("a/benches/other.rs")).unwrap();
+	std::fs::write(dir.join("names"), "benches/x.rs::spin\n").unwrap();
+	let out = run(&["list", "--benchmarks", "-"]);
+	assert!(!out.status.success());
+	assert!(String::from_utf8_lossy(&out.stderr).contains("no benchmark is named benches/x.rs::spin"));
+	let out = run(&["list", "--filter=spin", "--filter", "absent"]);
+	assert!(!out.status.success() && out.stdout.is_empty());
+	assert!(String::from_utf8_lossy(&out.stderr).contains("no benchmark matches --filter absent"));
+	// The same suffix can have a disabled target too. --bench would force
+	// Cargo to reject that target instead of discovering only the enabled one.
+	package(&repo, "b", "x", &["opt-in"]);
+	assert_eq!(ok(&["list", "--filter=benches/x.rs::"]), format!("{a}\n"));
+	assert_eq!(
+		ok(&["list", "--filter=benches/x.rs::", "--", "--features=b/opt-in"]),
+		format!("{a}\n{b}\n")
+	);
+	// A suffix also matches a module of an otherwise unrelated target.
+	package(&repo, "b", "all", &[]);
+	std::fs::remove_file(repo.join("b/benches/x.rs")).unwrap();
+	std::fs::create_dir(repo.join("b/benches/all")).unwrap();
+	std::fs::remove_file(repo.join("b/benches/all.rs")).unwrap();
+	std::fs::write(
+		repo.join("b/benches/all/main.rs"),
+		"mod x; fn main() { swole::main(); }",
+	)
+	.unwrap();
+	std::fs::write(repo.join("b/benches/all/x.rs"), "#[swole::bench] fn other() {}").unwrap();
+	assert_eq!(
+		ok(&["list", "--filter=x.rs::"]),
+		format!("{a}\nb/benches/all/x.rs::x::other\n")
+	);
+}
+
+#[test]
+fn filters_preserve_features_unified_by_other_default_members() {
+	let dir = scratch("filter-features");
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		dir.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\", \"b\", \"shared\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&dir, "a", "x", &[]);
+	package(&dir, "b", "y", &[]);
+	std::fs::create_dir_all(dir.join("shared/src")).unwrap();
+	std::fs::write(
+		dir.join("shared/Cargo.toml"),
+		"[package]\nname = \"shared\"\nedition = \"2024\"\n[features]\nextra = []\n",
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("shared/src/lib.rs"),
+		"pub const WORK: u64 = if cfg!(feature = \"extra\") { 2000 } else { 1000 };",
+	)
+	.unwrap();
+	for (package, features) in [("a", vec![]), ("b", vec!["extra"])] {
+		let manifest = dir.join(package).join("Cargo.toml");
+		let mut text = std::fs::read_to_string(&manifest).unwrap();
+		text.push_str(&format!(
+			"\n[dev-dependencies.shared]\npath = \"../shared\"\nfeatures = {features:?}\n"
+		));
+		std::fs::write(manifest, text).unwrap();
+	}
+	let source = dir.join("a/benches/x.rs");
+	let code = std::fs::read_to_string(&source).unwrap();
+	std::fs::write(&source, code.replace("1000u64", "shared::WORK")).unwrap();
+	let measure = |cargo: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--filter", "a/benches/x.rs::", "--report", "report.json", "--"])
+			.args(cargo)
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-features-build"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let path = dir.join("report.json");
+		exact(&std::fs::read_to_string(&path).unwrap());
+		counted(&path)
+	};
+	let full = measure(&["--workspace"]);
+	assert_ne!(
+		full,
+		measure(&["-p", "a"]),
+		"narrowing by package must change the measured work"
+	);
+	assert_eq!(full, measure(&[]));
+
+	// A variable read only by a different bench still enters each series.
+	// A bisect's exact list must keep the same series as the unfiltered gate.
+	let other = dir.join("b/benches/y.rs");
+	std::fs::write(
+		&other,
+		format!("const _: Option<&str> = option_env!(\"OTHER_BENCH_INPUT\");\n{code}"),
+	)
+	.unwrap();
+	let name = "a/benches/x.rs::spin";
+	std::fs::write(dir.join("selected"), name).unwrap();
+	let series = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--out", "metrics.json", "--report", "report.json"])
+			.args(args)
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-features-build"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let read =
+			|file: &str| serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+		assert!(
+			read("report.json")["benchmarks"][name]["build_variables"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|v| v == "OTHER_BENCH_INPUT")
+		);
+		read("metrics.json")["samples"][0]["metrics"][name].clone()
+	};
+	let gate = series(&[]);
+	assert!(gate.is_object());
+	assert_eq!(gate, series(&["--benchmarks", "selected", "--allow-missing"]));
+}
+
 #[test]
 fn sim_rejects_counts_for_another_benchmark() {
 	use std::io::Write;
@@ -2337,6 +2553,34 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 		assert!(!out.status.success(), "{args:?}");
 		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
 	}
+
+	// A missing [[bench]] silently hands the target to libtest. Even alongside
+	// a working harness target this must fail and identify the owning manifest.
+	std::fs::copy(repo.join("a/benches/x.rs"), repo.join("a/benches/forgot.rs")).unwrap();
+	let out = run(&["list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+	assert!(err.contains("benchmark target forgot in a has harness = true"), "{err}");
+	assert!(err.contains("harness = false") && err.contains("a/Cargo.toml"), "{err}");
+	// A crate without a swole dependency can still bring its own benchmark targets.
+	std::fs::remove_file(repo.join("a/benches/forgot.rs")).unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\", \"other\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	std::fs::create_dir_all(repo.join("other/benches")).unwrap();
+	std::fs::create_dir_all(repo.join("other/src")).unwrap();
+	std::fs::write(repo.join("other/src/lib.rs"), "").unwrap();
+	std::fs::write(
+		repo.join("other/Cargo.toml"),
+		"[package]\nname = \"other\"\nedition = \"2024\"\n",
+	)
+	.unwrap();
+	std::fs::write(repo.join("other/benches/external.rs"), "fn main() {}").unwrap();
+	let out = run(&["list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success() && named(&err, "external"), "{err}");
 }
 
 #[test]
@@ -2485,6 +2729,10 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 
 	let out = run(&["list"]);
 	assert!(String::from_utf8_lossy(&out.stdout).contains(gated));
+
+	let out = run(&["sim", "--filter", "benches/x.rs::"]);
+	assert!(!out.status.success());
+	assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("{gated} listed natively, absent under SwoleSim")));
 
 	let out = run(&["sim", "--report", "report.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);

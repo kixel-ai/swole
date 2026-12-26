@@ -17,6 +17,7 @@ use crate::{Job, inputs};
 
 #[cfg(test)]
 mod manifest_test;
+mod prune;
 mod test_targets;
 pub(crate) use test_targets::default_test_targets;
 
@@ -78,6 +79,7 @@ const HARNESS_LISTED_PROTOCOL: &str = "swole protocol ";
 pub(crate) struct Target {
 	pub(crate) name: String,
 	pub(crate) executable: PathBuf,
+	manifest: PathBuf,
 }
 
 /// How Cargo launches a benchmark target: its directory and its whole environment, with
@@ -1118,6 +1120,9 @@ fn resolved(
 pub struct Build<'a> {
 	/// What to pass `cargo bench`.
 	pub args: &'a [String],
+	pub benchmarks: Option<&'a crate::Benchmarks>,
+	/// Whether a swole-dependent target with Cargo's default harness is an error.
+	pub fail_harness: bool,
 }
 
 /// A benchmark target that lists benchmarks, and what it is written with.
@@ -1140,23 +1145,23 @@ pub(crate) struct Discovered {
 
 impl Discovered {
 	/// The same sorted names for both formats of `swole list`.
-	pub fn names(&self) -> Vec<&str> {
-		let mut names: Vec<_> = self
+	pub(crate) fn names(&self, wanted: Option<&crate::Benchmarks>) -> Result<BTreeSet<String>, String> {
+		let names = self
 			.listed
 			.iter()
-			.flat_map(|target| target.names.iter().map(String::as_str))
+			.flat_map(|target| &target.names)
+			.map(|name| key(name))
 			.collect();
-		names.sort_unstable();
-		names
+		crate::select(names, wanted, key)
 	}
 
-	pub fn document(&self, names: &[&str]) -> Value {
+	pub(crate) fn document(&self, names: &BTreeSet<String>) -> Value {
 		// Separate targets can share a Cargo name, so keep an entry for each.
 		let mut targets: Vec<_> = self
 			.listed
 			.iter()
 			.map(|listed| {
-				let mut names: Vec<_> = listed.names.iter().collect();
+				let mut names: Vec<_> = listed.names.iter().filter_map(|name| names.get(&key(name))).collect();
 				names.sort_unstable();
 				(&listed.target.name, names)
 			})
@@ -1278,7 +1283,15 @@ impl Listed {
 pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
+	let mut metadata = None;
+	let mut selection = prune::select(dir, &workspace, how, &mut metadata)?;
+	let build_args = if selection.is_empty() {
+		args
+	} else {
+		selection.extend_from_slice(args);
+		&selection
+	};
+	let (targets, mut read, rustflags) = build(dir, build_args, &workspace)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1310,6 +1323,22 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let mut skipped = Vec::new();
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some(names) = listed? else {
+			let members = match &metadata {
+				Some(members) => members,
+				None => metadata.insert(members(dir, args)?),
+			};
+			let (package, member) = members
+				.packages
+				.iter()
+				.find(|(_, member)| member.manifest == target.manifest)
+				.ok_or_else(|| format!("cargo metadata omitted {}", target.manifest.display()))?;
+			if how.fail_harness && member.uses_swole && !member.disabled(&target.name, "harness")? {
+				return Err(format!(
+					"benchmark target {} in {package} has harness = true and printed no swole protocol. Add harness = false to its [[bench]] entry in {} and call swole::main()",
+					target.name,
+					target.manifest.display()
+				));
+			}
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole's harness, so adds none",
 				target.name
@@ -1357,7 +1386,7 @@ pub(crate) fn key(name: &str) -> String {
 fn portable(name: &str) -> String {
 	match name.split_once("::") {
 		Some((file, rest)) => format!("{}::{rest}", file.replace('\\', "/")),
-		None => name.to_owned(),
+		None => name.replace('\\', "/"),
 	}
 }
 
@@ -1398,14 +1427,45 @@ pub struct Members {
 /// One workspace member, as a build selects its targets and features.
 #[derive(Default)]
 pub struct Member {
-	/// Each benchmark target by name, with its `required-features`.
-	pub benches: BTreeMap<String, Vec<String>>,
+	pub id: String,
+	pub manifest: PathBuf,
+	pub uses_swole: bool,
+	pub benches: BTreeMap<String, Bench>,
 	/// Each feature with what it enables, as Cargo lists them: the manifest's own and each
 	/// optional dependency's implicit one that no `dep:` suppresses.
 	pub features: BTreeMap<String, Vec<String>>,
 	/// Each dependency by the name its manifest calls it, which a `--features dependency/feature`
 	/// may name.
 	pub dependencies: BTreeMap<String, Dependency>,
+}
+
+#[derive(Default)]
+pub struct Bench {
+	pub required: Vec<String>,
+	/// The path file!() names, when the target lives under the workspace root.
+	pub source: Option<String>,
+}
+
+impl Member {
+	/// Metadata omits both `harness` and `bench`. Each defaults to true, including
+	/// on an auto-discovered target with no [[bench]] entry at all.
+	fn disabled(&self, name: &str, setting: &str) -> Result<bool, String> {
+		let path = self.manifest.display();
+		let manifest: toml::Table = std::fs::read_to_string(&self.manifest)
+			.map_err(|e| format!("cannot read {path}: {e}"))?
+			.parse()
+			.map_err(|e| format!("cannot parse {path}: {e}"))?;
+		Ok(manifest
+			.get("bench")
+			.and_then(toml::Value::as_array)
+			.and_then(|targets| {
+				targets
+					.iter()
+					.find(|target| target.get("name").and_then(toml::Value::as_str) == Some(name))
+			})
+			.and_then(|target| target.get(setting)?.as_bool())
+			== Some(false))
+	}
 }
 
 /// A member's dependency, as a `--features dependency/feature` resolves it.
@@ -1418,9 +1478,7 @@ pub struct Dependency {
 
 /// The members of the workspace the build `args` select from `dir`.
 pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
-	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
-	let metadata: Value =
-		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+	let metadata = workspace_metadata(dir, args)?;
 	let packages = metadata["packages"]
 		.as_array()
 		.ok_or("cargo metadata listed no packages")?;
@@ -1432,12 +1490,10 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 			.map_err(|e| format!("cannot resolve {path}: {e}"))
 	};
 	let located = resolve(located.trim())?;
-	let root = resolve(
-		metadata["workspace_root"]
-			.as_str()
-			.ok_or("cargo metadata named no workspace root")?,
-	)?
-	.join("Cargo.toml");
+	let workspace = metadata["workspace_root"]
+		.as_str()
+		.ok_or("cargo metadata named no workspace root")?;
+	let root = resolve(workspace)?.join("Cargo.toml");
 	// The package whose manifest is `manifest`, if any.
 	let package = |manifest: &Path| -> Result<Option<&Value>, String> {
 		for package in packages {
@@ -1512,7 +1568,15 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 				Value::Null => Vec::new(),
 				required => strings(required, "a target's required features")?,
 			};
-			benches.insert(bench.to_owned(), required);
+			let path = target["src_path"]
+				.as_str()
+				.ok_or("cargo metadata listed a bench without a source path")?;
+			let source = Path::new(path)
+				.strip_prefix(workspace)
+				.ok()
+				.and_then(Path::to_str)
+				.map(key);
+			benches.insert(bench.to_owned(), Bench { required, source });
 		}
 		let features = package["features"]
 			.as_object()
@@ -1522,7 +1586,11 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 			.collect::<Result<_, String>>()?;
 		let dependencies = package["dependencies"]
 			.as_array()
-			.ok_or(format!("cargo metadata listed package {name} without dependencies"))?
+			.ok_or(format!("cargo metadata listed package {name} without dependencies"))?;
+		let uses_swole = dependencies
+			.iter()
+			.any(|dep| dep["name"] == "swole" && dep["kind"] != "build");
+		let dependencies = dependencies
 			.iter()
 			.map(|dependency| {
 				let package = dependency["name"]
@@ -1542,6 +1610,16 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 		members.insert(
 			name.to_owned(),
 			Member {
+				id: package["id"]
+					.as_str()
+					.ok_or("cargo metadata listed a package without an ID")?
+					.to_owned(),
+				manifest: PathBuf::from(
+					package["manifest_path"]
+						.as_str()
+						.ok_or("cargo metadata named no manifest")?,
+				),
+				uses_swole,
 				benches,
 				features,
 				dependencies,
@@ -2441,7 +2519,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			{
 				return Err(format!(
 					"cargo passed benchmark target {} {arg}: swole takes no arguments for the targets \
-					 after cargo's --; name benchmarks with --benchmarks",
+					 after cargo's --; select benchmarks with --filter or --benchmarks",
 					target.name
 				));
 			}
@@ -2481,7 +2559,12 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	};
 	let name = field(&message["target"]["name"], "a name")?;
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
-	Ok(Some(Target { name, executable }))
+	let manifest = PathBuf::from(field(&message["manifest_path"], "a manifest")?);
+	Ok(Some(Target {
+		name,
+		executable,
+		manifest,
+	}))
 }
 
 /// The benchmark targets a build made, each with how Cargo launches it, what it read and wrote,
@@ -2685,6 +2768,7 @@ mod tests {
 
 	#[test]
 	fn pairs_a_benchmark_named_with_backslashes() {
+		assert_eq!(portable(r"benches\a.rs"), "benches/a.rs");
 		assert_eq!(portable(r"benches\a.rs::m::f[x\y]"), r"benches/a.rs::m::f[x\y]");
 		assert_eq!(portable("benches/a.rs::f"), "benches/a.rs::f");
 		assert_eq!(key(r"benches\a.rs::f") == "benches/a.rs::f", cfg!(windows));
@@ -3888,7 +3972,10 @@ mod tests {
 		let members = members(&dir, &[]).unwrap();
 		let a = &members.packages["a"];
 		assert_eq!(
-			a.benches,
+			a.benches
+				.iter()
+				.map(|(name, bench)| (name.clone(), bench.required.clone()))
+				.collect::<BTreeMap<_, _>>(),
 			BTreeMap::from([("x".to_owned(), vec!["bench".to_owned()]), ("y".to_owned(), Vec::new())])
 		);
 		// Cargo lists the implicit feature of `o`, and none of `hidden`, which `dep:` suppresses.
