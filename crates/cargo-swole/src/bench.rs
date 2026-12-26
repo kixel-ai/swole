@@ -69,6 +69,7 @@ const WALL_CLOCK: &str = "swole wall ";
 
 /// How many bytes each timed process's arguments and environment are padded to: room for a dev
 /// shell's several hundred KiB, under the 1 MiB macOS takes in all, its own strings among them.
+#[cfg(unix)]
 pub(crate) const LAUNCH: usize = 960 * 1024;
 
 /// The unit every time is in.
@@ -109,10 +110,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		LAUNCH,
 	)?;
 	let perf = native.host.perf.as_ref().ok();
-	// Both timed and counting passes run under the preload built to count threads alone when perf
-	// is available, which detects even short-lived workers spawned and joined inside a timed sample
-	// or counter pass while keeping the host's clock and randomness untouched.
-	let preload = perf.map(|_| crate::preload::threads()).transpose()?;
+	// Even without counters, timing needs to see workers started and joined within a sample
+	// to decide which CPUs to run on. The thread preload needs no perf access.
+	let preload = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
+		.then(crate::preload::threads)
+		.transpose()?;
 	// Held until the base is timed, so no other compare checks out another commit under it.
 	let checkout = base.map(|base| Checkout::new(base, options)).transpose()?;
 	// Each side builds only the packages and targets of the Cargo args its revision has.
@@ -271,7 +273,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		// threaded even if its conditional worker happens not to run there.
 		let mut saw_worker = [false; 2];
 		let libcs_before = libcs.len();
-		let (timed, declared, watched) = loop {
+		let (timed, declared) = loop {
 			let dir = work.join(if widen {
 				format!("{index}-spread")
 			} else {
@@ -407,7 +409,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				}
 			};
 			let timed_threaded = [timed_threaded[0] || saw_worker[0], timed_threaded[1] || saw_worker[1]];
-			let mut watched = true;
 			for (i, (side, job)) in [(Which::Base, &base), (Which::Head, &head)].into_iter().enumerate() {
 				let Some(job) = job else { continue };
 				let time = [timed.base(), timed.head()][i].expect("each job was timed");
@@ -440,10 +441,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						}
 						counted.measures
 					}
-					None => {
-						watched = false;
-						Vec::new()
-					}
+					None => Vec::new(),
 				};
 				if let Some(heap) = &heap
 					&& let crate::heap::Allocs::Counted { measures: allocs } = crate::heap::measure(
@@ -496,7 +494,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				libcs.truncate(libcs_before);
 				continue;
 			}
-			break (timed, declared, watched);
+			break (timed, declared);
 		};
 		// A paired rate changes as the work each call does over the paired time ratio, which the
 		// time's own change is, rather than as its sides' medians do. When the time verdict itself
@@ -539,7 +537,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
 				eprintln!("swole: {name}: thread coverage unknown (threads alive as each sample starts and ends only)");
 			}
-		} else if watched {
+		} else if preload.is_some() {
 			seen.insert(name.clone(), false);
 		}
 		eprintln!(
@@ -575,7 +573,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let environment_changed = base_host != head_host;
 		let (rendered, order) = table(&times, paired, &details, environment_changed);
 		print!("{rendered}");
-		print!("{}", unresolved_note(&times, clock_resolution_ns));
+		if paired {
+			print!("{}", unresolved_note(&times, clock_resolution_ns));
+		} else {
+			print!("{}", short_per_call_note(&times, clock_resolution_ns));
+		}
 		if !every.is_empty() {
 			let names: Vec<&str> = every.iter().map(String::as_str).collect();
 			println!(
@@ -2120,6 +2122,27 @@ fn unresolved_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) ->
 	out
 }
 
+/// A standalone run has no verdict, but one clock tick can still exceed 2% of a call.
+fn short_per_call_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) -> String {
+	let threshold = clock_resolution_ns / PRACTICAL;
+	let mut short = Vec::new();
+	for (name, timed) in times {
+		if let Times::Head(time) = timed
+			&& matches!(time.window, TimingWindow::Call(_))
+			&& time.nanos < threshold
+		{
+			short.push(format!("{name} ({})", time.window));
+		}
+	}
+	if short.is_empty() {
+		return String::new();
+	}
+	format!(
+		"\nOne clock tick exceeds 2% of the per-call median for {}. Use `swole sim` for sub-microsecond work.\n",
+		short.join(", "),
+	)
+}
+
 /// The times, allocations, and recorded counters as a `metrics.json`, under each side's fingerprint.
 fn file(
 	times: &BTreeMap<String, Times>,
@@ -2309,7 +2332,7 @@ impl Process {
 		self.window.expect("Process::start requires a timing window")
 	}
 	/// Starts `job`'s target timing its benchmark, pinned to `cpus` when given, preloading `preload`
-	/// (threads-only) when perf counters are available so short-lived workers spawned during timed
+	/// (threads-only) on GNU x86_64 Linux so short-lived workers spawned during timed
 	/// samples are detected, its output in `dir`, and waits until its benchmark is set up: a sample
 	/// of one call, which no time keeps, answers only after setup, so no kept sample's wall time
 	/// takes it in.
@@ -2659,6 +2682,9 @@ impl Side for Process {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

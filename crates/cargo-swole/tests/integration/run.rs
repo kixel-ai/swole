@@ -3253,15 +3253,19 @@ fn c11_worker() {
 	}
 }
 
-/// Spawns and immediately joins a short-lived worker only on the 10th call. Each call sleeps 2ms
+/// Spawns and immediately joins a short-lived worker only on the 11th call. Each call sleeps 2ms
 /// so bench calibration settles on 1 iteration (meaning the counter process runs only 3 calls and
-/// never reaches call 10, while timed samples run at least 12 calls and must catch the worker via
+/// never reaches call 11, while timed samples run at least 12 calls and must catch the worker via
 /// the thread-start counter even though it exits before the sample ends).
 #[bench]
 fn late_worker() -> u64 {
 	static CALLS: AtomicU64 = AtomicU64::new(0);
 	if CALLS.fetch_add(1, Ordering::Relaxed) == 10 {
-		std::thread::spawn(|| {}).join().unwrap();
+		// The wide rerun must leave the worker with the CPUs the runner advertises.
+		let worker = std::thread::spawn(|| std::fs::read_to_string("/proc/thread-self/status").unwrap());
+		let status = worker.join().unwrap();
+		let cpus = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).unwrap();
+		std::fs::write("worker-cpus", cpus.trim()).unwrap();
 	}
 	std::thread::sleep(std::time::Duration::from_millis(2));
 	std::hint::black_box(1)
@@ -3312,15 +3316,21 @@ fn main() { swole::main(); }
 			.is_some_and(|line| line.starts_with("libc: ") && line.contains("build-id "))),
 		"{host:?}"
 	);
-	// Seen only by the timed samples, under the preload that counts thread starts, so every
-	// counter pass counts every thread, sampled. Without perf counters, bench loads no such
-	// preload and times by wall clock alone, so it cannot see a worker joined inside a call.
+	// Only the timed samples reach that call. The thread preload must catch the joined worker
+	// and widen the next launch even when the host exposes no perf counters.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
+	assert_eq!(entry["threaded"], true, "{entry}");
+	let cpus = std::fs::read_to_string(repo.join("worker-cpus")).unwrap();
+	assert!(
+		err.contains(&format!(
+			"late_worker runs other threads, so it times on CPUs {cpus} rather than CPU "
+		)),
+		"{err}"
+	);
 	if host.iter().any(|line| {
 		line.as_str()
 			.is_some_and(|line| line.starts_with("perf: instructions:u"))
 	}) {
-		assert_eq!(entry["threaded"], true, "{entry}");
 		let instructions = &entry["head"]["instructions:u"];
 		assert!(
 			instructions["lower"].is_number() && instructions["upper"].is_number(),

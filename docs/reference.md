@@ -882,7 +882,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
-| `stack_limit` | `bench` | room for a padded launch |
+| `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
@@ -950,10 +950,11 @@ samples and each doubling of them, but not before they have taken 100 ms, nor af
 3 s, nor with fewer than ten, and a benchmark whose first ten take a second stops there. It reports no interval: load that slows many samples in a row makes them no
 independent evidence of it, so one would look far tighter than a repeat run bears out. The run's timed
 processes are not shimmed for randomness or time, so their randomness, clock, and addresses are
-the host's own, but each one's arguments and environment are padded to 960 KiB with
-`SWOLE_PAD_00` to `_15`, so a process starts its stack at the same alignment whatever path it
-runs from (on Linux, a stack limit under 3.75 MiB, `ulimit -s 3840`, fails the run, since Linux
-takes a quarter of it for them), and each runs a fresh copy of its executable in the run's own directory, so where the
+the host's own. On Unix, swole pads the arguments and environment to 960 KiB with
+`SWOLE_PAD_00` to `_15` so the stack starts at the same alignment regardless of path. Linux
+allows a quarter of the stack limit for them, so a limit under 3.75 MiB (`ulimit -s 3840`)
+fails the run. On macOS, `swole doctor` checks the space against `ARG_MAX`.
+Each Unix process runs a fresh copy of its executable in the run's own directory, so where the
 host lays the file's pages in memory is drawn anew for each process rather than fixed for each
 side's file as long as the host caches it. Each copy is removed once its process exits. On
 Windows, each runs its original executable, so a DLL beside it still loads.
@@ -1016,6 +1017,9 @@ A paired comparison withholds a directional verdict and marks the change `unreso
   Matched `sample`/`sample` pairs target 1 ms per bracket during calibration and are unaffected, as
   are matched `call`/`call` pairs above the threshold and self-timed (`own`) benchmarks.
 
+Standalone `bench` lists each per-call benchmark below the same threshold under the table,
+with its timing window and a suggestion to use `swole sim` for sub-microsecond work.
+
 `bench` probes the host monotonic clock's tick resolution without confusing read latency for
 quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Windows, and
 `clock_getres(CLOCK_MONOTONIC)` on Linux combined with `CNTFRQ_EL0` on Linux aarch64 and observed
@@ -1044,18 +1048,21 @@ and the kernel's share where either fell, as macOS lets them when it moves CPU t
 `bench` says which it left out.
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
-A benchmark is `threaded` when the process had a thread it did not start with as a sample started
-or ended, which a worker the loader adds under load may be. A sample spans many calls, so a thread
-started and joined within one goes unseen, so when none was seen, thread coverage is unknown.
-Each covers a sample's whole, steps and inputs built between calls included, which the clock
-leaves out. Where the host has perf counters, `bench` times and counts on the same
-[core](#cores), and counts each side's benchmark with the counters the [probe](#capabilities)
-found, in one process that warms the benchmark up as a timed process does, then times one sample
-of as many calls as a sample took with the counters running inside its clock, a counter's share of
-a call. Both the timing and counter processes run under the preload built to count the threads a
-process starts and nothing else (the counter process unpadded), so their clock and randomness stay
-the host's while detecting even short-lived workers spawned and joined inside a timed or counted
-sample. Such a benchmark counts every thread: its counter processes open counters every thread
+On Windows a benchmark is `threaded` when the process had a thread it did not start with as a
+sample started or ended, which a worker the loader adds under load may be. A sample spans many
+calls, so a thread started and joined within one goes unseen. When none was seen, thread coverage
+is unknown. Usage covers the whole sample, including steps and inputs built between calls.
+
+On GNU x86_64 Linux, `bench` always preloads `threads.so` into timed processes, even without perf
+counters. It detects workers started and joined within a sample so they can use all the
+[cores](#cores) available to the benchmark. The report records `threaded` as true or false
+even when only timing observed the threads. The preload leaves the host clock and randomness alone.
+
+Where the host has perf counters, `bench` times and counts on the same core. It counts each side
+with the counters the [probe](#capabilities) found, in an unpadded process with the same thread
+preload and warmup as timing. It measures one sample of the same number of calls with the
+counters running inside its clock and reports each call's share.
+For threaded benchmarks, the counter processes open counters every thread
 inherits (perf's `inherit`, which the harness starts and stops with the same `prctl`s and reads
 with `read()` after its sample, summing every thread's count, a thread gone by then among them),
 when its timed samples saw another thread, or once a count of the calling thread's counters sees

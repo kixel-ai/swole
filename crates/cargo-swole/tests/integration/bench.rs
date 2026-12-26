@@ -294,6 +294,16 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|line| line.as_str().unwrap())
 		.collect();
+	// Thread tracking covers the timing pass even on hosts with no counters. The two
+	// spawned cases join their workers before the end of every call.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	{
+		assert_eq!(row("alone")["threaded"], false);
+		for name in THREADED {
+			assert_eq!(row(name)["threaded"], true, "{name}: {}", row(name));
+			assert!(stderr.contains(&format!("{file}{name} runs other threads")), "{stderr}");
+		}
+	}
 	// The events the host counts, as the probe lists them.
 	let counted: Vec<&str> = host
 		.iter()
@@ -313,7 +323,6 @@ fn times_each_harness_benchmark() {
 				instructions["upper"].as_f64().unwrap(),
 			);
 			assert!(lower <= value && value <= upper, "{name}: {head}");
-			assert_eq!(report["benchmarks"][format!("{file}{name}")]["threaded"], true);
 		}
 		for name in ["handed", "spawned[100000]"] {
 			let instructions = head(name)["instructions:u"]["value"].as_f64().unwrap();
@@ -1067,6 +1076,19 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 		serde_json::json!({"head": {"window": "call", "reasons": ["output_drop"]}})
 	);
 
+	let alone_stdout = String::from_utf8_lossy(&alone_out.stdout);
+	let short_ns = alone_report["benchmarks"][bench("short_call")]["head"]["time"]["value"]
+		.as_f64()
+		.unwrap();
+	if short_ns < alone_report["clock_resolution_ns"].as_f64().unwrap() / 0.02 {
+		assert!(
+			alone_stdout
+				.lines()
+				.any(|line| line.contains("short_call (call [output_drop])") && line.contains("swole sim")),
+			"{alone_stdout}"
+		);
+	}
+
 	// Paired run against base.
 	std::fs::write(repo.join("benches/win.rs"), &head_src).unwrap();
 	let (report, out) = run(&["HEAD"]);
@@ -1074,6 +1096,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	let tick_ns = report["clock_resolution_ns"].as_f64().unwrap();
 	assert!(tick_ns > 0.0, "{report}");
 	let stdout = String::from_utf8(out.stdout).unwrap();
+	assert!(!stdout.contains("Use `swole sim` for sub-microsecond work"), "{stdout}");
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(!stderr.to_lowercase().contains("warning"), "{stderr}");
 

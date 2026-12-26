@@ -411,25 +411,52 @@ fn hidden(features: &[&str]) -> Check {
 	check.found(State::Unsupported, detail)
 }
 
-/// Whether the stack limit lets `exec` take a padded `bench` launch.
+/// Whether `exec` has room for a padded `bench` launch.
 fn stack() -> Check {
 	let check = Check::new(
 		"stack_limit",
 		&["bench"],
 		"a padded job's launch, which bench pads so its addresses repeat",
 	);
-	if !cfg!(target_os = "linux") {
-		return check.found(State::Unsupported, "swole pads launches on Linux alone");
-	}
-	let launch = crate::bench::LAUNCH;
-	match std::fs::read_to_string("/proc/self/limits")
-		.map_err(|e| format!("cannot read /proc/self/limits: {e}"))
-		.and_then(|limits| crate::fits(&limits, launch))
+	#[cfg(target_os = "linux")]
 	{
-		Ok(()) => check.found(State::Available, "the stack limit holds a padded launch"),
-		Err(why) => check
-			.found(State::Denied, why)
-			.fix([format!("ulimit -s {}", 4 * launch / 1024)]),
+		let launch = crate::bench::LAUNCH;
+		match std::fs::read_to_string("/proc/self/limits")
+			.map_err(|e| format!("cannot read /proc/self/limits: {e}"))
+			.and_then(|limits| crate::fits(&limits, launch))
+		{
+			Ok(()) => check.found(State::Available, "the stack limit holds a padded launch"),
+			Err(why) => check
+				.found(State::Denied, why)
+				.fix([format!("ulimit -s {}", 4 * launch / 1024)]),
+		}
+	}
+	#[cfg(target_os = "macos")]
+	{
+		// SAFETY: sysconf takes only the selector for the argument and environment size limit.
+		let limit = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+		arg_max(check, limit)
+	}
+	#[cfg(not(unix))]
+	check.found(State::Unsupported, "swole pads launches on Unix alone")
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn arg_max(check: Check, limit: libc::c_long) -> Check {
+	let Ok(bytes) = usize::try_from(limit) else {
+		return check.found(State::Indeterminate, "sysconf could not determine ARG_MAX");
+	};
+	let launch = crate::bench::LAUNCH;
+	if bytes >= launch {
+		check.found(
+			State::Available,
+			format!("ARG_MAX of {bytes} bytes holds a padded launch"),
+		)
+	} else {
+		check.found(
+			State::Denied,
+			format!("ARG_MAX of {bytes} bytes is below the {launch} bytes a padded launch takes"),
+		)
 	}
 }
 
@@ -582,6 +609,9 @@ fn userns(helper: &Path) -> Vec<String> {
 	}
 	fix
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

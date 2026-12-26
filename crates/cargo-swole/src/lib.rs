@@ -1879,6 +1879,7 @@ fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> 
 
 /// Fails unless the stack limit `limits` (`/proc/self/limits`) gives `exec` room for a padded
 /// launch: Linux takes arguments and environment up to a quarter of the limit, at most 6 MiB.
+#[cfg(any(test, target_os = "linux"))]
 fn fits(limits: &str, launch: usize) -> Result<(), String> {
 	let soft = limits
 		.lines()
