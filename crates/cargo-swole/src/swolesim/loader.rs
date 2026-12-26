@@ -113,7 +113,9 @@ impl Elf {
 		}
 		let mut end = 0;
 		for p in self.phdrs().iter().filter(|p| p.kind == 1) {
-			assert_ne!(p.flags & 3, 3, "{} has a writable executable segment", self.path);
+			if p.flags & 3 == 3 {
+				return Err(format!("{} has a writable executable segment", self.path));
+			}
 			let prot = (if p.flags & 4 != 0 { libc::PROT_READ } else { 0 })
 				| (if p.flags & 2 != 0 { libc::PROT_WRITE } else { 0 })
 				| (if p.flags & 1 != 0 { libc::PROT_EXEC } else { 0 });

@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use super::{AGAIN, Buffer, Dbt, File, INPUT, INVALID, Kind, OUTPUT, RDHUP, Stream, Transfer, changed, check};
 
 mod udp;
+use crate::swolesim::LOOPBACK;
 use udp::Datagrams;
 
 type Options = BTreeMap<(i32, i32), i32>;
@@ -44,7 +45,9 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 	let state = match (flags & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC), protocol as i32) {
 		(libc::SOCK_STREAM, 0 | libc::IPPROTO_TCP) => State::Tcp,
 		(libc::SOCK_DGRAM, 0 | libc::IPPROTO_UDP) => State::Udp(Datagrams::default()),
-		_ => panic!("unsupported internet socket flags {flags} protocol {protocol}"),
+		_ => d.unsupported(format_args!(
+			"unsupported internet socket flags {flags} protocol {protocol}"
+		)),
 	};
 	d.reactor.open(
 		Kind::Inet(Socket {
@@ -74,22 +77,23 @@ pub(super) fn store(d: &mut Dbt, addr: u64, bytes: &[u8]) {
 }
 
 pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
-	assert!(size >= 2, "short socket address");
+	require!(d, size >= 2, "short socket address");
 	let family = u16::from_ne_bytes(load(d, addr));
 	let ip = match family as i32 {
 		libc::AF_INET if size >= 16 => IpAddr::V4(Ipv4Addr::from(load::<4>(d, addr + 4))),
 		libc::AF_INET6 if size >= 24 => IpAddr::V6(Ipv6Addr::from(load::<16>(d, addr + 8))),
-		_ => panic!("unsupported socket address family {family} or size {size}"),
+		_ => d.unsupported(format_args!(
+			"unsupported socket address family {family} or size {size}"
+		)),
 	};
 	let ip = match ip {
 		IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.into(),
 		IpAddr::V6(Ipv6Addr::UNSPECIFIED) => Ipv6Addr::LOCALHOST.into(),
 		ip => ip,
 	};
-	assert!(
-		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip),
-		"non-loopback socket address {ip}"
-	);
+	if !(ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip)) {
+		d.refuse(format_args!("non-loopback socket address {ip}"), LOOPBACK);
+	}
 	SocketAddr::new(ip, u16::from_be_bytes(load(d, addr + 2)))
 }
 
@@ -139,11 +143,11 @@ impl Socket {
 
 	/// The port of `dest`, on this socket's one address. An IPv6-only socket takes no IPv4 peer,
 	/// failing with `unreachable`, and a dual-stack one's IPv4 peers are not emulated.
-	pub(super) fn destination(&self, dest: SocketAddr, unreachable: i64) -> Result<u16, i64> {
+	pub(super) fn destination(&self, d: &Dbt, dest: SocketAddr, unreachable: i64) -> Result<u16, i64> {
 		if mapped(dest.ip()) && self.ip.is_ipv6() {
-			assert_ne!(
-				self.option(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
-				0,
+			require!(
+				d,
+				self.option(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) != 0,
 				"unsupported v4-mapped socket address on a dual-stack socket"
 			);
 			return Err(unreachable);
@@ -253,7 +257,8 @@ impl Socket {
 			if pending.len() > *backlog && !file.nonblock.get() {
 				return AGAIN;
 			}
-			assert!(
+			require!(
+				d,
 				pending.len() <= libc::SOMAXCONN as usize,
 				"unsupported TCP listen queue overflow"
 			);
@@ -370,7 +375,7 @@ impl Socket {
 				| libc::TCP_USER_TIMEOUT,
 			)
 			| (libc::SOL_UDP, libc::UDP_GRO | libc::UDP_SEGMENT) => self.option(key.0, key.1),
-			_ => panic!("unsupported socket option {level}/{option}"),
+			_ => d.unsupported(format_args!("unsupported socket option {level}/{option}")),
 		};
 		if set {
 			if len < 4 {
@@ -397,13 +402,13 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 		return 0;
 	}
 	let Kind::Inet(socket) = &file.kind else {
-		panic!("unsupported reactor socket syscall {nr}")
+		d.unsupported(format_args!("unsupported reactor socket syscall {nr}"))
 	};
 	match nr {
 		libc::SYS_bind | libc::SYS_connect => {
 			let bind = nr == libc::SYS_bind;
 			let unreachable = if bind { INVALID } else { -(libc::ENETUNREACH as i64) };
-			let port = match socket.destination(address(d, a[1], a[2]), unreachable) {
+			let port = match socket.destination(d, address(d, a[1], a[2]), unreachable) {
 				Ok(port) => port,
 				Err(e) => return e,
 			};
@@ -415,7 +420,7 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 		}
 		libc::SYS_listen => {
 			if socket.port.get().is_none() {
-				panic!("unsupported listen without a loopback bind");
+				d.unsupported(format_args!("unsupported listen without a loopback bind"));
 			}
 			let backlog = (a[1] as u32).min(libc::SOMAXCONN as u32) as usize;
 			let mut state = socket.state.borrow_mut();
@@ -489,9 +494,9 @@ pub(super) struct Batch {
 }
 
 impl Batch {
-	pub(super) fn new(nr: i64, a: [u64; 6]) -> Self {
+	pub(super) fn new(d: &Dbt, nr: i64, a: [u64; 6]) -> Self {
 		let send = nr == libc::SYS_sendmmsg;
-		assert!(send || a[4] == 0, "unsupported recvmmsg timeout");
+		require!(d, send || a[4] == 0, "unsupported recvmmsg timeout");
 		Self {
 			call: if send { libc::SYS_sendmsg } else { libc::SYS_recvmsg },
 			ptr: a[1],
@@ -502,7 +507,7 @@ impl Batch {
 	}
 
 	pub(super) fn run(&mut self, d: &mut Dbt, s: &mut super::State, file: &File) -> i64 {
-		assert!(matches!(file.kind, Kind::Inet(_)), "unsupported batch descriptor");
+		require!(d, matches!(file.kind, Kind::Inet(_)), "unsupported batch descriptor");
 		let flags = self.flags & !libc::MSG_WAITFORONE;
 		while self.done < self.count {
 			let ptr = self

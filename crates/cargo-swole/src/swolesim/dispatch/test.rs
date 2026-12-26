@@ -101,7 +101,7 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 		let rip = bytes.as_ptr() as u64;
 		d.mem
 			.insert(rip, rip + bytes.len() as u64, libc::PROT_READ | libc::PROT_EXEC, None);
-		d.code_for(rip, 1);
+		d.code_for(a, rip);
 		u64::from(d.jit.infos.last().unwrap().first_event)
 	});
 	let [call, load, ret, resume, worker] = ids;
@@ -249,7 +249,7 @@ fn executable_invalidation_precedes_resume() {
 	let bytes = [0x0fu8, 5];
 	let rip = bytes.as_ptr() as u64;
 	d.mem.insert(rip, rip + 2, libc::PROT_READ | libc::PROT_EXEC, None);
-	d.code_for(rip, 0);
+	d.code_for(s, rip);
 	d.mem.dropped_code.push(0x1000..0x2000);
 	s.gpr[reg::RAX] = libc::SYS_getpid as u64;
 	s.exit = d.jit.exits.len() as u64;
@@ -491,6 +491,14 @@ fn startup_calls_beyond_the_supported_fail() {
 	for (mode, nr, args, expected) in [
 		(
 			0,
+			libc::SYS_getpriority,
+			[0; 6],
+			"unsupported syscall 140 (getpriority)",
+		),
+		(0, 400, [0; 6], "unsupported syscall 400\nhint:"),
+		(0, 9999, [0; 6], "unsupported syscall 9999\nhint:"),
+		(
+			0,
 			libc::SYS_getrusage,
 			[libc::RUSAGE_CHILDREN as u64, out, 0, 0, 0, 0],
 			"unsupported getrusage",
@@ -557,6 +565,14 @@ fn startup_calls_beyond_the_supported_fail() {
 			.or_else(|| failure.downcast_ref::<&str>().map(|text| (*text).to_owned()))
 			.unwrap();
 		assert!(message.contains(expected), "{expected}: {message}");
+		assert!(
+			message.contains(if mode == 0 {
+				super::super::NATIVE
+			} else {
+				super::super::SETUP
+			}),
+			"{message}"
+		);
 	}
 	for fd in signals.into_iter().chain(exec) {
 		assert_eq!(call(&mut d, s, libc::SYS_close, [fd, 0, 0, 0, 0, 0]), 0);
@@ -692,6 +708,23 @@ fn a_futex_wait_whose_word_moved_never_sleeps() {
 	assert_eq!(main.gpr[reg::RAX] as i64, -(libc::EAGAIN as i64));
 	assert!(d.threads[&1].sleep.is_none());
 	reactor::check_deadlock(&mut d, driver.tid);
+}
+
+#[test]
+#[should_panic(expected = "guest deadlock: all threads in unbounded waits [syscall 232 (epoll_wait)]")]
+fn the_last_runnable_thread_exiting_reports_a_parked_wait() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
+	// SAFETY: disjoint scratch mappings owned by this test.
+	let waiter = unsafe { &mut *scratch(&mut d, &mut buffers[0], 1) };
+	let worker = unsafe { &mut *scratch(&mut d, &mut buffers[1], 2) };
+	d.syscall = Some((libc::SYS_epoll_wait as u64, 0x2000));
+	d.threads.get_mut(&waiter.tid).unwrap().sleep = Some(reactor::Sleep::Io { timed: false });
+	d.park(waiter, None);
+	d.unpark(worker);
+	d.syscall = Some((libc::SYS_exit as u64, 0x3000));
+	d.exit_thread(worker, 0);
 }
 
 #[test]

@@ -40,8 +40,9 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 		p.revents = 0;
 		if p.fd >= 0 {
 			if d.reactor.owns(p.fd) {
-				let kind = &d.reactor.get(p.fd).expect("a reactor descriptor").file.kind;
-				assert!(
+				let kind = &super::Reactor::get(d, p.fd).expect("a reactor descriptor").file.kind;
+				require!(
+					d,
 					!matches!(kind, Kind::Poll(_) | Kind::Uring(_)),
 					"unsupported poll of {} descriptor {}",
 					kind.name(),
@@ -50,7 +51,7 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 				poll.reactor.push((i, p.fd));
 				p.fd = -1;
 			} else if d.launch.pipes.contains_key(&p.fd) {
-				assert!(d.mode == 0, "its measured call polled a pipe");
+				setup_only!(d, "its measured call polled a pipe");
 				poll.pipes = true;
 			// SAFETY: F_GETFD only reads the descriptor table.
 			} else if unsafe { libc::fcntl(p.fd, libc::F_GETFD) } < 0 {
@@ -59,7 +60,8 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 				p.fd = -1;
 			} else {
 				// Rust probes inherited standard streams at startup with no interests.
-				assert!(
+				require!(
+					d,
 					span == Some(0) && p.fd <= 2 && p.events == 0,
 					"unsupported poll descriptor {}",
 					p.fd
@@ -115,8 +117,8 @@ impl Poll {
 		for &(i, fd) in &self.reactor {
 			let p = &mut self.fds[i];
 			// Linux looks each number up again on every scan, and reports one closed meanwhile.
-			p.revents = match d.reactor.get(fd) {
-				Some(desc) => readiness(&desc.file) & (p.events | libc::POLLERR | libc::POLLHUP),
+			p.revents = match super::Reactor::get(d, fd) {
+				Some(desc) => readiness(d, &desc.file) & (p.events | libc::POLLERR | libc::POLLHUP),
 				None => libc::POLLNVAL,
 			};
 		}
@@ -144,8 +146,8 @@ impl Poll {
 
 /// A reactor file's readiness as `poll` reports it: its epoll events, with the normal-data bits
 /// Linux's sockets and pipes add, and the priority-band write bit its sockets but TCP's add.
-fn readiness(file: &File) -> i16 {
-	let ready = file.ready();
+fn readiness(d: &Dbt, file: &File) -> i16 {
+	let ready = file.ready(d);
 	let mut revents = ready as i16;
 	let band = match &file.kind {
 		Kind::Stream(_) => true,

@@ -373,13 +373,18 @@ it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
-does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
+does not handle (`unsupported syscall N (name)` when known), a file a measured call opens for writing, a kernel file
 other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
 SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), `mremap` of
 executable code, and an instruction it cannot trace, such as an AVX-512 masked access. Both W^X
 and writable-executable (RWX) JIT or self-modifying code pages are supported: translated RWX pages
 stay read-only on the host so a guest store traps and drops their translations before retranslating
 (failing if a dropped page holds a hooked allocator or environment entry point).
+
+When SwoleSim refuses an operation, it names the guest executable and suggests a fix.
+It includes the Linux x86-64 syscall name when known and the function at the guest
+instruction when symbols are available. Inside a measured call it also shows up to
+three callers from the guest stack, skipping libc, the dynamic loader and Rust library helpers.
 
 Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
 which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.

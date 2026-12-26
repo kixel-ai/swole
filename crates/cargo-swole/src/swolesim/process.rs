@@ -166,7 +166,7 @@ fn strings(d: &Dbt, mut at: u64, mut room: usize) -> Result<Vec<CString>, i64> {
 		// SwoleSim's own limit, so crossing it must fail the measurement.
 		room = room
 			.checked_sub(8 + value.to_bytes_with_nul().len())
-			.expect("execve exceeds SwoleSim's argument or environment budget");
+			.unwrap_or_else(|| d.unsupported(format_args!("execve exceeds SwoleSim's argument or environment budget")));
 		out.push(value.to_owned());
 		at = at.checked_add(8).ok_or(-(libc::EFAULT as i64))?;
 	}
@@ -228,15 +228,15 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 /// `execve`: on success, ends this image with its report and starts a fresh translator on the
 /// new one in this process.
 pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
-	d.reactor.check_exec();
+	d.reactor.check_exec(d);
 	let name = match super::dispatch::path_bytes(&d.mem, a[0]) {
 		Ok(name) => name,
 		Err(err) => return err,
 	};
 	let real = d.launched(name);
 	let name = real.as_ref().map_or(name, |real| real.to_bytes());
-	let path = d.observe.path(libc::AT_FDCWD, name);
-	assert!(d.mode == 0, "its measured call called execve on {}", path.display());
+	let path = d.observe.path(d, libc::AT_FDCWD, name);
+	setup_only!(d, "its measured call called execve on {}", path.display());
 	let argv = match strings(d, a[1], super::loader::STACK_BUDGET) {
 		Ok(value) => value,
 		Err(err) => return err,
@@ -254,7 +254,7 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 	};
 	let exe = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
 	if !super::loader::fits(Pin::show(d.launch.pin.as_ref(), &exe.to_string_lossy()), &argv, &envp) {
-		panic!("execve arguments exceed SwoleSim's 1 MiB stack limit");
+		d.unsupported(format_args!("execve arguments exceed SwoleSim's 1 MiB stack limit"));
 	}
 	d.observe.file("execve", 0, 0, &path, crate::inputs::Detail::None);
 	for script in &scripts {

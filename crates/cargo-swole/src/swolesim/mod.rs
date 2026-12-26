@@ -1,5 +1,23 @@
 //! SwoleSim, `sim`'s x86-64 Linux simulator, run in a fresh worker for each guest.
 
+/// A condition the guest must meet for this syscall to be simulated faithfully.
+macro_rules! require {
+    ($d:expr, $cond:expr, $($message:tt)*) => {
+        if !$cond {
+            $d.unsupported(format_args!($($message)*))
+        }
+    };
+}
+
+/// An operation whose host inputs can only be observed outside the measurement.
+macro_rules! setup_only {
+    ($d:expr, $($message:tt)*) => {
+        if $d.mode != 0 {
+            $d.refuse(format_args!($($message)*), $crate::swolesim::SETUP)
+        }
+    };
+}
+
 mod dispatch;
 mod heap;
 mod jit;
@@ -12,6 +30,7 @@ mod signal;
 mod sim;
 mod state;
 mod symbols;
+mod syscall;
 mod thread;
 mod trace;
 
@@ -256,6 +275,57 @@ static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// process still fails the run.
 static FAILED: std::sync::OnceLock<Failed> = std::sync::OnceLock::new();
 
+const NATIVE: &str = "run this benchmark natively with `swole bench`";
+const SETUP: &str = "move host environment/file reads (and lazy static initialization) into #[bench(setup = ...)], or time natively with `swole bench`";
+const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or AVX-512/AMX/APX target features, or use `swole bench` / `swole inspect --native`";
+const LOOPBACK: &str = "SwoleSim emulates loopback (127.0.0.1 / ::1) in memory only; bind/connect on loopback or use `swole bench` for real networking";
+const AFFINITY: &str = "SwoleSim pins simulated runs to 1 CPU; pin to a single CPU or skip CPU-affinity pinning under `sim`, or time multi-core runs with `swole bench`";
+const DEADLOCK: &str = "all guest threads are blocked with no pending timers or I/O; check channel/lock/socket waits, or use `swole bench` if waiting on an external peer";
+
+fn image_name() -> &'static str {
+	IMAGE
+		.get()
+		.and_then(|path| Path::new(path).file_name())
+		.and_then(OsStr::to_str)
+		.unwrap_or("guest")
+}
+
+/// A wrapper can ignore its child's exit status and redirect stderr. Leave the same diagnostic
+/// for the runner in the image's failure report.
+fn fail(message: &str) -> ! {
+	use std::io::Write as _;
+	if let Some(failed) = FAILED.get() {
+		let _ = std::fs::write(failed.path(), message);
+	}
+	let _ = writeln!(std::io::stderr(), "swole: {message}");
+	// SAFETY: neither a refusal nor a translator bug may unwind across the context switch.
+	unsafe { libc::_exit(125) }
+}
+
+/// An intentional guest refusal. Only the panic hook reports translator source locations.
+#[cold]
+pub(crate) fn refuse(message: &str, site: Option<&str>, hint: &str) -> ! {
+	let image = image_name();
+	let site = site.map_or_else(String::new, |site| format!(" in {site}"));
+	let message = format!("SwoleSim running {image}: {message}{site}\nhint: {hint}");
+	// Dispatcher unit tests exercise individual calls in the test process, without a worker.
+	#[cfg(test)]
+	if IMAGE.get().is_none() {
+		panic!("{message}");
+	}
+	fail(&message)
+}
+
+fn install_panic_hook() {
+	std::panic::set_hook(Box::new(|err| {
+		let message = match IMAGE.get() {
+			Some(_) => format!("SwoleSim running {} {err}", image_name()),
+			None => format!("SwoleSim {err}"),
+		};
+		fail(&message);
+	}));
+}
+
 struct Failed {
 	reports: PathBuf,
 	image: u32,
@@ -435,19 +505,7 @@ pub(crate) fn worker() -> Result<(), String> {
 			std::io::Error::last_os_error()
 		));
 	}
-	std::panic::set_hook(Box::new(|err| {
-		// A program's processes can run any image: name the one that failed.
-		let message = match IMAGE.get() {
-			Some(image) => format!("SwoleSim running {image} {err}"),
-			None => format!("SwoleSim {err}"),
-		};
-		eprintln!("swole: {message}");
-		if let Some(failed) = FAILED.get() {
-			let _ = std::fs::write(failed.path(), &message);
-		}
-		// SAFETY: an error in translated code must never unwind across the context switch.
-		unsafe { libc::_exit(125) };
-	}));
+	install_panic_hook();
 	// The runner's launch comes on stdin, an `execve`'s in the descriptor it names.
 	let packet = match std::env::args_os().nth(2) {
 		Some(fd) => process::passed(&fd)?,
@@ -503,9 +561,9 @@ pub(crate) fn worker() -> Result<(), String> {
 		d.sim.detail = Some(Default::default());
 	}
 	signal::ignore(&mut d, ignored);
-	// The worker's panic hook records the failure even if the parent ignores this exit.
+	// A parent shell may ignore this exit, so record a rejected image like any guest refusal.
 	let loaded = loader::load(&program, &argv, &envp, aux, d.launch.pin.as_ref(), &mut d.mem)
-		.unwrap_or_else(|err| panic!("{err}"));
+		.unwrap_or_else(|err| refuse(&err, None, NATIVE));
 	d.observe = observe::Observations::new(&envp, &loaded, &d.launch);
 	if exec {
 		// The runner's own launch is the build's; an image a guest exec'd is the host's.

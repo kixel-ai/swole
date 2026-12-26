@@ -399,28 +399,26 @@ fn rw(m: &UsedMemory) -> Option<Rw> {
 
 /// What `i` records for its memory accesses, failing on any form whose addresses it cannot
 /// trace exactly.
-pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
+fn plan(i: &Instruction, info: &InstructionInfo) -> Result<Vec<Planned>, &'static str> {
 	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
-	let unsupported =
-		|reason: &str| -> ! { panic!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip()) };
 	let byte = |n: usize| u8::try_from(n).unwrap();
 	if used.iter().any(|m| m.vsib_size() != 0) {
 		if i.encoding() != EncodingKind::VEX {
-			unsupported("AVX-512 gather or scatter");
+			return Err("AVX-512 gather or scatter");
 		}
 		let [m] = used.as_slice() else {
-			unsupported("gather with several memory operands")
+			return Err("gather with several memory operands");
 		};
 		if m.address_size() != CodeSize::Code64 {
-			unsupported("gather with a 32-bit address size");
+			return Err("gather with a 32-bit address size");
 		}
 		let size = match i.mnemonic() {
 			Mnemonic::Vgatherdps | Mnemonic::Vgatherqps | Mnemonic::Vpgatherdd | Mnemonic::Vpgatherqd => 4,
 			Mnemonic::Vgatherdpd | Mnemonic::Vgatherqpd | Mnemonic::Vpgatherdq | Mnemonic::Vpgatherqq => 8,
-			_ => unsupported("unknown gather"),
+			_ => return Err("unknown gather"),
 		};
 		let (index, mask) = (m.index(), i.op2_register());
-		return vec![Planned {
+		return Ok(vec![Planned {
 			kind: Kind::Gather {
 				size,
 				index: byte(m.vsib_size() as usize),
@@ -430,13 +428,13 @@ pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
 			},
 			mem: used.clone(),
 			regs: vec![index, mask],
-		}];
+		}]);
 	}
 	if !used.is_empty() && i.has_op_mask() {
-		unsupported("AVX-512 masked memory access");
+		return Err("AVX-512 masked memory access");
 	}
 	let masked = match i.mnemonic() {
-		Mnemonic::Maskmovq => unsupported("MMX masked store"),
+		Mnemonic::Maskmovq => return Err("MMX masked store"),
 		Mnemonic::Maskmovdqu | Mnemonic::Vmaskmovdqu => Some((1, i.op_register(i.op_count() - 1))),
 		Mnemonic::Vmaskmovps | Mnemonic::Vpmaskmovd => Some((4, i.op1_register())),
 		Mnemonic::Vmaskmovpd | Mnemonic::Vpmaskmovq => Some((8, i.op1_register())),
@@ -444,9 +442,9 @@ pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
 	};
 	if let Some((size, mask)) = masked {
 		let [m] = used.as_slice() else {
-			unsupported("masked access with several memory operands")
+			return Err("masked access with several memory operands");
 		};
-		return vec![Planned {
+		return Ok(vec![Planned {
 			kind: Kind::Masked {
 				size,
 				rw: rw(m).unwrap(),
@@ -454,11 +452,11 @@ pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
 			},
 			mem: used.clone(),
 			regs: vec![mask],
-		}];
+		}]);
 	}
 	if (i.has_rep_prefix() || i.has_repne_prefix()) && is_string(i) {
 		if used.iter().any(|m| m.address_size() != CodeSize::Code64) {
-			unsupported("REP string operation with a 32-bit address size");
+			return Err("REP string operation with a 32-bit address size");
 		}
 		// iced leaves a REP operand's size open, and lists the destination first; each iteration
 		// reads before it writes.
@@ -469,15 +467,16 @@ pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
 		let (first, second) = match used.as_slice() {
 			[a] => (rw(a).unwrap(), None),
 			[a, b] => (rw(a).unwrap(), Some(rw(b).unwrap())),
-			_ => unsupported("REP string operation's operands"),
+			_ => return Err("REP string operation's operands"),
 		};
-		return vec![Planned {
+		return Ok(vec![Planned {
 			kind: Kind::Rep { size, first, second },
 			mem: used,
 			regs: Vec::new(),
-		}];
+		}]);
 	}
-	used.into_iter()
+	Ok(used
+		.into_iter()
 		.map(|m| {
 			// An access whose size iced leaves open, such as XSAVEC's, counts its first byte.
 			let size = (m.memory_size().size() as u32).max(1);
@@ -490,7 +489,7 @@ pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
 				regs: Vec::new(),
 			}
 		})
-		.collect()
+		.collect())
 }
 
 fn reg_num(r: Register) -> usize {
@@ -685,7 +684,7 @@ impl Jit {
 		mode: usize,
 		bytes: &[u8],
 		writable: Option<u64>,
-	) -> Option<(u64, u64)> {
+	) -> Result<Option<(u64, u64)>, (u64, String)> {
 		let exits = self.exits.len();
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
@@ -696,7 +695,7 @@ impl Jit {
 		while decoder.can_decode() {
 			let i = decoder.decode();
 			if i.is_invalid() {
-				panic!("invalid instruction at {:#x}", i.ip());
+				return Err((i.ip(), format!("invalid instruction at {:#x}", i.ip())));
 			}
 			// Both modes trace accesses, including setup reads of the environment.
 			let info = self.info.info(&i);
@@ -724,10 +723,12 @@ impl Jit {
 			} else {
 				""
 			};
-			if !reason.is_empty() {
-				panic!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip());
-			}
-			let plan = plan(&i, info);
+			let plan = if reason.is_empty() { plan(&i, info) } else { Err(reason) }.map_err(|reason| {
+				(
+					i.ip(),
+					format!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip()),
+				)
+			})?;
 			let needed: u64 = plan.iter().map(|p| p.kind.entries() as u64).sum();
 			let rewritable = writable.is_some_and(|at| i.next_ip() > at);
 			if !instrs.is_empty() && (instrs.len() >= MAX_INSTRS || entries + needed > MAX_ENTRIES || rewritable) {
@@ -832,10 +833,10 @@ impl Jit {
 			self.exits.truncate(exits);
 			self.events.truncate(first as usize);
 			self.infos.pop();
-			return None;
+			return Ok(None);
 		};
 		self.translated += 1;
-		Some((code, last_i.next_ip()))
+		Ok(Some((code, last_i.next_ip())))
 	}
 
 	/// A block that only exits to the dispatcher to run `f`'s hook, then continues at the body.

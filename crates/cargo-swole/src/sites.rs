@@ -46,6 +46,14 @@ pub struct Frame {
 }
 
 impl Frame {
+	/// Whether a frame belongs to guest code rather than library or harness plumbing.
+	pub fn guest(name: &str, object: &str) -> bool {
+		!name.starts_with("0x")
+			&& !Self::new(name, object).system
+			&& !standard(&crates(name))
+			&& !name.trim_start_matches('<').starts_with("swole::__private::")
+	}
+
 	/// The function `name` in the object SwoleSim calls `object`, its file name.
 	pub fn new(name: &str, object: &str) -> Self {
 		let system = libc(object)

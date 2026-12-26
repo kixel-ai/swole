@@ -86,8 +86,8 @@ pub struct State {
 	pub altstack: [u64; 3],
 	/// What the last fault in translated code was, for its [`super::jit::Exit::Fault`].
 	pub fault: Fault,
-	/// Whether translated code wrote a write-protected code page since it last exited.
-	pub written: bool,
+	/// Translated PC of a store to a write-protected code page, or zero since the last exit.
+	pub written: u64,
 }
 
 /// A hardware fault in translated code, with the guest's registers already in [`State`].

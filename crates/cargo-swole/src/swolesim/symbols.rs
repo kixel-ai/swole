@@ -18,6 +18,14 @@ struct Symbols {
 	plt: Vec<(u64, u64)>,
 }
 
+impl Symbols {
+	fn function(&self, vaddr: u64) -> Option<(String, bool)> {
+		let i = self.funcs.partition_point(|f| f.0 <= vaddr).checked_sub(1)?;
+		let (start, end, name) = &self.funcs[i];
+		(vaddr < *end).then(|| (format!("{:#}", rustc_demangle::demangle(name)), vaddr == *start))
+	}
+}
+
 /// Where a translated block lies: its function, as [`Symbolizer::function`] names it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Place {
@@ -118,15 +126,9 @@ impl Symbolizer {
 			Some((path, Some(vaddr))) => {
 				let syms = self.objects[path].as_ref();
 				let skip = syms.is_some_and(|s| s.plt.iter().any(|&(start, end)| (start..end).contains(&vaddr)));
-				let func = syms.and_then(|s| {
-					let i = s.funcs.partition_point(|f| f.0 <= vaddr).checked_sub(1)?;
-					let f = &s.funcs[i];
-					(vaddr < f.1).then_some(f)
-				});
-				let (name, entry) = match func {
-					Some(f) => (format!("{:#}", rustc_demangle::demangle(&f.2)), f.0 == vaddr),
-					None => (format!("{vaddr:#x}"), false),
-				};
+				let (name, entry) = syms
+					.and_then(|s| s.function(vaddr))
+					.unwrap_or_else(|| (format!("{vaddr:#x}"), false));
 				(crate::callgrind::object(path), name, entry, skip)
 			}
 		};
@@ -141,6 +143,26 @@ impl Symbolizer {
 	/// The (object, name) of a function [`Symbolizer::place`] named.
 	pub fn name(&self, function: u32) -> &(String, String) {
 		&self.functions[function as usize]
+	}
+
+	/// A refusal can come from a hook, setup, or an instruction never translated. Read the
+	/// image on demand if the counting pass hasn't already loaded this symbol table.
+	pub fn resolve(&self, mem: &Mem, pc: u64) -> Option<String> {
+		let (path, _) = mem.find(pc)?.1.file.as_ref()?;
+		let fresh;
+		let symbols = match self.objects.get(path) {
+			Some(symbols) => symbols.as_ref()?,
+			None => {
+				fresh = read(self.images.get(path)?)?;
+				&fresh
+			}
+		};
+		let addr = if symbols.absolute {
+			pc
+		} else {
+			pc.checked_sub(*self.bases.get(path)?)?
+		};
+		Some(symbols.function(addr)?.0)
 	}
 
 	/// The instruction at `addr`: its address as its file lays it out, and the source file and

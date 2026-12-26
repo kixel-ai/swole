@@ -78,6 +78,7 @@ pub struct Thread {
 
 #[derive(Default)]
 pub struct Calls {
+	pub syscall: Option<(u64, u64)>,
 	/// Stack pointers still inside the signal handler that interrupted these calls.
 	pub handler: Option<std::ops::RangeInclusive<u64>>,
 	pub shadow: super::sim::Shadow,
@@ -140,13 +141,13 @@ pub struct Clone {
 
 /// Starts a guest thread on a host thread of its own, returning its id or an error.
 pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
-	assert_eq!(
-		clone.flags & !THREAD_OPTIONS,
-		THREAD,
+	require!(
+		d,
+		clone.flags & !THREAD_OPTIONS == THREAD,
 		"unsupported thread flags {:#x}",
 		clone.flags
 	);
-	assert_ne!(clone.stack, 0, "a new guest thread needs a stack");
+	require!(d, clone.stack != 0, "a new guest thread needs a stack");
 	let tid = d.next_tid;
 	d.next_tid += 1;
 	let mut gpr = s.gpr;

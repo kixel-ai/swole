@@ -4199,16 +4199,54 @@ fn dropped(input: &mut Input) -> usize {
 }
 
 #[swole::bench]
+#[inline(never)]
 fn getenv() -> Option<String> {
 	std::env::var("SIM_UNPINNED").ok()
 }
 
 #[swole::bench]
+#[inline(never)]
 fn direct() -> u8 {
+	black_box(read_array())
+}
+
+#[inline(never)]
+fn read_array() -> u8 {
 	use std::ffi::{CStr, c_char};
 	unsafe extern "C" { static environ: *const *const c_char; }
 	// SAFETY: the launch gives the guest at least one NUL-terminated variable.
 	unsafe { CStr::from_ptr(*environ).to_bytes()[0] }
+}
+
+#[inline(never)]
+fn priority() -> i64 {
+	let result;
+	// SAFETY: Linux x86-64 getpriority(PRIO_PROCESS, 0) takes no pointers.
+	unsafe {
+		std::arch::asm!("syscall", inlateout("rax") 140_i64 => result,
+			in("rdi") 0, in("rsi") 0, out("rcx") _, out("r11") _, options(nostack));
+	}
+	result
+}
+
+#[swole::bench]
+fn unsupported() -> i64 {
+	priority()
+}
+
+#[inline(never)]
+fn masked_load(data: &[u8; 64]) {
+	// SAFETY: the whole load is in bounds. This sim-only fixture must refuse the
+	// masked instruction during translation even on hosts without AVX-512.
+	unsafe {
+		std::arch::asm!("vmovdqu32 zmm0 {{k1}}, [{data}]", data = in(reg) data,
+			out("zmm0") _, options(nostack, readonly));
+	}
+}
+
+#[swole::bench]
+fn avx512() {
+	masked_load(&[0; 64]);
 }
 
 #[swole::bench]
@@ -4322,8 +4360,21 @@ fn handed(worker: &Worker) -> u64 {
 }
 
 #[swole::bench]
+#[inline(never)]
 fn file() -> bool {
 	std::path::Path::new("fixture.bin").exists()
+}
+
+fn reader() -> std::fs::File {
+	std::fs::File::open("fixture.bin").unwrap()
+}
+
+#[swole::bench(setup = reader)]
+#[inline(never)]
+fn measured_read(file: &mut std::fs::File) -> u8 {
+	let mut buf = [0];
+	file.read_exact(&mut buf).unwrap();
+	buf[0]
 }
 
 #[swole::bench]
@@ -4892,20 +4943,65 @@ fn main() { swole::main(); }
 		),
 		(
 			"getenv",
-			&["its measured call read the environment variable SIM_UNPINNED"],
+			&[
+				"its measured call read the environment variable SIM_UNPINNED",
+				" in getenv (called from e::getenv",
+			],
 		),
-		("direct", &["its measured call read the environment array"]),
-		("file", &["its measured call called"]),
+		(
+			"direct",
+			&[
+				"its measured call read the environment array",
+				" in e::read_array (called from e::direct",
+			],
+		),
+		(
+			"file",
+			&["its measured call called", "332 (statx)", "(called from ", "e::file"],
+		),
+		("unsupported", &["unsupported syscall 140 (getpriority) in e::priority"]),
+		(
+			"measured_read",
+			&[
+				"its measured call read ",
+				"fixture.bin [syscall 0 (read)]",
+				"(called from e::measured_read",
+			],
+		),
+		(
+			"avx512",
+			&[
+				"AVX-512 masked memory access",
+				" in e::masked_load",
+				"check RUSTFLAGS",
+				"swole inspect --native",
+			],
+		),
 		(
 			"executable_path",
 			&["its measured call called readlink on /proc/self/exe"],
 		),
 		("measured_write", &["its measured call wrote "]),
 		("measured_create", &["its measured call called openat on "]),
-		("pinned[3]", &["asks for more than the one CPU sim pins every count to"]),
+		(
+			"pinned[3]",
+			&[
+				"asks for more than the one CPU sim pins every count to",
+				"203 (sched_setaffinity)",
+				"pin to a single CPU",
+			],
+		),
 		("measured_mkdir", &["its measured call called mkdir on "]),
 		("measured_bind", &["its measured call called bind on "]),
-		("outside", &["non-loopback socket address"]),
+		(
+			"outside",
+			&[
+				"non-loopback socket address",
+				"44 (sendto)",
+				" in sendto",
+				"bind/connect on loopback",
+			],
+		),
 		("nonblocking", &["unsupported F_SETFL on guest descriptor"]),
 		(
 			"overflow",
@@ -4928,6 +5024,20 @@ fn main() { swole::main(); }
 					};
 					let (err, benchmarks) = run_many(&[name], true, "abc", false, &format!("fail-{i}"));
 					assert!(benchmarks.is_none(), "{name}: unexpectedly succeeded");
+					if !matches!(name, "overflow" | "exec" | "empty" | "framed" | "discarded[7]") {
+						assert!(
+							!err.contains("panicked at") && !err.contains("SwoleSim running /"),
+							"{err}"
+						);
+						assert!(err.contains("SwoleSim running e-") && err.contains("hint: "), "{err}");
+						assert!(err.contains("`swole bench`"), "{err}");
+						if err.contains("its measured call") {
+							assert!(err.contains("#[bench(setup = ...)]"), "{err}");
+						}
+						if matches!(name, "unsupported" | "avx512" | "outside" | "pinned[3]") {
+							assert!(!err.contains("called from"), "unmeasured warm-up: {err}");
+						}
+					}
 					for needle in expected {
 						assert!(err.contains(needle), "{name}: missing {needle:?} in {err}");
 					}
@@ -5023,8 +5133,17 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 		} else {
 			format!("unsupported exec inheriting guest reactor eventfd descriptor {fd}")
 		};
+		let syscall = if case == "fork-reactor-use" {
+			"1 (write)"
+		} else {
+			"59 (execve)"
+		};
+		let reason = format!(": {expected} [syscall {syscall}]");
 		assert!(
-			!out.status.success() && err.lines().any(|line| line == expected),
+			!out.status.success()
+				&& err
+					.lines()
+					.any(|line| line.starts_with("swole: SwoleSim running ") && line.contains(&reason)),
 			"{case}: {err}"
 		);
 	}
@@ -5350,6 +5469,15 @@ fn reject_epoll(case: &str, expected: &str) {
 	let out = command(&dir, case, "", &[]).output().unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success() && err.contains(expected), "{err}");
+	if expected == "guest deadlock" {
+		if case == "epoll-deadlock" {
+			assert!(err.contains("[syscall 232 (epoll_wait)] in epoll_wait"), "{err}");
+		}
+		assert!(
+			err.contains("check channel/lock/socket waits") && !err.contains("panicked at"),
+			"{err}"
+		);
+	}
 }
 
 #[test]
@@ -5358,7 +5486,10 @@ fn swolesim_refuses_nonterminal_ioctls() {
 	let out = command(&dir, "unread", "", &[]).output().unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
-		!out.status.success() && err.contains("unsupported ioctl request 0x541b"),
+		!out.status.success()
+			&& err.contains("unsupported ioctl request 0x541b [syscall 16 (ioctl)]")
+			&& err.contains("hint: run this benchmark natively with `swole bench`")
+			&& !err.contains("panicked at"),
 		"{err}"
 	);
 }

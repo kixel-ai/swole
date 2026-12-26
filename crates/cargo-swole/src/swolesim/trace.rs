@@ -227,6 +227,10 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 /// hot loop, and what varies per execution arrives as a [`Record`]. Each but a block names
 /// its event by index.
 pub trait Visit {
+	/// Stop at the end of a block so the simulator can replay just that prefix for a refusal.
+	fn done(&self) -> bool {
+		false
+	}
 	fn block(&mut self, block: u32);
 	fn access(&mut self, event: u32, access: Access);
 	fn cond(&mut self, event: u32, taken: bool);
@@ -235,9 +239,9 @@ pub trait Visit {
 	fn record(&mut self, event: u32, record: Record);
 }
 
-/// Decodes `trace` in order into `v`.
+/// Decodes `trace` in order into `v`, returning the number of entries consumed.
 #[inline(always)]
-pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl Visit) {
+pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl Visit) -> usize {
 	let mut i = 0;
 	while i < trace.len() {
 		let block = events[trace[i] as usize];
@@ -277,7 +281,11 @@ pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl V
 			}
 			i += 1;
 		}
+		if v.done() {
+			break;
+		}
 	}
+	i
 }
 
 #[cfg(test)]

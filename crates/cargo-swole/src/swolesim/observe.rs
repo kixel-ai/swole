@@ -18,6 +18,18 @@ pub enum EnvCall {
 	Change,
 }
 
+pub enum ObserveError {
+	Fault,
+	Refusal(String),
+}
+
+fn measured_read(name: &[u8]) -> String {
+	format!(
+		"its measured call read the environment variable {}",
+		String::from_utf8_lossy(name)
+	)
+}
+
 /// An environment lookup in flight, which one guest thread made.
 pub struct Lookup {
 	target: u64,
@@ -93,14 +105,14 @@ impl Observations {
 		// contains per-launch aliases, which the runner labels by their series value.
 		for (name, hash) in observed.launch.clone() {
 			if name != b"LD_LIBRARY_PATH" && super::loader_variable(&name) {
-				observed.env(false, &name, Some(hash));
+				observed.env(&name, Some(hash));
 			}
 		}
 		observed
 	}
 
 	/// The path as requested, so a link setup reached is named, not only its target.
-	pub fn path(&self, dir: i32, name: &[u8]) -> PathBuf {
+	pub fn path(&self, d: &super::dispatch::Dbt, dir: i32, name: &[u8]) -> PathBuf {
 		let name = Path::new(std::ffi::OsStr::from_bytes(name));
 		let base = if name.is_absolute() {
 			PathBuf::new()
@@ -117,12 +129,13 @@ impl Observations {
 		}
 		let joined = base.join(name);
 		// The guest's reads under its shown image's directory reach the real one before they get here.
-		if let Some(shown) = &self.shown {
-			assert!(
-				!joined.starts_with(shown),
+		if let Some(shown) = &self.shown
+			&& joined.starts_with(shown)
+		{
+			d.unsupported(format_args!(
 				"unsupported guest use of {}, under SwoleSim's pinned directory for its own executable",
 				joined.display()
-			);
+			));
 		}
 		// Expand only the launch's temporary link. Leave subsequent components as
 		// the caller passed them, including symlinks that can be retargeted.
@@ -163,18 +176,26 @@ impl Observations {
 					.file_name()
 					.is_some_and(|file| file.as_bytes().starts_with(b"ld-musl-")))
 		{
-			let id = elf
-				.build_id()
-				.ok()
-				.flatten()
-				.unwrap_or_else(|| panic!("loaded libc {} has no ELF build ID", name.display()));
+			let id = elf.build_id().ok().flatten().unwrap_or_else(|| {
+				super::refuse(
+					&format!("loaded libc {} has no ELF build ID", name.display()),
+					None,
+					super::NATIVE,
+				)
+			});
 			let mut identity = String::from("build-id ");
 			use std::fmt::Write as _;
 			for byte in id {
 				write!(identity, "{byte:02x}").unwrap();
 			}
-			if let Some(previous) = self.libc.replace(identity.clone()) {
-				assert_eq!(previous, identity, "multiple guest libc identities");
+			if let Some(previous) = self.libc.replace(identity.clone())
+				&& previous != identity
+			{
+				super::refuse(
+					&format!("multiple guest libc identities: {previous} and {identity}"),
+					None,
+					super::NATIVE,
+				);
 			}
 		}
 	}
@@ -193,12 +214,7 @@ impl Observations {
 		}
 	}
 
-	fn env(&mut self, measured: bool, name: &[u8], hash: Option<String>) {
-		assert!(
-			!measured,
-			"its measured call read the environment variable {}",
-			String::from_utf8_lossy(name)
-		);
+	fn env(&mut self, name: &[u8], hash: Option<String>) {
 		let Ok(name) = std::str::from_utf8(name) else {
 			// Pin the complete raw launch environment rather than merging lossy names.
 			self.enumerated = true;
@@ -213,9 +229,13 @@ impl Observations {
 		gpr: &[u64; 16],
 		measured: bool,
 		mem: &super::mem::Mem,
-	) -> Result<Option<u64>, i64> {
+	) -> Result<Option<u64>, ObserveError> {
 		if matches!(call, EnvCall::Change) {
-			assert!(!measured, "its measured call changed the environment");
+			if measured {
+				return Err(ObserveError::Refusal(
+					"its measured call changed the environment".to_owned(),
+				));
+			}
 			// What the guest then reads of its environment may come from a variable the launch
 			// passed but no lookup named, so every variable becomes an input.
 			self.enumerated = true;
@@ -226,14 +246,14 @@ impl Observations {
 		}
 		let [arg, rsp] = [gpr[state::reg::RDI], gpr[state::reg::RSP]];
 		// Only read the guest name through its terminating NUL.
-		let name = mem.string(arg, isize::MAX as u64, libc::E2BIG)?.to_bytes();
+		let name = mem
+			.string(arg, isize::MAX as u64, libc::E2BIG)
+			.map_err(|_| ObserveError::Fault)?
+			.to_bytes();
 		// SAFETY: the dispatcher checked the return address.
 		let target = unsafe { (rsp as *const u64).read_unaligned() };
 		if measured {
-			panic!(
-				"its measured call read the environment variable {}",
-				String::from_utf8_lossy(name)
-			);
+			return Err(ObserveError::Refusal(measured_read(name)));
 		}
 		self.lookup = Some(Lookup {
 			target,
@@ -265,33 +285,47 @@ impl Observations {
 			};
 			Some(crate::inputs::traced_hash(value.to_bytes()))
 		};
-		self.env(false, &lookup.name, hash);
+		self.env(&lookup.name, hash);
 	}
 
 	/// Records direct accesses to the original strings, including pointers saved during setup.
-	pub fn accesses(&mut self, trace: &[u64], events: &[Event], infos: &[jit::BlockInfo], measured: bool) {
+	/// On refusal, return the trace length through the offending block and the exact guest PC.
+	pub fn accesses(
+		&mut self,
+		trace: &[u64],
+		events: &[Event],
+		infos: &[jit::BlockInfo],
+		measured: bool,
+	) -> Result<(), (usize, u64, String)> {
 		if self.lookup.is_some() {
-			return;
+			return Ok(());
 		}
 		struct Check<'a> {
 			obs: &'a mut Observations,
 			infos: &'a [jit::BlockInfo],
 			measured: bool,
 			skip: bool,
+			refusal: Option<(u32, String)>,
 		}
 		impl Check<'_> {
-			fn span(&mut self, span: std::ops::Range<u64>) {
-				if !self.skip {
-					self.obs.access(span, self.measured);
+			fn span(&mut self, event: u32, span: std::ops::Range<u64>) {
+				if !self.skip
+					&& let Err(message) = self.obs.access(span, self.measured)
+				{
+					self.refusal = Some((event, message));
+					self.skip = true;
 				}
 			}
 		}
 		impl trace::Visit for Check<'_> {
+			fn done(&self) -> bool {
+				self.refusal.is_some()
+			}
 			fn block(&mut self, block: u32) {
 				self.skip = self.obs.interpreter.contains(&self.infos[block as usize].addr);
 			}
-			fn access(&mut self, _: u32, a: Access) {
-				self.span(a.addr..a.addr.saturating_add(a.size));
+			fn access(&mut self, event: u32, a: Access) {
+				self.span(event, a.addr..a.addr.saturating_add(a.size));
 			}
 			fn cond(&mut self, _: u32, _: bool) {}
 			fn indirect(&mut self, _: u32, _: u64) {}
@@ -305,13 +339,13 @@ impl Observations {
 					} => {
 						if count > 0 {
 							for op in std::iter::once(first).chain(second) {
-								self.span(op.span(count));
+								self.span(event, op.span(count));
 							}
 						}
 					}
 					Record::Gather { size, addrs, active } => {
 						for &addr in &addrs[..active] {
-							self.span(addr..addr.saturating_add(size));
+							self.span(event, addr..addr.saturating_add(size));
 						}
 					}
 				}
@@ -322,27 +356,40 @@ impl Observations {
 			infos,
 			measured,
 			skip: false,
+			refusal: None,
 		};
-		trace::walk(trace, events, infos, &mut v);
+		let end = trace::walk(trace, events, infos, &mut v);
+		if let Some((event, message)) = v.refusal {
+			let event = events[event as usize];
+			let pc = infos[event.block as usize].pcs[event.instr as usize];
+			return Err((end, pc, message));
+		}
+		Ok(())
 	}
 
-	fn access(&mut self, span: std::ops::Range<u64>, measured: bool) {
+	fn access(&mut self, span: std::ops::Range<u64>, measured: bool) -> Result<(), String> {
 		let (addr, end) = (span.start, span.end);
 		if addr >= end {
-			return;
+			return Ok(());
 		}
 		if addr < self.environ.end && end > self.environ.start {
-			assert!(!measured, "its measured call read the environment array");
+			if measured {
+				return Err("its measured call read the environment array".to_owned());
+			}
 			self.enumerated = true;
 		}
 		let start = addr.saturating_sub(state::ENV) / state::ENV_STRIDE;
 		let end = end.saturating_sub(state::ENV).div_ceil(state::ENV_STRIDE);
 		if start < end && start < self.launch.len() as u64 {
 			for i in start as usize..(end as usize).min(self.launch.len()) {
+				if measured {
+					return Err(measured_read(&self.launch[i].0));
+				}
 				let (name, hash) = self.launch[i].clone();
-				self.env(measured, &name, Some(hash));
+				self.env(&name, Some(hash));
 			}
 		}
+		Ok(())
 	}
 
 	/// Notes where the syscall about to be observed was made. The dynamic loader's library search

@@ -10,6 +10,10 @@ fn planned(i: Instruction) -> Vec<Planned> {
 }
 
 fn plan_bytes(bytes: &[u8]) -> Vec<Planned> {
+	try_plan(bytes).unwrap()
+}
+
+fn try_plan(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
 	assert!(!i.is_invalid());
 	let mut info = InstructionInfoFactory::new();
@@ -18,11 +22,6 @@ fn plan_bytes(bytes: &[u8]) -> Vec<Planned> {
 
 fn kinds(plan: &[Planned]) -> Vec<Kind> {
 	plan.iter().map(|p| p.kind).collect()
-}
-
-fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
-	let err = std::panic::catch_unwind(f).unwrap_err();
-	err.downcast_ref::<String>().cloned().unwrap_or_default()
 }
 
 #[test]
@@ -71,7 +70,10 @@ fn rep_string_operations_record_each_operand() {
 
 #[test]
 fn rep_with_a_32_bit_address_size_fails() {
-	assert!(panics(|| drop(plan_bytes(&[0x67, 0xf3, 0xa4]))).contains("32-bit address size"));
+	assert!(matches!(
+		try_plan(&[0x67, 0xf3, 0xa4]),
+		Err("REP string operation with a 32-bit address size")
+	));
 }
 
 #[test]
@@ -170,19 +172,18 @@ fn masked_loads_and_stores_record_their_mask() {
 
 #[test]
 fn untraceable_vector_accesses_fail() {
-	let evex = || {
-		let mut i = Instruction::with2(
-			Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
-			Register::ZMM0,
-			MemoryOperand::with_base_index_scale(Register::RAX, Register::ZMM1, 4),
-		)
-		.unwrap();
-		i.set_op_mask(Register::K1);
-		drop(planned(i));
-	};
-	assert!(panics(evex).contains("AVX-512 gather or scatter"));
+	let mut i = Instruction::with2(
+		Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
+		Register::ZMM0,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::ZMM1, 4),
+	)
+	.unwrap();
+	i.set_op_mask(Register::K1);
+	let mut e = Encoder::new(64);
+	e.encode(&i, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("AVX-512 gather or scatter")));
 	// maskmovq mm0, mm1.
-	assert!(panics(|| drop(plan_bytes(&[0x0f, 0xf7, 0xc1]))).contains("MMX masked store"));
+	assert!(matches!(try_plan(&[0x0f, 0xf7, 0xc1]), Err("MMX masked store")));
 }
 
 #[test]
@@ -221,13 +222,18 @@ fn exhaustion_keeps_buffered_events_and_repeats_the_count() {
 			code.as_mut_ptr() as u64,
 		);
 		d.mem.insert(rip, rip + 8, libc::PROT_READ | libc::PROT_EXEC, None);
+		d.mode = 1;
+		let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+		// SAFETY: this test owns the zeroed scratch mapping for the duration of the translation.
+		let s = unsafe { &mut *memory.as_mut_ptr().cast::<state::State>() };
+		Dbt::reset_trace(s);
 		let mut trace = Vec::new();
 		for at in [rip, rip + 4, rip] {
 			if exhaust {
 				let c = &mut d.jit.caches[1];
 				c.cursor = c.end;
 			}
-			d.code_for(at, 1);
+			d.code_for(s, at);
 			let block = d.jit.infos.iter().rev().find(|i| i.addr == at).unwrap();
 			trace.extend([u64::from(block.first_event), 0x1000]);
 		}

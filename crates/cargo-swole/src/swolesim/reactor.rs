@@ -150,15 +150,16 @@ impl File {
 		}
 	}
 
-	fn set_nonblock(&self, nonblock: bool) {
-		assert!(
+	fn set_nonblock(&self, d: &Dbt, nonblock: bool) {
+		require!(
+			d,
 			nonblock || !matches!(self.kind, Kind::Pipe(_)),
 			"unsupported blocking use of a pipe made nonblocking"
 		);
 		self.nonblock.set(nonblock);
 	}
 
-	fn ready(&self) -> u32 {
+	fn ready(&self, d: &Dbt) -> u32 {
 		match &self.kind {
 			Kind::Event { count, .. } => {
 				(INPUT * u32::from(count.get() != 0)) | (OUTPUT * u32::from(count.get() < u64::MAX - 1))
@@ -167,8 +168,8 @@ impl File {
 			Kind::Pipe(end) => end.ready(),
 			Kind::Inet(socket) => socket.ready(),
 			Kind::Inotify(inotify) => INPUT * u32::from(!inotify.ignored.borrow().is_empty()),
-			Kind::Poll(_) => panic!("unsupported nested epoll"),
-			Kind::Uring(_) => panic!("unsupported readiness of an io_uring descriptor"),
+			Kind::Poll(_) => d.unsupported(format_args!("unsupported nested epoll")),
+			Kind::Uring(_) => d.unsupported(format_args!("unsupported readiness of an io_uring descriptor")),
 		}
 	}
 }
@@ -179,14 +180,14 @@ impl Reactor {
 	}
 
 	/// The descriptor `fd`, which fails the run if a fork left it closed to this process.
-	fn get(&self, fd: i32) -> Option<&Descriptor> {
-		if let Some(forked) = self.forked.get(&fd) {
-			panic!(
+	fn get(d: &Dbt, fd: i32) -> Option<&Descriptor> {
+		if let Some(forked) = d.reactor.forked.get(&fd) {
+			d.unsupported(format_args!(
 				"unsupported use of {} descriptor {fd} in a forked child, which shares it with its parent",
 				forked.kind
-			);
+			));
 		}
-		self.files.get(&fd)
+		d.reactor.files.get(&fd)
 	}
 
 	/// In a forked child: closes every reactor descriptor to it, leaving each only to close or
@@ -216,7 +217,7 @@ impl Reactor {
 		}
 	}
 
-	pub fn check_exec(&self) {
+	pub fn check_exec(&self, d: &Dbt) {
 		let kept = self
 			.files
 			.iter()
@@ -226,7 +227,9 @@ impl Reactor {
 			.iter()
 			.map(|(&fd, forked)| (fd, forked.cloexec, forked.kind));
 		if let Some((fd, _, kind)) = kept.chain(forked).find(|&(_, cloexec, _)| !cloexec) {
-			panic!("unsupported exec inheriting guest reactor {kind} descriptor {fd}");
+			d.unsupported(format_args!(
+				"unsupported exec inheriting guest reactor {kind} descriptor {fd}"
+			));
 		}
 	}
 
@@ -253,9 +256,9 @@ impl Reactor {
 		)
 	}
 
-	pub fn duplicate(&mut self, old: i32, new: i32, flags: i32) {
-		if let Some(desc) = self.get(old) {
-			self.insert(new, flags, desc.file.clone());
+	pub fn duplicate(d: &mut Dbt, old: i32, new: i32, flags: i32) {
+		if let Some(desc) = Self::get(d, old) {
+			d.reactor.insert(new, flags, desc.file.clone());
 		}
 	}
 
@@ -264,14 +267,18 @@ impl Reactor {
 		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
 			return INVALID;
 		};
-		let Some(target) = self.get(fd) else {
+		let Some(target) = Self::get(d, fd) else {
 			// libuv drops each stream it closes, watched or not, and no epoll watches the host's.
 			if op as i32 == libc::EPOLL_CTL_DEL && d.launch.stdio.contains(&fd) {
 				return -(libc::ENOENT as i64);
 			}
-			panic!("epoll_ctl on host descriptor {fd}")
+			d.unsupported(format_args!("epoll_ctl on host descriptor {fd}"))
 		};
-		assert!(!matches!(target.file.kind, Kind::Poll(_)), "unsupported nested epoll");
+		require!(
+			d,
+			!matches!(target.file.kind, Kind::Poll(_)),
+			"unsupported nested epoll"
+		);
 		let mut watches = watches.borrow_mut();
 		let file = Rc::downgrade(&target.file);
 		let index = watches.iter().position(|w| w.fd == fd && w.file.ptr_eq(&file));
@@ -286,7 +293,7 @@ impl Reactor {
 				// SAFETY: a packed epoll_event in the guest mapping.
 				let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
 				let supported = INPUT | OUTPUT | HUP | ERR | RDHUP | EDGE | ONCE | libc::EPOLLPRI as u32;
-				assert_eq!(event.events & !supported, 0, "unsupported epoll interests");
+				require!(d, event.events & !supported == 0, "unsupported epoll interests");
 				let watch = Watch {
 					fd,
 					file,
@@ -306,7 +313,8 @@ impl Reactor {
 }
 
 fn check(d: &Dbt, addr: u64, len: usize) {
-	assert!(
+	require!(
+		d,
 		len == 0 || addr.checked_add(len as u64).is_some_and(|end| d.mem.covers(addr, end)),
 		"reactor buffer outside guest memory"
 	);
@@ -348,7 +356,8 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 		}
 		libc::SYS_socket => inet::socket(d, a),
 		libc::SYS_socketpair => {
-			assert!(
+			require!(
+				d,
 				a[0] as i32 == libc::AF_UNIX
 					&& flags & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) == libc::SOCK_STREAM
 					&& a[2] == 0,
@@ -374,7 +383,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 }
 
 fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
-	let file = &d.reactor.get(fd)?.file;
+	let file = &Reactor::get(d, fd)?.file;
 	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
 }
 
@@ -421,12 +430,12 @@ pub fn rm_watch(d: &mut Dbt, fd: i32, wd: i32) -> i64 {
 	0
 }
 
-fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
-	let desc = reactor.files.get_mut(&fd).unwrap();
+fn fcntl(d: &mut Dbt, fd: i32, op: i32, arg: i32) -> i64 {
+	let desc = &d.reactor.files[&fd];
 	match op {
 		libc::F_GETFD => i64::from(desc.cloexec),
 		libc::F_SETFD => {
-			desc.cloexec = arg & libc::FD_CLOEXEC != 0;
+			d.reactor.files.get_mut(&fd).unwrap().cloexec = arg & libc::FD_CLOEXEC != 0;
 			0
 		}
 		libc::F_GETFL => {
@@ -439,12 +448,12 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			(access | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64
 		}
 		libc::F_SETFL => {
-			assert_eq!(
-				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK),
-				0,
+			require!(
+				d,
+				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK) == 0,
 				"unsupported reactor status flags"
 			);
-			desc.file.set_nonblock(arg & libc::O_NONBLOCK != 0);
+			desc.file.set_nonblock(d, arg & libc::O_NONBLOCK != 0);
 			0
 		}
 		libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => {
@@ -455,13 +464,14 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			// SAFETY: fd is a live placeholder and the argument is a lower bound.
 			let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg) };
 			assert!(copy >= 0, "cannot reserve duplicate reactor descriptor");
-			reactor.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
+			d.reactor
+				.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
 		}
 		libc::F_GETPIPE_SZ | libc::F_SETPIPE_SZ if !matches!(desc.file.kind, Kind::Pipe(_)) => -(libc::EBADF as i64),
 		libc::F_GETPIPE_SZ => pipe::CAPACITY as i64,
 		// As for the host's pipes, whose resize would follow the host's `pipe-max-size`.
 		libc::F_SETPIPE_SZ => -(libc::EPERM as i64),
-		_ => panic!("unsupported reactor fcntl {op}"),
+		_ => d.unsupported(format_args!("unsupported reactor fcntl {op}")),
 	}
 }
 
@@ -539,7 +549,7 @@ fn poll(d: &mut Dbt, file: &File, addr: u64, max: i32) -> i64 {
 	for _ in 0..watches.len() {
 		let mut w = watches.pop_front().unwrap();
 		let Some(source) = w.file.upgrade() else { continue };
-		let events = source.ready() & (w.event.events | HUP | ERR);
+		let events = source.ready(d) & (w.event.events | HUP | ERR);
 		if w.armed && events != 0 {
 			let ptr = addr
 				.checked_add(count as u64 * size_of::<libc::epoll_event>() as u64)
@@ -608,9 +618,10 @@ impl Transfer {
 				control = (msg.msg_control as u64, msg.msg_controllen);
 				(Some((msg.msg_iov as u64, msg.msg_iovlen as u64)), a[2] as i32)
 			}
-			_ => panic!("unsupported reactor syscall {nr}"),
+			_ => d.unsupported(format_args!("unsupported reactor syscall {nr}")),
 		};
-		assert!(
+		require!(
+			d,
 			inet || (name.is_none() && control.1 == 0),
 			"unsupported socketpair address or control data"
 		);
@@ -619,13 +630,13 @@ impl Transfer {
 		} else {
 			0
 		};
-		assert_eq!(
-			flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT | allowed),
-			0,
+		require!(
+			d,
+			flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT | allowed) == 0,
 			"unsupported socket flags"
 		);
 		let vectors = if let Some((ptr, len)) = iov {
-			assert!(len <= libc::UIO_MAXIOV as u64, "too many guest iovecs");
+			require!(d, len <= libc::UIO_MAXIOV as u64, "too many guest iovecs");
 			check(d, ptr, len as usize * 16);
 			(0..len)
 				.map(|i| (read_word(d, ptr + i * 16), read_word(d, ptr + i * 16 + 8) as usize))
@@ -738,10 +749,10 @@ impl Transfer {
 					&& self.write
 				{
 					inet::address(d, addr, size);
-					panic!("unsupported stream destination");
+					d.unsupported(format_args!("unsupported stream destination"));
 				}
-				assert!(self.control.1 == 0 || !self.write, "unsupported stream control data");
-				assert_eq!(self.flags & libc::MSG_TRUNC, 0, "unsupported stream MSG_TRUNC");
+				require!(d, self.control.1 == 0 || !self.write, "unsupported stream control data");
+				require!(d, self.flags & libc::MSG_TRUNC == 0, "unsupported stream MSG_TRUNC");
 				let Some(Stream { rx, tx }) = file.stream() else {
 					return -(libc::ENOTCONN as i64);
 				};
@@ -885,7 +896,9 @@ pub fn check_deadlock(d: &mut Dbt, current: u64) {
 			}
 		}
 	}
-	assert!(verifying, "guest deadlock: all threads in unbounded waits");
+	if !verifying {
+		d.deadlock();
+	}
 	d.checking_waits = true;
 }
 
@@ -1098,13 +1111,13 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 			_ => {}
 		}
 	}
-	let file = d.reactor.get(fd).expect("a reactor descriptor").file.clone();
+	let file = Reactor::get(d, fd).expect("a reactor descriptor").file.clone();
 	let op = match nr {
-		libc::SYS_fcntl => return Outcome::Return(fcntl(&mut d.reactor, fd, a[1] as i32, a[2] as i32)),
+		libc::SYS_fcntl => return Outcome::Return(fcntl(d, fd, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
 			check(d, a[2], 4);
 			// SAFETY: FIONBIO takes one guest int, checked above.
-			file.set_nonblock(unsafe { (a[2] as *const i32).read_unaligned() } != 0);
+			file.set_nonblock(d, unsafe { (a[2] as *const i32).read_unaligned() } != 0);
 			return Outcome::Return(0);
 		}
 		libc::SYS_epoll_ctl => {
@@ -1141,7 +1154,7 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 		| libc::SYS_setsockopt
 		| libc::SYS_getsockopt
 		| libc::SYS_shutdown => Operation::Socket { nr, args: a },
-		libc::SYS_sendmmsg | libc::SYS_recvmmsg => Operation::Batch(inet::Batch::new(nr, a)),
+		libc::SYS_sendmmsg | libc::SYS_recvmmsg => Operation::Batch(inet::Batch::new(d, nr, a)),
 		_ => Operation::Transfer(Transfer::new(d, nr, a, matches!(file.kind, Kind::Inet(_)))),
 	};
 	Wait { file, next, op }.resume(d, s, false)

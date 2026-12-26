@@ -1,8 +1,8 @@
 //! Datagram boundaries and Linux control messages. A GSO send stays together
 //! only if the receiving socket enabled GRO before the packets arrived.
 use super::{
-	AGAIN, Dbt, INPUT, INVALID, IpAddr, Ipv4Addr, Ipv6Addr, Kind, Socket, State, Transfer, VecDeque, address, changed,
-	check, load, name, store,
+	AGAIN, Dbt, INPUT, INVALID, IpAddr, Ipv4Addr, Ipv6Addr, Kind, LOOPBACK, Socket, State, Transfer, VecDeque, address,
+	changed, check, load, name, store,
 };
 
 #[derive(Default)]
@@ -60,7 +60,7 @@ impl Socket {
 
 	fn send(&self, d: &mut Dbt, io: &Transfer, len: usize) -> i64 {
 		let port = if let Some((ptr, size)) = io.name {
-			match self.destination(address(d, ptr, size), -(libc::ENETUNREACH as i64)) {
+			match self.destination(d, address(d, ptr, size), -(libc::ENETUNREACH as i64)) {
 				Ok(port) => port,
 				Err(e) => return e,
 			}
@@ -153,22 +153,20 @@ impl Socket {
 				}
 				(libc::IPPROTO_IP, libc::IP_PKTINFO, 12) => {
 					let source = Ipv4Addr::from(load::<4>(d, data + 4));
-					assert!(
-						source.is_unspecified() || source == Ipv4Addr::LOCALHOST,
-						"non-loopback socket address {source}"
-					);
+					if !(source.is_unspecified() || source == Ipv4Addr::LOCALHOST) {
+						d.refuse(format_args!("non-loopback socket address {source}"), LOOPBACK);
+					}
 				}
 				(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, 20) => {
 					let source = Ipv6Addr::from(load::<16>(d, data));
-					assert!(
-						source.is_unspecified() || source == Ipv6Addr::LOCALHOST,
-						"non-loopback socket address {source}"
-					);
+					if !(source.is_unspecified() || source == Ipv6Addr::LOCALHOST) {
+						d.refuse(format_args!("non-loopback socket address {source}"), LOOPBACK);
+					}
 				}
 				(libc::SOL_UDP, libc::UDP_SEGMENT, _)
 				| (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_PKTINFO, _)
 				| (libc::IPPROTO_IPV6, libc::IPV6_TCLASS | libc::IPV6_PKTINFO, _) => return Err(INVALID),
-				other => panic!("unsupported socket control {other:?}"),
+				other => d.unsupported(format_args!("unsupported socket control {other:?}")),
 			}
 			let Some(step) = hdr.cmsg_len.checked_add(7).map(|n| n / 8 * 8) else {
 				return Err(INVALID);

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn worker_invariant_failures_keep_the_source_location() {
+	// The worker hook exits immediately. Run it in a child of the test harness.
+	const CHILD: &str = "SWOLE_TEST_WORKER_PANIC";
+	if std::env::var_os(CHILD).is_some() {
+		install_panic_hook();
+		Cpuid::default().flat(0);
+		return;
+	}
+	let out = Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", std::thread::current().name().unwrap()])
+		.env(CHILD, "1")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert_eq!(out.status.code(), Some(125), "{stderr}");
+	assert!(
+		stderr.contains("panicked at ") && stderr.contains("swolesim/mod.rs:"),
+		"{stderr}"
+	);
+	assert!(
+		stderr.contains("CPUID leaf 0x0 is not flat") && !stderr.contains("hint:"),
+		"{stderr}"
+	);
+}
+
+#[test]
 fn only_measuring_images_must_share_one_libc() {
 	let mut images = ["static", "build-id deadbeef"].map(|libc| Report {
 		libc: libc.to_owned(),

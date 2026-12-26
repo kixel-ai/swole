@@ -174,7 +174,8 @@ pub fn action(d: &mut Dbt, signal: u64, new: Option<[u64; 4]>) -> Result<[u64; 4
 
 fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 	let [handler, flags, ..] = action;
-	assert!(
+	require!(
+		d,
 		handler <= 1 || flags & SA_RESTORER != 0,
 		"a guest handler for signal {signal} without a restorer"
 	);
@@ -182,7 +183,7 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 	// glibc queries every disposition before spawning. Keep the guest's default
 	// and ignore actions virtual so the translator can still interrupt host waits.
 	if signal == WAKE {
-		assert!(handler <= 1, "signal {WAKE} is SwoleSim's own");
+		require!(d, handler <= 1, "signal {WAKE} is SwoleSim's own");
 	} else if !FAULTS.contains(&signal) {
 		let keep = if signal == libc::SIGCHLD {
 			flags as i32 & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT)
@@ -222,7 +223,7 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 	let Ok(signal @ 0..=64) = i32::try_from(signal) else {
 		return -(libc::EINVAL as i64);
 	};
-	assert_ne!(signal, WAKE, "signal {WAKE} is SwoleSim's own");
+	require!(d, signal != WAKE, "signal {WAKE} is SwoleSim's own");
 	let Some(tid) = tid else {
 		if signal != 0 {
 			process(d, s, bit(signal));
@@ -397,7 +398,11 @@ fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Op
 	let action = d.sigactions[signal as usize - 1];
 	if action[0] == 0 {
 		if matches!(signal, libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
-			panic!("unsupported guest stop by signal {signal}")
+			d.refuse_at(
+				rip,
+				&format!("unsupported guest stop by signal {signal}"),
+				super::NATIVE,
+			)
 		}
 		die(d, s, signal, rip, None)
 	}
@@ -765,7 +770,7 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 			};
 			state::swap_fs(guest_fs);
 			if ret == 0 {
-				s.written = true;
+				s.written = pc;
 				s.blocks_left = 1;
 				return;
 			}

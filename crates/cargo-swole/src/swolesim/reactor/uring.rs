@@ -239,7 +239,7 @@ impl Request {
 				controllen,
 				flags,
 			} => loop {
-				if file.ready() & INPUT == 0 {
+				if file.ready(d) & INPUT == 0 {
 					return true;
 				}
 				let Some(buffer) = ring.select(d, group) else {
@@ -449,47 +449,52 @@ impl Ring {
 		let group = field(40..42) as u16;
 		let personality = field(42..44) as u16;
 		let addr3 = field(48..56);
-		assert_eq!(
-			flags & !(SQE_ASYNC | SQE_BUFFER_SELECT),
-			0,
+		require!(
+			d,
+			flags & !(SQE_ASYNC | SQE_BUFFER_SELECT) == 0,
 			"unsupported io_uring SQE flags {flags:#x}"
 		);
-		assert_eq!(personality, 0, "unsupported io_uring personality {personality}");
+		require!(d, personality == 0, "unsupported io_uring personality {personality}");
 		let multishot = opcode == OP_RECVMSG && ioprio & RECV_MULTISHOT != 0;
-		assert!(
+		require!(
+			d,
 			flags & SQE_BUFFER_SELECT == 0 || multishot,
 			"unsupported io_uring buffer selection for opcode {opcode}"
 		);
 		let op = match opcode {
 			OP_NOP => {
-				assert_eq!(op_flags, 0, "unsupported io_uring NOP flags {op_flags:#x}");
+				require!(d, op_flags == 0, "unsupported io_uring NOP flags {op_flags:#x}");
 				return self.post(user_data, 0, 0);
 			}
 			OP_SENDMSG | OP_RECVMSG => {
 				let allowed = if opcode == OP_RECVMSG { RECV_MULTISHOT } else { 0 };
-				assert_eq!(
-					ioprio & !allowed,
-					0,
+				require!(
+					d,
+					ioprio & !allowed == 0,
 					"unsupported io_uring send or receive flags {ioprio:#x}"
 				);
-				let Some(desc) = d.reactor.get(fd) else {
-					panic!("io_uring request on host descriptor {fd}")
+				let Some(desc) = Reactor::get(d, fd) else {
+					d.unsupported(format_args!("io_uring request on host descriptor {fd}"))
 				};
 				let file = desc.file.clone();
 				let inet = match &file.kind {
 					Kind::Inet(socket) => Some(socket.datagram()),
 					Kind::Stream(_) => None,
-					_ => panic!("unsupported io_uring transfer on reactor descriptor {fd}"),
+					_ => d.unsupported(format_args!("unsupported io_uring transfer on reactor descriptor {fd}")),
 				};
 				if multishot {
 					if flags & SQE_BUFFER_SELECT == 0 {
 						return self.post(user_data, INVALID, 0);
 					}
-					assert_eq!(inet, Some(true), "unsupported io_uring multishot receive on a stream");
+					require!(
+						d,
+						inet == Some(true),
+						"unsupported io_uring multishot receive on a stream"
+					);
 					let msg_flags = op_flags as i32;
-					assert_eq!(
-						msg_flags & !libc::MSG_TRUNC,
-						0,
+					require!(
+						d,
+						msg_flags & !libc::MSG_TRUNC == 0,
 						"unsupported io_uring receive flags {msg_flags:#x}"
 					);
 					check(d, addr, size_of::<libc::msghdr>());
@@ -514,7 +519,8 @@ impl Ring {
 				}
 			}
 			OP_FUTEX_WAIT => {
-				assert!(
+				require!(
+					d,
 					len == 0 && op_flags == 0 && fd & !FUTEX2_PRIVATE == FUTEX2_SIZE_U32,
 					"unsupported io_uring futex wait flags {fd:#x}"
 				);
@@ -533,9 +539,9 @@ impl Ring {
 				}
 			}
 			OP_ASYNC_CANCEL => {
-				assert_eq!(
-					op_flags & !(CANCEL_ALL | CANCEL_USERDATA),
-					0,
+				require!(
+					d,
+					op_flags & !(CANCEL_ALL | CANCEL_USERDATA) == 0,
 					"unsupported io_uring cancel flags {op_flags:#x}"
 				);
 				let all = op_flags & CANCEL_ALL != 0;
@@ -558,7 +564,7 @@ impl Ring {
 				};
 				return self.post(user_data, res, 0);
 			}
-			_ => panic!("unsupported io_uring opcode {opcode}"),
+			_ => d.unsupported(format_args!("unsupported io_uring opcode {opcode}")),
 		};
 		let request = Request { user_data, op };
 		if request.run(d, self) {
@@ -569,8 +575,8 @@ impl Ring {
 
 impl Reactor {
 	/// The backing offset of a guest ring mapping, or None for any other descriptor.
-	pub fn region(&self, fd: i32, offset: u64, len: u64) -> Option<Result<u64, i64>> {
-		let Kind::Uring(ring) = &self.get(fd)?.file.kind else {
+	pub fn region(d: &Dbt, fd: i32, offset: u64, len: u64) -> Option<Result<u64, i64>> {
+		let Kind::Uring(ring) = &Self::get(d, fd)?.file.kind else {
 			return None;
 		};
 		let memory = &ring.memory;
@@ -680,9 +686,9 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	let mut p: [u8; PARAMS] = inet::load(d, params);
 	let word = |p: &[u8; PARAMS], at: usize| u32::from_ne_bytes(p[at..at + 4].try_into().unwrap());
 	let flags = word(&p, 8);
-	assert_eq!(
-		flags & !SETUP,
-		0,
+	require!(
+		d,
+		flags & !SETUP == 0,
 		"unsupported io_uring setup flags {:#x}",
 		flags & !SETUP
 	);
@@ -751,8 +757,8 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 
 /// The ring `fd` names, or Linux's error for another reactor descriptor.
 fn ring(d: &Dbt, fd: i32, call: &str) -> Result<Rc<File>, i64> {
-	let Some(desc) = d.reactor.get(fd) else {
-		panic!("{call} on host descriptor {fd}")
+	let Some(desc) = Reactor::get(d, fd) else {
+		d.unsupported(format_args!("{call} on host descriptor {fd}"))
 	};
 	match desc.file.kind {
 		Kind::Uring(_) => Ok(desc.file.clone()),
@@ -763,9 +769,9 @@ fn ring(d: &Dbt, fd: i32, call: &str) -> Result<Rc<File>, i64> {
 fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6], next: u64) -> Outcome {
 	let flags = flags as u32;
 	let supported = ENTER_GETEVENTS | ENTER_EXT_ARG | ENTER_ABS_TIMER | ENTER_NO_IOWAIT;
-	assert_eq!(
-		flags & !supported,
-		0,
+	require!(
+		d,
+		flags & !supported == 0,
 		"unsupported io_uring_enter flags {:#x}",
 		flags & !supported
 	);
@@ -780,7 +786,7 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 			return Outcome::Return(INVALID);
 		}
 		let [sigmask, sizes, ts] = [arg, arg + 8, arg + 16].map(|at| read_word(d, at));
-		assert_eq!(sizes >> 32, 0, "unsupported io_uring_enter minimum wait");
+		require!(d, sizes >> 32 == 0, "unsupported io_uring_enter minimum wait");
 		if sigmask != 0 {
 			if sizes != 8 {
 				return Outcome::Return(INVALID);
@@ -835,9 +841,9 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 
 fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 	let op = op as u32;
-	assert_eq!(
-		op & REGISTER_USE_REGISTERED_RING,
-		0,
+	require!(
+		d,
+		op & REGISTER_USE_REGISTERED_RING == 0,
 		"unsupported io_uring_register on a registered ring"
 	);
 	let file = match ring(d, fd as i32, "io_uring_register") {
@@ -866,7 +872,7 @@ fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 					-(libc::ENOENT as i64)
 				};
 			}
-			assert_eq!(flags, 0, "unsupported io_uring buffer ring flags {flags:#x}");
+			require!(d, flags == 0, "unsupported io_uring buffer ring flags {flags:#x}");
 			if addr == 0 {
 				return -(libc::EFAULT as i64);
 			}
@@ -887,7 +893,7 @@ fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 			);
 			0
 		}
-		_ => panic!("unsupported io_uring_register opcode {op}"),
+		_ => d.unsupported(format_args!("unsupported io_uring_register opcode {op}")),
 	}
 }
 
