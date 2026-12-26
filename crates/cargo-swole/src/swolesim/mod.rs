@@ -669,7 +669,7 @@ pub(crate) fn measure(
 	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
-	command.env(crate::ONE_CPU, "1");
+	command.env(crate::protocol::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned)?;
 	let command = launch.command(&command);
 	let output = run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
@@ -683,11 +683,8 @@ pub(crate) fn measure(
 			String::from_utf8_lossy(&output.stderr).trim_end()
 		));
 	}
-	let stdout = String::from_utf8_lossy(&output.stdout);
 	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
-	let mut recorded = crate::recorded::parse(&stdout)?;
-	let declared = crate::metrics::Throughput::declared(&stdout)?;
-	let self_timed = crate::perf::self_timed(&stdout);
+	let mut harness = crate::protocol::Simulated::parse(&output.stdout).map_err(|e| format!("{label}: {e}"))?;
 	let mut inputs = crate::inputs::Trace::default();
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
 	// A job that measured another benchmark fails as such, before anything it measured is read.
@@ -755,7 +752,7 @@ pub(crate) fn measure(
 			}
 			let costs = crate::callgrind::Costs(dump.costs);
 			let mut details = costs.measures();
-			details.extend(recorded.remove(&dump.name).unwrap_or_default());
+			details.extend(harness.recorded.remove(dump.name.as_str()).unwrap_or_default());
 			crate::recorded::distinct(&dump.name, &details)?;
 			let allocs = if !job.watched() {
 				None
@@ -815,8 +812,8 @@ pub(crate) fn measure(
 			let detail = instructions(&dump.detail, &costs).map_err(|e| format!("{}: {e}", job.label))?;
 			measured.push((
 				crate::Found {
-					self_timed: self_timed.contains(&dump.name),
-					throughput: declared.get(&dump.name).copied(),
+					self_timed: harness.self_timed.contains(dump.name.as_str()),
+					throughput: harness.declared.get(&dump.name).copied(),
 					name: dump.name,
 					count: costs.ir(),
 					threaded: dump.threaded,
@@ -833,7 +830,7 @@ pub(crate) fn measure(
 			));
 		}
 	}
-	if let Some(name) = recorded.keys().next() {
+	if let Some(name) = harness.recorded.keys().next() {
 		return Err(format!("{label} recorded counts for unmeasured {name}"));
 	}
 	inputs.layout.insert(layout);

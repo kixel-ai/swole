@@ -136,8 +136,8 @@ jobs:
       - name: Report benchmark changes
         run: |
           changes=$(jq -r '
-            if .schema_version != 4 or .mode != "bench" or (.benchmarks | length) == 0 then
-              error("expected a nonempty swole bench report (schema 4)")
+            if .schema_version != 5 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 5)")
             else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change

@@ -12,57 +12,46 @@ pub enum Aggregation {
 	Max,
 }
 
-pub const RECORDED: &str = "swole recorded ";
+/// The raw counter value. The timing pass alone knows how many iterations contributed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reading<'a> {
+	pub aggregation: Aggregation,
+	pub unit: &'static str,
+	pub value: u64,
+	pub counter: &'a str,
+}
 
 /// Names a counter could take of measures reported in other passes or modes. Heap names come
 /// from the pass itself. The protocol also reserves `peak_bytes` beside `peak_live_bytes`.
 const RESERVED: [&str; 5] = ["instructions", "time", "throughput", "alloc_churn", "peak_bytes"];
 
-/// A counted call (`None`) or a timed sample of `iterations` calls. Normalize only sums here,
-/// so paired changes and each side's estimates use exactly the same observations.
-pub fn record(rest: &str, iterations: Option<u64>) -> Result<(&str, Measure), String> {
-	let malformed = || format!("a harness target printed {RECORDED}{rest}, which no harness prints");
-	let mut fields = rest.splitn(5, ' ');
-	let aggregation = match fields.next() {
-		Some("sum") => Aggregation::Sum,
-		Some("max") => Aggregation::Max,
-		_ => return Err(malformed()),
-	};
-	let unit = match fields.next() {
-		Some("count") => "count",
-		Some("ns") => "ns",
-		Some("bytes") => "bytes",
-		_ => return Err(malformed()),
-	};
-	let (Some(value), Some(counter), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
-		return Err(malformed());
-	};
-	let value: u64 = value.parse().map_err(|_| malformed())?;
-	if !(1..=28).contains(&counter.len())
-		|| !counter.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-		|| name.is_empty()
-	{
-		return Err(malformed());
-	}
-	if reserved(counter) {
-		return Err(taken(name, counter));
-	}
-	let value = match iterations {
-		None if value >= WHOLE_LIMIT => {
-			return Err(format!(
-				"{name}: its swole::Counter {counter} recorded {value}, but exact counts must be below {WHOLE_LIMIT}"
-			));
+impl Reading<'_> {
+	/// A counted call (`None`) or a timed sample of `iterations` calls. Normalize only sums here,
+	/// so paired changes and each side's estimates use exactly the same observations.
+	pub fn measure(self, name: &str, iterations: Option<u64>) -> Result<Measure, String> {
+		let Self {
+			aggregation,
+			unit,
+			value,
+			counter,
+		} = self;
+		if reserved(counter) {
+			return Err(taken(name, counter));
 		}
-		Some(n) if aggregation == Aggregation::Sum => value as f64 / n as f64,
-		_ => value as f64,
-	};
-	Ok((
-		name,
-		Measure {
+		let value = match iterations {
+			None if value >= WHOLE_LIMIT => {
+				return Err(format!(
+					"{name}: its swole::Counter {counter} recorded {value}, but exact counts must be below {WHOLE_LIMIT}"
+				));
+			}
+			Some(n) if aggregation == Aggregation::Sum => value as f64 / n as f64,
+			_ => value as f64,
+		};
+		Ok(Measure {
 			recorded: Some(aggregation),
 			..Measure::new(counter, value, unit)
-		},
-	))
+		})
+	}
 }
 
 /// Whether `counter` is a name a measure of swole's takes in some mode.
@@ -73,21 +62,6 @@ fn reserved(counter: &str) -> bool {
 /// Why the benchmark `name`'s counter `counter` fails.
 fn taken(name: &str, counter: &str) -> String {
 	format!("{name}: its swole::Counter {counter} takes the name of a measure swole reports: rename it")
-}
-
-/// Each benchmark's recorded counts as a counted harness target's `stdout` prints them, one
-/// window's each, failing if a counter cannot be reported exactly or appears twice for a benchmark.
-pub fn parse(stdout: &str) -> Result<BTreeMap<String, Vec<Measure>>, String> {
-	let mut recorded: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
-	for rest in stdout.lines().filter_map(|line| line.strip_prefix(RECORDED)) {
-		let (name, measure) = record(rest, None)?;
-		let measures = recorded.entry(name.to_owned()).or_default();
-		if measures.iter().any(|other| other.name == measure.name) {
-			return Err(format!("{name} recorded its counter {} twice", measure.name));
-		}
-		measures.push(measure);
-	}
-	Ok(recorded)
 }
 
 /// Fails on a counter of `name`'s that takes the name of another of its measures, or of one swole

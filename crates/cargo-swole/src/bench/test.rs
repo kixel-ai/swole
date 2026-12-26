@@ -5,11 +5,6 @@ fn standalone_note_names_only_calls_below_the_clock_threshold() {
 	let row = |nanos, window| {
 		Times::Head(Time {
 			nanos,
-			timer: if window == TimingWindow::Own {
-				Timer::Own
-			} else {
-				Timer::Wall
-			},
 			window,
 			iterations: 100,
 		})

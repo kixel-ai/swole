@@ -109,6 +109,7 @@ fn reads_each_usage_a_harness_prints() {
 
 #[test]
 fn reads_what_a_harness_counted() {
+	let readings = |s: &str, n| readings(s.as_bytes(), n, &mut Default::default());
 	let libc = "glibc 2.44 (build-id 133180439d23)";
 	let out = format!(
 		"swole libc {libc}\nswole threaded a.rs::g\nswole counted 4096 9 a.rs::f[1 2]\nswole ran a.rs::f[1 2]\nown \

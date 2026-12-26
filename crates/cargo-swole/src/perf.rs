@@ -11,30 +11,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// The variable that tells a harness target how many counters swole opened on it.
-pub const COUNTERS: &str = "SWOLE_COUNTERS";
-
-/// How many calls the harness's counted sample takes, after a warm-up as `bench` times it.
-pub const ITERATIONS: &str = "SWOLE_ITERATIONS";
-
-/// The variable that tells a harness target every thread inherits the counters swole opened.
-pub const INHERIT: &str = "SWOLE_INHERIT";
-
-/// What a harness target prints before each counter's value, in the order swole opened them, and
-/// the benchmark's name.
-const COUNTED: &str = "swole counted ";
-
-/// What a harness target prints before what the process used over a timed sample.
-pub const RUSAGE: &str = "swole rusage ";
-
-/// What a harness target prints before the name of a benchmark beside which it had another thread.
-pub const THREADED: &str = "swole threaded ";
-
-/// What a harness target prints before the name of a benchmark that times itself.
-pub const OWN_TIMER: &str = "swole timer own ";
-
-/// What a harness target prints before the loaded libc of the benchmark process.
-pub const LIBC: &str = "swole libc ";
+use crate::protocol::{self, COUNTERS, INHERIT, Record};
 
 /// Where the kernel lists its PMUs.
 pub const PMUS: &str = "/sys/bus/event_source/devices";
@@ -534,40 +511,41 @@ pub struct Reading {
 }
 
 /// What a harness target's output says each benchmark it counted with `counters` counters read.
-pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
-	let threads = threads(stdout);
+pub fn readings(
+	stdout: &[u8],
+	counters: usize,
+	declared: &mut std::collections::BTreeMap<String, crate::metrics::Throughput>,
+) -> Result<Vec<Reading>, String> {
+	let mut threads = std::collections::BTreeSet::new();
 	let mut libc = None;
 	let mut readings = Vec::new();
-	for line in stdout.lines() {
-		if let Some(rest) = line.strip_prefix(LIBC) {
-			libc = Some(rest.to_owned());
-		} else if let Some(rest) = line.strip_prefix(COUNTED) {
-			let malformed =
-				|| format!("a harness target printed {COUNTED}{rest}, which no harness prints for {counters} counters");
-			let mut fields = rest.splitn(counters + 1, ' ');
-			let values = fields
-				.by_ref()
-				.take(counters)
-				.map(|n| n.parse().map_err(|_| malformed()))
-				.collect::<Result<Vec<u64>, String>>()?;
-			let name = fields.next().filter(|name| !name.is_empty()).ok_or_else(malformed)?;
-			if values.len() != counters {
-				return Err(malformed());
+	for record in protocol::records(stdout) {
+		match record? {
+			Record::Libc(value) => libc = Some(value),
+			Record::Threaded(name) => {
+				threads.insert(name);
 			}
-			readings.push(Reading {
-				name: name.to_owned(),
-				values,
-				threaded: threads.contains(name),
-				libc: libc.clone(),
-			});
+			Record::Throughput(name, value) => crate::metrics::Throughput::agree(declared, name, value)?,
+			Record::Counted(counted) => {
+				let (name, values) = counted.split(counters)?;
+				readings.push(Reading {
+					name: name.to_owned(),
+					values,
+					threaded: false,
+					libc: libc.clone(),
+				});
+			}
+			_ => {}
 		}
 	}
-	// A threaded case's harness reads no counters of the calling thread alone, which swole would
-	// discard, and says only that it was threaded.
-	for name in &threads {
-		if !readings.iter().any(|reading| reading.name == *name) {
+	for reading in &mut readings {
+		reading.threaded = threads.contains(reading.name.as_str());
+	}
+	// A threaded case may skip reading counters that cover only the calling thread.
+	for name in threads {
+		if !readings.iter().any(|reading| reading.name == name) {
 			readings.push(Reading {
-				name: name.clone(),
+				name: name.to_owned(),
 				values: Vec::new(),
 				threaded: true,
 				libc: libc.clone(),
@@ -575,27 +553,6 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 		}
 	}
 	Ok(readings)
-}
-
-/// Each benchmark a harness target's output says had another thread beside it, as every other ran
-/// alone.
-pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
-	named(stdout, THREADED)
-}
-
-/// Each benchmark a harness target's output says times itself, whose count spans more than its
-/// own clock does.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn self_timed(stdout: &str) -> std::collections::BTreeSet<String> {
-	named(stdout, OWN_TIMER)
-}
-
-fn named(stdout: &str, prefix: &str) -> std::collections::BTreeSet<String> {
-	stdout
-		.lines()
-		.filter_map(|line| line.strip_prefix(prefix))
-		.map(str::to_owned)
-		.collect()
 }
 
 /// What a process used over a benchmark's calls, or a sample's, as `getrusage` accounts it. Each
@@ -634,9 +591,9 @@ impl Default for Usage {
 }
 
 impl Usage {
-	/// The usage a harness target prints after [`RUSAGE`].
+	/// Decode Unix or Windows process usage.
 	pub fn parse(fields: &str) -> Result<Self, String> {
-		let unknown = || format!("a harness target printed {RUSAGE}{fields}, which no harness prints");
+		let unknown = || format!("a harness target printed swole rusage {fields}, which no harness prints");
 		let value = |field: &str| field.parse::<u64>().map_err(|_| unknown());
 		if let Some(windows) = fields.strip_prefix("windows ") {
 			let values = windows.split(' ').map(value).collect::<Result<Vec<_>, _>>();

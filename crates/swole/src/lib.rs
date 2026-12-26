@@ -69,8 +69,7 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a benchmark that times itself prints, with its name, before its first sample, or beside
-/// its count.
+/// Marks a self-timed benchmark in an untimed count. Timed runs declare the own window.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -316,9 +315,6 @@ fn run() -> Result<(), String> {
 		let mut first = String::new();
 		if let Some(__private::Throughput { unit, amount }) = throughput {
 			first.push_str(&format!("\n{THROUGHPUT}{unit} {amount} {name}"));
-		}
-		if sampler.self_timed() {
-			first.push_str(&format!("\n{OWN_TIMER}{name}"));
 		}
 		first.push_str(&format!("\n{WINDOW}{}", sampler.window()));
 		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);

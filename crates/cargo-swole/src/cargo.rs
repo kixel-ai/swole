@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::fingerprint::HostFlags;
+use crate::protocol::{self, PROTOCOL, Record};
 use crate::{Job, inputs};
 
 #[cfg(test)]
@@ -27,53 +28,6 @@ pub const CAPTURE: &str = "__capture";
 
 /// Where the capturing runner writes each launch, set on the `cargo bench` it runs under.
 pub(crate) const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
-
-/// What a harness target prints after each benchmark it ran, before the benchmark's name.
-const HARNESS_RAN: &str = "swole ran ";
-
-/// The variable naming the one benchmark a harness target runs.
-const HARNESS_ONLY: &str = "SWOLE_BENCH";
-
-/// The variable that has a harness target time the benchmark `SWOLE_BENCH` names, which a launch
-/// sets only to time.
-pub const HARNESS_TIME: &str = "SWOLE_TIME";
-
-/// The variable that has a harness target print its benchmarks' names without running any.
-const HARNESS_LIST: &str = "SWOLE_LIST";
-
-/// The variable passing a harness target the runner's [`PROTOCOL`], which it refuses to run
-/// under unless it is its own.
-const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
-
-/// The version of the environment, stdout and client requests shared with swole's harness,
-/// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
-const PROTOCOL: u32 = 3;
-
-/// The variable that has a timed harness target start and stop every perf event swole opened on
-/// it with its clock, so a profile samples what a time holds alone.
-pub(crate) const HARNESS_PROFILE: &str = "SWOLE_PROFILE";
-
-/// The variable that has a harness target count its benchmark's allocations, which only the
-/// allocation pass sets.
-pub(crate) const HARNESS_HEAP: &str = "SWOLE_HEAP";
-
-/// Every variable swole's harness reads, which a caller's environment never sets for a launch: a
-/// launch clears them all, then sets the ones its measurement needs.
-pub(crate) const HARNESS_ENV: [&str; 10] = [
-	HARNESS_ONLY,
-	HARNESS_LIST,
-	HARNESS_PROTOCOL,
-	HARNESS_TIME,
-	HARNESS_PROFILE,
-	HARNESS_HEAP,
-	crate::perf::COUNTERS,
-	crate::perf::INHERIT,
-	crate::perf::ITERATIONS,
-	crate::ONE_CPU,
-];
-
-/// What a harness target's listing prints before the protocol it speaks.
-const HARNESS_LISTED_PROTOCOL: &str = "swole protocol ";
 
 /// A benchmark target cargo built.
 pub(crate) struct Target {
@@ -101,16 +55,9 @@ impl Launch {
 	fn command(&self, executable: &Path) -> Command {
 		let mut command = Command::new(executable);
 		command.current_dir(&self.dir).envs(&self.env);
-		scrub(&mut command);
-		command.env(HARNESS_PROTOCOL, PROTOCOL.to_string());
+		protocol::scrub(&mut command);
+		command.env(protocol::HARNESS_PROTOCOL, PROTOCOL.to_string());
 		command
-	}
-}
-
-/// Removes every [`HARNESS_ENV`] variable `command` would inherit from the caller.
-pub(crate) fn scrub(command: &mut Command) {
-	for name in HARNESS_ENV {
-		command.env_remove(name);
 	}
 }
 
@@ -1260,7 +1207,7 @@ impl Listed {
 	fn jobs(&self, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
 		self.names.iter().cloned().map(move |name| {
 			let mut command = self.launch.command(&self.target.executable);
-			command.env(HARNESS_ONLY, &name);
+			command.env(protocol::HARNESS_ONLY, &name);
 			Job {
 				label: name.clone(),
 				command,
@@ -2593,7 +2540,7 @@ fn list(target: &Target, launch: &Launch) -> Result<Option<Vec<String>>, String>
 /// The command that has `target` list its benchmarks.
 fn list_command(target: &Target, launch: &Launch) -> Command {
 	let mut command = launch.command(&target.executable);
-	command.env(HARNESS_LIST, "1").stdin(Stdio::null());
+	command.env(protocol::HARNESS_LIST, "1").stdin(Stdio::null());
 	command
 }
 
@@ -2615,23 +2562,22 @@ fn listed_output(target: &Target, out: std::process::Output, under: &str) -> Res
 			String::from_utf8_lossy(&out.stderr)
 		));
 	}
-	ran(&String::from_utf8_lossy(&out.stdout)).map_err(|err| format!("benchmark target {}: {err}", target.name))
+	ran(&out.stdout).map_err(|err| format!("benchmark target {}: {err}", target.name))
 }
 
 /// The benchmarks a target's output says swole's harness ran unmeasured, or `None` when the
 /// harness printed nothing.
-fn ran(stdout: &str) -> Result<Option<Vec<String>>, String> {
-	let names: Vec<String> = stdout
-		.lines()
-		.filter_map(|line| line.strip_prefix(HARNESS_RAN))
-		.map(str::to_owned)
-		.collect();
-	// The last, which the harness prints right before its names, after any line of a
-	// benchmark's own as its args evaluate.
-	let protocol = stdout
-		.lines()
-		.rev()
-		.find_map(|line| line.strip_prefix(HARNESS_LISTED_PROTOCOL));
+fn ran(stdout: &[u8]) -> Result<Option<Vec<String>>, String> {
+	let mut names = Vec::new();
+	let mut protocol = None;
+	for record in protocol::records(stdout) {
+		match record? {
+			Record::Ran(name) => names.push(name.to_owned()),
+			// The harness prints its version last, after evaluating benchmark arguments.
+			Record::Protocol(version) => protocol = Some(version),
+			_ => {}
+		}
+	}
 	if names.is_empty() && protocol.is_none() {
 		return Ok(None);
 	}
@@ -2640,7 +2586,7 @@ fn ran(stdout: &str) -> Result<Option<Vec<String>>, String> {
 }
 
 /// Fails unless `harness`, the protocol a harness target's listing printed, is this runner's own.
-fn same_protocol(harness: Option<&str>) -> Result<(), String> {
+fn same_protocol(harness: Option<u32>) -> Result<(), String> {
 	let version = env!("CARGO_PKG_VERSION");
 	let update_harness = format!(
 		"update the harness with `cargo update -p swole`, raising the workspace's `swole` requirement to \"{version}\" \
@@ -2651,14 +2597,12 @@ fn same_protocol(harness: Option<&str>) -> Result<(), String> {
 			"a swole harness that predates protocol versioning".to_owned(),
 			update_harness,
 		),
-		Some(harness) => match harness.parse::<u32>() {
-			Ok(protocol) if protocol == PROTOCOL => return Ok(()),
-			Ok(protocol) if protocol > PROTOCOL => (
-				format!("a swole harness speaking protocol {protocol}"),
-				"install a newer runner with `cargo install --locked cargo-swole`".to_owned(),
-			),
-			_ => (format!("a swole harness speaking protocol {harness}"), update_harness),
-		},
+		Some(protocol) if protocol == PROTOCOL => return Ok(()),
+		Some(protocol) if protocol > PROTOCOL => (
+			format!("a swole harness speaking protocol {protocol}"),
+			"install a newer runner with `cargo install --locked cargo-swole`".to_owned(),
+		),
+		Some(protocol) => (format!("a swole harness speaking protocol {protocol}"), update_harness),
 	};
 	Err(format!(
 		"it was built with {harness}, but swole {version} speaks protocol {PROTOCOL}: {fix}. For Git builds, use one \
@@ -2830,6 +2774,7 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
+		let ran = |s: &str| ran(s.as_bytes());
 		assert_eq!(PROTOCOL, 3);
 		let version = "\nswole protocol 3\n";
 		assert_eq!(ran(version).unwrap(), Some(Vec::new()));

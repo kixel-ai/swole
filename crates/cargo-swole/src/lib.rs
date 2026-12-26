@@ -98,6 +98,7 @@ mod metrics;
 )]
 mod perf;
 mod preload;
+mod protocol;
 #[cfg_attr(
 	not(all(target_os = "linux", target_arch = "x86_64")),
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
@@ -126,10 +127,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fingerprint::{Fingerprint, Native};
-
-/// The variable set on each process SwoleSim runs, whose guest CPUID and affinity show one CPU, so
-/// a benchmark that checks the CPUs it may use can tell `sim` pinned it.
-pub(crate) const ONE_CPU: &str = "SWOLE_ONE_CPU";
 
 /// Why `sim` cannot run on this host.
 #[cfg_attr(
@@ -1297,9 +1294,8 @@ pub(crate) fn reason(errors: &Path) -> String {
 
 /// A harness target's stdout at `path`, where a benchmark may write any bytes around the
 /// harness's own lines, which are UTF-8.
-pub(crate) fn printed(path: &Path) -> Result<String, String> {
-	let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-	Ok(String::from_utf8_lossy(&bytes).into_owned())
+pub(crate) fn printed(path: &Path) -> Result<Vec<u8>, String> {
+	std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// Each line of `text` under swole's prefix.
@@ -1834,7 +1830,7 @@ fn shell(command: &str, dir: &Path) -> Command {
 	let mut sh = Command::new("sh");
 	sh.arg("-c").arg(command).current_dir(dir);
 	// A program counts as swole says, so no harness variable of the caller's reaches it.
-	cargo::scrub(&mut sh);
+	protocol::scrub(&mut sh);
 	sh
 }
 

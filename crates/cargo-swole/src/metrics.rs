@@ -26,11 +26,9 @@ const SCHEMA_VERSION: u64 = 3;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles (2), drop
 /// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3), and add
 /// top-level `clock_resolution_ns`, per-row `windows` with call reasons, and
-/// `"verdict": "unresolved"` with structured `reason` on `change` (4).
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 4;
-
-/// What a harness target prints before what each call of a benchmark processes.
-pub const THROUGHPUT: &str = "swole throughput ";
+/// `"verdict": "unresolved"` with structured `reason` on `change` (4). Version 5 drops `timers`
+/// because `windows` already identifies self-timed benchmarks.
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 5;
 
 /// What each call of a benchmark processes, as its `#[bench(bytes = ..)]` or `items` declares.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,38 +39,13 @@ pub enum Throughput {
 
 impl Throughput {
 	/// What the harness prints after `swole throughput `: `bytes` or `items`, then how many.
-	fn parse(unit: &str, amount: &str) -> Option<Self> {
+	pub(crate) fn parse(unit: &str, amount: &str) -> Option<Self> {
 		let amount = amount.parse().ok().filter(|&n| n > 0)?;
 		match unit {
 			"bytes" => Some(Self::Bytes(amount)),
 			"items" => Some(Self::Items(amount)),
 			_ => None,
 		}
-	}
-
-	/// Each benchmark's throughput as a harness target's `stdout` declares it, a
-	/// `swole throughput <bytes|items> <n> <name>` line each, failing on one no harness prints,
-	/// or two that disagree.
-	pub fn declared(stdout: &str) -> Result<BTreeMap<String, Self>, String> {
-		let mut declared = BTreeMap::new();
-		for rest in stdout.lines().filter_map(|line| line.strip_prefix(THROUGHPUT)) {
-			let (name, throughput) = Self::record(rest)?;
-			Self::agree(&mut declared, name, throughput)?;
-		}
-		Ok(declared)
-	}
-
-	/// The benchmark and throughput a `swole throughput ` line declares after its prefix.
-	pub fn record(rest: &str) -> Result<(&str, Self), String> {
-		let malformed = || format!("a harness target printed {THROUGHPUT}{rest}, which no harness prints");
-		let mut fields = rest.splitn(3, ' ');
-		let (Some(unit), Some(amount), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
-			return Err(malformed());
-		};
-		if name.is_empty() {
-			return Err(malformed());
-		}
-		Ok((name, Self::parse(unit, amount).ok_or_else(malformed)?))
 	}
 
 	/// Records `throughput` as `name`'s in `declared`, failing if it already holds another.
@@ -1381,15 +1354,6 @@ mod tests {
 			]),
 			[expected, Measure::new("retained_bytes/item", -16.0, "bytes/item")]
 		);
-		let declared =
-			Throughput::declared("own\nswole throughput bytes 8 a[1 2]\nswole throughput bytes 8 a[1 2]\n").unwrap();
-		assert_eq!(declared, BTreeMap::from([("a[1 2]".to_owned(), Throughput::Bytes(8))]));
-		let two = Throughput::declared("swole throughput bytes 8 a\nswole throughput items 8 a\n");
-		assert!(two.unwrap_err().contains("two throughputs"));
-		for bad in ["bytes 0 a", "bits 8 a", "bytes -1 a", "bytes 8", "bytes 8 "] {
-			let err = Throughput::declared(&format!("swole throughput {bad}\n")).unwrap_err();
-			assert!(err.contains("which no harness prints"), "{bad}: {err}");
-		}
 		assert_eq!(Throughput::parse("bytes", "0"), None);
 		assert_eq!(Throughput::parse("items", "7"), Some(Throughput::Items(7)));
 		assert_eq!(shown(2048e6, "bytes/s"), "1.91 GiB/s");
@@ -1444,11 +1408,10 @@ mod tests {
 	fn names_a_recorded_count_as_the_headline_beside_it() {
 		let mut counts = counts(&[("a", 10)]);
 		let name = "x".repeat(28);
-		counts.details.get_mut("a").unwrap().push(
-			crate::recorded::record(&format!("sum count 3 {name} a"), None)
-				.unwrap()
-				.1,
-		);
+		counts.details.get_mut("a").unwrap().push(Measure {
+			recorded: Some(crate::recorded::Aggregation::Sum),
+			..Measure::new(&name, 3.0, "count")
+		});
 		// A benchmark that read a variable, on the longest architecture's fingerprint.
 		counts.fingerprint = "aarch64-0123456789ab".to_owned();
 		let env = crate::inputs::Env {

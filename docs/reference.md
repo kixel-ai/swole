@@ -1474,8 +1474,11 @@ requests. A job that measures nothing fails, as does a measured call that
 ### Timing and profiling
 
 With `SWOLE_TIME=1`, each line of stdin requests a sample with a positive `u64` iteration
-count. The harness replies on stdout and exits at EOF. The first reply begins with the
-optional throughput and own-timer records, followed by one timing window record.
+count. The harness replies on stdout and exits at EOF. The first reply begins with an
+optional throughput record followed by one timing window record. The window alone
+identifies a self-timed benchmark. Only untimed counts emit `swole timer own <name>`.
+The runner rejects this record during timing. When comparing Git builds, use the same
+runner and harness revision on both sides, even within an unreleased protocol version.
 
 | Record | What the clock covers |
 | --- | --- |
@@ -1682,11 +1685,11 @@ another thread ran beside it, `"self_timed": true` for a benchmark that times it
 it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`. In a `bench` report,
 the top-level `clock_resolution_ns` records the host monotonic clock's probed tick resolution in
-nanoseconds, and each side's `time` is the duration it measured. The benchmark's `timers` object
-has `"wall"` or `"own"` for each measured side, and its `windows` object records each measured
+nanoseconds, and each side's `time` is the duration it measured. The benchmark's `windows` object records each measured
 side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
 `setup`, `before`, `after`, `input_drop`, `output_drop`, and `input_clone`, or `{"window":"own"}`) on every
-standalone and paired row. Use `change` for the timing comparison and its raw 95% interval,
+standalone and paired row. Both `sample` and `call` use the wall clock. Only `own` uses the
+duration returned by the benchmark. Use `change` for the timing comparison and its raw 95% interval,
 which are available when both sides use the same kind of timer, and its `verdict` for whether
 it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,
 `change` keeps its diagnostic `value`, `lower`, `upper`, and `unit`, and adds `"reason"`
@@ -1696,11 +1699,10 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":4,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"base":"<the base's full commit ID>",
+{"schema_version":5,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
-   "timers":{"base":"wall","head":"wall"},
    "windows":{"base":{"window":"sample"},"head":{"window":"sample"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster"}}}}
 ```
@@ -1744,7 +1746,8 @@ Added and removed benchmarks have only their measured side.
   and empty when its totals held. With `"first_run": true` on the benchmark, the movers
   come from the first run on each side and may differ from the change of the medians.
 
-`schema_version` is 3 for `sim` and 4 for `bench`. `bench` v4 adds top-level `clock_resolution_ns`,
+`schema_version` is 3 for `sim` and 5 for `bench`. The `bench` v5 report drops `timers` from
+each row in favor of `windows`. Version 4 added top-level `clock_resolution_ns`,
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
 `reason` on `change`. `sim` v3
 renamed `skipped_by_valgrind` to `skipped_by_sim` and

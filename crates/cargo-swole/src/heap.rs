@@ -9,24 +9,9 @@ use std::process::Stdio;
 
 use serde_json::{Map, Value};
 
-use crate::cargo::HARNESS_HEAP;
 pub use crate::preload::heap as library;
+use crate::protocol::HARNESS_HEAP;
 use crate::{Job, Launch, Measure, SAMPLES, perf};
-
-/// What a harness target prints before what the interposer counted, and the benchmark's name.
-const ALLOCS: &str = "swole allocs ";
-
-/// What a harness target prints after [`ALLOCS`] for a benchmark whose allocations never reach
-/// the interposer.
-const BYPASSED: &str = "bypassed ";
-
-/// What a harness target prints before the bytes a call allocated less every byte it freed, and
-/// the benchmark's name.
-const RETAINED: &str = "swole retained ";
-
-/// What a harness target prints before the heap's net change from just before the case's setup to
-/// just before its counted call, and the benchmark's name.
-const SETUP: &str = "swole setup ";
 
 /// The measures, a call's allocations, their bytes, the most bytes the call's own allocations held
 /// at once, the heap it still holds when it returns, and the heap its setup holds as it starts,
@@ -167,88 +152,57 @@ fn once(
 		));
 	}
 	let stdout = crate::printed(&dir.join("stdout"))?;
-	let declared = crate::metrics::Throughput::declared(&stdout).map_err(|err| format!("{}: {err}", job.label))?;
-	if declared.get(name).copied() != throughput {
-		return Err(format!(
-			"{} declared another throughput (or none) counting allocations than measuring; its output is in {}",
-			job.label,
-			dir.display()
-		));
-	}
-	let record =
-		parse(&stdout, name).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
-	Ok(match record {
-		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
-		Record::Bypassed => Record::Bypassed,
-	})
+	parse(&stdout, name, throughput).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))
 }
 
-/// What a harness target's `stdout` says the interposer counted of `name`; whether another thread
-/// ran is left for the caller.
-fn parse(stdout: &str, name: &str) -> Result<Record, String> {
-	let retained = net(stdout, name, RETAINED, "retained bytes")?;
-	let setup = net(stdout, name, SETUP, "setup bytes")?;
-	let mut found = None;
-	for rest in stdout.lines().filter_map(|line| line.strip_prefix(ALLOCS)) {
-		let malformed = || format!("a harness target printed {ALLOCS}{rest}, which no harness prints");
-		let (record, of) = match rest.strip_prefix(BYPASSED) {
-			Some(of) => (Record::Bypassed, of),
-			None => {
-				let mut fields = rest.splitn(4, ' ');
-				let mut value = || fields.next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(malformed);
-				let counted = [value()?, value()?, value()?];
-				(
-					Record::Counted(
-						Run {
-							counts: counted,
-							retained: 0,
-							setup: 0,
-						},
-						false,
-					),
-					fields.next().ok_or_else(malformed)?,
-				)
+/// Validate the pass as a whole. Its three heap records may arrive in any order.
+fn parse(stdout: &[u8], name: &str, throughput: Option<crate::metrics::Throughput>) -> Result<Record, String> {
+	use crate::protocol::Record as Wire;
+	let mut declared = std::collections::BTreeMap::new();
+	let (mut allocs, mut retained, mut setup) = (None, None, None);
+	let mut threaded = false;
+	for record in crate::protocol::records(stdout) {
+		let (of, what, duplicate) = match record? {
+			Wire::Allocs(of, counts) => (of, "allocations", allocs.replace(counts).is_some()),
+			Wire::Retained(of, bytes) => (of, "retained bytes", retained.replace(bytes).is_some()),
+			Wire::Setup(of, bytes) => (of, "setup bytes", setup.replace(bytes).is_some()),
+			Wire::Threaded(of) => {
+				threaded |= of == name;
+				continue;
 			}
+			Wire::Throughput(of, value) => {
+				crate::metrics::Throughput::agree(&mut declared, of, value)?;
+				continue;
+			}
+			_ => continue,
 		};
-		if of != name {
-			return Err(format!("counted the allocations of {of}, not {name}"));
-		}
-		if found.replace(record).is_some() {
-			return Err(format!("counted {name}'s allocations twice"));
-		}
-	}
-	let mut found = found.ok_or_else(|| format!("counted none of {name}'s allocations"))?;
-	match (&mut found, retained, setup) {
-		(Record::Counted(run, _), Some(retained), Some(setup)) => {
-			run.retained = retained;
-			run.setup = setup;
-		}
-		(Record::Counted(..), None, _) => {
-			return Err(format!("counted {name}'s allocations but not its retained bytes"));
-		}
-		(Record::Counted(..), _, None) => return Err(format!("counted {name}'s allocations but not its setup bytes")),
-		(Record::Bypassed, None, None) => {}
-		(Record::Bypassed, ..) => return Err(format!("counted {name}'s heap but not its allocations")),
-	}
-	Ok(found)
-}
-
-/// The one signed count `stdout` prints of `name` after `prefix`, which says `what` it is, if any.
-fn net(stdout: &str, name: &str, prefix: &str, what: &str) -> Result<Option<i64>, String> {
-	let mut found = None;
-	for rest in stdout.lines().filter_map(|line| line.strip_prefix(prefix)) {
-		let (value, of) = rest
-			.split_once(' ')
-			.and_then(|(value, of)| Some((value.parse::<i64>().ok()?, of)))
-			.ok_or_else(|| format!("a harness target printed {prefix}{rest}, which no harness prints"))?;
 		if of != name {
 			return Err(format!("counted the {what} of {of}, not {name}"));
 		}
-		if found.replace(value).is_some() {
+		if duplicate {
 			return Err(format!("counted {name}'s {what} twice"));
 		}
 	}
-	Ok(found)
+	if declared.get(name).copied() != throughput {
+		return Err(format!(
+			"{name} declared another throughput (or none) counting allocations than measuring"
+		));
+	}
+	match (allocs, retained, setup) {
+		(Some(Some(counts)), Some(retained), Some(setup)) => Ok(Record::Counted(
+			Run {
+				counts,
+				retained,
+				setup,
+			},
+			threaded,
+		)),
+		(Some(Some(_)), None, _) => Err(format!("counted {name}'s allocations but not its retained bytes")),
+		(Some(Some(_)), _, None) => Err(format!("counted {name}'s allocations but not its setup bytes")),
+		(Some(None), None, None) => Ok(Record::Bypassed),
+		(Some(None), ..) => Err(format!("counted {name}'s heap but not its allocations")),
+		(None, ..) => Err(format!("counted none of {name}'s allocations")),
+	}
 }
 
 /// Each of [`MEASURES`] over `runs`: the one run's, or the median of several, with their least and
@@ -405,10 +359,9 @@ mod tests {
 				 echo 'swole allocs 1 2 3 fixture'\n\
 				 echo 'swole retained 0 fixture'\n\
 				 echo 'swole setup 0 fixture'\n\
-				 echo '{threaded}fixture'",
+				 echo 'swole threaded fixture'",
 				relinked = relinked.display(),
 				original = original.display(),
-				threaded = perf::THREADED,
 			),
 		);
 		script(&relinked, "exit 3");
@@ -436,6 +389,7 @@ mod tests {
 
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
+		let parse = |s: &str, name| parse(s.as_bytes(), name, None);
 		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole setup 8 a\nswole ran a\n";
 		assert_eq!(parse(out, "a").unwrap(), Record::Counted(run([3, 96, 64], 0, 8), false));
 		// Retained and setup bytes, signed, each on a line of its own, before or after the counts.

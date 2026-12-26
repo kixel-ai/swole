@@ -1,4 +1,17 @@
 use super::*;
+use crate::protocol::{Record, Simulated, parse_line};
+
+fn parse(stdout: &str) -> Result<BTreeMap<&str, Vec<Measure>>, String> {
+	Ok(Simulated::parse(stdout.as_bytes())?.recorded)
+}
+
+fn timed(fields: &str, iterations: u64) -> Result<Measure, String> {
+	let line = format!("swole recorded {fields}");
+	let Some(Record::Recorded(name, reading)) = parse_line(line.as_bytes())? else {
+		panic!("{line}");
+	};
+	reading.measure(name, Some(iterations))
+}
 
 fn counter(name: &str, value: f64, unit: &'static str, kind: Aggregation) -> Measure {
 	Measure {
@@ -35,17 +48,18 @@ fn parses_each_benchmarks_counters() {
 		"sum count -1 turns a",
 		"max ns 1 abcdefghijklmnopqrstuvwxyz123 a",
 	] {
-		assert!(parse(&format!("{RECORDED}{bad}\n")).is_err(), "{bad}");
+		assert!(parse(&format!("swole recorded {bad}\n")).is_err(), "{bad}");
 	}
 }
 
 #[test]
 fn refuses_recorded_counts_outside_exact_range() {
 	let limit = WHOLE_LIMIT;
-	let recorded = parse(&format!("{RECORDED}max ns {} turns a\n", limit - 1)).unwrap();
+	let line = format!("swole recorded max ns {} turns a\n", limit - 1);
+	let recorded = parse(&line).unwrap();
 	assert_eq!(recorded["a"][0].value as u64, limit - 1);
 	for value in [limit, (1u64 << 53) + 1, u64::MAX] {
-		let err = parse(&format!("{RECORDED}sum count {value} turns a\n")).unwrap_err();
+		let err = parse(&format!("swole recorded sum count {value} turns a\n")).unwrap_err();
 		assert!(err.contains(&format!("swole::Counter turns recorded {value}")), "{err}");
 	}
 }
@@ -69,8 +83,8 @@ fn harness_and_runner_reject_swole_measure_names() {
 			"{name}"
 		);
 		if !name.contains(' ') {
-			assert!(record(&format!("max ns 1 {name} a"), Some(2)).is_err(), "{name}");
-			let err = parse(&format!("{RECORDED}sum bytes 1 {name} a\n")).unwrap_err();
+			assert!(timed(&format!("max ns 1 {name} a"), 2).is_err(), "{name}");
+			let err = parse(&format!("swole recorded sum bytes 1 {name} a\n")).unwrap_err();
 			assert!(err.contains(&format!("swole::Counter {name} takes")), "{err}");
 			assert!(distinct("a", &[counter(name, 1.0, "bytes", Aggregation::Max)]).is_err());
 		}
@@ -103,8 +117,8 @@ fn refuses_inconsistent_declarations_and_shared_series_units() {
 #[test]
 fn only_sums_have_per_iteration_and_per_throughput_shares() {
 	for unit in ["count", "ns", "bytes"] {
-		let sum = record(&format!("sum {unit} 30 work a"), Some(4)).unwrap().1;
-		let peak = record(&format!("max {unit} 30 peak a"), Some(4)).unwrap().1;
+		let sum = timed(&format!("sum {unit} 30 work a"), 4).unwrap();
+		let peak = timed(&format!("max {unit} 30 peak a"), 4).unwrap();
 		assert_eq!(sum.value, 7.5);
 		assert_eq!(peak.value, 30.0);
 		for (throughput, per) in [(Throughput::Items(3), "item"), (Throughput::Bytes(3), "byte")] {
@@ -124,8 +138,8 @@ fn only_sums_have_per_iteration_and_per_throughput_shares() {
 
 #[test]
 fn pairs_each_counter_both_sides_recorded() {
-	let sum = |name, total| record(&format!("sum count {total} {name} a"), Some(2)).unwrap().1;
-	let peak = |value| record(&format!("max ns {value} latency a"), Some(2)).unwrap().1;
+	let sum = |name, total| timed(&format!("sum count {total} {name} a"), 2).unwrap();
+	let peak = |value| timed(&format!("max ns {value} latency a"), 2).unwrap();
 	// Ten pairs of two calls each: turns and latency double, steady holds, rare counts
 	// none in some base samples, and new is the head's alone.
 	let base: Vec<_> = (0..10)

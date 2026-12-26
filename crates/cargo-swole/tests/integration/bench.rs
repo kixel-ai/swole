@@ -179,10 +179,11 @@ fn times_each_harness_benchmark() {
 	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
 	let head = |name: &str| row(name)["head"].clone();
 	for name in &names {
-		let timer = if *name == "timed" { "own" } else { "wall" };
+		assert!(row(name).get("timers").is_none(), "{name}");
 		assert_eq!(
-			report["benchmarks"][format!("{file}{name}")]["timers"],
-			serde_json::json!({"head": timer})
+			row(name)["windows"]["head"]["window"] == "own",
+			*name == "timed",
+			"{name}"
 		);
 		let head = head(name);
 		assert_eq!(head["time"]["unit"], "ns", "{name}: {head}");
@@ -218,7 +219,7 @@ fn times_each_harness_benchmark() {
 		"{findings:?}"
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
-	assert_eq!(report["schema_version"], 4);
+	assert_eq!(report["schema_version"], 5);
 	assert!(report["clock_resolution_ns"].as_f64().unwrap() > 0.0, "{report}");
 	assert_eq!(
 		row("alone")["windows"],
@@ -598,8 +599,8 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	assert_eq!(report["schema_version"], 4);
-	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
+	assert_eq!(report["schema_version"], 5);
+	for (name, base, head) in [("wall_to_own", "sample", "own"), ("own_to_wall", "own", "sample")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
 		assert!(
 			!matches!(cells[2], "" | "-") && !matches!(cells[3], "" | "-"),
@@ -608,7 +609,11 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert_eq!(&cells[4..6], &["timer changed", ""], "{cells:?}");
 		assert!(cells[6..].iter().all(|cell| cell.is_empty()), "{cells:?}");
 		let reported = &report["benchmarks"][benchmark(name)];
-		assert_eq!(reported["timers"], serde_json::json!({"base": base, "head": head}));
+		assert!(reported.get("timers").is_none());
+		assert_eq!(
+			reported["windows"],
+			serde_json::json!({"base":{"window":base}, "head":{"window":head}})
+		);
 		assert!(
 			reported.get("change").is_none() && reported.get("functions").is_none(),
 			"{reported}"
@@ -622,9 +627,12 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			);
 		}
 	}
-	for (name, kind) in [("work", "wall"), ("own_to_own", "own")] {
+	for (name, kind) in [("work", "sample"), ("own_to_own", "own")] {
 		let reported = &report["benchmarks"][benchmark(name)];
-		assert_eq!(reported["timers"], serde_json::json!({"base": kind, "head": kind}));
+		assert_eq!(
+			reported["windows"],
+			serde_json::json!({"base":{"window":kind}, "head":{"window":kind}})
+		);
 		assert_eq!(reported["change"]["unit"], "head/base", "{reported}");
 		assert!(row(name).contains('%'), "{}", row(name));
 	}
@@ -641,7 +649,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	}
 	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
 		let reported = &report["benchmarks"][benchmark(name)];
-		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
+		assert_eq!(reported["windows"], serde_json::json!({side: {"window":"own"}}));
 		assert!(row(name).contains(&format!("| {state} |")), "{}", row(name));
 	}
 	let samples = metrics["samples"].as_array().unwrap();
@@ -741,13 +749,13 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	.unwrap();
 	let (head_metrics, head_report, head_out) = run(&["--json", selected[0], selected[1]]);
 	assert_eq!(head_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
-	assert_eq!(head_report["schema_version"], 4);
+	assert_eq!(head_report["schema_version"], 5);
 	assert_eq!(head_report["mode"], "bench");
 	assert!(head_report.get("base").is_none());
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (_, json_report, json_out) = run(&["HEAD", "--json", selected[0], selected[1]]);
 	assert_eq!(json_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
-	assert_eq!(json_report["schema_version"], 4);
+	assert_eq!(json_report["schema_version"], 5);
 	assert_eq!(json_report["base"], base);
 	assert_eq!(json_report["benchmarks"][&work]["change"]["unit"], "head/base");
 	let no_file = Command::new(env!("CARGO_BIN_EXE_swole"))
@@ -773,7 +781,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	}
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 4);
+	assert_eq!(report["schema_version"], 5);
 	assert_eq!(report["base"], base);
 	let paired_stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
@@ -800,7 +808,10 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		"{table}"
 	);
 	let changed = &report["benchmarks"][&wall_to_own];
-	assert_eq!(changed["timers"], serde_json::json!({"base": "wall", "head": "own"}));
+	assert_eq!(
+		changed["windows"],
+		serde_json::json!({"base":{"window":"sample"}, "head":{"window":"own"}})
+	);
 	assert!(changed.get("change").is_none(), "{changed}");
 
 	let series = |sample: &Value, name: &str| {
@@ -1081,7 +1092,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	};
 
 	let (alone_report, alone_out) = run(&[]);
-	assert_eq!(alone_report["schema_version"], 4);
+	assert_eq!(alone_report["schema_version"], 5);
 	let alone_stderr = String::from_utf8_lossy(&alone_out.stderr);
 	assert!(!alone_stderr.to_lowercase().contains("warning"), "{alone_stderr}");
 	let bench = |name: &str| format!("benches/win.rs::{name}");
@@ -1118,7 +1129,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	// Paired run against base.
 	std::fs::write(repo.join("benches/win.rs"), &head_src).unwrap();
 	let (report, out) = run(&["HEAD"]);
-	assert_eq!(report["schema_version"], 4);
+	assert_eq!(report["schema_version"], 5);
 	let tick_ns = report["clock_resolution_ns"].as_f64().unwrap();
 	assert!(tick_ns > 0.0, "{report}");
 	let stdout = String::from_utf8(out.stdout).unwrap();

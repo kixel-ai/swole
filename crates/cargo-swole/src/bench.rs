@@ -15,6 +15,7 @@ use serde_json::Number;
 
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
+use crate::protocol::{self, Record};
 use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, perf, recorded, select, work};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
@@ -61,12 +62,6 @@ pub(crate) const ALPHA: f64 = 0.05 / (CHECKPOINTS + 1) as f64;
 /// nothing the clock can see.
 const MAX_ITERATIONS: u64 = 1 << 40;
 
-/// What a timed harness target prints, alone on a line, before each sample's nanoseconds.
-const SAMPLE: &str = "swole sample ";
-
-/// What a timed harness target prints before the wall clock its sample's rusage covers.
-const WALL_CLOCK: &str = "swole wall ";
-
 /// How many bytes each timed process's arguments and environment are padded to: room for a dev
 /// shell's several hundred KiB, under the 1 MiB macOS takes in all, its own strings among them.
 #[cfg(unix)]
@@ -74,10 +69,6 @@ pub(crate) const LAUNCH: usize = 960 * 1024;
 
 /// The unit every time is in.
 const UNIT: &str = "ns";
-
-/// What a timed harness target prints before its first sample, naming what its clock brackets:
-/// `sample`, `call <reasons>`, or `own`.
-const TIMING_WINDOW: &str = "swole window ";
 
 /// How many samples `swole inspect --native` takes: what a profile takes for every top source line's
 /// share to land within about a point of another run's, by PEBS's cycles or IBS's latency alike
@@ -305,8 +296,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						initial = spawn_pair(cpus.as_deref(), 0, coin.flip())?;
 					}
 					let declarations = initial.each_ref().map(Process::declaration);
-					let [(timer, _, base_window), (other, _, head_window)] = declarations;
-					let declared = declarations.map(|(_, throughput, _)| throughput);
+					let [(base_window, base_throughput), (head_window, head_throughput)] = declarations;
+					let declared = [base_throughput, head_throughput];
 					let mut threaded = [false; 2];
 					let mut finish = |mut pair: [Process; 2]| {
 						for (i, side) in ["base", "head"].into_iter().enumerate() {
@@ -315,7 +306,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						}
 						Process::finish_pair(pair)
 					};
-					let (timed, used) = if timer != other {
+					let (timed, used) = if base_window.is_own() != head_window.is_own() {
 						let sampled = time_one(&mut initial[0])
 							.and_then(|before| time_one(&mut initial[1]).map(|after| (before, after)));
 						let finished = finish(initial);
@@ -350,7 +341,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						})?;
 						let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
 						// A zero sample cuts sampling short, before the usage estimates have enough samples.
-						let timed = Times::pairs(timer, windows, iterations, &nanos, clock_resolution_ns)
+						let timed = Times::pairs(windows, iterations, &nanos, clock_resolution_ns)
 							.map_err(|err| format!("{name}: {err}"))?;
 						let before = recorded::samples(pairs.iter().map(|(b, _)| b.recorded.as_slice()))
 							.map_err(|err| format!("{name} (base): {err}"))?;
@@ -470,7 +461,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				if let Some(throughput) = declared[i] {
 					// A benchmark that returns its own time has counts per byte, but no wall-clock rate.
 					let mut all = Vec::new();
-					if time.timer == Timer::Wall {
+					if !time.window.is_own() {
 						all.push(Measure::new("time", time.nanos, UNIT));
 					}
 					all.extend(measures.iter().cloned());
@@ -509,7 +500,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			},
 			[Some(base), Some(head)],
 		) = (&timed, declared)
-			&& time.timer == Timer::Wall
+			&& !time.window.is_own()
 			&& let Some(scale) = head.scale(base)
 		{
 			let paired = if matches!(verdict, Verdict::Unresolved(_)) {
@@ -862,7 +853,7 @@ fn sample<T>(
 		let sampler = how.sampling.sampler;
 		let mut rings = armed.rings(process.child.id(), sampler)?;
 		let window = process.window();
-		if window == TimingWindow::Own {
+		if window.is_own() {
 			process.finish()?;
 			return Err(Failure::Other(format!(
 				"{} times itself, so its samples could hold work its time leaves out: swole inspect --native samples \
@@ -1015,7 +1006,7 @@ fn counted(
 	};
 	let mut command = job.command();
 	perf::launch(&mut command, cpus, events, every_thread);
-	command.env(perf::ITERATIONS, iterations.to_string());
+	command.env(protocol::ITERATIONS, iterations.to_string());
 	// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
 	let env = match preload {
 		Some(preload) => crate::environment(&command, preload),
@@ -1038,7 +1029,8 @@ fn counted(
 	}
 	let path = dir.join("stdout");
 	let text = crate::printed(&path)?;
-	let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{}: {err}", job.label))?;
+	let mut declared = BTreeMap::new();
+	let readings = perf::readings(&text, events.len(), &mut declared).map_err(|err| format!("{}: {err}", job.label))?;
 	let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
 	if declared != throughput {
 		return Err(format!(
@@ -1047,7 +1039,6 @@ fn counted(
 			dir.display()
 		));
 	}
-	let readings = perf::readings(&text, events.len()).map_err(|err| format!("{}: {err}", job.label))?;
 	let reading = match readings.as_slice() {
 		[] => {
 			return Err(format!(
@@ -1065,16 +1056,13 @@ fn counted(
 			));
 		}
 	};
-	let libc = reading
-		.libc
-		.as_deref()
-		.map(crate::fingerprint::validate_libc_record)
-		.transpose()?;
 	if reading.threaded && !every_thread {
 		return Ok(None);
 	}
-	let libc =
-		crate::fingerprint::require_single_libc([(job.label.as_str(), libc.as_deref())], cfg!(target_os = "linux"))?;
+	let libc = crate::fingerprint::require_single_libc(
+		[(job.label.as_str(), reading.libc.as_deref())],
+		cfg!(target_os = "linux"),
+	)?;
 	Ok(Some((reading.values.clone(), libc)))
 }
 
@@ -1244,7 +1232,7 @@ fn time_one(side: &mut Process) -> Result<Single, String> {
 	let nanos =
 		each(iterations, samples.iter().map(|sample| sample.nanos)).map_err(|err| format!("{}: {err}", side.label))?;
 	Ok(Single {
-		time: Time::median(side.timer, side.window(), iterations, nanos),
+		time: Time::median(side.window(), iterations, nanos),
 		used: measured(
 			usage(samples.iter(), iterations),
 			recorded::samples(samples.iter().map(|sample| sample.recorded.as_slice()))
@@ -1298,13 +1286,13 @@ fn sample_pair(
 	take(iterations)
 }
 
-type Declaration = (Timer, Option<metrics::Throughput>, TimingWindow);
+type Declaration = (TimingWindow, Option<metrics::Throughput>);
 
 /// Every process must agree with the one that calibrated its side.
 fn alike(name: &str, expected: [Declaration; 2], observed: [Declaration; 2]) -> Result<(), String> {
 	if expected != observed {
 		return Err(format!(
-			"{name}: processes of one executable declared unlike timers, windows, or throughputs"
+			"{name}: processes of one executable declared unlike timing windows or throughputs"
 		));
 	}
 	Ok(())
@@ -1680,13 +1668,21 @@ impl TryFrom<WindowSerde> for TimingWindow {
 }
 
 impl TimingWindow {
-	fn parse(raw: &str) -> Result<Self, String> {
+	fn is_own(self) -> bool {
+		matches!(self, Self::Own)
+	}
+
+	fn measure(self) -> &'static str {
+		if self.is_own() { "own time" } else { "time" }
+	}
+
+	pub(crate) fn parse(raw: &str) -> Result<Self, String> {
 		match raw {
 			"sample" => Ok(Self::Sample),
 			"own" => Ok(Self::Own),
 			_ => match raw.strip_prefix("call ") {
 				Some(reasons) => Ok(Self::Call(CallReasons::parse(reasons)?)),
-				None => Err(format!("printed {TIMING_WINDOW}{raw}, which no harness prints")),
+				None => Err(format!("printed swole window {raw}, which no harness prints")),
 			},
 		}
 	}
@@ -1710,44 +1706,18 @@ impl std::fmt::Display for TimingWindow {
 	}
 }
 
-/// Which clock a benchmark's time came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Timer {
-	Wall,
-	Own,
-}
-
-impl Timer {
-	fn name(self) -> &'static str {
-		match self {
-			Self::Wall => "wall",
-			Self::Own => "own",
-		}
-	}
-
-	fn measure(self) -> &'static str {
-		match self {
-			Self::Wall => "time",
-			Self::Own => "own time",
-		}
-	}
-}
-
-/// One side's median time in nanoseconds an iteration, with its timer kind, window, and sample size.
+/// One side's median time in nanoseconds an iteration, with its timing window and sample size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Time {
 	pub nanos: f64,
-	pub timer: Timer,
 	pub window: TimingWindow,
 	pub iterations: u64,
 }
 
 impl Time {
-	fn median(timer: Timer, window: TimingWindow, iterations: u64, nanos: Vec<f64>) -> Self {
+	fn median(window: TimingWindow, iterations: u64, nanos: Vec<f64>) -> Self {
 		Self {
 			nanos: Estimate::median(nanos, ALPHA).value,
-			timer,
 			window,
 			iterations,
 		}
@@ -1863,7 +1833,6 @@ pub(crate) enum Times {
 impl Times {
 	/// The times of a benchmark both sides have, from pairs of samples, the base's first.
 	fn pairs(
-		timer: Timer,
 		(base_window, head_window): (TimingWindow, TimingWindow),
 		iterations: u64,
 		pairs: &[(u64, u64)],
@@ -1873,8 +1842,8 @@ impl Times {
 		let head = each(iterations, pairs.iter().map(|&(_, head)| head))?;
 		// Each pair's ratio, in logs, so a pair twice as slow weighs as one twice as fast.
 		let ratios = base.iter().zip(&head).map(|(b, h)| (h / b).ln()).collect();
-		let base = Time::median(timer, base_window, iterations, base);
-		let head = Time::median(timer, head_window, iterations, head);
+		let base = Time::median(base_window, iterations, base);
+		let head = Time::median(head_window, iterations, head);
 		let ratio = Estimate::median(ratios, ALPHA).map(f64::exp);
 		let verdict = Verdict::judge(base, head, ratio, clock_resolution_ns);
 		Ok(Self::Both {
@@ -2146,7 +2115,7 @@ fn file(
 			let Some(time) = [times.base(), times.head()][side] else {
 				continue;
 			};
-			let measure = format!("{} ({host})", time.timer.measure());
+			let measure = format!("{} ({host})", time.window.measure());
 			units.insert(measure.clone(), UNIT);
 			let mut measures = BTreeMap::from([(measure, number(time.nanos).into())]);
 			let allocs = details[side].get(name).map(Vec::as_slice).unwrap_or_default();
@@ -2197,20 +2166,17 @@ fn report(
 	let mut benchmarks = BTreeMap::new();
 	for (name, timed) in times {
 		let mut entry = serde_json::Map::new();
-		let mut timers = serde_json::Map::new();
 		let mut windows = serde_json::Map::new();
 		for (i, (side, time)) in [("base", timed.base()), ("head", timed.head())].into_iter().enumerate() {
 			let Some(time) = time else { continue };
 			let mut measures = vec![Measure::new("time", time.nanos, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
 			entry.insert(side.to_owned(), metrics::side(&measures));
-			timers.insert(side.to_owned(), time.timer.name().into());
 			windows.insert(
 				side.to_owned(),
 				serde_json::to_value(time.window).expect("timing window serializes"),
 			);
 		}
-		entry.insert("timers".to_owned(), timers.into());
 		entry.insert("windows".to_owned(), windows.into());
 		#[cfg(unix)]
 		if let Some([base, head]) = profiles.executables.get(name) {
@@ -2304,8 +2270,6 @@ struct Process {
 	libc: Option<String>,
 	/// What each call processes, as this process declared it.
 	throughput: Option<metrics::Throughput>,
-	/// The clock its benchmark's samples use.
-	timer: Timer,
 	/// What its clock brackets, as its harness declares before its first sample.
 	window: Option<TimingWindow>,
 	/// The copy of its executable it runs, removed once it finishes, so a run holds a copy for each
@@ -2331,7 +2295,7 @@ impl Process {
 	}
 
 	fn declaration(&self) -> Declaration {
-		(self.timer, self.throughput, self.window())
+		(self.window(), self.throughput)
 	}
 
 	/// Launch in either order but always return the base first. Reap the first process if the
@@ -2374,10 +2338,10 @@ impl Process {
 			#[cfg(windows)]
 			crate::windows::suspended(&mut command);
 		}
-		command.env(cargo::HARNESS_TIME, "1");
+		command.env(protocol::HARNESS_TIME, "1");
 		// Before the padding, which leaves no room for a variable after it.
 		if profile {
-			command.env(cargo::HARNESS_PROFILE, "1");
+			command.env(protocol::HARNESS_PROFILE, "1");
 		}
 		let env = match preload {
 			Some(preload) => crate::environment(&command, preload),
@@ -2437,28 +2401,16 @@ impl Process {
 			threaded: false,
 			libc: None,
 			throughput: None,
-			timer: Timer::Wall,
 			window: None,
 			copy: None,
 		};
 		process.sample(1)?;
-		let Some(window) = process.window else {
+		if process.window.is_none() {
 			let label = process.label.clone();
 			let dir = process.dir.clone();
 			let _ = process.finish();
 			return Err(format!(
-				"{label} printed no {TIMING_WINDOW}record; its output is in {}",
-				dir.display()
-			));
-		};
-		if (process.timer == Timer::Own) != (window == TimingWindow::Own) {
-			let label = process.label.clone();
-			let dir = process.dir.clone();
-			let timer = process.timer;
-			let _ = process.finish();
-			return Err(format!(
-				"{label} declared timer {} with timing window {window}; its output is in {}",
-				timer.name(),
+				"{label} printed no swole window record; its output is in {}",
 				dir.display()
 			));
 		}
@@ -2535,137 +2487,79 @@ impl Side for Process {
 					return Err(format!("cannot read {}'s output ({e}): {failure}", self.label));
 				}
 			}
-			if let Some(nanos) = line
-				.strip_prefix(SAMPLE.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let nanos = std::str::from_utf8(nanos)
-					.ok()
-					.and_then(|nanos| nanos.parse().ok())
-					.ok_or_else(|| {
-						format!(
-							"{} printed a sample of {:?} nanoseconds",
-							self.label,
-							String::from_utf8_lossy(nanos)
-						)
-					})?;
-				self.threaded |= threaded;
-				return Ok(Sample {
-					nanos,
-					wall: started.elapsed(),
-					usage: usage.take(),
-					window: window.take(),
-					recorded,
-				});
-			}
-			if let Some(nanos) = line
-				.strip_prefix(WALL_CLOCK.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let nanos = std::str::from_utf8(nanos)
-					.ok()
-					.and_then(|nanos| nanos.parse().ok())
-					.ok_or_else(|| format!("{} printed {WALL_CLOCK}{}", self.label, String::from_utf8_lossy(nanos)))?;
-				window = Some(Duration::from_nanos(nanos));
-				continue;
-			}
-			if let Some(rest) = line
-				.strip_prefix(recorded::RECORDED.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let rest = String::from_utf8_lossy(rest);
-				let (name, counter) =
-					recorded::record(&rest, Some(iterations)).map_err(|err| format!("{}: {err}", self.label))?;
-				if name != self.label || recorded.iter().any(|other| other.name == counter.name) {
-					return Err(format!("{}: recorded {rest}", self.label));
+			// EOF can truncate the digits of the final sample. Only a complete reply counts.
+			let record = match line.strip_suffix(b"\n") {
+				Some(line) => protocol::parse_line(line).map_err(|err| format!("{}: {err}", self.label))?,
+				None => None,
+			};
+			match record {
+				Some(Record::Sample(nanos)) => {
+					self.threaded |= threaded;
+					return Ok(Sample {
+						nanos,
+						wall: started.elapsed(),
+						usage,
+						window,
+						recorded,
+					});
 				}
-				recorded.push(counter);
-				continue;
-			}
-			if let Some(fields) = line
-				.strip_prefix(perf::RUSAGE.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let fields = String::from_utf8_lossy(fields);
-				usage = Some(perf::Usage::parse(&fields).map_err(|err| format!("{}: {err}", self.label))?);
-				continue;
-			}
-			if let Some(raw) = line
-				.strip_prefix(perf::LIBC.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let raw =
-					std::str::from_utf8(raw).map_err(|_| format!("{}: printed a non-UTF-8 libc record", self.label))?;
-				let resolved =
-					crate::fingerprint::validate_libc_record(raw).map_err(|err| format!("{}: {err}", self.label))?;
-				if let Some(existing) = &self.libc
-					&& existing != &resolved
-				{
+				Some(Record::Wall(nanos)) => window = Some(Duration::from_nanos(nanos)),
+				Some(Record::Rusage(value)) => usage = Some(value),
+				Some(Record::Recorded(name, reading)) => {
+					let counter = reading.measure(name, Some(iterations))?;
+					if name != self.label || recorded.iter().any(|other| other.name == counter.name) {
+						return Err(format!(
+							"{}: unexpected recorded counter {} for {name}",
+							self.label, counter.name
+						));
+					}
+					recorded.push(counter);
+				}
+				Some(Record::Libc(resolved)) => {
+					if let Some(existing) = &self.libc
+						&& existing != &resolved
+					{
+						return Err(format!(
+							"{}: reported conflicting libc builds ({existing}, {resolved})",
+							self.label
+						));
+					}
+					self.libc = Some(resolved);
+				}
+				Some(Record::Throughput(name, declared)) => {
+					if name != self.label || self.throughput.is_some_and(|before| before != declared) {
+						return Err(format!("{}: declared throughput {declared:?} for {name}", self.label));
+					}
+					self.throughput = Some(declared);
+				}
+				Some(Record::Threaded(name)) => {
+					if name != self.label {
+						return Err(format!("{}: declared threaded {name}", self.label));
+					}
+					threaded = true;
+				}
+				Some(Record::Window(declared)) => {
+					if let Some(existing) = self.window
+						&& existing != declared
+					{
+						return Err(format!(
+							"{}: declared conflicting timing windows ({existing}, {declared})",
+							self.label
+						));
+					}
+					self.window = Some(declared);
+				}
+				Some(Record::OwnTimer(name)) => {
 					return Err(format!(
-						"{}: reported conflicting libc builds ({existing}, {resolved})",
+						"{}: printed untimed timer record for {name} during timing. For Git builds, use one revision for the runner and harness",
 						self.label
 					));
 				}
-				self.libc = Some(resolved);
-				continue;
+				_ => self
+					.log
+					.write_all(&line)
+					.map_err(|e| format!("cannot keep {}'s output: {e}", self.label))?,
 			}
-			if let Some(rest) = line
-				.strip_prefix(metrics::THROUGHPUT.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let rest = String::from_utf8_lossy(rest);
-				let (name, declared) =
-					metrics::Throughput::record(&rest).map_err(|err| format!("{}: {err}", self.label))?;
-				if name != self.label || self.throughput.is_some_and(|before| before != declared) {
-					return Err(format!(
-						"{}: declared {} {rest}",
-						self.label,
-						metrics::THROUGHPUT.trim_end()
-					));
-				}
-				self.throughput = Some(declared);
-				continue;
-			}
-			if let Some(rest) = line
-				.strip_prefix(perf::OWN_TIMER.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				if rest != self.label.as_bytes() {
-					return Err(format!(
-						"{}: declared {}{}",
-						self.label,
-						perf::OWN_TIMER,
-						String::from_utf8_lossy(rest)
-					));
-				}
-				self.timer = Timer::Own;
-				continue;
-			}
-			if line.starts_with(perf::THREADED.as_bytes()) {
-				threaded = true;
-				continue;
-			}
-			if let Some(rest) = line
-				.strip_prefix(TIMING_WINDOW.as_bytes())
-				.and_then(|rest| rest.strip_suffix(b"\n"))
-			{
-				let rest = std::str::from_utf8(rest)
-					.map_err(|_| format!("{}: printed a non-UTF-8 timing window record", self.label))?;
-				let declared = TimingWindow::parse(rest).map_err(|err| format!("{}: {err}", self.label))?;
-				if let Some(existing) = self.window
-					&& existing != declared
-				{
-					return Err(format!(
-						"{}: declared conflicting timing windows ({existing}, {declared})",
-						self.label
-					));
-				}
-				self.window = Some(declared);
-				continue;
-			}
-			self.log
-				.write_all(&line)
-				.map_err(|e| format!("cannot keep {}'s output: {e}", self.label))?;
 		}
 	}
 }
@@ -2960,26 +2854,24 @@ mod tests {
 	}
 
 	#[test]
-	fn refuses_processes_of_one_executable_that_declare_unlike_timers_or_windows() {
-		let wall = (Timer::Wall, None, TimingWindow::Sample);
-		let own = (Timer::Own, None, TimingWindow::Own);
+	fn refuses_processes_of_one_executable_that_declare_unlike_windows_or_throughputs() {
+		let wall = (TimingWindow::Sample, None);
+		let own = (TimingWindow::Own, None);
 		let call_before = (
-			Timer::Wall,
-			None,
 			TimingWindow::Call(CallReasons::from_list(&[CallReason::Before]).unwrap()),
+			None,
 		);
 		let call_after = (
-			Timer::Wall,
-			None,
 			TimingWindow::Call(CallReasons::from_list(&[CallReason::After]).unwrap()),
+			None,
 		);
 		assert!(alike("b", [wall, own], [wall, own]).is_ok());
 		let err = alike("b", [wall, wall], [own, wall]).unwrap_err();
-		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
+		assert!(err.contains("unlike timing windows or throughputs"), "{err}");
 		let err = alike("b", [wall, wall], [wall, call_before]).unwrap_err();
-		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
+		assert!(err.contains("unlike timing windows or throughputs"), "{err}");
 		let err = alike("b", [call_before, wall], [call_after, wall]).unwrap_err();
-		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
+		assert!(err.contains("unlike timing windows or throughputs"), "{err}");
 	}
 
 	#[test]
@@ -3059,7 +2951,7 @@ mod tests {
 		// The ten-pair interval spans the full range. Twenty pairs still fit under the cap.
 		assert_eq!(pairs.len(), 20);
 		let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
-		let times = Times::pairs(Timer::Wall, windows, 1, &nanos, 1.0).unwrap();
+		let times = Times::pairs(windows, 1, &nanos, 1.0).unwrap();
 		assert!(matches!(
 			times,
 			Times::Both {
@@ -3342,14 +3234,7 @@ mod tests {
 	fn a_pair_compares_in_ratios_of_its_own_samples() {
 		// The base drifts from 100 to 200 ns; the head is 10% slower than the base beside it.
 		let pairs: Vec<(u64, u64)> = (0..10).map(|i| (100 + 10 * i, (110 + 11 * i))).collect();
-		let times = Times::pairs(
-			Timer::Wall,
-			(TimingWindow::Sample, TimingWindow::Sample),
-			1,
-			&pairs,
-			1.0,
-		)
-		.unwrap();
+		let times = Times::pairs((TimingWindow::Sample, TimingWindow::Sample), 1, &pairs, 1.0).unwrap();
 		let Times::Both { ratio, verdict, .. } = times else {
 			panic!("{times:?}")
 		};
@@ -3358,15 +3243,9 @@ mod tests {
 			assert!((value - 1.1).abs() < 1e-9, "{ratio:?}");
 		}
 		assert!(
-			Times::pairs(
-				Timer::Wall,
-				(TimingWindow::Sample, TimingWindow::Sample),
-				1,
-				&[(0, 1)],
-				1.0,
-			)
-			.unwrap_err()
-			.contains("took no time")
+			Times::pairs((TimingWindow::Sample, TimingWindow::Sample), 1, &[(0, 1)], 1.0,)
+				.unwrap_err()
+				.contains("took no time")
 		);
 	}
 
@@ -3374,7 +3253,6 @@ mod tests {
 	fn tables_and_writes_each_side() {
 		let wall = |nanos| Time {
 			nanos,
-			timer: Timer::Wall,
 			window: TimingWindow::Sample,
 			iterations: 1,
 		};
@@ -3407,7 +3285,6 @@ mod tests {
 		let unlike = Times::Unlike {
 			base: wall(10.0),
 			head: Time {
-				timer: Timer::Own,
 				window: TimingWindow::Own,
 				..wall(1_000.0)
 			},
@@ -3603,7 +3480,7 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn process_requires_window_and_consistent_timer() {
+	fn process_requires_a_window_and_rejects_untimed_timer_records() {
 		let exe = std::env::current_exe().unwrap();
 		let run_case = |suffix: &str, body: &str| {
 			let dir = exe.with_file_name(format!("swole-win-{}-{suffix}", std::process::id()));
@@ -3632,6 +3509,9 @@ mod tests {
 		let missing = run_case("missing", "while read n; do echo swole sample $n; done").unwrap_err();
 		assert!(missing.contains("swole window "), "{missing}");
 
+		let partial = run_case("partial", "read n; echo swole window own; printf 'swole sample 12'").unwrap_err();
+		assert!(partial.contains("stopped timing"), "{partial}");
+
 		let bad_call = run_case(
 			"bad-call",
 			"while read n; do echo swole window call; echo swole sample $n; done",
@@ -3644,20 +3524,14 @@ mod tests {
 			"while read n; do echo swole timer own fixture; echo swole window sample; echo swole sample $n; done",
 		)
 		.unwrap_err();
-		assert!(
-			own_mismatch.contains("declared timer own with timing window sample"),
-			"{own_mismatch}"
-		);
+		assert!(own_mismatch.contains("untimed timer record"), "{own_mismatch}");
 
-		let wall_mismatch = run_case(
-			"wall-mismatch",
+		let own = run_case(
+			"own",
 			"while read n; do echo swole window own; echo swole sample $n; done",
 		)
-		.unwrap_err();
-		assert!(
-			wall_mismatch.contains("declared timer wall with timing window own"),
-			"{wall_mismatch}"
-		);
+		.unwrap();
+		assert_eq!(own, TimingWindow::Own);
 
 		let conflict = run_case(
 			"conflict",
@@ -3725,7 +3599,7 @@ mod tests {
 
 		// Mixed sample/call is unresolved even well above clock resolution with a large shift.
 		let mixed_pairs: Vec<(u64, u64)> = vec![(100_000, 150_000); 20];
-		let mixed = Times::pairs(Timer::Wall, (TimingWindow::Sample, drop_out), 1, &mixed_pairs, 1.0).unwrap();
+		let mixed = Times::pairs((TimingWindow::Sample, drop_out), 1, &mixed_pairs, 1.0).unwrap();
 		assert!(!mixed.flagged());
 		let Times::Both { verdict, ratio, .. } = mixed else {
 			panic!("{mixed:?}");
@@ -3734,7 +3608,7 @@ mod tests {
 		assert!((ratio.value - 1.5).abs() < 1e-9);
 
 		// Reversed mixed call/sample is also unresolved.
-		let mixed_rev = Times::pairs(Timer::Wall, (before, TimingWindow::Sample), 1, &mixed_pairs, 1.0).unwrap();
+		let mixed_rev = Times::pairs((before, TimingWindow::Sample), 1, &mixed_pairs, 1.0).unwrap();
 		assert!(!mixed_rev.flagged());
 		assert!(matches!(
 			mixed_rev,
@@ -3746,20 +3620,18 @@ mod tests {
 
 		// Short per-call pair below tick_ns / PRACTICAL is unresolved.
 		let short_pairs: Vec<(u64, u64)> = vec![(100_000, 135_000); 20]; // 100 ns vs 135 ns per call
-		let short = Times::pairs(Timer::Wall, (before, before_after), 1000, &short_pairs, APPLE_TICK_NS).unwrap();
+		let short = Times::pairs((before, before_after), 1000, &short_pairs, APPLE_TICK_NS).unwrap();
 		assert!(!short.flagged());
 		assert_eq!(
 			short,
 			Times::Both {
 				base: Time {
 					nanos: 100.0,
-					timer: Timer::Wall,
 					window: before,
 					iterations: 1000,
 				},
 				head: Time {
 					nanos: 135.0,
-					timer: Timer::Wall,
 					window: before_after,
 					iterations: 1000,
 				},
@@ -3774,7 +3646,7 @@ mod tests {
 
 		// Even if only one side is below the threshold, the pair is unresolved.
 		let one_short_pairs: Vec<(u64, u64)> = vec![(1_500_000, 3_000_000); 20]; // 1.5 µs vs 3.0 µs
-		let one_short = Times::pairs(Timer::Wall, (before, before), 1000, &one_short_pairs, APPLE_TICK_NS).unwrap();
+		let one_short = Times::pairs((before, before), 1000, &one_short_pairs, APPLE_TICK_NS).unwrap();
 		assert!(!one_short.flagged());
 		assert!(matches!(
 			one_short,
@@ -3786,7 +3658,7 @@ mod tests {
 
 		// Comfortably long matched call/call compares normally.
 		let long_call_pairs: Vec<(u64, u64)> = vec![(5_000_000, 6_000_000); 20]; // 5 µs vs 6 µs
-		let long_call = Times::pairs(Timer::Wall, (before, before), 1000, &long_call_pairs, APPLE_TICK_NS).unwrap();
+		let long_call = Times::pairs((before, before), 1000, &long_call_pairs, APPLE_TICK_NS).unwrap();
 		assert!(long_call.flagged());
 		assert!(matches!(
 			long_call,
@@ -3798,7 +3670,6 @@ mod tests {
 
 		// Matched sample/sample is never gated by per-call clock resolution.
 		let short_sample = Times::pairs(
-			Timer::Wall,
 			(TimingWindow::Sample, TimingWindow::Sample),
 			1000,
 			&short_pairs,
@@ -3816,7 +3687,6 @@ mod tests {
 
 		// Matched own/own is never gated by per-call clock resolution.
 		let short_own = Times::pairs(
-			Timer::Own,
 			(TimingWindow::Own, TimingWindow::Own),
 			1000,
 			&short_pairs,
@@ -3882,7 +3752,7 @@ mod tests {
 	}
 
 	#[test]
-	fn tables_notes_and_reports_v4_with_json_round_trip() {
+	fn tables_notes_and_reports_v5_with_json_round_trip() {
 		const APPLE_TICK_NS: f64 = 125.0 / 3.0;
 		let drop_out = TimingWindow::Call(CallReasons::from_list(&[CallReason::OutputDrop]).unwrap());
 		let before = TimingWindow::Call(CallReasons::from_list(&[CallReason::Before]).unwrap());
@@ -3891,11 +3761,6 @@ mod tests {
 
 		let mk = |nanos, window| Time {
 			nanos,
-			timer: if window == TimingWindow::Own {
-				Timer::Own
-			} else {
-				Timer::Wall
-			},
 			window,
 			iterations: 1000,
 		};
@@ -3975,7 +3840,7 @@ mod tests {
 				.contains("(unresolved: per-call window near clock resolution)")
 		);
 
-		// Report v4 serialization and strict typed JSON round-trip (paired + standalone).
+		// Report v5 serialization and strict typed JSON round-trip (paired + standalone).
 		let native = Native::probe().unwrap();
 		let host = native.label();
 		let sha = "a".repeat(40);
@@ -3993,27 +3858,26 @@ mod tests {
 			[(&host, &native), (&host, &native)],
 			Some(&sha),
 		);
-		let dir = std::env::temp_dir().join(format!("swole-report-v4-{}", std::process::id()));
+		let dir = std::env::temp_dir().join(format!("swole-report-v5-{}", std::process::id()));
 		let path = dir.join("paired.json");
 		paired_report.write(Some(&path), false).unwrap();
 		let text = std::fs::read_to_string(&path).unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
 
 		#[derive(serde::Deserialize)]
-		struct ReportV4 {
+		struct ReportV5 {
 			schema_version: u64,
 			clock_resolution_ns: f64,
-			benchmarks: BTreeMap<String, BenchRowV4>,
+			benchmarks: BTreeMap<String, BenchRowV5>,
 		}
 		#[derive(serde::Deserialize)]
-		struct BenchRowV4 {
-			timers: BTreeMap<String, Timer>,
+		struct BenchRowV5 {
 			windows: BTreeMap<String, TimingWindow>,
-			change: Option<ChangeV4>,
+			change: Option<ChangeV5>,
 		}
 		#[derive(serde::Deserialize)]
 		#[serde(deny_unknown_fields)]
-		struct ChangeV4 {
+		struct ChangeV5 {
 			value: f64,
 			lower: f64,
 			upper: f64,
@@ -4022,12 +3886,11 @@ mod tests {
 			reason: Option<String>,
 		}
 
-		let parsed: ReportV4 = serde_json::from_str(&text).unwrap();
-		assert_eq!(parsed.schema_version, 4);
+		let parsed: ReportV5 = serde_json::from_str(&text).unwrap();
+		assert_eq!(parsed.schema_version, 5);
 		assert!((parsed.clock_resolution_ns - 41.667).abs() < 1e-3);
 
 		let mixed_row = &parsed.benchmarks["mixed"];
-		assert_eq!(mixed_row.timers["base"], Timer::Wall);
 		assert_eq!(mixed_row.windows["base"], TimingWindow::Sample);
 		assert_eq!(mixed_row.windows["head"], drop_out);
 		let mixed_change = mixed_row.change.as_ref().unwrap();
