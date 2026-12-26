@@ -66,7 +66,7 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	let jobs = cargo::jobs(&dir, &cargo::Build { args: &options.cargo })?;
 	let job = pick(jobs, Name::Part(query), &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
-	let tree = Tree::find(&dir, &options.cargo)?;
+	let tree = Tree::find(&dir, &options.cargo, false)?;
 	let work = crate::work(&dir)?;
 	// Locked once the build is done, and released once the samples are read, so the run holds the
 	// host's bench lock only while it samples.

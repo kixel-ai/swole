@@ -191,19 +191,11 @@ impl Checkout {
 			tree,
 		} = repo;
 		checkout(&top, &tree, &sha)?;
-		let mut moved = options.clone();
-		// The base builds into the worktree's own target directory, kept warm with it: one the
-		// environment, a config, or the run's own `--target-dir` shares with the working tree
-		// would get both sides' benchmark executables at one path, since Cargo names them alike
-		// whatever the workspace's path.
-		let target = tree.join("target");
-		let target = target.to_str().ok_or("compare's worktree path is not UTF-8")?;
-		moved.cargo = retarget(&rebase(&options.cargo, &real, &tree)?, target);
 		Ok(Self {
 			base: base.to_owned(),
 			sha,
 			dir: tree.join(prefix),
-			options: moved,
+			options: base_options(options, &real, &tree)?,
 			_lock: lock,
 		})
 	}
@@ -216,16 +208,19 @@ impl Checkout {
 	/// What the base and the working tree where the run is each build of their Cargo args, the
 	/// working tree's those of `options`, as compare selects each side.
 	pub fn select(&self, options: &Options) -> Result<Sides, String> {
-		let (base, head) = (parse(&self.options.cargo)?, parse(&options.cargo)?);
-		let before = pick(&self.dir, &self.options, &base, &self.base, None)?;
-		// The run's own directory is the working tree's whether or not Git tracks it yet.
-		let after = pick_in(Path::new("."), options, &head, "the working tree", None)?;
-		neither(&self.base, &before, &after)?;
-		Ok(Sides {
-			base: before.args,
-			head: after.args,
-		})
+		let before = pick(&self.dir, &self.options, &parse(&self.options.cargo)?, &self.base, None)?;
+		Sides::with_head(&self.base, before, options)
 	}
+}
+
+/// Move the manifest into the base and keep its executables separate even when a Cargo
+/// config, CARGO_TARGET_DIR or --target-dir would put both builds at the same path.
+fn base_options(options: &Options, top: &Path, tree: &Path) -> Result<Options, String> {
+	let mut moved = options.clone();
+	let target = tree.join("target");
+	let target = target.to_str().ok_or("the base's target path is not UTF-8")?;
+	moved.cargo = retarget(&rebase(&options.cargo, top, tree)?, target);
+	Ok(moved)
 }
 
 /// The Cargo args each side builds, `None` for a side with nothing they select.
@@ -234,6 +229,43 @@ pub struct Sides {
 	pub base: Option<Vec<String>>,
 	/// The working tree's.
 	pub head: Option<Vec<String>>,
+}
+
+impl Sides {
+	/// A caller-prepared folder corresponds to the invocation directory, even outside Git.
+	pub fn prepared(folder: &str, options: &Options) -> Result<Self, String> {
+		let dir = Path::new(folder);
+		std::fs::read_dir(dir).map_err(|e| format!("cannot read --base-dir {folder}: {e}"))?;
+		let dir = canonical(dir)?;
+		let top = canonical(Path::new("."))?;
+		let moved = base_options(options, &top, &dir)?;
+		// Cargo could walk up from an empty folder and silently build the head twice.
+		let manifest = dir.join(crate::cargo::manifest_path(&moved.cargo).unwrap_or("Cargo.toml"));
+		let path = manifest
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve --base-dir manifest {}: {e}", manifest.display()))?;
+		if !path.starts_with(&dir) {
+			return Err(format!("{} is outside --base-dir {folder}", manifest.display()));
+		}
+		let before = pick_in(&dir, &moved, &parse(&moved.cargo)?, folder, None)?;
+		Self::with_head(folder, before, options)
+	}
+
+	fn with_head(base: &str, before: Selection, options: &Options) -> Result<Self, String> {
+		// The run's own directory is the working tree's whether or not Git tracks it yet.
+		let after = pick_in(
+			Path::new("."),
+			options,
+			&parse(&options.cargo)?,
+			"the working tree",
+			None,
+		)?;
+		neither(base, &before, &after)?;
+		Ok(Self {
+			base: before.args,
+			head: after.args,
+		})
+	}
 }
 
 /// Fails on a selector neither `before`, the side `base`, nor `after`, the working tree, has.

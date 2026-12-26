@@ -1,5 +1,5 @@
 //! `swole inspect`: where a benchmark's simulated cost falls inside its hot functions, by source
-//! line and by instruction, and what each function's code weighs, beside a base commit's when
+//! line and by instruction, and what each function's code weighs, beside a base tree's when
 //! given, from one run of the benchmark under SwoleSim costing every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
@@ -7,6 +7,8 @@
 mod disasm;
 mod json;
 pub(crate) mod native;
+#[cfg(test)]
+mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -15,7 +17,7 @@ use std::process::Command;
 use std::rc::Rc;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
-use crate::compare::Checkout;
+use crate::compare::{Checkout, Sides};
 use crate::{Job, Options, args, cargo};
 
 /// The most hot functions tabled, and the most of them disassembled.
@@ -35,9 +37,12 @@ const DIFFED: usize = 4000;
 const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
-const USAGE: &str = "usage: swole inspect [--json] [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]\n\n\
-                     selectors: -p <package>, --bench <name>, --features <list>, --all-features,\n\
-                     --no-default-features, --manifest-path <path>";
+const USAGE: &str = "\
+usage: swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [selectors] [-- cargo bench args...]
+       swole inspect [--json] --native <benchmark> [selectors] [-- cargo bench args...]
+
+selectors: -p <package>, --bench <name>, --features <list>, --all-features,
+--no-default-features, --manifest-path <path>";
 
 /// The flag that samples the benchmark on this host's hardware rather than simulating it.
 const NATIVE: &str = "--native";
@@ -47,6 +52,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	let Arguments {
 		query,
 		base,
+		base_dir,
 		native,
 		options,
 	} = arguments(args)?;
@@ -54,42 +60,48 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		return native::inspect(&query, &options);
 	}
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
-	let (before, head) = match &checkout {
-		Some(checkout) => {
-			let sides = checkout.select(&options)?;
-			(sides.base, sides.head)
-		}
-		None => (None, Some(options.cargo.clone())),
+	let (before, head) = if let Some(folder) = base_dir {
+		let sides = Sides::prepared(folder, &options)?;
+		(Some((Path::new(folder), folder.to_owned(), sides.base)), sides.head)
+	} else if let Some(checkout) = &checkout {
+		let sides = checkout.select(&options)?;
+		let label = format!("{} ({}) in {}", checkout.base, checkout.short(), checkout.dir.display());
+		(Some((checkout.dir.as_path(), label, sides.base)), sides.head)
+	} else {
+		(None, Some(options.cargo))
 	};
 	let head = head.ok_or("the working tree has nothing the cargo args select")?;
 	eprintln!("swole: building the working tree");
-	let (name, after) = measure(Path::new("."), &head, Name::Part(&query))?;
-	let before = match (&checkout, before) {
-		(Some(checkout), Some(cargo)) => {
-			eprintln!(
-				"swole: building {} ({}) in {}",
-				checkout.base,
-				checkout.short(),
-				checkout.dir.display()
-			);
-			Some(measure(&checkout.dir, &cargo, Name::Whole(&name))?.1)
-		}
-		(Some(checkout), None) => {
+	let (name, after, exe) = measure(Path::new("."), &head, Name::Part(&query), base_dir.is_some())?;
+	let before = if let Some((dir, label, cargo)) = before {
+		let cargo = cargo.ok_or_else(|| format!("{label} has nothing the cargo args select, so no {name}"))?;
+		// The caller might already build the head in the prepared directory's target, even via a symlink.
+		if base_dir.is_some()
+			&& let Ok(target) = dir.join("target").canonicalize()
+			&& exe
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve {}: {e}", exe.display()))?
+				.starts_with(&target)
+		{
 			return Err(format!(
-				"{} has nothing the cargo args select, so no {name}",
-				checkout.base
+				"the working tree builds in --base-dir's {}: choose a separate --target-dir",
+				target.display()
 			));
 		}
-		(None, _) => None,
+		eprintln!("swole: building {label}");
+		Some(measure(dir, &cargo, Name::Whole(&name), base_dir.is_some())?.1)
+	} else {
+		None
 	};
-	show(&name, before.as_ref(), &after, options.json)
+	show(&name, before.as_ref(), &after, base_dir, options.json)
 }
 
 /// What `swole inspect` was asked.
 struct Arguments<'a> {
-	/// The benchmark to inspect, the commit to inspect it against, and whether to sample it natively.
+	/// The benchmark, its optional comparison commit or prepared directory, and whether to sample it natively.
 	query: String,
 	base: Option<&'a str>,
+	base_dir: Option<&'a str>,
 	native: bool,
 	/// What builds it.
 	options: Options,
@@ -97,7 +109,7 @@ struct Arguments<'a> {
 
 /// Reads `swole inspect`'s arguments.
 fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
-	let (mut query, mut base, mut native) = (None, None, false);
+	let (mut query, mut base, mut base_dir, mut native) = (None, None, None, false);
 	let mut options = Options::default();
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
@@ -105,6 +117,15 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 			native = true;
 		} else if arg == "--json" {
 			options.json = true;
+		} else if arg == "--base-dir" || arg.starts_with("--base-dir=") {
+			let folder = arg
+				.strip_prefix("--base-dir=")
+				.or_else(|| args.next().map(String::as_str).filter(|path| !path.starts_with('-')))
+				.filter(|path| !path.is_empty())
+				.ok_or("--base-dir takes a folder")?;
+			if base_dir.replace(folder).is_some() {
+				return Err("swole inspect takes only one --base-dir".to_owned());
+			}
 		} else if args::take("inspect <benchmark>", arg, &mut args, &mut options.cargo)? {
 		} else if arg.starts_with('-') || base.is_some() {
 			return Err(format!("unknown argument {arg}\n\n{USAGE}"));
@@ -115,6 +136,9 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 		}
 	}
 	let query = query.ok_or(USAGE)?;
+	if base_dir.is_some() && (base.is_some() || native) {
+		return Err("swole inspect cannot combine --base-dir with <base> or --native".to_owned());
+	}
 	if native && let Some(base) = base {
 		return Err(format!(
 			"swole inspect --native samples one tree, so it takes no <base> ({base}): compare natively with swole bench \
@@ -124,6 +148,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	Ok(Arguments {
 		query,
 		base,
+		base_dir,
 		native,
 		options,
 	})
@@ -199,8 +224,8 @@ fn profile(_: &Job, _: &Path) -> Result<(crate::Found, Costs, crate::callgrind::
 	Err(crate::SIM_HOST.to_owned())
 }
 
-/// Builds the benchmarks in `dir`, and profiles the one `query` names, returning its name.
-fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), String> {
+/// Profile the benchmark `query` names, retaining its executable path to check for a shared target.
+fn measure(dir: &Path, cargo: &[String], query: Name, prepared: bool) -> Result<(String, Side, PathBuf), String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -231,7 +256,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	};
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let side = Side {
-		tree: Tree::find(&dir, cargo)?,
+		tree: Tree::find(&dir, cargo, prepared)?,
 		benchmark,
 		threaded,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
@@ -252,7 +277,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 			exe.display()
 		));
 	}
-	Ok((name, side))
+	Ok((name, side, exe))
 }
 
 /// Where a benchmark's sources are: the Cargo workspace's root, which a build records as a
@@ -267,15 +292,30 @@ struct Tree {
 
 impl Tree {
 	/// The sources of the workspace in `dir` that `cargo` selects.
-	fn find(dir: &Path, cargo: &[String]) -> Result<Self, String> {
+	fn find(dir: &Path, cargo: &[String], prepared: bool) -> Result<Self, String> {
 		let workspace = cargo::workspace_root(dir, cargo)?
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve the workspace's root: {e}"))?;
+		// Pair lines relative to the two directories the caller chose. A prepared copy
+		// may have no Git root or be nested in an unrelated repository.
+		let repo = if prepared {
+			dir.to_owned()
+		} else {
+			Self::repository(&workspace)
+		};
+		Ok(Self {
+			workspace,
+			repo,
+			registry: cargo::registry(dir),
+		})
+	}
+
+	fn repository(workspace: &Path) -> PathBuf {
 		// The repository holds the workspace, which may be a directory of it; outside one, the
 		// workspace is it.
-		let repo = Command::new("git")
+		Command::new("git")
 			.args(["rev-parse", "--show-toplevel"])
-			.current_dir(&workspace)
+			.current_dir(workspace)
 			.output()
 			.ok()
 			.filter(|out| out.status.success())
@@ -285,12 +325,7 @@ impl Tree {
 					.ok()
 			})
 			.filter(|repo| workspace.starts_with(repo))
-			.unwrap_or_else(|| workspace.clone());
-		Ok(Self {
-			workspace,
-			repo,
-			registry: cargo::registry(dir),
-		})
+			.unwrap_or_else(|| workspace.to_owned())
 	}
 
 	/// What `path` is called in the tables: relative to the repository, or under Rust's library or
@@ -660,7 +695,7 @@ struct Assembly<'a> {
 }
 
 /// Resolve copies, rank rows and validate the disassembly before writing either format.
-fn show(name: &str, base: Option<&Side>, head: &Side, json: bool) -> Result<(), String> {
+fn show(name: &str, base: Option<&Side>, head: &Side, base_dir: Option<&str>, json: bool) -> Result<(), String> {
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	let pairs = match (base, &base_spots) {
@@ -701,7 +736,11 @@ fn show(name: &str, base: Option<&Side>, head: &Side, json: bool) -> Result<(), 
 		});
 	}
 	if json {
-		return crate::print_json(&json::document(name, base, head, &rows, &lines, &assembly));
+		let mut document = json::document(name, base, head, &rows, &lines, &assembly);
+		if let Some(folder) = base_dir {
+			document["base_dir"] = folder.into();
+		}
+		return crate::print_json(&document);
 	}
 	let mut out = String::new();
 	let (cycles, instructions) = (head.benchmark.costs.cycles(), head.benchmark.costs.ir());
@@ -712,6 +751,9 @@ fn show(name: &str, base: Option<&Side>, head: &Side, json: bool) -> Result<(), 
 		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
 	);
 	let sides = std::iter::once(head).chain(base);
+	if let Some(folder) = base_dir {
+		let _ = writeln!(out, "Base: {folder} → working tree\n");
+	}
 	if sides.clone().any(|side| side.threaded) {
 		let _ = write!(
 			out,

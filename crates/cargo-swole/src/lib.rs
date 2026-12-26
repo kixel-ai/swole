@@ -141,7 +141,8 @@ const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs";
 const USAGE: &str = "\
 usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
        swole bench [<base>] [options] [selectors] [-- cargo bench args...]
-       swole inspect [--json] [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]
+       swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [selectors] [-- cargo bench args...]
+       swole inspect [--json] --native <benchmark> [selectors] [-- cargo bench args...]
        swole list [--json] [selectors] [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole check [options] [-- cargo test args...]
@@ -158,11 +159,12 @@ reports what this host lets swole measure and test, and how to grant what it lac
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 
 inspect runs one benchmark under SwoleSim (x86_64 Linux) and prints its hottest source
-lines and functions, each function's code size, and annotated disassembly, or with <base> what
-changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
+lines and functions, each function's code size, and annotated disassembly. Compare with a
+commit (<base>) or a prepared folder built in place (--base-dir). <benchmark> is a name,
+or any part of one that names only one. With --native,
 it instead samples the benchmark's calls on this host, aiming for 20,000 samples within 10 s,
 with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
-function's, line's, and instruction's share, which can move with load; it takes no <base>.
+function's, line's, and instruction's share, which can move with load. This takes no base.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
 them. list builds them and prints each one's name a line, as --benchmarks reads them.

@@ -50,7 +50,8 @@ also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's versi
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--json | --all-details] [<selectors>] [-- <cargo bench args>]
-swole inspect [--json] [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]
+swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]
+swole inspect [--json] --native <benchmark> [<selectors>] [-- <cargo bench args>]
 swole list [--json] [<selectors>] [-- <cargo bench args>]   # by default, each benchmark's name a line, as --benchmarks reads them
 swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--shuffle <seed>] [--ignored] [--no-cache] [-- <cargo test args>]
@@ -1304,7 +1305,7 @@ A comparison names causes instead, and writes no `findings`.
 
 ## Inspect
 
-`swole inspect [--json] [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
@@ -1351,8 +1352,21 @@ the report counts them. It takes no `<base>`.
 [docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
 the spike that measured both vendors' samples.
 
-With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
-count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
+To compare against a commit, pass `<base>`. Swole profiles it in compare's cached worktree.
+If the build needs fetched or untracked files, prepare a directory and run
+`swole inspect sum --base-dir ../prepared`. Swole builds the folder in place, without a Git
+checkout, reset, cleanup, or setup hook. The report and progress messages label the base by
+the supplied path. Source paths are relative to the two directories so lines pair up even
+outside Git. `--base-dir=<folder>` works too. Neither form accepts `<base>` or `--native`.
+
+Supply the directory corresponding to the current directory. Cargo selectors apply to each
+side separately. Swole looks for `Cargo.toml` in the folder or uses the same relative
+`--manifest-path` there, mapping an absolute path under the current directory into the folder.
+The base builds into `<folder>/target` even when the head uses `CARGO_TARGET_DIR` or
+`--target-dir`. Keep the head's build output separate.
+
+Both comparisons print each count, symbol size, and `.text` as base → head,
+the source lines whose cost moved most, and for
 each hot function both sides have, a diff of its disassembly: each instruction only one side
 has, with its cycles and source line. The diff compares decoded instructions and operands.
 It ignores shifts in branch targets and instruction-pointer-relative addresses, keeping the
@@ -1518,6 +1532,7 @@ integers, with zero for an unknown line in a known file.
 - A cost has integer `cycles` (estimated) and `instructions` (executed). Both `head` and `base`
   are costs with `text_bytes`, boolean `threaded` and an `unlocated` cost for code with no known
   file. A threaded profile includes other threads' work and can vary. `base` is null without a comparison.
+  With `--base-dir`, the top-level `base_dir` string gives the path as supplied.
 - Each function has `function`, `object`, `status` (`standalone`, `paired`, `new`, `gone` or
   `unpaired`) and `base` and `head` self costs with one-based `copy` and nullable `code_bytes`.
   A missing side is null. `unpaired` means the other side ran the function but no copy matched.

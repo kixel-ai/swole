@@ -387,6 +387,125 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 }
 
 #[test]
+fn profiles_a_prepared_base_in_place() {
+	let dir = scratch("inspect-prepared");
+	let repo = dir.join("repo");
+	let base = dir.join("prepared tree");
+	workspace(&repo.join("rs"));
+	workspace(&base.join("rs"));
+	let manifest = repo.join("rs/Cargo.toml");
+	let mut head = std::fs::read_to_string(&manifest).unwrap();
+	head.push_str("\n[features]\nnew = []\n");
+	std::fs::write(&manifest, head).unwrap();
+	std::fs::write(repo.join("rs/benches/loops.rs"), target(true)).unwrap();
+	commit_base(&repo);
+	// The base has no Git checkout. Its build needs an input supplied outside the source tree.
+	std::fs::write(
+		base.join("rs/benches/loops.rs"),
+		target(false).replace("4096u32", "include!(\"../../fetched.in\")"),
+	)
+	.unwrap();
+	std::fs::write(base.join("fetched.in"), "1024u32").unwrap();
+	let run = || {
+		let mut cmd = swole(&dir);
+		cmd.args(["inspect", "sum", "-p", "loops", "--bench", "loops", "--features", "new"]);
+		cmd
+	};
+	let out = run()
+		.args(["--base-dir", "../prepared tree", "--manifest-path"])
+		.arg(&manifest)
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.lines().any(|l| l == "swole: building ../prepared tree"), "{err}");
+	assert!(err.contains("../prepared tree has no feature new"), "{err}");
+	let text = String::from_utf8(out.stdout).unwrap();
+	assert!(text.contains("Base: ../prepared tree → working tree"), "{text}");
+	assert!(text.contains("```diff"), "{text}");
+	assert!(base.join("target/release").is_dir());
+	assert!(dir.join("target/release").is_dir());
+	assert!(!base.join(".git").exists());
+	assert_eq!(
+		git(&repo, &["worktree", "list", "--porcelain"])
+			.matches("worktree ")
+			.count(),
+		1
+	);
+
+	// With an explicit target too, only the head builds there.
+	std::fs::rename(base.join("target"), dir.join("previous")).unwrap();
+	let out = run()
+		.args([
+			"--base-dir=../prepared tree",
+			"--json",
+			"--manifest-path=rs/Cargo.toml",
+			"--",
+			"--target-dir",
+			"../target",
+		])
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(doc["base_dir"], "../prepared tree");
+	assert!(doc["base"]["instructions"].as_u64().unwrap() < doc["head"]["instructions"].as_u64().unwrap());
+	assert!(
+		doc["lines"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["file"] == "rs/benches/loops.rs"
+				&& row["line"] == 8
+				&& row["base"]["instructions"].as_u64().unwrap() > 0
+				&& row["head"]["instructions"].as_u64().unwrap() > 0),
+		"{doc}"
+	);
+	assert!(base.join("target/release").is_dir());
+	assert_eq!(std::fs::read_to_string(base.join("fetched.in")).unwrap(), "1024u32");
+
+	// Even when the user's target is the base's target, never replace the head executable.
+	let out = run()
+		.args(["--base-dir=../prepared tree", "--manifest-path=rs/Cargo.toml"])
+		.env("CARGO_TARGET_DIR", base.join("target"))
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("choose a separate --target-dir"),
+		"{err}"
+	);
+	assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rejects_invalid_prepared_bases_before_building() {
+	let dir = scratch("inspect-invalid-base");
+	let repo = dir.join("repo");
+	std::fs::create_dir_all(repo.join("empty")).unwrap();
+	std::fs::write(repo.join("Cargo.toml"), "invalid").unwrap();
+	for (args, expected) in [
+		(&["--base-dir", "missing"][..], "cannot read --base-dir missing"),
+		(&["--base-dir=Cargo.toml"], "cannot read --base-dir Cargo.toml"),
+		(&["--base-dir=empty"], "cannot resolve --base-dir manifest"),
+		(
+			&["--base-dir=empty", "--manifest-path=../Cargo.toml"],
+			"outside --base-dir",
+		),
+		(&["HEAD", "--base-dir=missing"], "cannot combine --base-dir with <base>"),
+		(
+			&["--native", "--base-dir", "missing"],
+			"cannot combine --base-dir with <base> or --native",
+		),
+	] {
+		let out = swole(&dir).args(["inspect", "sum"]).args(args).output().unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}: {err}");
+		assert!(err.contains(expected) && !err.contains("building"), "{args:?}: {err}");
+	}
+}
+
+#[test]
 fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 	let dir = scratch("inspect-swolesim");
 	let repo = dir.join("repo");
