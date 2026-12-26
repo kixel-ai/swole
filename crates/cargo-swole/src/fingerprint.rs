@@ -34,6 +34,10 @@ pub const CPUS: &str = "one allowed CPU, cgroup membership empty";
 /// by. Change it whenever that changes, as [`LAUNCH`].
 pub const MEMORY: &str = "16 GiB total and available, no swap";
 
+/// Default rustc remaps can move panic locations and the data that follows them. Hash the
+/// scheme, which changes when those defaults do, independently of the host's actual paths.
+const REMAPS: &str = "workspace and Cargo registry v1";
+
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]
 pub struct Fingerprint {
@@ -59,6 +63,8 @@ pub struct Fingerprint {
 	pub cpus: &'static str,
 	/// The memory a counted process sees, [`MEMORY`] when probed.
 	pub memory: &'static str,
+	/// The build's default path remaps, [`REMAPS`] when probed.
+	remaps: &'static str,
 	/// The rustflags the host gives the benchmarks' build, the environment's or Cargo's
 	/// configuration's: known only once they are built, so empty when probed.
 	pub rustflags: HostFlags,
@@ -86,6 +92,7 @@ impl Fingerprint {
 			launch: LAUNCH,
 			cpus: CPUS,
 			memory: MEMORY,
+			remaps: REMAPS,
 			rustflags: HostFlags::default(),
 		})
 	}
@@ -113,7 +120,7 @@ impl Fingerprint {
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\nmemory: {}\n{}cpu:\n{}",
+			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\nmemory: {}\nremaps: {}\n{}cpu:\n{}",
 			self.arch,
 			self.backend,
 			self.policy,
@@ -123,6 +130,7 @@ impl Fingerprint {
 			self.launch,
 			self.cpus,
 			self.memory,
+			self.remaps,
 			rustflags_line(&self.rustflags),
 			self.cpu
 		)
@@ -144,6 +152,7 @@ impl Fingerprint {
 		hash.write(self.launch);
 		hash.write(self.cpus);
 		hash.write(self.memory);
+		hash.write(self.remaps);
 		// Only when set, so the label of a build with none is the host's alone.
 		if !self.rustflags.flags.is_empty() {
 			hash.write(&rustflags_line(&self.rustflags));
@@ -596,6 +605,7 @@ impl Fingerprint {
 			launch: LAUNCH,
 			cpus: CPUS,
 			memory: MEMORY,
+			remaps: REMAPS,
 			rustflags: HostFlags::default(),
 		}
 	}
@@ -644,6 +654,8 @@ mod tests {
 		pinned.cpus = "every allowed CPU";
 		let mut sized = Fingerprint::fixture();
 		sized.memory = "8 GiB total and available, no swap";
+		let mut remapped = Fingerprint::fixture();
+		remapped.remaps = "workspace only";
 		let flags = |flags: &[&str]| Fingerprint::fixture().with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		let other_flags = flags(&["-Ctarget-cpu=skylake"]);
@@ -674,6 +686,7 @@ mod tests {
 			launched,
 			pinned,
 			sized,
+			remapped,
 			native,
 			other_flags,
 			split,

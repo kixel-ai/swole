@@ -10,7 +10,7 @@ Non-goals: duplicating [agent-skill](/quest/m2/agent-skill.md)'s `skills/swole/S
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ ship a standalone `examples/demo/` crate (in `workspace.exclude` so it does not slow default workspace builds) with `checksum`, `fields`, `dispatch`, and `tokio_echo` plus a one-command temp-git replay script, regenerate `README.md`'s `## See it` from it, refresh `README.md`'s first screen and comparison table, and gate [announce-swole](/quest/m2/announce-swole.md) on this quest (rejected: keeping unrunnable hand-trimmed demo output; making `examples/demo` a default workspace member that slows `just ci`).
 
-Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ sequence this quest after [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [remap-cargo-registry](/quest/m2/remap-cargo-registry.md), and [agent-skill](/quest/m2/agent-skill.md) so `examples/demo/` uses the final `#[bench]` API (`swole::black_box`, constant `bytes`/`items`), regenerated `README.md` `## See it` counts reflect post-`SWOLE_BENCH_FN` numbers, and `README.md` links the real `swole skill` / `skills/swole/SKILL.md` without dead links (leaving `/llms.txt` and `docs/migrating.md` links for [llms-txt-cookbook-migration](/quest/m2/llms-txt-cookbook-migration.md) to add once those files exist, and keeping [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) independent of `announce-swole.md` per [#449](https://github.com/kixel-ai/swole/pull/449)) (rejected: regenerating `## See it` counts before `sim-function-scoped-counting` shifts them or adding broken links to uncreated docs).
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ sequence this quest after [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [remap-cargo-registry](https://github.com/kixel-ai/swole/pull/470), and [agent-skill](/quest/m2/agent-skill.md) so `examples/demo/` uses the final `#[bench]` API (`swole::black_box`, constant `bytes`/`items`), regenerated `README.md` `## See it` counts reflect post-`SWOLE_BENCH_FN` numbers, and `README.md` links the real `swole skill` / `skills/swole/SKILL.md` without dead links (leaving `/llms.txt` and `docs/migrating.md` links for [llms-txt-cookbook-migration](/quest/m2/llms-txt-cookbook-migration.md) to add once those files exist, and keeping [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) independent of `announce-swole.md` per [#449](https://github.com/kixel-ai/swole/pull/449)) (rejected: regenerating `## See it` counts before `sim-function-scoped-counting` shifts them or adding broken links to uncreated docs).
 
 Implementation guidance:
 
@@ -33,7 +33,6 @@ Implementation guidance:
 ## Required
 
 - [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md) - settles exact `sim` instruction counts before regenerating `README.md`'s `## See it`
-- [remap-cargo-registry](/quest/m2/remap-cargo-registry.md) - settles default `sim` build flags before regenerating `README.md`'s `## See it`
 - [agent-skill](/quest/m2/agent-skill.md) - lands `swole skill` / `skills/swole/SKILL.md` and settles the harness/CLI API demonstrated in `examples/demo/` and `README.md`
 
 ## Related

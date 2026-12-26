@@ -10,7 +10,7 @@ Non-goals: running cross-tool benchmarks in `just ci`; benchmarking private down
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ ship a public reproducible benchmark harness in `benchmarks/` + `docs/benchmarks.md` measuring production `cargo-swole` on open workloads (replacing reliance on the Dec 2026 out-of-tree prototype spike numbers in `docs/sim-backends.md`) while keeping `benchmarks/` out of `just ci` (rejected: leaving only private-checkout prototype numbers; adding Valgrind/gungraun runs to merge-queue CI).
 
-Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [the paired bench A/A fix](https://github.com/kixel-ai/swole/pull/473), [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [remap-cargo-registry](/quest/m2/remap-cargo-registry.md), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md) so the published A/A stability, cross-path repeatability, and production SwoleSim results measure the fixed release candidate rather than pre-fix `v0.3.1` (rejected: publishing numbers before `#434` A/A verdicts and `SWOLE_BENCH_FN` land).
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [the paired bench A/A fix](https://github.com/kixel-ai/swole/pull/473), [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), [remap-cargo-registry](https://github.com/kixel-ai/swole/pull/470), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md) so the published A/A stability, cross-path repeatability, and production SwoleSim results measure the fixed release candidate rather than pre-fix `v0.3.1` (rejected: publishing numbers before `#434` A/A verdicts and `SWOLE_BENCH_FN` land).
 
 Implementation guidance:
 
@@ -34,5 +34,4 @@ Implementation guidance:
 ## Required
 
 - [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md) - settles SwoleSim counting scope before publishing production `sim` measurements
-- [remap-cargo-registry](/quest/m2/remap-cargo-registry.md) - settles default cross-path `sim` repeatability before publishing repeatability proofs
 - [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md) - refreshes `README.md` before inserting the verified benchmark summary table

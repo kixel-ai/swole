@@ -268,12 +268,15 @@ or io_uring support records one `swole check` finds; a `swole test --ignored` re
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
-as `bench` measures them. It builds them once, passing Cargo
-the selectors, such as `-p moq-net --bench varint`, and any arguments after `--`. Every mode builds with the same flags, so switching between them recompiles
-nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and debuginfo do not
-move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
-home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
-which a remap of their own overrides, then `-Cdebuginfo=limited -Cstrip=none`, which
+as `bench` measures them. It builds them once, passing Cargo the selectors, such as
+`-p moq-net --bench varint`, and any arguments after `--`. Every mode builds with the same flags,
+so switching between them recompiles nothing. By default, swole passes
+`--remap-path-prefix=<workspace>=${workspace}` and
+`--remap-path-prefix=<cargo-home>/registry=${cargo_registry}` to rustc. This keeps source paths
+in panic locations and debuginfo stable across checkouts and Cargo homes (`CARGO_HOME`, else
+`~/.cargo`). Other paths, including Git dependencies under `<cargo-home>/git` and paths a build
+script bakes in with `env!`, can still vary. The environment's rustflags come next, so its own
+remaps take precedence. Last come `-Cdebuginfo=limited -Cstrip=none`, which
 keep the symbols and line tables `sim` and `inspect --native` attribute costs by whatever the Cargo profile
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
@@ -561,9 +564,8 @@ The synthesized files, including the `cgroup` files, may be opened and read insi
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
-`bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
-outside the workspace, is the build's to keep fixed across checkouts; a compare counts both its
-sides from one directory, so it never moves between them.
+`bench`'s to measure. The build must keep any paths outside the [default remaps](#what-it-counts)
+fixed across checkouts. A compare counts both sides from one directory.
 
 ## What a benchmark reads
 
@@ -699,20 +701,22 @@ CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the l
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
 counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
-is shown, and the rustflags the environment or
-Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
-a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
-`target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
-target features enabled), since `rustc` reads the real CPU where SwoleSim's CPUID hides some of
-it, AVX-512 for one (a build given no rustflags
-has the label of the host alone; a program built outside swole with `--build` is given none,
-since swole never sees its flags), hashed into a label such as
-`x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
+is shown, the default workspace and Cargo registry remap scheme (independent of the host's
+paths), and the rustflags the environment or Cargo's configuration gave the build. Repeats of
+the default remaps before any other remap are omitted when they leave the same paths in effect.
+Where the flags set a `target-cpu` or `target-feature`, swole also includes what `rustc` resolves
+them to (the CPU `native` names and the target features enabled), since `rustc` reads the real CPU
+where SwoleSim's CPUID hides some of it, AVX-512 for one. A build given no rustflags has the
+label of the host alone, as does a program built outside swole with `--build`, since swole
+never sees its flags.
+
+Swole hashes these inputs into a label such as `x86_64-3059cd1d9e65`.
+The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
 fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
 a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
-`simulation`, `launch`, `cpus`, `memory`, the rustflags, and the guest's CPUID leaves. A measurement checks
+`simulation`, `launch`, `cpus`, `memory`, `remaps`, the rustflags, and the guest's CPUID leaves. A measurement checks
 that its measuring processes loaded a single libc build, and prints the fingerprint for that
 build, which adds the build's rustflags, after counting.
 Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).

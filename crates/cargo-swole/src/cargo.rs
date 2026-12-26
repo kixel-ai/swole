@@ -274,8 +274,7 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 /// build the same bytes.
 pub(crate) const WORKSPACE: &str = "${workspace}";
 
-/// The placeholder a build that remaps Cargo's registry root names it by, which swole reads but
-/// does not set.
+/// Where benchmark builds record Cargo's registry, which `inspect` expands to read its sources.
 pub(crate) const REGISTRY: &str = "${cargo_registry}";
 
 /// The rustc flags every benchmark of every mode builds with after the environment's, so one
@@ -285,18 +284,25 @@ pub(crate) const REGISTRY: &str = "${cargo_registry}";
 /// tells build scripts of the profile, such as `DEBUG`, as it is.
 const FLAGS: &[&str] = &["-Cdebuginfo=limited", "-Cstrip=none"];
 
-/// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
-/// binaries built from two checkout paths are the same bytes: one for the path Cargo names it by
-/// and one for its canonical path, where they differ. Paths outside the workspace, such as a
-/// registry's under Cargo's home, and what a build script bakes in with `env!`, stay as they are.
+/// Record the workspace at `root` as [`WORKSPACE`] in benchmarks and cached tests alike.
 pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
-	let canonical = root
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	remap_to(root, WORKSPACE)
+}
+
+/// Cover both the path Cargo names and its canonical spelling, where they differ.
+fn remap_to(root: &Path, placeholder: &str) -> Result<Vec<String>, String> {
+	let canonical = match root.canonicalize() {
+		Ok(path) => path,
+		// A first build can create the registry after we set its flags.
+		Err(e) if placeholder == REGISTRY && e.kind() == std::io::ErrorKind::NotFound => root.to_owned(),
+		Err(e) => return Err(format!("cannot resolve {}: {e}", root.display())),
+	};
 	let mut flags = Vec::new();
 	for path in [root, canonical.as_path()] {
-		let path = path.to_str().ok_or("the workspace's path is not UTF-8")?;
-		let flag = format!("--remap-path-prefix={path}={WORKSPACE}");
+		let path = path
+			.to_str()
+			.ok_or_else(|| format!("the path to {placeholder} is not UTF-8"))?;
+		let flag = format!("--remap-path-prefix={path}={placeholder}");
 		if !flags.contains(&flag) {
 			flags.push(flag);
 		}
@@ -980,18 +986,22 @@ fn one_set(probed: &[Probed]) -> Result<Vec<String>, String> {
 	Ok(first.flags.clone())
 }
 
-/// `flags` less the remaps that repeat one of swole's own `fallback`, which mbx gives for the
-/// workspace root where it is on: they build the bytes swole's does, so a host with one and a host
-/// without, or two checkouts at different paths, share a fingerprint. A repeat stays once another
+/// `flags` less remaps that repeat the defaults for the workspace or Cargo registry. They build
+/// the same bytes, so hosts with different paths share a fingerprint. A repeat stays once another
 /// remap precedes it, since rustc takes the last remap that matches a path and the repeat would
 /// override that one where swole's own, first, does not. Any other remap stays, a relative one
 /// such as `benches=${workspace}` included, which can change what `file!()` records.
 fn without_workspace_remaps(flags: &[String], fallback: &[String]) -> Vec<String> {
 	const REMAP: &str = "--remap-path-prefix";
-	let own: Vec<&str> = fallback
+	let own: Vec<_> = fallback
 		.iter()
-		.filter_map(|flag| flag.strip_prefix(REMAP)?.strip_prefix('='))
+		.filter_map(|flag| {
+			let value = flag.strip_prefix(REMAP)?.strip_prefix('=')?;
+			let (root, _) = value.rsplit_once('=')?;
+			Some((Path::new(root), value))
+		})
 		.collect();
+	let mut repeats = Vec::new();
 	let mut kept = Vec::new();
 	let mut other = false;
 	let mut rest = flags.iter();
@@ -1007,12 +1017,23 @@ fn without_workspace_remaps(flags: &[String], fallback: &[String]) -> Vec<String
 			kept.extend(second.cloned());
 			continue;
 		};
-		if !other && own.contains(&value) {
+		if !other && let Some(default) = own.iter().find(|(_, remap)| *remap == value) {
+			repeats.push(*default);
 			continue;
 		}
 		other = true;
 		kept.push(flag.clone());
 		kept.extend(second.cloned());
+	}
+	// With CARGO_HOME inside the workspace, repeating the workspace remap alone overrides the
+	// registry remap. Drop repeats only if the same rule still wins at every default root.
+	for (root, _) in &own {
+		let covers = |(path, _): &&(&Path, &str)| root.starts_with(path);
+		if let Some(last) = repeats.iter().rfind(covers)
+			&& own.iter().rfind(covers) != Some(last)
+		{
+			return flags.to_vec();
+		}
 	}
 	kept
 }
@@ -2179,7 +2200,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			cargo.envs(changed);
 		}
 	}
-	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(workspace)?)?;
+	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(dir, workspace)?)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -2286,9 +2307,13 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	Ok((built, read, rustflags))
 }
 
-fn bench_flags(workspace: &Path) -> Result<Flags, String> {
+fn bench_flags(dir: &Path, workspace: &Path) -> Result<Flags, String> {
+	let mut fallback = remap(workspace)?;
+	if let Some(registry) = registry(dir) {
+		fallback.extend(remap_to(&registry, REGISTRY)?);
+	}
 	Ok(Flags {
-		fallback: remap(workspace)?,
+		fallback,
 		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
 	})
 }
@@ -2527,6 +2552,13 @@ mod tests {
 		assert_eq!(remap(&link).unwrap(), [flag(&link), flag(&canonical)]);
 		assert_eq!(remap(&canonical).unwrap(), [flag(&canonical)]);
 		assert!(remap(&dir.join("gone")).is_err());
+		let registry = |path: &Path| format!("--remap-path-prefix={}={REGISTRY}", path.display());
+		assert_eq!(
+			remap_to(&link, REGISTRY).unwrap(),
+			[registry(&link), registry(&canonical)]
+		);
+		let fresh = dir.join("not-yet-created");
+		assert_eq!(remap_to(&fresh, REGISTRY).unwrap(), [registry(&fresh)]);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -3453,9 +3485,12 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_the_remaps_of_the_workspace_root_out_of_the_hosts_flags() {
+	fn leaves_repeated_default_remaps_out_of_the_hosts_flags() {
 		let flags = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
-		let own = flags(&["--remap-path-prefix=/home/a/moq=${workspace}"]);
+		let own = flags(&[
+			"--remap-path-prefix=/home/a/moq=${workspace}",
+			"--remap-path-prefix=/home/a/.cargo/registry=${cargo_registry}",
+		]);
 		let without = |given: &[&str]| without_workspace_remaps(&flags(given), &own);
 		// The root's own remap, in either form, is swole's repeated.
 		assert_eq!(
@@ -3464,6 +3499,9 @@ mod tests {
 				"-Ctarget-cpu=native",
 				"--remap-path-prefix",
 				"/home/a/moq=${workspace}",
+				"--remap-path-prefix=/home/a/.cargo/registry=${cargo_registry}",
+				"--remap-path-prefix",
+				"/home/a/.cargo/registry=${cargo_registry}",
 			]),
 			flags(&["-Ctarget-cpu=native"])
 		);
@@ -3482,6 +3520,14 @@ mod tests {
 			"--remap-path-prefix=/home/a/moq=${workspace}",
 		];
 		assert_eq!(without(&after), flags(&after));
+
+		// A caller that reorders overlapping defaults changes which one wins.
+		let nested = flags(&[
+			"--remap-path-prefix=/w=${workspace}",
+			"--remap-path-prefix=/w/cargo/registry=${cargo_registry}",
+		]);
+		assert!(without_workspace_remaps(&nested, &nested).is_empty());
+		assert_eq!(without_workspace_remaps(&nested[..1], &nested), nested[..1]);
 	}
 
 	#[test]

@@ -3120,6 +3120,133 @@ fn main() {
 	assert_ne!(labels(&counts[0]), labels(&counts[2]));
 }
 
+/// A dependency's panic location lives in the binary and controls how much work this call does.
+/// Changing Cargo homes must move neither the binary nor the count.
+#[test]
+fn sim_remaps_the_registry_across_cargo_homes() {
+	let dir = scratch("sim-registry");
+	let registry = std::env::var_os("CARGO_HOME")
+		.filter(|home| !home.is_empty())
+		.map(PathBuf::from)
+		.unwrap_or_else(|| std::env::home_dir().unwrap().join(".cargo"))
+		.join("registry")
+		.canonicalize()
+		.unwrap();
+	// Build twice with Cargo itself. A cache shim can serve the first home's binary in both.
+	let cargo = PathBuf::from(std::env::var_os("CARGO").unwrap());
+	let path = std::env::var_os("PATH").unwrap();
+	let path = std::env::join_paths(
+		cargo
+			.parent()
+			.map(Path::to_owned)
+			.into_iter()
+			.chain(std::env::split_paths(&path)),
+	)
+	.unwrap();
+	let mut builds = Vec::new();
+	for name in ["a", "a-much-longer-cargo-home"] {
+		let base = dir.canonicalize().unwrap().join(name);
+		let home = base.join("cargo");
+		let dep = home.join("registry/src/local/location-1.0.0");
+		std::fs::create_dir_all(dep.join("src")).unwrap();
+		// Unpack the harness's locked dependencies into each home from the offline cache.
+		for entry in ["cache", "index"] {
+			std::os::unix::fs::symlink(registry.join(entry), home.join("registry").join(entry)).unwrap();
+		}
+		// A vendored registry keeps the package ID fixed. Cargo hashes the absolute path of
+		// an out-of-workspace path dependency into the crate name before rustc sees it.
+		std::fs::write(
+			home.join("config.toml"),
+			r#"[registries.fixture]
+index = "sparse+https://fixture.invalid/index/"
+[source.fixture]
+registry = "sparse+https://fixture.invalid/index/"
+replace-with = "vendor"
+[source.vendor]
+directory = "cargo/registry/src/local"
+"#,
+		)
+		.unwrap();
+		std::fs::write(dep.join(".cargo-checksum.json"), r#"{"files":{},"package":null}"#).unwrap();
+		std::fs::write(
+			dep.join("Cargo.toml"),
+			"[package]\nname = 'location'\nversion = '1.0.0'\nedition = '2024'\n",
+		)
+		.unwrap();
+		std::fs::write(
+			dep.join("src/lib.rs"),
+			r#"#[inline(never)]
+pub fn spin() -> usize {
+	let file = std::panic::Location::caller().file();
+	let mut total = 0;
+	for byte in file.bytes() {
+		total += std::hint::black_box(byte as usize);
+	}
+	total
+}
+"#,
+		)
+		.unwrap();
+		let repo = base.join("repo");
+		std::fs::create_dir(&repo).unwrap();
+		checkout(&repo);
+		let manifest = repo.join("a/Cargo.toml");
+		let package = std::fs::read_to_string(&manifest).unwrap();
+		std::fs::write(
+			manifest,
+			package + "\n[dependencies.location]\nversion = '1'\nregistry = 'fixture'\n",
+		)
+		.unwrap();
+		std::fs::write(
+			repo.join("a/benches/x.rs"),
+			"#[swole::bench]\nfn spin() -> usize { location::spin() }\nfn main() { swole::main(); }\n",
+		)
+		.unwrap();
+		let run = |args: &[&str], flags: Option<&str>| {
+			let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+			command
+				.current_dir(&repo)
+				.env("PATH", &path)
+				.env_remove("RUSTC_WRAPPER")
+				.env("CARGO_HOME", &home)
+				.env("CARGO_NET_OFFLINE", "true")
+				.env("CARGO_TARGET_DIR", repo.join("target"))
+				.env_remove("CARGO_ENCODED_RUSTFLAGS")
+				.env_remove("RUSTFLAGS");
+			if let Some(flags) = flags {
+				command
+					.env("RUSTFLAGS", flags)
+					.env("CARGO_TARGET_DIR", base.join("target"));
+			}
+			let out = command.args(args).output().unwrap();
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			String::from_utf8(out.stdout).unwrap()
+		};
+		run(&["sim", "--report", "report.json"], None);
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		let head = &report["benchmarks"]["a/benches/x.rs::spin"]["head"];
+		assert!(report["fingerprint"].is_string() && head["instructions"]["value"].is_number());
+		let bytes = std::fs::read(executable(&repo)).unwrap();
+		let path = b"${cargo_registry}/src/local/location-1.0.0/src/lib.rs";
+		assert!(memchr::memmem::find(&bytes, path).is_some());
+		builds.push((report["fingerprint"].clone(), head.clone(), bytes));
+
+		if name == "a" {
+			let inspect = run(&["inspect", "spin"], None);
+			assert!(inspect.contains("location-1.0.0/src/lib.rs:6 | `total +="), "{inspect}");
+			let flags = format!("--remap-path-prefix={}=/cargo", home.display());
+			run(&["list"], Some(&flags));
+			let bytes = std::fs::read(executable(&base)).unwrap();
+			let path = b"/cargo/registry/src/local/location-1.0.0/src/lib.rs";
+			assert!(memchr::memmem::find(&bytes, path).is_some());
+		}
+	}
+	assert_eq!(builds[0].0, builds[1].0);
+	assert_eq!(builds[0].1, builds[1].1);
+	assert!(builds[0].2 == builds[1].2, "the two executables differ");
+}
+
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
 /// lengths build the same binary and count the same, whatever the profile asks for debuginfo,
