@@ -24,28 +24,95 @@ on:
       - ".github/workflows/release.yml"
   # Releasing by hand, such as after a failed run. Dispatch it on main; the job refuses any other ref.
   workflow_dispatch:
+  # Keep a periodic cross-target build on main even when ordinary pushes are already published.
+  schedule:
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
 
 # One release job at a time. A newer push replaces a pending run, which `just release` covers.
 concurrency:
-  group: release
+  group: release-${{ github.event_name == 'schedule' && 'dry-run' || 'publish' }}
   cancel-in-progress: false
 
 jobs:
+  # A published workspace version has all three crates tagged. Reading the tags here lets ordinary
+  # pushes update release-plz without rebuilding binaries that were already built for that version.
+  tag_gate:
+    name: Check release tags
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      all_tags_exist: ${{ steps.tags.outputs.all_tags_exist }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check workspace version tags
+        id: tags
+        shell: bash
+        run: |
+          version="$(awk '
+            /^\[workspace\.package\]$/ { in_workspace_package = 1; next }
+            in_workspace_package && /^\[/ { exit }
+            in_workspace_package && /^version = / {
+              gsub(/"/, "", $3)
+              print $3
+              exit
+            }
+          ' Cargo.toml)"
+          if [[ -z "$version" ]]; then
+            echo "workspace version is missing from [workspace.package]" >&2
+            exit 1
+          fi
+
+          missing=()
+          for crate in swole swole-macros cargo-swole; do
+            tag="${crate}-v${version}"
+            if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+              missing+=("$tag")
+            fi
+          done
+
+          if ((${#missing[@]} == 0)); then
+            echo "all_tags_exist=true" >> "$GITHUB_OUTPUT"
+            echo "all release tags exist for workspace version ${version}"
+          else
+            echo "all_tags_exist=false" >> "$GITHUB_OUTPUT"
+            printf 'missing release tags for workspace version %s: %s\n' "$version" "${missing[*]}"
+          fi
+
   # Crabx's dry run builds this commit's binaries on every target binaries.yml publishes, so a
   # version whose binaries fail to build never reaches crates.io, where it can't be replaced. A
   # release PR's commit that `just release` replays later is built only once published.
   check:
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main'
+    needs: tag_gate
+    if: >-
+      !cancelled() &&
+      github.repository_owner == 'kixel-ai' &&
+      github.ref == 'refs/heads/main' &&
+      !(github.event_name == 'push' &&
+        needs.tag_gate.result == 'success' &&
+        needs.tag_gate.outputs.all_tags_exist == 'true')
     uses: kixel-ai/crabx/.github/workflows/crabx-dry-run.yml@eaa6420d4ab136af922ef5b8e9cd6f7a367ba756 # pipeline-v1.3.0
 
   release:
     name: Plz
-    needs: check
+    needs: [tag_gate, check]
     runs-on: ubuntu-24.04
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() &&
+      github.repository_owner == 'kixel-ai' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'schedule' &&
+      (needs.check.result == 'success' ||
+        (github.event_name == 'push' &&
+          needs.check.result == 'skipped' &&
+          needs.tag_gate.result == 'success' &&
+          needs.tag_gate.outputs.all_tags_exist == 'true'))
     # Holds the GitHub App key and is what crates.io trusts; only main may deploy to it.
     environment: crates-io
     permissions:
