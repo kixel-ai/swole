@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.1...cargo-swole-v0.3.2) - 2026-12-25
+
+### Fixed
+
+- *(test)* read a test binary's output to its end however late ([#443](https://github.com/kixel-ai/swole/pull/443))
+
 ## [0.3.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.0...cargo-swole-v0.3.1) - 2026-12-23
 
 ### Added

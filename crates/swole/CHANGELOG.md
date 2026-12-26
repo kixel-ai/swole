@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/kixel-ai/swole/compare/swole-v0.3.1...swole-v0.3.2) - 2026-12-25
+
+### Fixed
+
+- *(windows)* leave exited threads out of the thread count ([#442](https://github.com/kixel-ai/swole/pull/442))
+
 ## [0.3.1](https://github.com/kixel-ai/swole/compare/swole-v0.3.0...swole-v0.3.1) - 2026-12-23
 
 ### Other
