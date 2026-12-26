@@ -7,6 +7,7 @@ Direct dependencies across every ecosystem (Cargo manifests, flake inputs, toolc
 ## Plan
 
 - Baseline: 2026-12-22. Check releases published since then.
+- Every run: `cargo deny check advisories` over `Cargo.lock` (RustSec advisories, unmaintained notices, and yanked crates), fixing or filing each hit, since the offline `just check` policy from [supply-chain-gates](/quest/m2/supply-chain-gates.md) skips advisories.
 - Out of scope: `rust-toolchain.toml`, pinned to moq's build toolchain on purpose; it moves with moq.
 - Check first:
   - `actions/create-github-app-token` (`v3.5.0`, released 2026-12-18; inside the 7-day cooldown during the 2026-12-22 run).
