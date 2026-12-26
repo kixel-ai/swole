@@ -83,8 +83,8 @@ const PROFILE: &str = "SWOLE_PROFILE";
 
 /// What a timed run prints before its first sample, with what its clock brackets: `sample`, a
 /// sample's calls at once, `call <reasons>`, each call alone with the comma-separated reasons it
-/// runs per-call (`setup`, `before`, `after`, `input_drop`, `output_drop`), or `own`, each run of
-/// a benchmark that times itself. Every window but `own` starts any profile events inside the
+/// runs per-call (`setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`), or `own`,
+/// each run of a benchmark that times itself. Every window but `own` starts any profile events inside the
 /// harness's clock and stops them there, so what they record lies within its time.
 const WINDOW: &str = "swole window ";
 
@@ -976,13 +976,15 @@ pub mod __private {
 		pub const AFTER: Self = Self(1 << 2);
 		pub const INPUT_DROP: Self = Self(1 << 3);
 		pub const OUTPUT_DROP: Self = Self(1 << 4);
+		pub const INPUT_CLONE: Self = Self(1 << 5);
 
-		const ALL: [(Self, &'static str); 5] = [
+		const ALL: [(Self, &'static str); 6] = [
 			(Self::SETUP, "setup"),
 			(Self::BEFORE, "before"),
 			(Self::AFTER, "after"),
 			(Self::INPUT_DROP, "input_drop"),
 			(Self::OUTPUT_DROP, "output_drop"),
+			(Self::INPUT_CLONE, "input_clone"),
 		];
 
 		pub const fn is_empty(self) -> bool {
@@ -1340,14 +1342,84 @@ pub mod __private {
 		elapsed
 	}
 
-	/// A benchmark whose every call takes an input of its own, which `make` builds before the
-	/// count or the clock starts, or none.
+	/// A call with no setup or cloning between iterations.
+	trait Repeat {
+		type Output;
+		/// Fetch the input before counting or timing. The macro obscures the
+		/// argument and function pointer inside each call.
+		fn calls(&mut self) -> impl FnMut() -> Self::Output;
+
+		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
+			let mut call = self.calls();
+			if !std::mem::needs_drop::<Self::Output>() {
+				let start = clock::<PROFILED>();
+				for _ in 0..iterations {
+					black_box(call());
+				}
+				return nanos(since::<PROFILED>(start));
+			}
+			let mut total = Duration::ZERO;
+			for _ in 0..iterations {
+				total += timed_call::<PROFILED, _>(&mut call);
+			}
+			nanos(total)
+		}
+	}
+
+	impl<T: Repeat> Sampler for T {
+		fn count(&mut self, meter: &Meter, entry: usize) {
+			Measure::Count(meter, entry).run(self.calls());
+		}
+
+		fn window(&self) -> Window {
+			if std::mem::needs_drop::<T::Output>() {
+				Window::Call(CallReasons::OUTPUT_DROP)
+			} else {
+				Window::Sample
+			}
+		}
+
+		fn time(&mut self, iterations: u64) -> u64 {
+			if profiling() {
+				self.timed::<true>(iterations)
+			} else {
+				self.timed::<false>(iterations)
+			}
+		}
+	}
+
+	struct Plain<F> {
+		call: F,
+	}
+
+	impl<O, F: FnMut() -> O> Repeat for Plain<F> {
+		type Output = O;
+
+		fn calls(&mut self) -> impl FnMut() -> O {
+			// Calling through &mut F can leave an extra FnMut shim in every iteration.
+			move || (self.call)()
+		}
+	}
+
+	struct Copied<I: Copy, F> {
+		input: I,
+		call: F,
+	}
+
+	impl<I: Copy, O, F: FnMut(I) -> O> Repeat for Copied<I, F> {
+		type Output = O;
+
+		fn calls(&mut self) -> impl FnMut() -> O {
+			let input = self.input;
+			move || (self.call)(input)
+		}
+	}
+
+	/// Each call needs setup or a clone before the count or the clock starts.
 	struct Fresh<M, F> {
 		make: M,
 		call: F,
-		/// Whether `make` is the benchmark's own setup, which runs just before each call, rather
-		/// than a clone of its argument, which a sample may build for all of its calls first.
-		setup: bool,
+		reason: CallReasons,
 	}
 
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
@@ -1357,15 +1429,11 @@ pub mod __private {
 		}
 
 		fn window(&self) -> Window {
-			let reasons = CallReasons::EMPTY
-				.with(CallReasons::SETUP, self.setup)
-				.with(CallReasons::INPUT_DROP, std::mem::needs_drop::<I>())
-				.with(CallReasons::OUTPUT_DROP, std::mem::needs_drop::<O>());
-			if reasons.is_empty() {
-				Window::Sample
-			} else {
-				Window::Call(reasons)
-			}
+			Window::Call(
+				self.reason
+					.with(CallReasons::INPUT_DROP, std::mem::needs_drop::<I>())
+					.with(CallReasons::OUTPUT_DROP, std::mem::needs_drop::<O>()),
+			)
 		}
 
 		fn time(&mut self, iterations: u64) -> u64 {
@@ -1380,18 +1448,6 @@ pub mod __private {
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Fresh<M, F> {
 		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
 		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
-			if self.window() == Window::Sample {
-				// Clones with nothing to drop, so one clock around every call, the clones built
-				// before it and their vector freed after it.
-				let mut inputs: Vec<I> = (0..iterations).map(|_| (self.make)()).collect();
-				let start = clock::<PROFILED>();
-				for input in inputs.drain(..) {
-					black_box((self.call)(input));
-				}
-				let elapsed = since::<PROFILED>(start);
-				drop(inputs);
-				return nanos(elapsed);
-			}
 			// A clock around each call, so each setup runs just before its call, and no call's
 			// input or output, such as a large fixture or a lock's guard, is still held when the
 			// next runs.
@@ -1539,20 +1595,43 @@ pub mod __private {
 		Box::new(Fresh {
 			make,
 			call,
-			setup: true,
+			reason: CallReasons::SETUP,
 		})
 	}
 
-	/// A benchmark whose every call takes a clone of its argument, which `make` makes, or none.
-	pub fn cloned<I: 'static, O: 'static>(
-		make: impl FnMut() -> I + 'static,
-		call: impl FnMut(I) -> O + 'static,
-	) -> Box<dyn Sampler> {
-		Box::new(Fresh {
-			make,
-			call,
-			setup: false,
-		})
+	pub fn plain<O: 'static>(call: impl FnMut() -> O + 'static) -> Box<dyn Sampler> {
+		Box::new(Plain { call })
+	}
+
+	/// Pair the argument with its call before method lookup so the call can infer its type.
+	pub struct Argument<I, F>(Option<(I, F)>);
+
+	pub fn argument<I, O, F: FnMut(I) -> O>(input: I, call: F) -> Argument<I, F> {
+		Argument(Some((input, call)))
+	}
+
+	/// The macro calls this on a temporary. A Copy argument selects the by-value method.
+	/// Otherwise Rust borrows the temporary and the fallback takes its contents once.
+	pub trait BuildArgument {
+		fn sampler(self) -> Box<dyn Sampler>;
+	}
+
+	impl<I: Copy + 'static, O: 'static, F: FnMut(I) -> O + 'static> BuildArgument for Argument<I, F> {
+		fn sampler(self) -> Box<dyn Sampler> {
+			let (input, call) = self.0.expect("new argument");
+			Box::new(Copied { input, call })
+		}
+	}
+
+	impl<I: Clone + 'static, O: 'static, F: FnMut(I) -> O + 'static> BuildArgument for &mut Argument<I, F> {
+		fn sampler(self) -> Box<dyn Sampler> {
+			let (input, call) = self.0.take().expect("new argument");
+			Box::new(Fresh {
+				make: move || input.clone(),
+				call,
+				reason: CallReasons::EMPTY.with(CallReasons::INPUT_CLONE, !std::mem::needs_drop::<I>()),
+			})
+		}
 	}
 
 	/// A benchmark that borrows `input` across every call, with optional steps between calls:
@@ -1693,12 +1772,19 @@ mod valgrind {
 }
 
 #[cfg(test)]
+extern crate self as swole;
+
+#[cfg(test)]
 mod tests {
+	mod sample;
+
 	use std::cell::RefCell;
 	use std::rc::Rc;
 	use std::time::Duration;
 
-	use super::__private::{Bench, Meter, Sampler, cloned, each, fresh, fresh_timed, kept_timed, relative, single};
+	use super::__private::{
+		Bench, BuildArgument, Meter, Sampler, argument, each, fresh, fresh_timed, kept_timed, plain, relative, single,
+	};
 	use super::*;
 
 	#[test]
@@ -1722,19 +1808,31 @@ mod tests {
 
 	#[test]
 	fn declares_each_samplers_timing_window_and_call_reasons() {
-		assert_eq!(cloned(|| (), |()| 1u64).window().to_string(), "sample");
+		assert_eq!(plain(|| 1u64).window().to_string(), "sample");
+		assert_eq!(argument(1u64, |n| n).sampler().window().to_string(), "sample");
 		assert_eq!(kept(0u64, |n: &mut u64| *n, None, None).window().to_string(), "sample");
+		assert_eq!(plain(String::new).window().to_string(), "call output_drop");
 		assert_eq!(
-			cloned(|| (), |()| String::new()).window().to_string(),
+			argument(1u64, |_| String::new()).sampler().window().to_string(),
 			"call output_drop"
 		);
 		assert_eq!(
-			cloned(String::new, |s: String| s.len()).window().to_string(),
+			argument([0u8; 256], |input| input[0]).sampler().window().to_string(),
+			"sample"
+		);
+		assert_eq!(
+			argument(String::new(), |s| s.len()).sampler().window().to_string(),
 			"call input_drop"
 		);
 		assert_eq!(
-			cloned(String::new, |s: String| s).window().to_string(),
+			argument(String::new(), |s| s).sampler().window().to_string(),
 			"call input_drop,output_drop"
+		);
+		#[derive(Clone)]
+		struct CloneOnly(u64);
+		assert_eq!(
+			argument(CloneOnly(0), |input| input.0).sampler().window().to_string(),
+			"call input_clone"
 		);
 		assert_eq!(fresh(|| 0u64, |n: u64| n).window().to_string(), "call setup");
 		assert_eq!(
@@ -1934,7 +2032,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_fresh_input_is_built_for_every_call_before_any_runs() {
+	fn a_fresh_input_is_built_just_before_each_call() {
 		let _serial = serial();
 		let log = Log::default();
 		let (made, called) = (log.clone(), log.clone());
@@ -1952,27 +2050,22 @@ mod tests {
 		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		assert_eq!(*log.borrow(), ["make", "call", "drop"]);
 
-		// With nothing to drop, setup still runs just before each call, since it may reset what
-		// the call reads, while clones of an argument are built for the whole sample first.
-		for (sampler, order) in [
-			(fresh as fn(_, _) -> _, ["make", "call", "make", "call"]),
-			(cloned, ["make", "make", "call", "call"]),
-		] {
-			let log = Log::default();
-			let (made, called) = (log.clone(), log.clone());
-			let mut sampler = sampler(
-				Box::new(move || {
-					made.borrow_mut().push("make");
-					1u64
-				}) as Box<dyn FnMut() -> u64>,
-				Box::new(move |n: u64| {
-					called.borrow_mut().push("call");
-					n
-				}) as Box<dyn FnMut(u64) -> u64>,
-			);
-			sampler.time(2);
-			assert_eq!(*log.borrow(), order);
-		}
+		// Setup still runs just before each call, since it may reset what the call reads.
+		let log = Log::default();
+		let made = log.clone();
+		let called = log.clone();
+		let mut sampler = fresh(
+			move || {
+				made.borrow_mut().push("make");
+				1u64
+			},
+			move |n: u64| {
+				called.borrow_mut().push("call");
+				n
+			},
+		);
+		sampler.time(2);
+		assert_eq!(*log.borrow(), ["make", "call", "make", "call"]);
 	}
 
 	#[test]

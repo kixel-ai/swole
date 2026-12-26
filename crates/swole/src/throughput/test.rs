@@ -1,12 +1,12 @@
 use super::*;
-use crate::__private::{Built, cloned, each, prepared};
+use crate::__private::{Built, each, plain, prepared};
 
 #[test]
 fn validates_only_the_built_case() {
 	let cases = each(0, [0, -1, i128::from(u64::MAX) + 1, 64], |n| {
 		prepared(Some(bytes(n)), || Built {
 			derived: None,
-			sampler: cloned(|| (), |()| ()),
+			sampler: plain(|| ()),
 		})
 	});
 	for case in cases {

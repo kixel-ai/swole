@@ -203,7 +203,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	{
 		return refuse(
 			reference,
-			"args without setup clones each argument and passes it by value, which `&mut` cannot take: \
+			"args without setup copies or clones each argument, which `&mut` does not support: \
 			 take the argument by value, or add `setup = ...` to build an input to borrow across calls",
 		);
 	}
@@ -258,8 +258,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		Some(taken) if !direct(function) => quote!(#h::apply(#taken, #function)),
 		_ => quote!((#function)(#taken)),
 	};
-	// Keep a borrowed input across calls. By value, keep the function that builds
-	// each input (or just clones the argument when there's no setup).
+	// Keep a borrowed input across calls. For a by-value setup, keep its builder.
 	let (source, derived, declared) = (local("source"), local("derived"), local("declared"));
 	let setup = if let Some(setup) = &options.setup {
 		let make = if let Some(reference) = borrows {
@@ -289,12 +288,14 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			use #h::IntoInput as _;
 			let (#derived, #source) = #make;
 		}
-	} else {
+	} else if timed.is_some() {
 		let cloned = taken.clone().unwrap_or_else(|| quote!(()));
 		quote! {
 			let #derived = ::core::option::Option::None;
 			let #source = move || #cloned;
 		}
+	} else {
+		quote!(let #derived = ::core::option::Option::None;)
 	};
 	let step = |step: &Option<Expr>| match (step, &pass) {
 		(Some(step), Some(Pass::Shared)) if direct(step) => {
@@ -308,9 +309,13 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	let (before_step, after_step) = (step(&options.before), step(&options.after));
 	let (before, after, measure) = (local("before"), local("after"), local("measure"));
 	let sampler = match (&pass, timed) {
-		(None, None) => quote!(#h::cloned(#source, move |()| #call)),
+		(None, None) => quote!(#h::plain(move || #call)),
 		(None, Some(_)) => quote!(#h::fresh_timed(#source, move |(), #iterations| #call)),
-		(Some(Pass::Value), None) if options.setup.is_none() => quote!(#h::cloned(#source, move |#input| #call)),
+		// Resolve the method here, where Rust knows the concrete argument type.
+		(Some(Pass::Value), None) if options.setup.is_none() => quote!({
+			use #h::BuildArgument as _;
+			#h::argument(#arg, move |#input| #call).sampler()
+		}),
 		(Some(Pass::Value), None) => quote!(#h::fresh(#source, move |#input| #call)),
 		(Some(Pass::Value), Some(_)) => quote!(#h::fresh_timed(#source, move |#input, #iterations| #call)),
 		// The output may borrow from the input, so each closure ends with it, rather than return it.
@@ -455,7 +460,7 @@ mod tests {
 			(
 				"args = [1]",
 				"fn f(a: &mut u8) {}",
-				"clones each argument and passes it by value, which `&mut` cannot take",
+				"copies or clones each argument, which `&mut` does not support",
 			),
 			(
 				"args = [1], before = b",
@@ -498,16 +503,16 @@ mod tests {
 			"{value}"
 		);
 		assert!(value.contains(&format!("({h} black_box (input))")), "{value}");
-		// Without setup, each call takes a clone of the argument, even where the parameter is a reference.
+		// Without setup, the sampler owns the argument. Each call obscures both
+		// the function and the argument, even for a pure benchmark.
 		let arg = expands("args = [\"a\"]", "fn f(x: &str) {}");
+		assert!(arg.contains(&format!("{h} argument (arg , move | input |")), "{arg}");
 		assert!(
-			arg.contains(&format!(
-				"let source = move || :: core :: clone :: Clone :: clone (& arg) ; {h} Built"
-			)),
+			arg.contains(&format!("{h} black_box (function) ({h} black_box (input))")),
 			"{arg}"
 		);
-		assert!(arg.contains(&format!("(function) ({h} black_box (input))")), "{arg}");
 		let none = expands("", "extern \"C\" fn f() {}");
+		assert!(none.contains(&format!("{h} plain (move ||")), "{none}");
 		assert!(none.contains("function = f as extern \"C\" fn () ;"), "{none}");
 		// A borrowed input is set up once, from the argument itself.
 		let both = expands("args = SIZES, setup = s", "fn f(x: &X) {}");

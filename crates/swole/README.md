@@ -98,8 +98,9 @@ the count. `swole bench` times many calls in samples. A benchmark takes at most 
   named with the argument's `Display` value in brackets, such as `encode[300]`. An empty
   iterator creates no cases. The harness evaluates the expression once per registration
   pass and keeps each item with its name, so items must be owned or borrow static data.
-  Without `setup`, each call takes a clone of its argument by value, so the parameter cannot
-  be `&mut`.
+  Without `setup`, each call takes its argument by value. The harness copies a `Copy`
+  argument from one stored value and clones other arguments just before each call.
+  The parameter cannot be `&mut`.
 - `setup = <function>` builds the input outside the measurement. Name a function or write a
   closure. It takes the case's argument if you specified `args`. Borrow its result with `&`
   or `&mut` to reuse one input across calls. Mutations carry over to the next call. Take the
@@ -135,9 +136,9 @@ and marks it `~`. Use a multithreaded runtime when concurrency is part of the wo
 
 By default, `swole bench` times a whole sample of calls together
 (`Window::Sample`). It times each call separately (`Window::Call`) when you use `before`
-or `after`, take a `setup` result by value, or pass an owned input or return value that
-needs dropping. That keeps setup, steps, and destruction of the returned value outside
-the timer. Dropping an input inside your function still counts.
+or `after`, take a `setup` result by value, pass a non-`Copy` argument without `setup`, or
+return a value that needs dropping. That keeps setup, steps, cloning, and destruction of
+the returned value outside the timer. Dropping an input inside your function still counts.
 
 For example, returning a `Vec<u8>` requires per-call timing. Returning a `usize` can use
 one clock interval for the sample if nothing else requires per-call timing. Keep the same

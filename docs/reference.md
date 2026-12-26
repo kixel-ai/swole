@@ -962,6 +962,13 @@ host lays the file's pages in memory is drawn anew for each process rather than 
 side's file as long as the host caches it. Each copy is removed once its process exits. On
 Windows, each runs its original executable, so a DLL beside it still loads.
 
+For a bare benchmark or a `Copy` argument without `setup`, one clock covers the whole
+sample unless the result needs dropping. The harness keeps one argument and passes a
+copy through `black_box` on every iteration. Neither path allocates a sample buffer.
+For other arguments without `setup`, the harness clones the argument just before each
+call, outside the timed interval. The timing window reports `input_drop` if the argument
+needs dropping and `input_clone` otherwise.
+
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree.
 Both sides' harnesses must speak the runner's wire protocol, as for `sim`. When both sides have
 a benchmark and use the same kind of timer, they calibrate together, doubling until either
@@ -1010,10 +1017,10 @@ between processes can widen the interval across the cutoff. The table then says
 A paired comparison withholds a directional verdict and marks the change `unresolved` in two cases:
 
 - **Mixed timing windows**: one side timed per-`sample` (one clock bracket around `iterations`
-  calls) and the other timed per-`call` (one clock bracket per individual call, for example due to
-  returning a `Drop` type, `before`/`after` hooks, or a by-value `setup`/dropped input). Per-call
-  timing adds clock-read overhead that per-sample timing does not, so mixed windows never emit a
-  directional verdict even well above clock resolution.
+  calls) and the other timed per-`call` (one clock bracket per individual call). Per-call timing
+  applies when the benchmark returns a value that needs dropping, has `before` or `after` hooks,
+  takes a setup result by value, or takes an argument that needs cloning. The extra clock reads
+  prevent a directional verdict even well above clock resolution.
 - **Short per-call window near clock resolution**: both sides timed per-`call` and either side's
   per-call median duration is below `clock_resolution_ns / 0.02` (where a single monotonic clock
   tick exceeds the 2% verdict threshold, about 2.08 µs on Apple Silicon's 41.67 ns Mach tick).
@@ -1431,7 +1438,7 @@ optional throughput and own-timer records, followed by one timing window record.
 | Record | What the clock covers |
 | --- | --- |
 | `swole window sample` | All calls in a sample together |
-| `swole window call <reasons>` | Each call separately, with comma-separated reasons from `setup`, `before`, `after`, `input_drop`, `output_drop` |
+| `swole window call <reasons>` | Each call separately, with comma-separated reasons from `setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone` |
 | `swole window own` | The duration the benchmark returns for its loop |
 
 Linux reports the process's mapped libc identity once as `swole libc <record>`. After any
@@ -1636,7 +1643,7 @@ the top-level `clock_resolution_ns` records the host monotonic clock's probed ti
 nanoseconds, and each side's `time` is the duration it measured. The benchmark's `timers` object
 has `"wall"` or `"own"` for each measured side, and its `windows` object records each measured
 side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
-`setup`, `before`, `after`, `input_drop`, and `output_drop`, or `{"window":"own"}`) on every
+`setup`, `before`, `after`, `input_drop`, `output_drop`, and `input_clone`, or `{"window":"own"}`) on every
 standalone and paired row. Use `change` for the timing comparison and its raw 95% interval,
 which are available when both sides use the same kind of timer, and its `verdict` for whether
 it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,

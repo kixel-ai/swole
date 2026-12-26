@@ -1563,15 +1563,17 @@ pub(crate) enum CallReason {
 	After,
 	InputDrop,
 	OutputDrop,
+	InputClone,
 }
 
 impl CallReason {
-	const ALL: [(Self, u8, &'static str); 5] = [
+	const ALL: [(Self, u8, &'static str); 6] = [
 		(Self::Setup, 1 << 0, "setup"),
 		(Self::Before, 1 << 1, "before"),
 		(Self::After, 1 << 2, "after"),
 		(Self::InputDrop, 1 << 3, "input_drop"),
 		(Self::OutputDrop, 1 << 4, "output_drop"),
+		(Self::InputClone, 1 << 5, "input_clone"),
 	];
 
 	fn bit(self) -> u8 {
@@ -3561,6 +3563,8 @@ mod tests {
 		assert_eq!(TimingWindow::parse("own").unwrap(), TimingWindow::Own);
 		let drop_out = TimingWindow::Call(CallReasons::from_list(&[CallReason::OutputDrop]).unwrap());
 		assert_eq!(TimingWindow::parse("call output_drop").unwrap(), drop_out);
+		let clone_in = TimingWindow::Call(CallReasons::from_list(&[CallReason::InputClone]).unwrap());
+		assert_eq!(TimingWindow::parse("call input_clone").unwrap(), clone_in);
 		let hooks = TimingWindow::Call(CallReasons::from_list(&[CallReason::Before, CallReason::After]).unwrap());
 		assert_eq!(TimingWindow::parse("call before,after").unwrap(), hooks);
 		let fresh = TimingWindow::Call(
@@ -3587,6 +3591,10 @@ mod tests {
 			(
 				drop_out,
 				serde_json::json!({"window": "call", "reasons": ["output_drop"]}),
+			),
+			(
+				clone_in,
+				serde_json::json!({"window": "call", "reasons": ["input_clone"]}),
 			),
 			(
 				hooks,

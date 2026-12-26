@@ -1020,9 +1020,12 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 		fn spin(n: u64) -> u64 { let mut s = 0u64; for i in 0..n { s = black_box(s.wrapping_add(i)); } s }\n\
 		struct Dropped(u64);\n\
 		impl Drop for Dropped { fn drop(&mut self) { black_box(self.0); } }\n\
+		#[derive(Clone)] struct CloneOnly(usize);\n\
+		impl std::fmt::Display for CloneOnly { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) } }\n\
 		fn make_u64() -> u64 { 1 }\n\
 		fn touch(v: &mut u64) { *v = v.wrapping_add(1); }\n\
 		#[bench(args = [String::from(\"x\")])] fn input_drop(s: String) -> usize { s.len() }\n\
+		#[bench(args = [CloneOnly(1)])] fn input_clone(s: CloneOnly) -> usize { s.0 }\n\
 		#[bench(setup = make_u64)] fn by_value_setup(v: u64) -> u64 { v + spin(10) }\n\
 		#[bench] fn short_call() -> Dropped { Dropped(spin(5)) }\n";
 
@@ -1085,6 +1088,10 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	assert_eq!(
 		alone_report["benchmarks"][bench("input_drop[x]")]["windows"],
 		serde_json::json!({"head": {"window": "call", "reasons": ["input_drop"]}})
+	);
+	assert_eq!(
+		alone_report["benchmarks"][bench("input_clone[1]")]["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["input_clone"]}})
 	);
 	assert_eq!(
 		alone_report["benchmarks"][bench("by_value_setup")]["windows"],
