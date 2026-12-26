@@ -28,4 +28,4 @@ Non-goals: changing `Window::Call` semantics for `setup` or `Drop` inputs/output
 ## Related
 
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) - touches `crates/swole/src/lib.rs` and `crates/swole-macros/src/lib.rs` (`Fresh`/`Kept` samplers)
-- [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md) - shares the next `SWOLE_PROTOCOL` bump and touches sampler `count()` paths
+- [sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467) - shares the next `SWOLE_PROTOCOL` bump and touches sampler `count()` paths

@@ -289,8 +289,9 @@ target, such as Criterion's, runs as its `main` does with no arguments and lists
 swole runs a harness target only when the `swole` it was built with, whose wire protocol its
 listing prints (`swole protocol <n>`), speaks swole's own, and the harness refuses a swole of any
 other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
-naming both protocols and which side to upgrade. The protocol is an integer raised only when the
-environment and stdout contract between the two breaks, so releases that keep it pair freely. Then each benchmark runs alone in
+naming both protocols and which side to upgrade. Protocol 3 adds the `SWOLE_BENCH_FN` client
+request. A breaking change to the environment, stdout or client requests raises the protocol
+once between published releases. Releases that keep it pair freely. Then each benchmark runs alone in
 its own SwoleSim process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
 args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run
@@ -313,10 +314,29 @@ command builds them. Each program runs under SwoleSim, which follows every threa
 [`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/bench/ffi.rs) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
 this way.
 
-Each benchmark is what SwoleSim counts between the Callgrind client requests its hooks make,
-which SwoleSim serves: `ZERO_STATS` and `START_INSTRUMENTATION` before it, and
-`STOP_INSTRUMENTATION` and `DUMP_STATS_AT`, naming it, after it. SwoleSim instruments nothing
-outside them, so nothing outside a benchmark counts. Its count is `Ir`, the instructions
+For a harness benchmark, `SWOLE_BENCH_FN` (`0x5357_0005`) gives SwoleSim the address the
+harness calls through its function pointer. SwoleSim starts the instruction, cache, branch and
+heap counts on entry to that function. It includes the outer return, matching the return
+address and stack depth on the calling thread, so recursive calls and tail calls count in full.
+The harness's call instruction, argument handling, result handling and client requests are
+outside that window. `DUMP_STATS_AT` gives the completed count its name. SwoleSim v5 starts
+a new [fingerprint](#fingerprints) series for this boundary.
+
+`sim` and `inspect` without `--native` fail naming a harness benchmark whose compiled body just returns, even
+with a standard frame-pointer prologue and epilogue. An unused computation can optimize
+away to that empty body. Return its result or pass it to `std::hint::black_box`. Pass
+constant inputs through `black_box` too. The check cannot detect partial optimization or
+a computation folded to a constant. Native `bench` keeps its timing windows and can time
+the overhead of an empty call. Its calibration guard fails only if even `MAX_ITERATIONS`
+calls cannot fill a sample.
+
+External `--program` benchmarks can still bracket their own work with Callgrind's client
+requests. SwoleSim serves `ZERO_STATS` and `START_INSTRUMENTATION` before the work, and
+`STOP_INSTRUMENTATION` and `DUMP_STATS_AT` after it. A `--program` using swole's harness
+must also use the new function boundary. SwoleSim rejects a harness setup request followed
+by a Callgrind window, as an older harness would send.
+
+In either case the count is `Ir`, the instructions
 executed, on every guest thread, beside its [simulated cycles](#simulated-cycles). The run fails
 on a benchmark with zero instructions, two benchmarks of one name, a job that measured a
 benchmark other than the one it names, a job that fails, and a name `--benchmarks` lists that no benchmark has, so a
@@ -1097,7 +1117,7 @@ before the setup to just before the call, so it holds the input the call reads, 
 and the uncounted call before it left, and whatever else the process keeps from then, such as a
 thread's, but not an arg's own heap, which swole builds as it lists the cases. A benchmark that defers its frees, as an epoch-based collector does, flushes them
 inside the call for them to count. Each process that counts them sets the benchmark up and
-calls it twice, and counts only between the same requests that bracket a count, so neither
+calls it twice, and counts allocations during the second call, so neither
 setup, the first call, nor the call's output's drop counts toward the call's own measures: a
 structure kept across calls that the first call grows to fit reads no growth in the second, but
 in `setup_bytes`. A `realloc` counts as
@@ -1371,10 +1391,9 @@ With neither variable set, the harness runs every case once in name order, as fo
 `swole timer own <name>` for a self-timed benchmark, since it counts the whole function,
 including work outside the benchmark's timer.
 
-On x86_64 and aarch64 the harness brackets the call with Callgrind client requests.
-They do nothing natively. SwoleSim counts all guest threads between `ZERO_STATS` and
-`START_INSTRUMENTATION` before the call and `STOP_INSTRUMENTATION` and
-`DUMP_STATS_AT <name>` after it, including call and request overhead. A harness run as
+On x86_64 and aarch64 the harness sends `SWOLE_BENCH_FN <address>` before the call
+and `DUMP_STATS_AT <name>` after it. These requests do nothing natively. SwoleSim counts
+all guest threads [from function entry through the outer return](#what-it-counts). A harness run as
 `--program` can dump multiple named cases in one process. Other architectures issue no
 requests. A job that measures nothing fails, as does a measured call that
 [reads a file or environment variable](#what-a-benchmark-reads).
@@ -1655,9 +1674,11 @@ Added and removed benchmarks have only their measured side.
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
 `reason` on `change`. `sim` v3
 renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 4.
-Doctor v4 reports `sim_cpu_features` as `available`, not `unsupported`, when SwoleSim hides only
-RDRAND and RDSEED. Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
+counts under SwoleSim. The counts still report events per benchmark call in SwoleSim v5.
+Its exclusion of harness work changes the fingerprint, so compare counts only across matching
+fingerprints, even within `sim` v3. Each report's `capabilities` carries doctor's own
+`schema_version`, 4. Doctor v4 reports `sim_cpu_features` as `available`, not `unsupported`, when
+SwoleSim hides only RDRAND and RDSEED. Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
 `valgrind_cpu_features` to `sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`

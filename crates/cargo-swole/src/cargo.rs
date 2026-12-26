@@ -42,7 +42,7 @@ const HARNESS_LIST: &str = "SWOLE_LIST";
 /// under unless it is its own.
 const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
 
-/// The version of the environment and stdout contract between swole's runner and its harness,
+/// The version of the environment, stdout and client requests shared with swole's harness,
 /// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
 const PROTOCOL: u32 = 3;
 

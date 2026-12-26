@@ -50,6 +50,26 @@ fn fixture() {
 		"the program inherited SWOLE_TIME"
 	);
 	match list.as_str() {
+		"old-harness" => {
+			// Protocol 2 sent SWOLE_SETUP and counted the harness around the call.
+			request(0x5357_0001, 0);
+			request(ZERO_STATS, 0);
+			request(START_INSTRUMENTATION, 0);
+			std::hint::black_box(42);
+			request(STOP_INSTRUMENTATION, 0);
+			request(DUMP_STATS_AT, c"old".as_ptr() as u64);
+			return;
+		}
+		"missing-call" | "nested-request" | "overlap" => {
+			let arm = || request(0x5357_0005, fixture as *const () as u64);
+			arm();
+			match list.as_str() {
+				"nested-request" => arm(),
+				"overlap" => request(START_INSTRUMENTATION, 0),
+				_ => request(DUMP_STATS_AT, c"missing".as_ptr() as u64),
+			}
+			return;
+		}
 		"exec-args" | "exec-stack" => {
 			// Each string fits Linux's per-string limit. With the pointers, the
 			// arguments either exceed 1 MiB or leave no space for the auxiliary vector.
@@ -827,6 +847,21 @@ fn fails_on_two_benchmarks_of_one_name() {
 	assert!(!out.status.success());
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("two benchmarks are named a"), "{err}");
+}
+
+#[test]
+fn refuses_missing_incomplete_or_overlapping_function_counts() {
+	let dir = scratch("bad-function-count");
+	for (case, reason) in [
+		("old-harness", "harness did not request SWOLE_BENCH_FN for \"old\""),
+		("missing-call", "SWOLE_BENCH_FN for \"missing\" did not complete a call"),
+		("nested-request", "overlapping SWOLE_BENCH_FN request"),
+		("overlap", "Callgrind request would change a SWOLE_BENCH_FN count"),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{case}: {err}");
+	}
 }
 
 #[test]
@@ -1787,10 +1822,10 @@ mod callgrind;
 fn spin() -> u64 { std::hint::black_box(42) }
 
 fn main() {
-	if std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some() {
-		// Lists `other`, then dumps its count under `spin`'s name.
+	if let Ok(listed) = std::env::var("SWOLE_TEST_LIST_OTHER") {
+		// Impersonates the harness with a Callgrind window under `spin`'s name.
 		if std::env::var_os("SWOLE_LIST").is_some() {
-			println!("swole protocol {}\nswole ran other", std::env::var("SWOLE_PROTOCOL").unwrap());
+			println!("swole protocol {}\nswole ran {listed}", std::env::var("SWOLE_PROTOCOL").unwrap());
 		} else {
 			use callgrind::*;
 			request(ZERO_STATS, 0);
@@ -1810,16 +1845,17 @@ fn main() {
 "#,
 	)
 	.unwrap();
-	for (list_other, reason) in [
+	for (listed, reason) in [
 		(
-			true,
+			Some("other"),
 			"SwoleSim should measure other alone, but measured [benches/x.rs::spin]",
 		),
-		(false, "recorded counts for unmeasured"),
+		(Some("benches/x.rs::spin"), "harness did not request SWOLE_BENCH_FN"),
+		(None, "recorded counts for unmeasured"),
 	] {
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		if list_other {
-			command.env("SWOLE_TEST_LIST_OTHER", "1");
+		if let Some(listed) = listed {
+			command.env("SWOLE_TEST_LIST_OTHER", listed);
 		} else {
 			command.env_remove("SWOLE_TEST_LIST_OTHER");
 		}
@@ -4081,6 +4117,48 @@ fn swolesim_repeats_and_measures_heap_in_one_pass() {
 use std::io::Read as _;
 use std::os::unix::process::CommandExt as _;
 
+#[swole::bench]
+fn empty() {}
+
+#[swole::bench]
+#[unsafe(naked)]
+extern "C" fn framed() {
+	// SAFETY: the empty frame restores rbp and the return slot.
+	std::arch::naked_asm!("endbr64", "push rbp", "mov rbp, rsp", "pop rbp", "ret");
+}
+
+#[swole::bench(args = [7])]
+fn discarded(n: u64) {
+	let _ = (0..n).fold(0u64, u64::wrapping_add);
+}
+
+// Count independently of rustc's optimizer, including a repeated recursive return site.
+#[swole::bench(args = [4])]
+#[unsafe(naked)]
+extern "C" fn recursive(_: u64) -> u64 {
+	// SAFETY: SysV passes the depth in rdi. Each call saves it, keeping the stack aligned.
+	std::arch::naked_asm!(
+		"test rdi, rdi", "jz 2f", "push rdi", "dec rdi", "call {this}",
+		"pop rdi", "add rax, rdi", "ret",
+		"2:", "xor eax, eax", "ret",
+		this = sym recursive,
+	);
+}
+
+#[swole::bench]
+#[unsafe(naked)]
+extern "C" fn leaf() -> u32 {
+	// SAFETY: returns 42 in eax.
+	std::arch::naked_asm!("mov eax, 42", "ret");
+}
+
+#[swole::bench]
+#[unsafe(naked)]
+extern "C" fn tail() -> u32 {
+	// SAFETY: leaf has the same ABI and returns to our caller.
+	std::arch::naked_asm!("jmp {leaf}", leaf = sym leaf);
+}
+
 type Input = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn setup() -> Input {
@@ -4626,9 +4704,12 @@ fn main() { swole::main(); }
 		&benchmarks[format!("a/benches/e.rs::{name}")]
 	}
 
-	// Batch independent passing benchmarks into one `swole sim` run, then repeat the three
+	// Batch independent passing benchmarks into one `swole sim` run, then repeat the
 	// exactness checks in one second run, instead of spawning Cargo and probe once per benchmark.
 	let passing = [
+		"leaf",
+		"recursive[4]",
+		"tail",
 		"dropped",
 		"short_loop_branches",
 		"absolute_sleep",
@@ -4653,12 +4734,45 @@ fn main() { swole::main(); }
 	];
 	let first = ok(&passing, true, "abc", false, "first");
 	let repeat = ok(
-		&["dropped", "setup_writes", "patched_code"],
+		&[
+			"leaf",
+			"recursive[4]",
+			"tail",
+			"dropped",
+			"setup_writes",
+			"patched_code",
+		],
 		true,
 		"abc",
 		false,
 		"repeat",
 	);
+
+	// The entry call, its indirect branch, and the harness on both sides contribute nothing.
+	// The recursive body's base case executes four instructions, each outer frame eight.
+	for (name, instructions) in [("leaf", 2), ("recursive[4]", 4 + 4 * 8), ("tail", 3)] {
+		let entry = row(&first, name);
+		assert_eq!(entry["head"], row(&repeat, name)["head"]);
+		assert_eq!(entry["functions"], row(&repeat, name)["functions"]);
+		assert_eq!(entry["head"]["instructions"]["value"], instructions, "{entry}");
+		assert_eq!(entry["head"]["indirect branches"]["value"], 0, "{entry}");
+		let functions = entry["functions"].as_array().unwrap();
+		if name == "tail" {
+			assert_eq!(functions.len(), 2);
+			let leaf = functions.iter().find(|f| f["function"] == "e::leaf").unwrap();
+			assert_eq!(leaf["callers"][0]["function"], "e::tail");
+			assert_eq!(leaf["callers"][0]["inclusive"]["instructions"], 2);
+		} else {
+			assert_eq!(functions.len(), 1, "{entry}");
+			assert_eq!(functions[0]["self"]["instructions"], instructions);
+			assert_eq!(functions[0]["callers"], serde_json::json!([]));
+		}
+	}
+	let leaf = &row(&first, "leaf")["head"];
+	assert_eq!(leaf["data reads"]["value"], 1); // ret
+	assert_eq!(leaf["data writes"]["value"], 0);
+	assert_eq!(leaf["D1 read misses"]["value"], 1);
+	assert_eq!(leaf["D1 write misses"]["value"], 0);
 
 	let first_dropped = row(&first, "dropped");
 	let repeat_dropped = row(&repeat, "dropped");
@@ -4745,6 +4859,18 @@ fn main() { swole::main(); }
 	}
 
 	let failures: &[(&str, &[&str])] = &[
+		(
+			"framed",
+			&["SwoleSim measured no work for \"a/benches/e.rs::framed\": body is empty or optimized away"],
+		),
+		(
+			"empty",
+			&["SwoleSim measured no work for \"a/benches/e.rs::empty\": body is empty or optimized away"],
+		),
+		(
+			"discarded[7]",
+			&["SwoleSim measured no work for \"a/benches/e.rs::discarded[7]\": body is empty or optimized away"],
+		),
 		(
 			"getenv",
 			&["its measured call read the environment variable SIM_UNPINNED"],

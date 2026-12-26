@@ -400,6 +400,7 @@ fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 	};
 	let (swolesim, again) = (inspect(), inspect());
 	assert!(swolesim.contains("simulated by one run under SwoleSim"), "{swolesim}");
+	assert!(!swolesim.contains("swole::__private"), "{swolesim}");
 	// The benchmark's own lines, by instructions.
 	let lines = |out: &str| -> Vec<(String, String)> {
 		out.lines()

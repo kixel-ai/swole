@@ -8,7 +8,7 @@ Non-goals: duplicating [agent-skill](/quest/m2/agent-skill.md)'s `skills/swole/S
 
 ## Plan
 
-Decided 2026-12-26 (maintainer, delegated prune): ✅ trim this quest from a standalone `examples/demo/` crate + replay script to a focused `[S]` `README.md` refresh sequenced after [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md) and [agent-skill](/quest/m2/agent-skill.md), while keeping [announce-swole](/quest/m2/announce-swole.md) gated on it (rejected: maintaining an excluded `examples/demo/` crate and shell replay harness alongside existing fixture benchmarks and `README.md`).
+Decided 2026-12-26 (maintainer, delegated prune): ✅ trim this quest from a standalone `examples/demo/` crate + replay script to a focused `[S]` `README.md` refresh sequenced after [sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467) and [agent-skill](/quest/m2/agent-skill.md), while keeping [announce-swole](/quest/m2/announce-swole.md) gated on it (rejected: maintaining an excluded `examples/demo/` crate and shell replay harness alongside existing fixture benchmarks and `README.md`).
 
 Implementation guidance:
 
@@ -21,9 +21,9 @@ Implementation guidance:
 
 ## Required
 
-- [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md) - settles exact `sim` instruction counts before regenerating `README.md`'s `## See it`
 - [agent-skill](/quest/m2/agent-skill.md) - lands `swole skill` / `skills/swole/SKILL.md` and settles the harness/CLI API demonstrated in `README.md`
 
 ## Related
 
+- [sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467) - settles exact `sim` instruction counts before regenerating `README.md`'s `## See it`
 - [announce-swole](/quest/m2/announce-swole.md) - gated on this quest

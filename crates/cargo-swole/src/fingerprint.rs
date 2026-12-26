@@ -634,6 +634,16 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	fn function_counts_start_a_new_series() {
+		let mut previous = Fingerprint::fixture();
+		previous.backend = "SwoleSim v4";
+		let mut current = previous.clone();
+		current.backend = crate::swolesim::BACKEND;
+		assert_ne!(current.label(), previous.label());
+	}
+
+	#[test]
 	fn every_input_moves_the_label() {
 		let base = Fingerprint::fixture().label();
 		let mut tuned = Fingerprint::fixture();

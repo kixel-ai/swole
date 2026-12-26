@@ -53,7 +53,7 @@ const LIST: &str = "SWOLE_LIST";
 /// The variable holding the wire protocol the runner speaks, which a run it drives must share.
 const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
-/// The version of the environment and stdout contract between this harness and swole's runner,
+/// The version of the environment, stdout and client requests shared with swole's runner,
 /// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
 const PROTOCOL: u32 = 3;
 
@@ -370,11 +370,12 @@ fn run() -> Result<(), String> {
 		if reaches == Some(true) {
 			meter.heap = heap;
 		}
-		let case = case.prepare();
+		let entry = case.entry;
+		let prepared = case.prepare();
 		meter.open_setup();
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		valgrind::request(valgrind::SWOLE_SETUP, 0);
-		let (throughput, mut sampler, built) = case.build_with_size(&name)?;
+		let (throughput, mut sampler, built) = prepared.build_with_size(&name)?;
 		// The box that holds the sampler, its kept input inline, and the one that held its
 		// builder, which the window frees, are the harness's, not the setup's.
 		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64 - built);
@@ -388,7 +389,7 @@ fn run() -> Result<(), String> {
 			time_sample(sampler.as_mut(), 1);
 		}
 		recorded::reset();
-		sampler.count(&meter);
+		sampler.count(&meter, entry);
 		let values = recorded::values();
 		let self_timed = sampler.self_timed();
 		drop(sampler);
@@ -863,6 +864,9 @@ pub mod __private {
 
 	/// One case of a benchmark, ready to set up.
 	pub struct Case {
+		/// The benchmark's own entry address, before the call goes through `black_box`.
+		pub(crate) entry: usize,
+		/// Its argument, shown, when the benchmark declares args.
 		pub(crate) arg: Option<String>,
 		pub(crate) build: Box<dyn FnOnce() -> Prepared>,
 	}
@@ -1003,8 +1007,8 @@ pub mod __private {
 
 	/// A case set up, which runs its benchmark once counted or many times timed.
 	pub trait Sampler {
-		/// Calls the benchmark once between the meter's requests.
-		fn count(&mut self, meter: &Meter);
+		/// Calls the benchmark at `entry` once between the meter's requests.
+		fn count(&mut self, meter: &Meter, entry: usize);
 		/// Calls the benchmark `iterations` times, returning the nanoseconds its timed part took.
 		fn time(&mut self, iterations: u64) -> u64;
 		/// Whether the benchmark returns its own time, rather than its calls' wall clock.
@@ -1015,9 +1019,8 @@ pub mod __private {
 		fn window(&self) -> Window;
 	}
 
-	/// Brackets one case with Callgrind's client requests, so SwoleSim, which serves them, counts
-	/// it alone and dumps it under its name. Natively each request is an instruction sequence that
-	/// does nothing.
+	/// Asks SwoleSim to count one function call and dump it under the case's name.
+	/// Natively each request is an instruction sequence that does nothing.
 	pub struct Meter {
 		name: CString,
 		/// The allocation interposer, when the meter has it count over each call.
@@ -1031,7 +1034,7 @@ pub mod __private {
 		#[cfg(unix)]
 		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
-		/// window counts and [`Meter::start`] takes back out.
+		/// window counts and [`Meter::start_fn`] takes back out.
 		pub(crate) boxed: std::cell::Cell<i64>,
 		/// What the case's calls used and whether other threads ran, when swole runs it.
 		watch: Option<RefCell<Watching>>,
@@ -1101,16 +1104,15 @@ pub mod __private {
 			}
 		}
 
-		/// Zeroes the counts and starts counting.
+		/// Arms SwoleSim for the next indirect call to the benchmark.
 		#[inline(always)]
-		pub fn start(&self) {
+		fn start_fn(&self, entry: usize) {
 			crate::recorded::open();
 			if let Some(watch) = &self.watch {
 				let mut watch = watch.borrow_mut();
 				watch.before();
 			}
-			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
-			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
+			crate::valgrind::request(crate::valgrind::SWOLE_BENCH_FN, entry);
 			// Last, so nothing the meter does itself, such as listing the process's threads,
 			// counts as the call's.
 			#[cfg(unix)]
@@ -1135,7 +1137,6 @@ pub mod __private {
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
-			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
 			if let Some(watch) = &self.watch {
 				let mut watch = watch.borrow_mut();
@@ -1286,9 +1287,9 @@ pub mod __private {
 	}
 
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
-		fn count(&mut self, meter: &Meter) {
+		fn count(&mut self, meter: &Meter, entry: usize) {
 			let input = (self.make)();
-			meter.start();
+			meter.start_fn(entry);
 			let output = black_box((self.call)(input));
 			meter.stop();
 			drop(output);
@@ -1358,11 +1359,11 @@ pub mod __private {
 	type Step<I> = Box<dyn FnMut(&mut I)>;
 
 	impl<I, O, F: FnMut(&mut I) -> O> Sampler for Kept<I, F> {
-		fn count(&mut self, meter: &Meter) {
+		fn count(&mut self, meter: &Meter, entry: usize) {
 			if let Some(before) = &mut self.before {
 				before(&mut self.input);
 			}
-			meter.start();
+			meter.start_fn(entry);
 			let output = black_box((self.call)(&mut self.input));
 			meter.stop();
 			drop(output);
@@ -1430,9 +1431,9 @@ pub mod __private {
 	}
 
 	impl<I, M: FnMut() -> I, F: FnMut(I, Iterations) -> Duration> Sampler for FreshTimed<M, F> {
-		fn count(&mut self, meter: &Meter) {
+		fn count(&mut self, meter: &Meter, entry: usize) {
 			let input = (self.make)();
-			meter.start();
+			meter.start_fn(entry);
 			black_box((self.call)(input, Iterations(1)));
 			meter.stop();
 		}
@@ -1455,8 +1456,8 @@ pub mod __private {
 	}
 
 	impl<I, F: FnMut(&mut I, Iterations) -> Duration> Sampler for KeptTimed<I, F> {
-		fn count(&mut self, meter: &Meter) {
-			meter.start();
+		fn count(&mut self, meter: &Meter, entry: usize) {
+			meter.start_fn(entry);
 			black_box((self.call)(&mut self.input, Iterations(1)));
 			meter.stop();
 		}
@@ -1541,8 +1542,9 @@ pub mod __private {
 	}
 
 	/// The one case of a benchmark without args.
-	pub fn single(build: impl FnOnce() -> Prepared + 'static) -> Vec<Case> {
+	pub fn single(entry: usize, build: impl FnOnce() -> Prepared + 'static) -> Vec<Case> {
 		vec![Case {
+			entry,
 			arg: None,
 			build: Box::new(build),
 		}]
@@ -1550,11 +1552,13 @@ pub mod __private {
 
 	/// Display each argument once and keep it for that case's build.
 	pub fn each<A: Display + 'static>(
+		entry: usize,
 		args: impl IntoIterator<Item = A>,
 		build: impl Fn(A) -> Prepared + Copy + 'static,
 	) -> Vec<Case> {
 		args.into_iter()
 			.map(|arg| Case {
+				entry,
 				arg: Some(arg.to_string()),
 				build: Box::new(move || build(arg)),
 			})
@@ -1565,10 +1569,8 @@ pub mod __private {
 /// Callgrind's client requests, from valgrind/callgrind.h, which SwoleSim serves, and swole's own.
 mod valgrind {
 	const BASE: usize = ((b'C' as usize) << 24) | ((b'T' as usize) << 16);
-	pub const ZERO_STATS: usize = BASE + 1;
 	pub const DUMP_STATS_AT: usize = BASE + 3;
-	pub const START_INSTRUMENTATION: usize = BASE + 4;
-	pub const STOP_INSTRUMENTATION: usize = BASE + 5;
+	pub const SWOLE_BENCH_FN: usize = 0x5357_0005;
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub const SWOLE_SETUP: usize = 0x5357_0001;
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1733,7 +1735,7 @@ mod tests {
 			file: "benches/a.rs",
 			module,
 			name,
-			cases: || single(empty_case),
+			cases: || single(0, empty_case),
 		}
 	}
 
@@ -1746,7 +1748,7 @@ mod tests {
 				file: "benches/a.rs",
 				module: "a",
 				name: "sized",
-				cases: || each(["16", "1024"], |_| empty_case()),
+				cases: || each(0, ["16", "1024"], |_| empty_case()),
 			},
 		];
 		let cases = cases(&benches, None).unwrap();
@@ -1778,7 +1780,7 @@ mod tests {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each([1, 1], |_| empty_case()),
+			cases: || each(0, [1, 1], |_| empty_case()),
 		}];
 		assert_eq!(
 			cases(&twice, None).err().unwrap(),
@@ -1794,14 +1796,14 @@ mod tests {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each(["a\nb"], |_| empty_case()),
+			cases: || each(0, ["a\nb"], |_| empty_case()),
 		}];
 		assert!(cases(&lines, None).err().unwrap().contains("control character"));
 		let empty = [Bench {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each(Vec::<u8>::new(), |_| empty_case()),
+			cases: || each(0, Vec::<u8>::new(), |_| empty_case()),
 		}];
 		assert!(cases(&empty, None).unwrap().is_empty());
 		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
@@ -1850,7 +1852,7 @@ mod tests {
 		sampler.time(2);
 		assert_eq!(*log.borrow(), ["make", "call", "drop", "make", "call", "drop"]);
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", false).unwrap());
+		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		assert_eq!(*log.borrow(), ["make", "call", "drop"]);
 
 		// With nothing to drop, setup still runs just before each call, since it may reset what
@@ -1895,7 +1897,7 @@ mod tests {
 		let each = ["before", "call", "drop", "after"];
 		assert_eq!(*log.borrow(), [each, each].concat());
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", false).unwrap());
+		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		assert_eq!(*log.borrow(), each);
 
 		// Without steps, every output still drops before the next call, so a guard it holds never
@@ -2010,7 +2012,7 @@ mod tests {
 		recorded::forgive();
 		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
 		recorded::reset();
-		sampler.count(&Meter::new("a", false).unwrap());
+		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		assert!(
 			recorded::values()
 				.iter()
@@ -2018,7 +2020,7 @@ mod tests {
 		);
 		// A counter registered before, but added to by no call since, is no later benchmark's.
 		recorded::reset();
-		nothing().count(&Meter::new("b", false).unwrap());
+		nothing().count(&Meter::new("b", false).unwrap(), 0);
 		assert!(recorded::values().is_empty());
 		recorded::check().unwrap();
 
@@ -2147,7 +2149,7 @@ mod tests {
 			None,
 			None,
 		);
-		sampler.count(&Meter::new("a", false).unwrap());
+		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		recorded::check().unwrap();
 		go.send(()).unwrap();
 		worker.borrow_mut().take().unwrap().join().unwrap();
@@ -2177,7 +2179,7 @@ mod tests {
 				SECOND.add(1);
 			},
 		);
-		sampler.count(&Meter::new("a", false).unwrap());
+		sampler.count(&Meter::new("a", false).unwrap(), 0);
 		assert_eq!(
 			recorded::check().unwrap_err(),
 			"two swole::Counters are named test_twice"

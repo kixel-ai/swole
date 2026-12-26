@@ -31,6 +31,55 @@ fn trace(s: &mut State, entries: &[u64]) {
 }
 
 #[test]
+fn a_benchmark_waits_for_its_thread_and_outer_stack_depth() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
+	// SAFETY: disjoint scratch mappings owned by this test.
+	let owner = unsafe { &mut *scratch(&mut d, &mut buffers[0], 1) };
+	let peer = unsafe { &mut *scratch(&mut d, &mut buffers[1], 2) };
+	let ret = 0x4000u64;
+	let sp = (&raw const ret).addr() as u64;
+	d.mem.insert(sp, sp + 8, libc::PROT_READ, None);
+	let entry = 0x3000;
+	d.benchmark = Some(Benchmark::Armed { tid: owner.tid, entry });
+	d.benchmark_transfer(peer, entry);
+	assert_eq!(d.mode, 0);
+	owner.gpr[reg::RSP] = sp;
+	d.benchmark_transfer(owner, entry);
+	assert_eq!(d.mode, 1);
+	d.park(owner, None);
+	d.unpark(peer);
+	peer.gpr[reg::RSP] = sp + 8;
+	d.benchmark_transfer(peer, ret);
+	assert_eq!(d.mode, 1);
+	d.park(peer, None);
+	d.unpark(owner);
+	// A recursive call through the same call site must keep that return uncached.
+	owner.gpr[reg::RSP] = sp - 8;
+	assert!(d.benchmark_transfer(owner, ret));
+	assert_eq!(d.mode, 1);
+	owner.gpr[reg::RSP] = sp + 8;
+	d.benchmark_transfer(owner, ret);
+	assert_eq!(d.mode, 0);
+}
+
+#[test]
+#[should_panic(expected = "benchmark return address outside readable guest memory")]
+fn refuses_a_benchmark_without_a_readable_return_slot() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	d.benchmark = Some(Benchmark::Armed {
+		tid: s.tid,
+		entry: 0x3000,
+	});
+	d.benchmark_transfer(s, 0x3000);
+}
+
+#[test]
 fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);

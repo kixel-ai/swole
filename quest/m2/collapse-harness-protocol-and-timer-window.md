@@ -21,7 +21,7 @@ Implementation guidance:
   - Currently `crates/swole/src/lib.rs` emits both `swole timer own <name>` and `swole window own` on timed runs, forcing `bench.rs` to track both `Timer` (`Wall | Own`) and `TimingWindow` (`Sample | Call | Own`) on `Process`, `Time`, and `alike()`, cross-check `(process.timer == Timer::Own) != (window == TimingWindow::Own)`, and serialize both `"timers"` and `"windows"` in bench `--report` JSON even though `TimingWindow::Own` already encodes the identical fact.
   - Stop emitting `swole timer own <name>` in `crates/swole/src/lib.rs` on timed (`SWOLE_TIME=1`) runs (keep `swole timer own <name>` on untimed `sim` and `SWOLE_COUNTERS` runs where no `swole window` record is emitted).
   - Delete `bench::Timer` and derive self-timed behavior directly from `TimingWindow::is_own()` across `Process`, `Time`, `alike()`, and table rendering.
-  - Drop the redundant `"timers"` field from bench `--report` JSON (keeping `"windows"`), bump `BENCH_SCHEMA_VERSION` (`4` -> `5`), bump `PROTOCOL` (`2` -> `3`, or share `m2`'s pre-announcement protocol bump if already raised by [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) / [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)), and update `docs/reference.md` and affected integration tests.
+  - Drop the redundant `"timers"` field from bench `--report` JSON (keeping `"windows"`), bump `BENCH_SCHEMA_VERSION` (`4` -> `5`), bump `PROTOCOL` (`2` -> `3`, or share `m2`'s pre-announcement protocol bump if already raised by [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) / [sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467)), and update `docs/reference.md` and affected integration tests.
 - **Verification:**
   - Unit tests on `protocol::parse_line` covering every record kind, malformed payloads, and non-UTF-8 benchmark output mixed with harness records.
   - Confirm `just ci` passes, including harness-protocol mismatch, bench `--report` schema, and self-timed `sim`/`bench` integration tests.
@@ -29,5 +29,5 @@ Implementation guidance:
 ## Related
 
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
-- [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
+- [sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467)
 - [cli-json-stdout](https://github.com/kixel-ai/swole/pull/461)

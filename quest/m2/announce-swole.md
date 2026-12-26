@@ -12,7 +12,7 @@ Decided 2026-12-17 (maintainer, /quest-run): ✅ hold announcement until a post-
 
 Decided 2026-12-17 (maintainer, /quest-run): ✅ fold `quest/m2/promote-native-inspect.md` into this quest after AMD Ryzen 9 9950X AVX-512/IBS verification passed on `rind` (`aes128_gcm::rind[16KB]` printed function, source-line, and `vaesenc` disassembly shares labeled latency) and skip bare-metal Intel PEBS verification since `azure-x64` exposes no PMU and `windows` is Windows 11 (rejected: wait for bare-metal Intel Linux hardware, drop without folding).
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md), lazy throughput ([#469](https://github.com/kixel-ai/swole/pull/469)), [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md), and [counter-max-units-const](https://github.com/kixel-ai/swole/pull/465)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467), lazy throughput ([#469](https://github.com/kixel-ai/swole/pull/469)), [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md), and [counter-max-units-const](https://github.com/kixel-ai/swole/pull/465)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ also gate announcement on the three public storefront and harness-API polish quests ([registry-release-metadata](https://github.com/kixel-ai/swole/pull/466), [rustdoc-and-black-box](https://github.com/kixel-ai/swole/pull/474), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)) so GitHub metadata, `Latest` release, `docs.rs/swole`, `swole::black_box`, and the runnable README demo are clean before announcing, while keeping the remaining DX/docs/benchmark/eval quests unblocked in `m2` (rejected: announcing with stale Valgrind GitHub metadata, a 2-sentence `docs.rs/swole` page, and a non-runnable README demo; gating announcement on every `m2` docs/eval quest).
 
@@ -42,7 +42,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 - [agent-skill](/quest/m2/agent-skill.md)
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md)
-- [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [collapse-harness-protocol-and-timer-window](/quest/m2/collapse-harness-protocol-and-timer-window.md)
 - [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)

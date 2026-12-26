@@ -296,10 +296,21 @@ type Name = (String, String);
 /// An instruction's address in its object, its source file and line, and its costs.
 type Instr = (u64, String, u64, [u64; 13]);
 
+/// The boundary the guest used to count this benchmark.
+#[derive(Default, Deserialize, Serialize)]
+enum Scope {
+	#[default]
+	Callgrind,
+	Function {
+		empty: bool,
+	},
+}
+
 #[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(Default))]
 struct Dump {
 	name: String,
+	scope: Scope,
 	costs: [u64; 13],
 	heap: heap::Counts,
 	/// Whether another guest thread ran while it counted.
@@ -664,6 +675,23 @@ pub(crate) fn measure(
 		}
 		inputs.extend(&one);
 		for dump in dumps {
+			match dump.scope {
+				// A harness run via --program skips listing and the protocol handshake,
+				// but SWOLE_SETUP still identifies its windows, even on protocol 2.
+				Scope::Callgrind if job.watched() || dump.heap.setup.is_some() => {
+					return Err(format!(
+						"{label}: harness did not request SWOLE_BENCH_FN for {:?}, rebuild with an updated swole",
+						dump.name
+					));
+				}
+				Scope::Function { empty: true } => {
+					return Err(format!(
+						"{label}: SwoleSim measured no work for {:?}: body is empty or optimized away",
+						dump.name
+					));
+				}
+				_ => {}
+			}
 			if dump.costs[0] == 0 {
 				return Err(format!("{label}: SwoleSim measured nothing for {:?}", dump.name));
 			}

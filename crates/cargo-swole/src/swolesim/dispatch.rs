@@ -18,7 +18,7 @@ use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
-use super::{Cpuid, Dump, Report, process, reactor, signal};
+use super::{Cpuid, Dump, Report, Scope, process, reactor, signal};
 use crate::inputs::Detail;
 
 struct VirtualFile {
@@ -136,6 +136,15 @@ fn own_cmdline(name: &[u8], pid: u64) -> bool {
 	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()
 }
 
+/// One SWOLE_BENCH_FN request through its named dump. Only the requesting thread
+/// crosses the boundaries, though all threads count between them.
+#[derive(Clone, Copy)]
+enum Benchmark {
+	Armed { tid: u64, entry: u64 },
+	Counting { tid: u64, ret: u64, rsp: u64 },
+	Returned { empty: bool },
+}
+
 pub struct Dbt {
 	pub reactor: reactor::Reactor,
 	pub checking_waits: bool,
@@ -147,6 +156,7 @@ pub struct Dbt {
 	pub observe: Observations,
 	/// Each allocator hook's function, named once.
 	hooked: HashMap<u64, u32>,
+	benchmark: Option<Benchmark>,
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
@@ -263,6 +273,7 @@ impl Dbt {
 			heap: Default::default(),
 			observe: Observations::default(),
 			hooked: HashMap::new(),
+			benchmark: None,
 			mode: 0,
 			cpuid,
 			exe: String::new(),
@@ -554,7 +565,61 @@ impl Dbt {
 		}
 	}
 
+	fn start(&mut self) {
+		self.heap.start();
+		self.unwind();
+		self.mode = 1;
+		self.threaded |= self.threads.len() > 1 || self.spawned;
+	}
+
+	fn stop(&mut self) {
+		self.heap.stop();
+		self.unwind();
+		self.mode = 0;
+	}
+
+	/// The harness calls through a black-boxed function pointer. Like allocator returns,
+	/// that transfer and the outer return both go through the indirect branch table.
+	/// Keep a miss uncached if an inner call used the same return site at another depth.
+	fn benchmark_transfer(&mut self, s: &mut State, target: u64) -> bool {
+		let sp = s.gpr[reg::RSP];
+		match self.benchmark {
+			Some(Benchmark::Armed { tid, entry }) if s.tid == tid && target == entry => {
+				assert!(
+					self.mem
+						.find(sp)
+						.is_some_and(|(_, m)| m.prot & libc::PROT_READ != 0 && m.end - sp >= 8),
+					"benchmark return address outside readable guest memory"
+				);
+				// SAFETY: the call's return slot is entirely in a readable guest mapping.
+				let ret = unsafe { (sp as *const u64).read_unaligned() };
+				unlink_indirect(s, ret);
+				self.benchmark = Some(Benchmark::Counting { tid, ret, rsp: sp + 8 });
+				self.drain(s);
+				self.zero();
+				self.start();
+				self.sim.benchmark(sp, self.syms.place(&self.mem, entry).function);
+			}
+			Some(Benchmark::Counting { tid, ret, rsp }) if s.tid == tid && target == ret => {
+				if sp != rsp {
+					return true;
+				}
+				self.drain(s);
+				let empty = self.sim.returned(sp, &self.jit.infos);
+				self.stop();
+				self.benchmark = Some(Benchmark::Returned { empty });
+			}
+			_ => {}
+		}
+		false
+	}
+
 	fn dump(&mut self, s: &mut State, name: &str) {
+		let scope = match self.benchmark.take() {
+			None => Scope::Callgrind,
+			Some(Benchmark::Returned { empty }) => Scope::Function { empty },
+			Some(_) => panic!("SWOLE_BENCH_FN for {name:?} did not complete a call"),
+		};
 		self.drain(s);
 		self.stats.dumps += 1;
 		let mut total = Costs::default();
@@ -599,6 +664,7 @@ impl Dbt {
 		};
 		self.dumps.push(Dump {
 			name: name.to_owned(),
+			scope,
 			costs: total.0,
 			heap: self.heap.counts.clone(),
 			functions,
@@ -709,6 +775,7 @@ impl Dbt {
 		self.jit.unshare(me.state as u64);
 		self.mem.unprotect_code();
 		self.dumps.clear();
+		self.benchmark = None;
 		self.zero();
 		self.unwind();
 		if self.mode == 1 {
@@ -967,14 +1034,16 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			d.stats.ibl_miss += 1;
 			d.jump(s);
 			let target = s.ibl_target;
-			let code = d.code_for(target, d.mode);
-			let idx = (target & 0xffff) as usize;
 			d.heap.returned(target, &s.gpr);
 			if d.observe.returns_at(target, s.gpr[reg::RSP]) {
 				d.drain(s);
 				d.observe.returned(&s.gpr, &d.mem);
 			}
-			if d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target) {
+			let watched = d.benchmark_transfer(s, target);
+			if !watched && d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target)
+			{
+				let code = d.code_for(target, d.mode);
+				let idx = (target & 0xffff) as usize;
 				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
 				unsafe {
 					*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
@@ -1106,7 +1175,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 					.collect()
 			});
 			if let Some(ret) = d.heap.enter(f, &s.gpr, stack) {
-				unlink_return(s, ret);
+				unlink_indirect(s, ret);
 			}
 		}
 		Special::Environment(call) => {
@@ -1129,7 +1198,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 				}
 			}
 			match d.observe.enter(call, &s.gpr, d.mode == 1, &d.mem) {
-				Ok(Some(ret)) => unlink_return(s, ret),
+				Ok(Some(ret)) => unlink_indirect(s, ret),
 				Ok(None) => {}
 				Err(_) => signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(s.gpr[reg::RDI])),
 			}
@@ -1145,8 +1214,8 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 	d.go(s, next)
 }
 
-// A pending hook needs to see the call's return even if translated code already knows its target.
-fn unlink_return(s: &State, target: u64) {
+// Force an indirect call or return through the dispatcher even after a warm-up cached it.
+fn unlink_indirect(s: &State, target: u64) {
 	let idx = (target & 0xffff) as usize;
 	// A peer can start or stop instrumentation while this call is parked.
 	for mode in 0..2 {
@@ -1189,6 +1258,20 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		0x5357_0002 => d.heap.sampler(args[1] as i64),
 		0x5357_0003 => s.gpr[reg::RDX] = 1,
 		0x5357_0004 => d.allocator_reaches = Some(d.heap.contains(args[1])),
+		0x5357_0005 => {
+			assert!(
+				d.mode == 0 && d.benchmark.is_none(),
+				"overlapping SWOLE_BENCH_FN request"
+			);
+			d.benchmark = Some(Benchmark::Armed {
+				tid: s.tid,
+				entry: args[1],
+			});
+			unlink_indirect(s, args[1]);
+		}
+		x if d.benchmark.is_some() && (x == CT + 1 || x == CT + 4 || x == CT + 5) => {
+			panic!("Callgrind request would change a SWOLE_BENCH_FN count");
+		}
 		x if x == CT + 1 => {
 			d.drain(s);
 			d.zero();
@@ -1206,16 +1289,11 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		}
 		x if x == CT + 4 => {
 			d.drain(s);
-			d.heap.start();
-			d.unwind();
-			d.mode = 1;
-			d.threaded |= d.threads.len() > 1 || d.spawned;
+			d.start();
 		}
 		x if x == CT + 5 => {
 			d.drain(s);
-			d.heap.stop();
-			d.unwind();
-			d.mode = 0;
+			d.stop();
 		}
 		_ => {}
 	}

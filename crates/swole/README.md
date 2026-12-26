@@ -88,7 +88,8 @@ on macOS, swole names it and measures the other targets. A run with no cases at 
 ## What a benchmark is
 
 Write a safe, synchronous free function with no generic parameters. `swole sim` warms it up
-once and counts the second call, keeping one-time work such as lazy initialization out of
+once and counts the second call from the function's first instruction through its outermost
+return. This keeps harness instructions and one-time work such as lazy initialization out of
 the count. `swole bench` times many calls in samples. A benchmark takes at most one input.
 
 - A bare `#[bench]` takes no input.
@@ -110,7 +111,9 @@ Return the result you want to keep the optimizer from discarding. The harness pa
 input and return value through `black_box` and calls the function through an opaque pointer.
 The result must own its data. The harness drops it after measurement and before the next
 call, so returning a guard releases it in time for the next call. Use `swole::black_box`
-inside the function for intermediate results that would otherwise go unused.
+inside the function for intermediate results that would otherwise go unused. If the compiled
+body just returns, `sim` fails with the benchmark's name. Pass constant inputs through
+`black_box` too, as the check cannot detect a computation folded to a constant.
 
 For `sim`, [read files and environment variables](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#what-a-benchmark-reads)
 in setup. Reading them in the measured call fails the run.

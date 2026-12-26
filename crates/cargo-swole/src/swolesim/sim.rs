@@ -94,7 +94,8 @@ struct Frame {
 	/// The stack pointer just after the call pushed its return address, or for a tail call, that
 	/// of the call it replaced: the frame is live while the guest's stack pointer is at or below.
 	rsp: u64,
-	caller: u32,
+	/// The benchmark itself has a frame for recursion and tail calls, but no counted caller.
+	caller: Option<u32>,
 	callee: u32,
 	/// The running total when it was entered.
 	enter: Costs,
@@ -204,7 +205,7 @@ impl Sim {
 		let current = self.shadow.prev.map(|b| self.places[b as usize].function);
 		current
 			.into_iter()
-			.chain(self.shadow.frames.iter().rev().map(|frame| frame.caller))
+			.chain(self.shadow.frames.iter().rev().filter_map(|frame| frame.caller))
 			.collect()
 	}
 
@@ -216,7 +217,24 @@ impl Sim {
 		self.shadow.prev = None;
 	}
 
-	fn push(&mut self, rsp: u64, caller: u32, callee: u32) {
+	pub fn benchmark(&mut self, rsp: u64, function: u32) {
+		debug_assert!(self.shadow.frames.is_empty());
+		self.push(rsp, None, function);
+	}
+
+	/// The outer ret has no next counted block to close tail calls. Only the initiating
+	/// thread's call chain tells whether the function did any work.
+	pub fn returned(&mut self, rsp: u64, infos: &[BlockInfo]) -> bool {
+		let empty = self.shadow.prev.is_some_and(|b| {
+			let last = &infos[b as usize];
+			last.empty_return && self.shadow.total.0[IR] == u64::from(last.instrs)
+		});
+		self.jump(rsp);
+		debug_assert!(self.shadow.frames.is_empty());
+		empty
+	}
+
+	fn push(&mut self, rsp: u64, caller: Option<u32>, callee: u32) {
 		if self.shadow.running.len() <= callee as usize {
 			self.shadow.running.resize(callee as usize + 1, 0);
 		}
@@ -234,10 +252,12 @@ impl Sim {
 		let running = &mut self.shadow.running[frame.callee as usize];
 		*running -= 1;
 		// A call of a function already running further up counts in the outer call's cost.
-		if *running == 0 {
+		if *running == 0
+			&& let Some(caller) = frame.caller
+		{
 			let call = self
 				.calls
-				.entry(u64::from(frame.caller) << 32 | u64::from(frame.callee))
+				.entry(u64::from(caller) << 32 | u64::from(frame.callee))
 				.or_default();
 			call.count += 1;
 			for i in 0..13 {
@@ -266,7 +286,7 @@ impl Sim {
 		if let Some(prev) = self.shadow.prev {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
-				Flow::Call => self.push(self.shadow.rsp, from, place.function),
+				Flow::Call => self.push(self.shadow.rsp, Some(from), place.function),
 				Flow::Return | Flow::IndirectJump => self.jump(self.shadow.rsp),
 				Flow::Other => {}
 			}
@@ -277,7 +297,7 @@ impl Sim {
 				&& place.function != from
 				&& let Some(&Frame { rsp, .. }) = self.shadow.frames.last()
 			{
-				self.push(rsp, from, place.function);
+				self.push(rsp, Some(from), place.function);
 			}
 		}
 		self.shadow.prev = Some(b);

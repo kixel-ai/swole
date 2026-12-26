@@ -177,7 +177,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	// for `[1000]`.
 	let abi = &sig.abi;
 	let types = typed.iter().map(|param| &param.ty);
-	let pointer = quote!(#h::black_box(#ident as #abi fn(#(#types),*) -> _));
+	let pointer = local("function");
 	let mut passed = Vec::new();
 	match &pass {
 		None => {}
@@ -188,7 +188,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	if timed.is_some() {
 		passed.push(quote!(#iterations));
 	}
-	let call = quote!(#pointer(#(#passed),*));
+	let call = quote!(#h::black_box(#pointer)(#(#passed),*));
 	let taken = options
 		.args
 		.as_ref()
@@ -271,9 +271,12 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			#h::Built { derived: #derived, sampler: #sampler }
 		})
 	});
+	// Take the pointer once and capture it in the call closure. Two casts of the function
+	// item can name different copies of its code in different codegen units.
+	let entry = quote!(#pointer as *const () as usize);
 	let cases = match &options.args {
-		Some(args) => quote!(#h::each(#args, |#arg| #build)),
-		None => quote!(#h::single(|| #build)),
+		Some(args) => quote!(#h::each(#entry, #args, move |#arg| #build)),
+		None => quote!(#h::single(#entry, move || #build)),
 	};
 	let span = ident.span();
 	let registration = quote::quote_spanned! {span=>
@@ -288,7 +291,10 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 					file: ::core::file!(),
 					module: ::core::module_path!(),
 					name: ::core::stringify!(#ident),
-					cases: || #cases,
+					cases: || {
+						let #pointer = #ident as #abi fn(#(#types),*) -> _;
+						#cases
+					},
 				}
 			}
 		};
@@ -383,7 +389,7 @@ mod tests {
 		let kept = by("fn f(x: &mut X) {}");
 		assert!(
 			kept.contains(&format!(
-				"{h} kept (source , move | input : & mut _ | {h} black_box (f as fn (& mut X) -> _) ({h} black_box (& mut * input)) , :: core :: option :: Option :: None"
+				"{h} kept (source , move | input : & mut _ | {h} black_box (function) ({h} black_box (& mut * input)) , :: core :: option :: Option :: None"
 			)),
 			"{kept}"
 		);
@@ -402,12 +408,9 @@ mod tests {
 			)),
 			"{arg}"
 		);
-		assert!(
-			arg.contains(&format!("(f as fn (& str) -> _) ({h} black_box (input))")),
-			"{arg}"
-		);
+		assert!(arg.contains(&format!("(function) ({h} black_box (input))")), "{arg}");
 		let none = expands("", "extern \"C\" fn f() {}");
-		assert!(none.contains("(f as extern \"C\" fn () -> _) ()"), "{none}");
+		assert!(none.contains("function = f as extern \"C\" fn () -> _"), "{none}");
 		// A borrowed input is set up once, from the argument itself.
 		let both = expands("args = SIZES, setup = s", "fn f(x: &X) {}");
 		assert!(both.contains("move || s (arg)) . infer () . kept ()"), "{both}");
@@ -437,7 +440,7 @@ mod tests {
 		let none = expands("", "fn f(n: Iterations) -> Duration {}");
 		assert!(
 			none.contains(&format!(
-				"{h} fresh_timed (source , move | () , iterations | {h} black_box (f as fn (Iterations) -> _) (iterations))"
+				"{h} fresh_timed (source , move | () , iterations | {h} black_box (function) (iterations))"
 			)),
 			"{none}"
 		);
@@ -447,7 +450,7 @@ mod tests {
 		);
 		assert!(
 			kept.contains(&format!(
-				"{h} kept_timed (source , move | input : & mut _ , iterations | {h} black_box (f as fn (& mut X , swole :: Iterations) -> _) ({h} black_box (& mut * input) , iterations))"
+				"{h} kept_timed (source , move | input : & mut _ , iterations | {h} black_box (function) ({h} black_box (& mut * input) , iterations))"
 			)),
 			"{kept}"
 		);
