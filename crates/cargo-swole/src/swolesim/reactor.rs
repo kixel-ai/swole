@@ -453,6 +453,10 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			assert!(copy >= 0, "cannot reserve duplicate reactor descriptor");
 			reactor.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
 		}
+		libc::F_GETPIPE_SZ | libc::F_SETPIPE_SZ if !matches!(desc.file.kind, Kind::Pipe(_)) => -(libc::EBADF as i64),
+		libc::F_GETPIPE_SZ => pipe::CAPACITY as i64,
+		// As for the host's pipes, whose resize would follow the host's `pipe-max-size`.
+		libc::F_SETPIPE_SZ => -(libc::EPERM as i64),
 		_ => panic!("unsupported reactor fcntl {op}"),
 	}
 }

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use crate::common::{self, callgrind};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
@@ -256,12 +257,25 @@ fn fixture() {
 			runtime::spawn();
 			request(ZERO_STATS, 0);
 			request(START_INSTRUMENTATION, 0);
-			runtime::pipe();
+			// SwoleSim's pipes always hold Linux's default sixteen pages.
+			runtime::pipe(|end| {
+				// SAFETY: neither command takes a pointer.
+				let [size, resized] = unsafe {
+					[
+						libc::fcntl(end, libc::F_GETPIPE_SZ),
+						libc::fcntl(end, libc::F_SETPIPE_SZ, 2 * runtime::PAGE),
+					]
+				};
+				assert_eq!(runtime::failed(resized as isize), libc::EPERM);
+				assert_eq!(size as usize, 16 * runtime::PAGE);
+			});
+			runtime::no_pipe();
 			request(STOP_INSTRUMENTATION, 0);
 			request(DUMP_STATS_AT, c"runtime".as_ptr() as u64);
 			return;
 		}
 		case if case.starts_with("uring-") => return uring::refuse(case),
+		case if case.starts_with("order-") => return case["order-".len()..].bytes().for_each(ordered),
 		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
 	}
@@ -340,6 +354,47 @@ fn fixture() {
 		let name = std::ffi::CString::new(name).expect("no NUL");
 		request(DUMP_STATS_AT, name.as_ptr() as u64);
 	}
+}
+
+/// Counts one benchmark of the process's sequence, each of which would hit the cache lines and
+/// predict the branches another left behind. None allocates while the process runs, so each finds
+/// its data at the same addresses in any order. `w` alone warms up what it counts.
+fn ordered(case: u8) {
+	fn odd(n: u64) -> u64 {
+		n | 1
+	}
+	fn even(n: u64) -> u64 {
+		n & !1
+	}
+	#[inline(never)]
+	fn work(reverse: bool) {
+		static DATA: [[u64; 8]; 256] = [[1; 8]; 256];
+		let data = std::hint::black_box(&DATA);
+		let mut state = 0x9e37_79b9_7f4a_7c15u64;
+		let mut sum = 0u64;
+		for i in 0..data.len() {
+			sum += data[if reverse { data.len() - 1 - i } else { i }][0];
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			if state >> 63 != 0 {
+				sum = std::hint::black_box(sum + 1);
+			}
+			let call: fn(u64) -> u64 = if i % 128 == 64 { odd } else { even };
+			sum = std::hint::black_box(call)(sum);
+		}
+		std::hint::black_box(sum);
+	}
+	let name = [case, 0];
+	request(ZERO_STATS, 0);
+	request(START_INSTRUMENTATION, 0);
+	if case == b'w' {
+		work(false);
+		request(ZERO_STATS, 0);
+	}
+	work(case == b'b');
+	request(STOP_INSTRUMENTATION, 0);
+	request(DUMP_STATS_AT, name.as_ptr() as u64);
 }
 
 /// Spawns processes while holding reactor descriptors, as GStreamer holds its `GstPoll`'s
@@ -4833,10 +4888,105 @@ mod runtime;
 mod throughput;
 mod uring;
 
+/// Waits as `libc::epoll_wait` does, but through interruptions: Linux never restarts a wait that a
+/// signal or a thread's own io_uring work interrupts.
+fn epoll_wait(ep: i32, events: &mut [libc::epoll_event], timeout: i32) -> usize {
+	let deadline = u64::try_from(timeout)
+		.ok()
+		.map(|ms| Instant::now() + Duration::from_millis(ms));
+	loop {
+		let left = deadline.map_or(-1, |at| {
+			let left = at.saturating_duration_since(Instant::now());
+			left.as_nanos().div_ceil(1_000_000) as i32
+		});
+		// SAFETY: the kernel writes at most as many events as the slice holds.
+		let ready = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), events.len() as i32, left) };
+		if let Ok(ready) = usize::try_from(ready) {
+			return ready;
+		}
+		let err = std::io::Error::last_os_error();
+		assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "epoll_wait: {err}");
+	}
+}
+
+/// A wait that signals keep interrupting still ends at its deadline.
+#[test]
+fn epoll_wait_outlasts_signals() {
+	use std::os::unix::thread::JoinHandleExt as _;
+	extern "C" fn handled(_: i32) {}
+	// SAFETY: the handler has the signal ABI and does nothing.
+	unsafe {
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_sigaction = handled as *const () as usize;
+		action.sa_flags = libc::SA_RESTART;
+		assert_eq!(libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()), 0);
+	}
+	let waiter = std::thread::spawn(|| {
+		// SAFETY: this thread's own descriptor, with room for one event.
+		unsafe {
+			let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+			let mut event: libc::epoll_event = std::mem::zeroed();
+			assert_eq!(
+				runtime::failed(libc::epoll_wait(ep, &mut event, 1, -1) as isize),
+				libc::EINTR
+			);
+			let start = Instant::now();
+			assert_eq!(epoll_wait(ep, std::slice::from_mut(&mut event), 50), 0);
+			let waited = start.elapsed();
+			assert!(waited >= Duration::from_millis(50), "{waited:?}");
+			assert_eq!(libc::close(ep), 0);
+		}
+	});
+	while !waiter.is_finished() {
+		// SAFETY: the thread is not joined yet, so its handle is live.
+		assert_eq!(unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR2) }, 0);
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	waiter.join().unwrap();
+}
+
+/// A process's benchmarks count the same in any order, caches and predictor included, and a
+/// benchmark that zeroes its counts after warming them up keeps them warm.
+#[test]
+fn program_benchmarks_count_the_same_in_any_order() {
+	let dir = scratch("program-order");
+	let count = |order: &str| {
+		let out = bench(&dir, &format!("order-{order}"), "", &["--report", "report.json"]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let text = std::fs::read_to_string(dir.join("report.json")).unwrap();
+		exact(&text);
+		let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+		["a", "b", "w"].map(|name| report["benchmarks"][name]["head"].clone())
+	};
+	let first = count("abw");
+	for order in ["baw", "wba"] {
+		assert_eq!(count(order), first, "{order}");
+	}
+	let [cold, _, warm] = first;
+	for event in [
+		"I1 misses",
+		"D1 read misses",
+		"LL instruction misses",
+		"LL read misses",
+		"conditional mispredicts",
+		"indirect mispredicts",
+	] {
+		let [cold, warm] = [&cold, &warm].map(|head| head[event]["value"].as_f64().unwrap_or_else(|| panic!("{head}")));
+		assert!(warm < cold, "{event}: {warm} warm, {cold} cold");
+	}
+}
+
 #[test]
 fn linux_runtime() {
 	runtime::memory();
-	runtime::pipe();
+	runtime::pipe(|_| ());
+	// What a new pipe holds once its user's pipes pass the soft limit.
+	runtime::pipe(|end| {
+		let two = 2 * runtime::PAGE;
+		// SAFETY: the command takes no pointer.
+		assert_eq!(unsafe { libc::fcntl(end, libc::F_SETPIPE_SZ, two) }, two as i32);
+	});
+	runtime::no_pipe();
 	runtime::queries();
 	runtime::maps();
 	runtime::spawn();

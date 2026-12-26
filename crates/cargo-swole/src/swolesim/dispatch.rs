@@ -609,6 +609,8 @@ impl Dbt {
 		});
 		self.spawned = false;
 		self.zero();
+		// The process's next benchmark counts the same whatever this one left there.
+		self.sim.reset_model();
 	}
 
 	/// Each function's cost by instruction, with the source line each came from.

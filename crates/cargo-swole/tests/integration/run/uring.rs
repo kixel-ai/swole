@@ -123,8 +123,6 @@ pub(super) fn exchange() {
 	cancel(&mut ring, &b);
 	futex(&mut ring);
 	timeouts(&mut ring);
-	// Run before dropping any other ring. On Linux its teardown can leave the next
-	// blocking syscall interrupted with EINTR.
 	hangup();
 	eof();
 	overflow();
@@ -192,14 +190,8 @@ fn hangup() {
 		let mut done = reap(&mut ring);
 		done.sort_unstable();
 		assert_eq!(done, [(1, -libc::ECANCELED, 0), (2, 0, 0)]);
-		let ready = libc::epoll_wait(ep, &mut event, 1, 60_000);
-		assert_ne!(
-			ready,
-			-1,
-			"epoll_wait after cancellation: {}",
-			std::io::Error::last_os_error()
-		);
-		assert_eq!(ready, 1);
+		// Linux may release the cancelled receive's socket only after the wait starts.
+		assert_eq!(super::epoll_wait(ep, std::slice::from_mut(&mut event), 60_000), 1);
 		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
 		assert_eq!(libc::close(ep), 0);
 	}

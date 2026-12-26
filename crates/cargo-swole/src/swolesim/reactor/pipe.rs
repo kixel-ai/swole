@@ -11,6 +11,7 @@ use super::{AGAIN, HUP, INPUT, OUTPUT};
 /// Linux's default capacity, in pages, each of which holds one write's bytes or several short ones'.
 const PAGES: usize = 16;
 const PAGE: usize = 4096;
+pub(super) const CAPACITY: usize = PAGES * PAGE;
 /// The most one write can take: every page, and the room the last write left in its own.
 pub(super) const MOST: usize = (PAGES + 1) * PAGE;
 

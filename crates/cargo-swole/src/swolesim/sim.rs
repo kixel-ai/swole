@@ -403,7 +403,19 @@ impl Sim {
 			})
 	}
 
-	/// Zeroes every count, keeping the call stack, whose open calls count from here.
+	/// Empties the caches and forgets every branch, as a new simulation starts.
+	pub fn reset_model(&mut self) {
+		let fresh = Sim::new();
+		self.i1 = fresh.i1;
+		self.d1 = fresh.d1;
+		self.ll = fresh.ll;
+		self.cond = fresh.cond;
+		self.history = fresh.history;
+		self.btb = fresh.btb;
+	}
+
+	/// Zeroes every count, keeping the call stack, whose open calls count from here, and the
+	/// caches and predictor, which work before the zero may have warmed.
 	pub fn zero(&mut self) {
 		self.costs.fill(Costs::default());
 		self.runs.fill(0);

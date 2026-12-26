@@ -329,6 +329,13 @@ passes it with the benchmarks a bisect dispatches it with. A compare fails on su
 name only when neither side has it, since a change may add or remove a benchmark. A program's benchmarks all
 run even when `--benchmarks` names only some; a Cargo benchmark runs only when named.
 
+One process may dump several benchmarks. Each `DUMP_STATS_AT` empties the
+[simulated caches](#simulated-cycles) and forgets the predictor's branches, so the next starts cold
+whatever ran before it, while `ZERO_STATS` keeps both, so a program may warm them up
+under instrumentation, zero, then measure. The heap stays shared: what an earlier benchmark allocated and
+freed moves where a later one's allocations land, and so can its counts, so an allocating
+benchmark repeats exactly only beside the same others in the same order.
+
 SwoleSim runs a process's guest threads one at a time, and which runs next depends on host
 timing. So a benchmark beside which another guest thread ran while it counted, which SwoleSim
 sees even when the thread is gone by the call's end, counts what that thread ran meanwhile, which
@@ -380,7 +387,8 @@ naming it.
 
 A pipe made nonblocking (`pipe2` with `O_NONBLOCK`), as libuv's signal pipes are, lives in memory
 too, with Linux's sixteen 4 KiB pages, so what a read or write finds in it follows the guest
-alone, and a measured call may use it. It stays nonblocking. Every other pipe is the host's, and so
+alone, and a measured call may use it. It stays nonblocking, reports that capacity to
+`F_GETPIPE_SZ`, and refuses `F_SETPIPE_SZ` with `EPERM`. Every other pipe is the host's, and so
 is a `SOCK_SEQPACKET` `socketpair`, over which Rust's `Command` learns of a child's failed exec:
 processes share them, each read or write waits its turn, and a measured call may read neither.
 

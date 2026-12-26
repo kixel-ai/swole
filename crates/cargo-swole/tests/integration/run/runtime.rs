@@ -4,21 +4,29 @@
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
-const PAGE: usize = 4096;
+pub const PAGE: usize = 4096;
 
-fn failed(ret: isize) -> i32 {
+pub fn failed(ret: isize) -> i32 {
 	assert_eq!(ret, -1);
 	std::io::Error::last_os_error().raw_os_error().unwrap()
 }
 
-/// libuv's signal pipe: nonblocking at both ends, and waited on through epoll.
-pub fn pipe() {
+/// libuv's signal pipe: nonblocking at both ends, and waited on through epoll. Holds as many pages
+/// as Linux gave it, two once its user's pipes pass `pipe-user-pages-soft`, or as `resize` left it.
+pub fn pipe(resize: impl FnOnce(i32)) {
 	// SAFETY: each buffer is as long as its call says, and each descriptor is this function's own.
 	unsafe {
 		let mut ends = [-1; 2];
 		assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK), 0);
 		let [read, write] = ends;
-		let mut buf = vec![7u8; 20 * PAGE];
+		resize(write);
+		let capacity = libc::fcntl(read, libc::F_GETPIPE_SZ);
+		assert_eq!(libc::fcntl(write, libc::F_GETPIPE_SZ), capacity);
+		let pages = usize::try_from(capacity).unwrap() / PAGE;
+		assert!(pages >= 2, "{capacity}");
+		// More than the pipe holds.
+		let most = (pages + 4) * PAGE;
+		let mut buf = vec![7u8; most];
 		let push = |len: usize| libc::write(write, vec![1u8; len].as_ptr().cast(), len);
 		let mut pull = |len: usize| libc::read(read, buf.as_mut_ptr().cast(), len);
 		for (end, access) in [(read, libc::O_RDONLY), (write, libc::O_WRONLY)] {
@@ -41,11 +49,8 @@ pub fn pipe() {
 		// Each ready end and its events, the read end's first.
 		let wait_for = |timeout| {
 			let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
-			let n = libc::epoll_wait(epoll, events.as_mut_ptr(), 4, timeout);
-			let mut ready: Vec<_> = events[..n as usize]
-				.iter()
-				.map(|e| ({ e.u64 } as i32, { e.events }))
-				.collect();
+			let n = super::epoll_wait(epoll, &mut events, timeout);
+			let mut ready: Vec<_> = events[..n].iter().map(|e| ({ e.u64 } as i32, { e.events })).collect();
 			ready.sort_by_key(|&(fd, _)| fd != read);
 			ready
 		};
@@ -53,17 +58,21 @@ pub fn pipe() {
 		assert_eq!(wait(), [(write, output)]);
 		assert_eq!(wait(), []);
 
-		// Short writes share a page, and a write that fits none takes the next.
+		// Short writes share a page.
 		assert_eq!(push(16), 16);
 		assert_eq!(wait(), [(read, input)]);
 		// A read from a pipe with room left wakes no writer.
 		assert_eq!(pull(1), 1);
 		assert_eq!(wait(), [(read, input)]);
 		assert_eq!(push(PAGE - 16), PAGE as isize - 16);
-		assert_eq!(push(3000), 3000);
-		assert_eq!(push(2000), 2000);
-		// Thirteen pages are left of sixteen: a longer write goes in part.
-		assert_eq!(push(20 * PAGE), 13 * PAGE as isize);
+		// A write that fits no page's room takes the next, given pages to spare.
+		let short: &[usize] = if pages >= 4 { &[3000, 2000] } else { &[] };
+		for &len in short {
+			assert_eq!(push(len), len as isize);
+		}
+		// A write longer than the pages left goes in part.
+		let left = pages - 1 - short.len();
+		assert_eq!(push(most), (left * PAGE) as isize);
 		assert_eq!(failed(push(1)), libc::EAGAIN);
 		// Reading within a page frees no room, and reading past it frees one page.
 		assert_eq!(pull(99), 99);
@@ -74,15 +83,15 @@ pub fn pipe() {
 		// A write of a page is whole or not at all.
 		assert_eq!(push(PAGE), PAGE as isize);
 		assert_eq!(failed(push(PAGE)), libc::EAGAIN);
-		assert_eq!(pull(20 * PAGE), 5000 + 14 * PAGE as isize);
+		assert_eq!(pull(most), (short.iter().sum::<usize>() + (left + 1) * PAGE) as isize);
 		// The bytes a page held before a read keep their room until the page is empty.
 		assert_eq!(push(4000), 4000);
 		assert_eq!(pull(3999), 3999);
-		for _ in 0..15 {
+		for _ in 1..pages {
 			assert_eq!(push(4000), 4000);
 		}
 		assert_eq!(failed(push(4000)), libc::EAGAIN);
-		assert_eq!(pull(20 * PAGE), 1 + 15 * 4000);
+		assert_eq!(pull(most), 1 + (pages as isize - 1) * 4000);
 
 		// The bytes come back in order, across several buffers.
 		let parts = [&b"sig"[..], b"nal"].map(|part| libc::iovec {
@@ -148,6 +157,20 @@ pub fn pipe() {
 		for fd in [ends[1], epoll] {
 			assert_eq!(libc::close(fd), 0);
 		}
+	}
+}
+
+/// Only a pipe has a pipe's capacity.
+pub fn no_pipe() {
+	// SAFETY: the descriptor is this function's own.
+	unsafe {
+		let event = libc::eventfd(0, libc::EFD_CLOEXEC);
+		assert_eq!(failed(libc::fcntl(event, libc::F_GETPIPE_SZ) as isize), libc::EBADF);
+		assert_eq!(
+			failed(libc::fcntl(event, libc::F_SETPIPE_SZ, 2 * PAGE) as isize),
+			libc::EBADF
+		);
+		assert_eq!(libc::close(event), 0);
 	}
 }
 
