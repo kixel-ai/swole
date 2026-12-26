@@ -1855,11 +1855,10 @@ fn compares_a_selection_only_one_side_has() {
 	.unwrap();
 	package(&repo, "b", "y", &["f"]);
 	// Compare from `dir` with the `cargo` args.
-	let run = |dir: &Path, cargo: &[&str]| {
+	let sim = |dir: &Path, args: &[&str]| {
 		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(["sim", "HEAD"])
-			.arg("--")
-			.args(cargo)
+			.arg("sim")
+			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
 			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-select-target"))
@@ -1867,8 +1866,28 @@ fn compares_a_selection_only_one_side_has() {
 			.output()
 			.unwrap()
 	};
+	let run = |dir: &Path, cargo: &[&str]| sim(dir, &[&["HEAD", "--"], cargo].concat());
 	let compare = |cargo: &[&str]| run(&repo, cargo);
-	let out = compare(&["-p", "a", "--package=b", "--bench", "x", "--bench=y", "-F", "b/f"]);
+	// Selectors before `--`, around the base, beside one after it. The base's side reads the
+	// manifest of its own worktree, or it would have package b too.
+	let manifest = repo.join("Cargo.toml");
+	let manifest = format!("--manifest-path={}", manifest.to_str().unwrap());
+	let out = sim(
+		&repo,
+		&[
+			"-p",
+			"a",
+			"--package=b",
+			&manifest,
+			"HEAD",
+			"--bench",
+			"x",
+			"--bench=y",
+			"--",
+			"-F",
+			"b/f",
+		],
+	);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has no -p b"), "{err}");
@@ -2729,19 +2748,27 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 		 fn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["list", "--", "-p", "a"])
-		.current_dir(&repo)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{err}");
-	assert_eq!(
-		String::from_utf8(out.stdout).unwrap(),
-		"a/benches/x.rs::plain\na/benches/x.rs::sized[1]\na/benches/x.rs::sized[2]\n"
-	);
+	// Cargo's selectors read the same before `--` and after it.
+	for args in [
+		&["list", "--", "-p", "a"][..],
+		&["list", "-p", "a", "--bench=x", "--manifest-path", "Cargo.toml"],
+		&["list", "--package", "a", "--no-default-features", "--", "--bench", "x"],
+	] {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(out.status.success(), "{args:?}: {err}");
+		assert_eq!(
+			String::from_utf8(out.stdout).unwrap(),
+			"a/benches/x.rs::plain\na/benches/x.rs::sized[1]\na/benches/x.rs::sized[2]\n",
+			"{args:?}"
+		);
+	}
 	// A job lists the same way, so its failure is the measured run's, not the listing's.
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--", "-p", "a"])

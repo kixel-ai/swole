@@ -29,4 +29,3 @@ Implementation guidance:
 ## Related
 
 - [compare-shared-worktree](/quest/m2/compare-shared-worktree.md) - shared compare worktree handling in `compare.rs`
-- [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md) - also updates `inspect::arguments`

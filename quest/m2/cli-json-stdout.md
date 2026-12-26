@@ -28,4 +28,3 @@ Implementation guidance:
 
 - [announce-swole](/quest/m2/announce-swole.md)
 - [agent-skill](/quest/m2/agent-skill.md)
-- [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md)

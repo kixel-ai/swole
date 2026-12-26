@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::Checkout;
-use crate::{Job, Mode, Options, cargo};
+use crate::{Job, Options, args, cargo};
 
 /// The most hot functions tabled, and the most of them disassembled.
 const FUNCTIONS: usize = 5;
@@ -34,7 +34,9 @@ const DIFFED: usize = 4000;
 const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
-const USAGE: &str = "usage: swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]";
+const USAGE: &str = "usage: swole inspect [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]\n\n\
+                     selectors: -p <package>, --bench <name>, --features <list>, --all-features,\n\
+                     --no-default-features, --manifest-path <path>";
 
 /// The flag that samples the benchmark on this host's hardware rather than simulating it.
 const NATIVE: &str = "--native";
@@ -95,26 +97,30 @@ struct Arguments<'a> {
 
 /// Reads `swole inspect`'s arguments.
 fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
-	let split = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
-	let (names, cargo) = args.split_at(split);
-	let native = names.iter().any(|name| name == NATIVE);
-	let mut names = names.iter().filter(|name| *name != NATIVE);
-	let query = names.next().filter(|name| !name.starts_with('-')).ok_or(USAGE)?;
-	let base = names.next().map(String::as_str);
-	if names.next().is_some() || base.is_some_and(|base| base.starts_with('-')) {
-		return Err(USAGE.to_owned());
+	let (mut query, mut base, mut native) = (None, None, false);
+	let mut options = Options::default();
+	let mut args = args.iter();
+	while let Some(arg) = args.next() {
+		if arg == NATIVE {
+			native = true;
+		} else if args::take("inspect <benchmark>", arg, &mut args, &mut options.cargo)? {
+		} else if arg.starts_with('-') || base.is_some() {
+			return Err(format!("unknown argument {arg}\n\n{USAGE}"));
+		} else if query.is_none() {
+			query = Some(arg.clone());
+		} else {
+			base = Some(arg.as_str());
+		}
 	}
+	let query = query.ok_or(USAGE)?;
 	if native && let Some(base) = base {
 		return Err(format!(
 			"swole inspect --native samples one tree, so it takes no <base> ({base}): compare natively with swole bench \
 			 {base}, or by line and instruction, simulated, with swole inspect <benchmark> {base}"
 		));
 	}
-	// The same parser every mode reads `-- cargo args` with: a native sample builds as bench does.
-	let mode = if native { Mode::Bench } else { Mode::Sim };
-	let options = Options::parse(cargo, mode, base.is_some())?;
 	Ok(Arguments {
-		query: query.clone(),
+		query,
 		base,
 		native,
 		options,
@@ -1268,6 +1274,22 @@ mod tests {
 			);
 			assert_eq!(parsed.options.cargo, ["-p", "x"]);
 		}
+		// Selectors go anywhere among them, and their values are neither name nor base.
+		for given in [
+			&["-p", "x", "a::b", "main", "--", "--locked"][..],
+			&["a::b", "-p", "x", "main", "--", "--locked"],
+			&["a::b", "main", "-p", "x", "--", "--locked"],
+		] {
+			let given = args(given);
+			let parsed = arguments(&given).unwrap();
+			assert_eq!(
+				(parsed.query.as_str(), parsed.base),
+				("a::b", Some("main")),
+				"{given:?}"
+			);
+			assert_eq!(parsed.options.cargo, ["-p", "x", "--locked"], "{given:?}");
+		}
+		assert!(arguments(&args(&["-p", "x"])).is_err());
 		assert!(arguments(&args(&["--native"])).is_err());
 		// A native sample of one tree takes no base.
 		let based = args(&["--native", "a::b", "main"]);

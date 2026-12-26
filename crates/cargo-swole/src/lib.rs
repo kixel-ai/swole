@@ -28,6 +28,7 @@
 
 #![cfg(swole_supported)]
 
+mod args;
 mod attribution;
 #[cfg_attr(
 	not(target_os = "linux"),
@@ -140,10 +141,10 @@ pub(crate) const ONE_CPU: &str = "SWOLE_ONE_CPU";
 const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs";
 
 const USAGE: &str = "\
-usage: swole sim [<base>] [options] [-- cargo bench args...]
-       swole bench [<base>] [options] [-- cargo bench args...]
-       swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
-       swole list [-- cargo bench args...]
+usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
+       swole bench [<base>] [options] [selectors] [-- cargo bench args...]
+       swole inspect [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]
+       swole list [selectors] [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole check [options] [-- cargo test args...]
        swole fingerprint sim|bench
@@ -167,6 +168,14 @@ function's, line's, and instruction's share, which can move with load; it takes 
 
 Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
 them. list builds them and prints each one's name a line, as --benchmarks reads them.
+
+selectors, Cargo's own flags (sim, bench, inspect, and list; its others go after --):
+  -p, --package <name>    only this package's benchmarks; repeat for each
+  --bench <name>          only this benchmark target's; repeat for each
+  --features <list>       build with these features, separated by commas
+  --all-features          build with every feature
+  --no-default-features   build without the default features
+  --manifest-path <path>  the Cargo.toml to build
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -304,12 +313,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Mode::Sim => return Err(SIM_HOST.into()),
 			Mode::Bench => {}
 		}
-		// A base is a commit, and no commit's name starts with a dash.
-		let (base, rest) = match rest.split_first() {
-			Some((base, rest)) if !base.starts_with('-') => (Some(base.as_str()), rest),
-			_ => (None, rest),
-		};
-		let options = Options::parse(rest, mode, base.is_some())?;
+		let (base, options) = Options::parse(rest, mode)?;
 		return match (mode, base) {
 			(Mode::Bench, base) => bench::bench(base, &options),
 			(_, Some(base)) => compare::compare(base, &options),
@@ -345,11 +349,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 		"inspect" => inspect::inspect(rest),
 		"doctor" => doctor::doctor(rest),
 		"list" => {
-			let cargo = match rest.split_first() {
-				None => &[][..],
-				Some((dashes, cargo)) if dashes == "--" => cargo,
-				Some(_) => return Err(USAGE.to_owned()),
-			};
+			let mut cargo = Vec::new();
+			let mut rest = rest.iter();
+			while let Some(arg) = rest.next() {
+				if !args::take("list", arg, &mut rest, &mut cargo)? {
+					return Err(format!("unknown argument {arg}\n\n{USAGE}"));
+				}
+			}
 			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
 			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
@@ -357,7 +363,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
 			#[cfg(windows)]
 			let dir = windows::ordinary(&dir)?;
-			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
+			let names = cargo::names(&dir, &cargo::Build { args: &cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
@@ -409,7 +415,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 }
 
 /// What to measure, and how.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Options {
 	/// The only benchmarks to measure, when given.
 	benchmarks: Option<BTreeSet<String>>,
@@ -427,18 +433,11 @@ pub(crate) struct Options {
 }
 
 impl Options {
-	fn parse(args: &[String], mode: Mode, base: bool) -> Result<Self, String> {
-		let mut options = Options {
-			benchmarks: None,
-			allow_missing: false,
-			out: None,
-			report: None,
-			all_details: false,
-			jobs: None,
-			build: None,
-			programs: Vec::new(),
-			cargo: Vec::new(),
-		};
+	/// Reads what follows `sim` or `bench`: the base, when given, and the options, in any order.
+	fn parse(args: &[String], mode: Mode) -> Result<(Option<&str>, Self), String> {
+		let name = mode.name();
+		let mut options = Options::default();
+		let mut base = None;
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
 			let mut value = || args.next().ok_or(format!("{arg} takes a value\n\n{USAGE}"));
@@ -463,11 +462,12 @@ impl Options {
 				}
 				"--build" => options.build = Some(value()?.clone()),
 				"--program" => options.programs.push(value()?.clone()),
-				"--" => options.cargo = args.by_ref().cloned().collect(),
+				_ if args::take(name, arg, &mut args, &mut options.cargo)? => {}
+				// A base is a commit, and no commit's name starts with a dash.
+				_ if base.is_none() && !arg.starts_with('-') => base = Some(arg.as_str()),
 				_ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
 			}
 		}
-		let name = mode.name();
 		if options.allow_missing && options.benchmarks.is_none() {
 			return Err("--allow-missing tolerates names --benchmarks lists: give it one".to_owned());
 		}
@@ -487,10 +487,10 @@ impl Options {
 				"bench runs one benchmark at a time, so a time is never another's load: --jobs is sim's".to_owned(),
 			);
 		}
-		if base && mode != Mode::Bench && options.out.is_some() {
+		if base.is_some() && mode != Mode::Bench && options.out.is_some() {
 			return Err(format!("{name} <base> writes no metrics.json: --out is for one tree's"));
 		}
-		if base && options.allow_missing {
+		if base.is_some() && options.allow_missing {
 			return Err(
 				"a compare already measures a name only one side has: --allow-missing is for one tree's".to_owned(),
 			);
@@ -500,7 +500,7 @@ impl Options {
 				"bench fails on any name --benchmarks lists that no benchmark has: --allow-missing is sim's".to_owned(),
 			);
 		}
-		Ok(options)
+		Ok((base, options))
 	}
 }
 
@@ -2206,21 +2206,54 @@ mod tests {
 	#[test]
 	fn options_keep_programs_and_cargo_args_apart() {
 		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-		let sim = |list: &[&str]| Options::parse(&args(list), Mode::Sim, false);
-		let options = sim(&["--jobs", "3", "--", "-p", "net", "--features", "x"]).unwrap();
+		let parse = |list: &[&str], mode| {
+			let given = args(list);
+			Options::parse(&given, mode).map(|(base, options)| (base.map(str::to_owned), options))
+		};
+		let sim = |list: &[&str]| parse(list, Mode::Sim);
+		let (base, options) = sim(&["--jobs", "3", "--", "-p", "net", "--features", "x"]).unwrap();
+		assert_eq!(base, None);
 		assert_eq!(options.jobs, Some(3));
 		assert_eq!(options.cargo, ["-p", "net", "--features", "x"]);
 		assert!(sim(&["--program", "a", "--", "-p", "net"]).is_err());
+		for selector in [&["-p", "net"][..], &["--bench=x"], &["--all-features"]] {
+			let err = sim(&[&["--program", "a"], selector].concat()).err().unwrap();
+			assert!(err.starts_with("cargo bench args are for a Cargo workspace's"), "{err}");
+		}
 		assert!(sim(&["--build", "make"]).is_err());
 		assert!(sim(&["--jobs", "0"]).is_err());
 		assert!(sim(&["--jobs"]).is_err());
 		assert!(sim(&["--frobnicate"]).is_err());
 		assert!(sim(&["--allow-missing"]).is_err());
 		// A sim count writes its own host's series, but no compare writes any.
-		assert!(Options::parse(&args(&["--out", "m.json"]), Mode::Sim, false).is_ok());
-		assert!(Options::parse(&args(&["--out", "m.json"]), Mode::Sim, true).is_err());
-		assert!(Options::parse(&args(&["--out", "m.json"]), Mode::Bench, true).is_ok());
-		assert!(Options::parse(&args(&["--program", "a"]), Mode::Bench, false).is_err());
-		assert!(Options::parse(&args(&["--jobs", "2"]), Mode::Bench, false).is_err());
+		assert!(sim(&["--out", "m.json"]).is_ok());
+		assert!(sim(&["main", "--out", "m.json"]).is_err());
+		assert!(parse(&["main", "--out", "m.json"], Mode::Bench).is_ok());
+		assert!(parse(&["--program", "a"], Mode::Bench).is_err());
+		assert!(parse(&["--jobs", "2"], Mode::Bench).is_err());
+	}
+
+	#[test]
+	fn a_base_and_selectors_go_in_any_order() {
+		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+		for mode in [Mode::Sim, Mode::Bench] {
+			for given in [
+				&["main", "-p", "a", "--bench=x", "--", "--locked"][..],
+				&["-p", "a", "main", "--bench=x", "--", "--locked"],
+				&["-p", "a", "--bench=x", "main", "--", "--locked"],
+			] {
+				let given = args(given);
+				let (base, options) = Options::parse(&given, mode).unwrap();
+				assert_eq!(base, Some("main"), "{given:?}");
+				assert_eq!(options.cargo, ["-p", "a", "--bench=x", "--locked"], "{given:?}");
+			}
+			// A selector's value is no base, an option's value no selector, and a second base unknown.
+			assert_eq!(Options::parse(&args(&["-p", "a"]), mode).unwrap().0, None);
+			let given = args(&["--report", "-p"]);
+			let (_, options) = Options::parse(&given, mode).unwrap();
+			assert!(options.report == Some("-p".into()) && options.cargo.is_empty());
+			let err = Options::parse(&args(&["main", "-p", "a", "dev"]), mode).err().unwrap();
+			assert!(err.starts_with("unknown argument dev\n"), "{err}");
+		}
 	}
 }

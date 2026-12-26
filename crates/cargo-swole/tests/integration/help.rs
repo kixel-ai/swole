@@ -35,6 +35,36 @@ fn every_subcommand_prints_its_usage() {
 	}
 }
 
+/// A Cargo flag that goes after `--` fails with one line saying so, before anything builds.
+#[test]
+fn a_cargo_flag_before_the_dashes_prints_a_hint() {
+	let run = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole")).args(args).output().unwrap();
+		assert!(!out.status.success(), "{args:?}");
+		String::from_utf8(out.stderr).unwrap()
+	};
+	let mut commands = vec![("bench", "bench"), ("list", "list"), ("inspect", "inspect <benchmark>")];
+	if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+		commands.push(("sim", "sim"));
+		let err = run(&["sim", "--program", "true", "-p", "a"]);
+		assert!(err.contains("not --program's"), "{err}");
+	}
+	for (command, example) in commands {
+		assert_eq!(
+			run(&[command, "-p", "a", "--target", "t"]),
+			format!(
+				"swole: unknown argument --target: pass Cargo flags after -- (for example: swole {example} -- --target ...)\n"
+			)
+		);
+		// A flag of neither's still prints the usage.
+		let err = run(&[command, "--frobnicate"]);
+		assert!(
+			err.starts_with("swole: unknown argument --frobnicate\n\nusage: swole"),
+			"{err}"
+		);
+	}
+}
+
 #[test]
 fn both_binaries_print_their_version() {
 	let swole = env!("CARGO_BIN_EXE_swole");

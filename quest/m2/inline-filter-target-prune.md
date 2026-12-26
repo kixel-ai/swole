@@ -4,7 +4,7 @@
 
 Users and agents can select benchmarks inline on `swole sim`, `swole bench`, and `swole list` via repeatable `--filter <pattern>` alongside `--benchmarks <file|->`, `swole` automatically prunes Cargo `-p`/`--bench` targets via `cargo metadata` when selected names carry `<file>::...` prefixes (unless `-p`/`--bench` was explicitly passed), and discovery fails loud when a Cargo benchmark target in a crate depending on `swole` is missing `harness = false`.
 
-Non-goals: duplicating [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md)'s direct forwarding of `-p`/`--bench`/`--features`/`--manifest-path`; replacing `--benchmarks <file>`'s strict exact-match CI/bisect contract; auto-enabling opt-in Cargo `required-features`.
+Non-goals: duplicating cargo-flag-passthrough's direct forwarding of `-p`/`--bench`/`--features`/`--manifest-path`; replacing `--benchmarks <file>`'s strict exact-match CI/bisect contract; auto-enabling opt-in Cargo `required-features`.
 
 ## Plan
 
@@ -31,5 +31,4 @@ Implementation guidance:
 
 ## Related
 
-- [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md) - also updates CLI flag parsing in `lib.rs` and `inspect.rs`
 - [announce-swole](/quest/m2/announce-swole.md) - gated on this quest

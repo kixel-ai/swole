@@ -96,6 +96,7 @@ fn main() {
 ```bash
 swole sim           # count every benchmark in the working tree
 swole sim main      # once main has them: each one's change from main
+swole sim -p my-crate --bench parse   # only these, by Cargo's own flags
 ```
 
 ## Commands

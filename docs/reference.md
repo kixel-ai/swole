@@ -48,10 +48,10 @@ Run `swole --help` for the installed runner's full command and option list; ever
 also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
 
 ```text
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--all-details] [--jobs <n>] [[--build <command>] --program <command>... | -- <cargo bench args>]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--all-details] [-- <cargo bench args>]
-swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
-swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
+swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--all-details] [<selectors>] [-- <cargo bench args>]
+swole inspect [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]
+swole list [<selectors>] [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--time-warp] [--shuffle <seed>] [--ignored] [--no-cache] [--cross] [-- <cargo test args>]
 swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>]
@@ -62,6 +62,12 @@ swole --version
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
 each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `--allow-missing`
 none's.
+
+`<selectors>` are Cargo's own flags that `sim`, `bench`, `inspect`, and `list` pass on, in any
+order with `<benchmark>` and `<base>`: `-p`/`--package <name>`, `--bench <name>`,
+`--features <list>`, `--all-features`, `--no-default-features`, and `--manifest-path <path>`, as
+in `swole sim main -p moq-net --bench varint`. Cargo's other flags go after `--`, following the
+selectors: one given before it fails, naming what to pass instead.
 
 `swole test` and `swole check` [build and run the workspace's tests](#test) rather than its
 benchmarks.
@@ -262,8 +268,8 @@ or io_uring support records one `swole check` finds; a `swole test --ignored` re
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
-as `bench` measures them. It builds them once, passing any arguments after `--` to
-Cargo, such as `-p moq-net --bench varint`. Every mode builds with the same flags, so switching between them recompiles
+as `bench` measures them. It builds them once, passing Cargo
+the selectors, such as `-p moq-net --bench varint`, and any arguments after `--`. Every mode builds with the same flags, so switching between them recompiles
 nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and debuginfo do not
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
@@ -1235,7 +1241,7 @@ A comparison names causes instead, and writes no `findings`.
 
 ## Inspect
 
-`swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
