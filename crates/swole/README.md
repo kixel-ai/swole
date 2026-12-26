@@ -47,13 +47,14 @@ fn fill(frames: &mut [Vec<u8>]) {
 	}
 }
 
-fn buffer() -> Vec<u8> {
-	Vec::with_capacity(1024)
-}
-
-#[bench(setup = buffer, before = Vec::clear)]
+#[bench(setup = || Vec::with_capacity(1024), before = |buffer| buffer.clear())]
 fn append(buffer: &mut Vec<u8>) {
 	buffer.extend_from_slice(b"payload");
+}
+
+#[bench(setup = || b"GET /index.html".to_vec())]
+fn split(request: &[u8]) -> Vec<&[u8]> {
+	request.split(|&byte| byte == b' ').collect()
 }
 
 #[bench]
@@ -97,23 +98,28 @@ the count. `swole bench` times many calls in samples. A benchmark takes at most 
   named with the argument's `Display` value in brackets, such as `encode[300]`. An empty
   iterator creates no cases. The harness evaluates the expression once per registration
   pass and keeps each item with its name, so items must be owned or borrow static data.
-  Without `setup`, each call takes a clone of its argument.
-- `setup = <path>` names a function that builds the input outside the measurement. It takes
-  the case's argument if you specified `args`. Borrow its result with `&` or `&mut` to reuse
-  one input across calls. Mutations carry over to the next call. Take the result by value
-  to build a fresh input just before every call.
+  Without `setup`, each call takes a clone of its argument by value, so the parameter cannot
+  be `&mut`.
+- `setup = <function>` builds the input outside the measurement. Name a function or write a
+  closure. It takes the case's argument if you specified `args`. Borrow its result with `&`
+  or `&mut` to reuse one input across calls. Mutations carry over to the next call. Take the
+  result by value to build a fresh input just before every call.
 
-For borrowed inputs, use `before = <path>` or `after = <path>` to run a step outside the
-measurement before or after each call. The step takes the same kind of reference as the
-benchmark. In the example, `Vec::clear` empties the buffer before every `append`.
+For borrowed inputs, use `before = <function>` or `after = <function>` to run a step outside
+the measurement before or after each call. The step takes the same kind of reference as the
+benchmark and returns nothing. In the example, a closure empties the buffer before every
+`append`. The path `Vec::clear` would do the same.
 
 Return the result you want to keep the optimizer from discarding. The harness passes the
 input and return value through `black_box` and calls the function through an opaque pointer.
-The result must own its data. The harness drops it after measurement and before the next
-call, so returning a guard releases it in time for the next call. Use `swole::black_box`
-inside the function for intermediate results that would otherwise go unused. If the compiled
-body just returns, `sim` fails with the benchmark's name. Pass constant inputs through
-`black_box` too, as the check cannot detect a computation folded to a constant.
+The result can own its data or, as in `split`, borrow from the input `setup` built. To
+borrow, name the result's type. An `impl Trait` result of a function that borrows its input
+must own its data, and edition 2024 needs `+ use<>` on it to say so. The harness drops the
+result after measurement and before the next call, so returning a guard releases it in time
+for the next call. Use `swole::black_box` inside the function for intermediate results that
+would otherwise go unused. If the compiled body just returns, `sim` fails with the
+benchmark's name. Pass constant inputs through `black_box` too, as the check cannot detect a
+computation folded to a constant.
 
 For `sim`, [read files and environment variables](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#what-a-benchmark-reads)
 in setup. Reading them in the measured call fails the run.

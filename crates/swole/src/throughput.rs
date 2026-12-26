@@ -47,11 +47,6 @@ pub fn items(n: impl TryInto<u64>) -> Throughput {
 	}
 }
 
-/// Give an untyped closure like `|s| s.len()` its parameter type.
-pub fn amount<A: Clone, N>(arg: &A, amount: impl FnOnce(A) -> N) -> N {
-	amount(arg.clone())
-}
-
 /// For a path like `str::len`, leave the call at the expansion site so Rust can
 /// coerce the argument (e.g. `&&str` to `&str`). A count takes precedence via
 /// the inherent method and doesn't even need the argument to be cloneable.

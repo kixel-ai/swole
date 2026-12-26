@@ -1,9 +1,9 @@
 //! The `#[bench]` attribute of swole: it keeps the function as written and
 //! registers it as a benchmark at link time. Its docs are the harness's.
 
-use proc_macro2::TokenStream;
-use quote::quote;
-use syn::{Error, Expr, FnArg, ItemFn, Path, Safety, Type};
+use proc_macro2::{TokenStream, TokenTree};
+use quote::{ToTokens, quote};
+use syn::{Error, Expr, FnArg, ItemFn, Safety, Type, TypeReference};
 
 /// See the [swole guide](https://docs.rs/swole/) for target setup and benchmark examples.
 #[proc_macro_attribute]
@@ -19,11 +19,11 @@ struct Options {
 	/// The arguments, one case each, as an expression a `for` loop takes.
 	args: Option<Expr>,
 	/// The function that builds the benchmark's input, from its argument when it has args.
-	setup: Option<Path>,
+	setup: Option<Expr>,
 	/// A step on setup's output before each call, neither counted nor timed.
-	before: Option<Path>,
+	before: Option<Expr>,
 	/// A step on setup's output after each call, neither counted nor timed.
-	after: Option<Path>,
+	after: Option<Expr>,
 	/// What each call processes, `bytes` or `items`, and how many: a count or, with args, a
 	/// function of the case's argument.
 	throughput: Option<(&'static str, Expr)>,
@@ -76,6 +76,51 @@ enum Pass {
 /// Whether `ty` names the harness's `Iterations`, which a benchmark that times itself takes.
 fn iterations(ty: &Type) -> bool {
 	matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.segments.last().is_some_and(|last| last.ident == "Iterations" && last.arguments.is_none()))
+}
+
+/// The reference `ty` is, through the parentheses or the invisible group a `macro_rules` type is in.
+fn reference(ty: &Type) -> Option<&TypeReference> {
+	match ty {
+		Type::Reference(reference) => Some(reference),
+		Type::Paren(inner) => reference(&inner.elem),
+		Type::Group(inner) => reference(&inner.elem),
+		_ => None,
+	}
+}
+
+/// Whether a type's tokens hold `impl`, a keyword only `impl Trait` puts there.
+fn names_impl(ty: TokenStream) -> bool {
+	ty.into_iter().any(|token| match token {
+		TokenTree::Group(group) => names_impl(group.stream()),
+		TokenTree::Ident(ident) => ident == "impl",
+		_ => false,
+	})
+}
+
+/// Whether calling `function` directly types it: a path or a typed closure, which also coerces what
+/// it takes, such as a `&&str` to the `&str` that `str::len` takes. A closure with a parameter of no
+/// type, or `_`, or `&_`, or an expression that makes the function, needs a helper's signature instead.
+fn direct(function: &Expr) -> bool {
+	match peel(function) {
+		Expr::Path(_) => true,
+		Expr::Closure(closure) => closure.inputs.iter().all(|input| match input {
+			syn::Pat::Type(typed) => {
+				let ty = reference(&typed.ty).map_or(&typed.ty, |reference| &reference.elem);
+				!matches!(**ty, Type::Infer(_))
+			}
+			_ => false,
+		}),
+		_ => false,
+	}
+}
+
+/// `expr` out of its parentheses, or the invisible group a `macro_rules` expression is in.
+fn peel(expr: &Expr) -> &Expr {
+	match expr {
+		Expr::Paren(inner) => peel(&inner.expr),
+		Expr::Group(inner) => peel(&inner.expr),
+		_ => expr,
+	}
 }
 
 fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -136,9 +181,10 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	}
 	// Without setup the argument moves in as args holds it, whatever its type; with setup,
 	// a reference borrows setup's output, which the harness drops after the count stops.
-	let pass = param.map(|param| match (&*param.ty, &options.setup) {
-		(Type::Reference(reference), Some(_)) if reference.mutability.is_some() => Pass::Mut,
-		(Type::Reference(_), Some(_)) => Pass::Shared,
+	let borrows = param.and_then(|param| reference(&param.ty));
+	let pass = param.map(|_| match (borrows, &options.setup) {
+		(Some(reference), Some(_)) if reference.mutability.is_some() => Pass::Mut,
+		(Some(_), Some(_)) => Pass::Shared,
 		_ => Pass::Value,
 	});
 	match (&param, &options.args, &options.setup) {
@@ -151,6 +197,15 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		(None, Some(args), None) => return refuse(args, "the benchmark takes no parameter for its argument"),
 		(None, _, Some(setup)) => return refuse(setup, "the benchmark takes no parameter for setup's output"),
 		_ => {}
+	}
+	if let (Some(reference), None) = (borrows, &options.setup)
+		&& reference.mutability.is_some()
+	{
+		return refuse(
+			reference,
+			"args without setup clones each argument and passes it by value, which `&mut` cannot take: \
+			 take the argument by value, or add `setup = ...` to build an input to borrow across calls",
+		);
 	}
 	for step in [&options.before, &options.after].into_iter().flatten() {
 		if timed.is_some() {
@@ -174,9 +229,14 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	// its own, as written: inlined, an input whose address escaped to `black_box` here would
 	// be reloaded around every `black_box` inside it. The pointer's parameter is the
 	// benchmark's own type, which an argument's literal would otherwise infer, such as `i32`
-	// for `[1000]`.
+	// for `[1000]`. Its return is too, which ties an output that borrows to the input of each
+	// call, as `_` cannot; only an `impl Trait`, which a pointer cannot name, is left to infer.
 	let abi = &sig.abi;
 	let types = typed.iter().map(|param| &param.ty);
+	let returns = match &sig.output {
+		syn::ReturnType::Type(arrow, ty) if names_impl(ty.to_token_stream()) => quote!(#arrow _),
+		output => quote!(#output),
+	};
 	let pointer = local("function");
 	let mut passed = Vec::new();
 	match &pass {
@@ -193,43 +253,78 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		.args
 		.as_ref()
 		.map(|_| quote!(::core::clone::Clone::clone(&#arg)));
-	let kept = options.args.as_ref().map(|_| &arg);
-	let step = |step: &Option<Path>| match (step, &pass) {
-		(Some(path), Some(Pass::Shared)) => quote!(#h::step(|#input: &mut _| #path(&*#input))),
-		(Some(path), _) => quote!(#h::step(|#input: &mut _| #path(#input))),
-		(None, _) => quote!(::core::option::Option::None),
+	// Called directly, a function coerces what it takes; otherwise a helper's signature types it.
+	let apply = |function: &Expr, taken: Option<TokenStream>| match taken {
+		Some(taken) if !direct(function) => quote!(#h::apply(#taken, #function)),
+		_ => quote!((#function)(#taken)),
 	};
-	let (before, after) = (step(&options.before), step(&options.after));
 	// Keep a borrowed input across calls. By value, keep the function that builds
 	// each input (or just clones the argument when there's no setup).
 	let (source, derived, declared) = (local("source"), local("derived"), local("declared"));
 	let setup = if let Some(setup) = &options.setup {
-		let ty = &*param.expect("a setup has a parameter").ty;
-		let make = match ty {
-			Type::Reference(reference) => {
-				let ty = &reference.elem;
-				quote!(#h::setup::<#ty, _>(move || #setup(#kept)).infer().kept())
-			}
-			_ => quote!(#h::setup::<#ty, _>(move || #setup(#taken)).infer().fresh()),
+		let make = if let Some(reference) = borrows {
+			let ty = &reference.elem;
+			let made = apply(setup, options.args.as_ref().map(|_| quote!(#arg)));
+			quote!(#h::setup::<#ty, _>(move || #made).infer().kept())
+		} else {
+			let ty = &*param.expect("a setup has a parameter").ty;
+			// Made once for every call, so one a block makes keeps its state.
+			let make = match &taken {
+				_ if direct(setup) => {
+					let made = apply(setup, taken.clone());
+					quote!(move || #made)
+				}
+				Some(taken) => {
+					let f = local("f");
+					quote!({
+						let mut #f = #h::typed(&#arg, #setup);
+						move || #f(#taken)
+					})
+				}
+				None => quote!(#setup),
+			};
+			quote!(#h::setup::<#ty, _>(#make).infer().fresh())
 		};
 		quote! {
 			use #h::IntoInput as _;
 			let (#derived, #source) = #make;
 		}
 	} else {
-		let cloned = taken.unwrap_or_else(|| quote!(()));
+		let cloned = taken.clone().unwrap_or_else(|| quote!(()));
 		quote! {
 			let #derived = ::core::option::Option::None;
 			let #source = move || #cloned;
 		}
 	};
+	let step = |step: &Option<Expr>| match (step, &pass) {
+		(Some(step), Some(Pass::Shared)) if direct(step) => {
+			quote!(#h::step(&#source, |#input: &mut _| (#step)(&*#input)))
+		}
+		(Some(step), Some(Pass::Shared)) => quote!(#h::step_shared(&#source, #step)),
+		(Some(step), _) if direct(step) => quote!(#h::step(&#source, |#input: &mut _| (#step)(#input))),
+		(Some(step), _) => quote!(#h::step(&#source, #step)),
+		(None, _) => quote!(::core::option::Option::None),
+	};
+	let (before_step, after_step) = (step(&options.before), step(&options.after));
+	let (before, after, measure) = (local("before"), local("after"), local("measure"));
 	let sampler = match (&pass, timed) {
 		(None, None) => quote!(#h::cloned(#source, move |()| #call)),
 		(None, Some(_)) => quote!(#h::fresh_timed(#source, move |(), #iterations| #call)),
 		(Some(Pass::Value), None) if options.setup.is_none() => quote!(#h::cloned(#source, move |#input| #call)),
 		(Some(Pass::Value), None) => quote!(#h::fresh(#source, move |#input| #call)),
 		(Some(Pass::Value), Some(_)) => quote!(#h::fresh_timed(#source, move |#input, #iterations| #call)),
-		(Some(_), None) => quote!(#h::kept(#source, move |#input: &mut _| #call, #before, #after)),
+		// The output may borrow from the input, so each closure ends with it, rather than return it.
+		(Some(_), None) => quote!({
+			let (#before, #after) = (#before_step, #after_step);
+			#h::kept(
+				#source,
+				#h::output_drop(|#input| #pointer(#input)),
+				move |#input: &mut _| #h::discard(#call),
+				move |#input: &mut _, #measure| #measure.run(|| #call),
+				#before,
+				#after,
+			)
+		}),
 		(Some(_), Some(_)) => quote!(#h::kept_timed(#source, move |#input: &mut _, #iterations| #call)),
 	};
 	// Evaluate an attribute before the selected case's setup takes the argument.
@@ -239,17 +334,10 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			// A closure with a parameter of no type, or `_`, learns it from the helper's signature;
 			// otherwise let Rust distinguish a count from a function, calling it here
 			// so the argument can coerce, e.g. from `&&str` to `&str` for `str::len`.
-			let mut closure = amount;
-			while let Expr::Paren(inner) = closure {
-				closure = &inner.expr;
-			}
-			let untyped = matches!(closure, Expr::Closure(closure)
-			if closure.inputs.iter().any(|input| match input {
-				syn::Pat::Type(typed) => matches!(*typed.ty, Type::Infer(_)),
-				_ => true,
-			}));
-			let amount = match &options.args {
-				Some(_) if untyped => quote!(#h::amount(&#arg, #amount)),
+			let amount = match taken {
+				Some(taken) if matches!(peel(amount), Expr::Closure(_)) && !direct(amount) => {
+					apply(amount, Some(taken))
+				}
 				Some(_) => {
 					let (f, value) = (local("f"), local("value"));
 					quote!({
@@ -292,7 +380,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 					module: ::core::module_path!(),
 					name: ::core::stringify!(#ident),
 					cases: || {
-						let #pointer = #ident as #abi fn(#(#types),*) -> _;
+						let #pointer = #ident as #abi fn(#(#types),*) #returns;
 						#cases
 					},
 				}
@@ -364,6 +452,16 @@ mod tests {
 				"which the benchmark must borrow",
 			),
 			("before = b", "fn f() {}", "which the benchmark must borrow"),
+			(
+				"args = [1]",
+				"fn f(a: &mut u8) {}",
+				"clones each argument and passes it by value, which `&mut` cannot take",
+			),
+			(
+				"args = [1], before = b",
+				"fn f(a: (&'static mut u8)) {}",
+				"add `setup = ...` to build an input to borrow",
+			),
 			("", "fn f(n: Iterations) {}", "returns the Duration they took"),
 			("", "fn f(n: Iterations) -> u64 {}", "returns the Duration they took"),
 			(
@@ -389,7 +487,7 @@ mod tests {
 		let kept = by("fn f(x: &mut X) {}");
 		assert!(
 			kept.contains(&format!(
-				"{h} kept (source , move | input : & mut _ | {h} black_box (function) ({h} black_box (& mut * input)) , :: core :: option :: Option :: None"
+"{h} kept (source , {h} output_drop (| input | function (input)) , move | input : & mut _ | {h} discard ({h} black_box (function) ({h} black_box (& mut * input))) , move | input : & mut _ , measure | measure . run (|| {h} black_box (function) ({h} black_box (& mut * input))) , before , after ,)"
 			)),
 			"{kept}"
 		);
@@ -410,14 +508,14 @@ mod tests {
 		);
 		assert!(arg.contains(&format!("(function) ({h} black_box (input))")), "{arg}");
 		let none = expands("", "extern \"C\" fn f() {}");
-		assert!(none.contains("function = f as extern \"C\" fn () -> _"), "{none}");
+		assert!(none.contains("function = f as extern \"C\" fn () ;"), "{none}");
 		// A borrowed input is set up once, from the argument itself.
 		let both = expands("args = SIZES, setup = s", "fn f(x: &X) {}");
-		assert!(both.contains("move || s (arg)) . infer () . kept ()"), "{both}");
+		assert!(both.contains("move || (s) (arg)) . infer () . kept ()"), "{both}");
 		// And by value, each call's from a clone of it.
 		let fresh = expands("args = SIZES, setup = s", "fn f(x: X) {}");
 		assert!(
-			fresh.contains("move || s (:: core :: clone :: Clone :: clone (& arg))) . infer () . fresh ()"),
+			fresh.contains("move || (s) (:: core :: clone :: Clone :: clone (& arg))) . infer () . fresh ()"),
 			"{fresh}"
 		);
 	}
@@ -425,11 +523,84 @@ mod tests {
 	#[test]
 	fn passes_steps_the_input_as_the_benchmark_borrows_it() {
 		let shared = expands("setup = s, before = b, after = a", "fn f(x: &X) {}");
-		assert!(shared.contains("step (| input : & mut _ | b (& * input))"), "{shared}");
-		assert!(shared.contains("step (| input : & mut _ | a (& * input))"), "{shared}");
+		assert!(
+			shared.contains("step (& source , | input : & mut _ | (b) (& * input))"),
+			"{shared}"
+		);
+		assert!(
+			shared.contains("step (& source , | input : & mut _ | (a) (& * input))"),
+			"{shared}"
+		);
 		let exclusive = expands("setup = s, before = b", "fn f(x: &mut X) {}");
 		assert!(
-			exclusive.contains("step (| input : & mut _ | b (input))"),
+			exclusive.contains("step (& source , | input : & mut _ | (b) (input))"),
+			"{exclusive}"
+		);
+	}
+
+	#[test]
+	fn points_to_a_function_that_returns_what_it_declares() {
+		for (item, pointer) in [
+			("fn f(x: &str) -> &str {}", "fn (& str) -> & str ;"),
+			("fn f(x: &[u8]) -> Vec<&[u8]> {}", "fn (& [u8]) -> Vec < & [u8] > ;"),
+			("fn f(x: &X) -> (u8, [impl Copy; 2]) {}", "fn (& X) -> _ ;"),
+		] {
+			let expanded = expands("setup = s", item);
+			assert!(
+				expanded.contains(&format!("let function = f as {pointer}")),
+				"{expanded}"
+			);
+		}
+	}
+
+	#[test]
+	fn types_a_closure_through_a_helper_unless_it_names_its_own() {
+		let h = ":: swole :: __private ::";
+		// Setup takes the argument itself for a borrowed input, and a clone for one moved in.
+		let kept = expands("args = [1], setup = | n | make(n)", "fn f(x: &X) {}");
+		assert!(
+			kept.contains(&format!(
+				"move || {h} apply (arg , | n | make (n))) . infer () . kept ()"
+			)),
+			"{kept}"
+		);
+		let fresh = expands("args = [1], setup = | n : _ | make(n)", "fn f(x: X) {}");
+		assert!(
+			fresh.contains(&format!(
+				"({{ let mut f = {h} typed (& arg , | n : _ | make (n)) ; move || f (:: core :: clone :: Clone :: clone (& arg)) }}) . infer () . fresh ()"
+			)),
+			"{fresh}"
+		);
+		let typed = expands("args = [1], setup = | n : u8 | make(n)", "fn f(x: &X) {}");
+		assert!(
+			typed.contains("move || (| n : u8 | make (n)) (arg)) . infer ()"),
+			"{typed}"
+		);
+		let made = expands("setup = { made() }", "fn f(x: X) {}");
+		assert!(made.contains("({ made () }) . infer () . fresh ()"), "{made}");
+		let reference = expands("setup = s, before = | x : &mut _ | x.go()", "fn f(x: &mut X) {}");
+		assert!(
+			reference.contains(&format!("{h} step (& source , | x : & mut _ | x . go ())")),
+			"{reference}"
+		);
+		let none = expands("setup = || make()", "fn f(x: &X) {}");
+		assert!(none.contains("move || (| | make ()) ()) . infer ()"), "{none}");
+
+		// A step is passed whole, so one a block makes keeps its state, and by the helper that
+		// types its parameter as the benchmark borrows it.
+		let steps = |item| expands("setup = s, before = | x | x.go(), after = { made() }", item);
+		let shared = steps("fn f(x: &X) {}");
+		assert!(
+			shared.contains(&format!(
+				"({h} step_shared (& source , | x | x . go ()) , {h} step_shared (& source , {{ made () }}))"
+			)),
+			"{shared}"
+		);
+		let exclusive = steps("fn f(x: &mut X) {}");
+		assert!(
+			exclusive.contains(&format!(
+				"({h} step (& source , | x | x . go ()) , {h} step (& source , {{ made () }}))"
+			)),
 			"{exclusive}"
 		);
 	}

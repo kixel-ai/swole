@@ -1425,10 +1425,14 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 			"alone",
 			"borrowed",
 			"dropped",
+			"fields[64]",
 			"generic[4000]",
 			"handed",
 			"inner::nested[a]",
 			"inner::nested[bc]",
+			"logged",
+			"parsed",
+			"seeded[1]",
 			"sized[1000]",
 			"sized[2000]",
 			"sized[4000]",
@@ -1469,6 +1473,11 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	near("unstable[8000]", 8 * alone);
 	near("borrowed", alone);
 	near("dropped", alone);
+	// An output that borrows drops uncounted too, and an inline step goes uncounted as a named one.
+	near("parsed", alone);
+	near("fields[64]", alone);
+	near("logged", alone);
+	near("seeded[1]", alone);
 	near("generic[4000]", alone);
 	near("word[word]", alone);
 	near("stepped", alone);

@@ -3,7 +3,7 @@
 //! whose own work must go uncounted, across a sleep, on another thread, and timing itself, some declaring what each call processes.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use swole::{Iterations, bench};
@@ -90,6 +90,66 @@ fn touch(heavy: &mut Heavy) {
 #[bench(setup = heavy, before = touch, after = touch)]
 fn stepped(heavy: &mut Heavy) -> u64 {
 	spin(1000) + heavy.0[0]
+}
+
+/// Counts as `alone` does, its output borrowing from the `String` its setup built. With nothing to
+/// drop, a sample's calls share one clock.
+#[bench(setup = || String::from("a word"))]
+fn parsed(text: &str) -> &str {
+	&text[(spin(1000) & 1) as usize..]
+}
+
+/// Slices of an input, which cost a million iterations to drop.
+struct Fields<'a>(Vec<&'a [u8]>);
+
+impl Drop for Fields<'_> {
+	fn drop(&mut self) {
+		black_box(&self.0);
+		spin(1_000_000);
+	}
+}
+
+/// Counts as `alone` does, but for its vector: the slices drop before the next call, uncounted.
+#[bench(args = [64], setup = |len| vec![b','; len])]
+fn fields(line: &[u8]) -> Fields<'_> {
+	spin(1000);
+	Fields(line.chunks(32).collect())
+}
+
+/// Counts as `alone` does: neither closure around it counts, and the first keeps its state from one
+/// call to the next.
+#[bench(
+	setup = || vec![0],
+	before = {
+		let mut calls = 0;
+		move |log| {
+			assert_eq!(log[0], calls);
+			calls += 1;
+			spin(1_000_000);
+		}
+	},
+	after = |_: &mut [u64]| {
+		spin(1_000_000);
+	},
+)]
+fn logged(log: &mut [u64]) -> &mut u64 {
+	spin(1000);
+	log[0] += 1;
+	&mut log[0]
+}
+
+/// Counts as `alone` does, its setup keeping state too: each input is greater than the last.
+#[bench(args = [1], setup = {
+	let mut seed = 0;
+	move |step| {
+		seed += step;
+		seed
+	}
+})]
+fn seeded(seed: u64) -> u64 {
+	static LAST: AtomicU64 = AtomicU64::new(0);
+	assert!(LAST.swap(seed, Ordering::Relaxed) < seed);
+	spin(1000)
 }
 
 /// Counts near `alone`, called for one iteration: its clock's reads count too.

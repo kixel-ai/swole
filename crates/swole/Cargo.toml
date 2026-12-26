@@ -35,6 +35,11 @@ name = "recorded"
 harness = false
 name = "hardware"
 
+# Each shape of function, borrow, and closure the attribute takes.
+[[bench]]
+harness = false
+name = "shapes"
+
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.

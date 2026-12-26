@@ -10,7 +10,8 @@ pub use core::hint::black_box;
 /// Registers a free function as a benchmark that [`main`] runs.
 ///
 /// Use `args` to run one case per argument and `setup` to build its input outside the measurement.
-/// If the function borrows that input, `before` and `after` can reset it between calls.
+/// If the function borrows that input, its return value can borrow from it too, and `before` and
+/// `after` can reset it between calls. Each takes a function's name or an inline closure.
 /// Declare `bytes` or `items` per call to report throughput. If the count depends on the input,
 /// return it from setup with [`with_bytes`] or [`with_items`].
 ///
@@ -849,7 +850,7 @@ pub mod __private {
 	pub use inventory;
 
 	use crate::Iterations;
-	pub use crate::throughput::{Amount, ByArg, IntoInput, Throughput, amount, bytes, items, setup};
+	pub use crate::throughput::{Amount, ByArg, IntoInput, Throughput, bytes, items, setup};
 
 	/// One `#[bench]` function, registered at link time.
 	pub struct Bench {
@@ -920,6 +921,29 @@ pub mod __private {
 			declared,
 			build: Box::new(build),
 		}
+	}
+
+	/// Calls `f` with `arg`, which gives a closure such as `|s| s.len()` its parameter's type, as
+	/// calling the closure directly would not.
+	pub fn apply<A, T>(arg: A, f: impl FnOnce(A) -> T) -> T {
+		f(arg)
+	}
+
+	/// Returns `f`, its parameter typed as `_arg` is, to call more than once.
+	pub fn typed<A, T, F: FnMut(A) -> T>(_arg: &A, f: F) -> F {
+		f
+	}
+
+	/// Whether what `call` returns needs dropping, without calling it. It names no lifetime, so
+	/// the output may borrow from the input, which [`Kept`] cannot say of a type of its own.
+	pub fn output_drop<A, O>(_call: impl FnOnce(A) -> O) -> bool {
+		std::mem::needs_drop::<O>()
+	}
+
+	/// Keeps the optimizer from discarding an output with nothing to drop.
+	#[inline(always)]
+	pub fn discard<O>(output: O) {
+		black_box(output);
 	}
 
 	inventory::collect!(Bench);
@@ -1276,6 +1300,46 @@ pub mod __private {
 		u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 	}
 
+	/// What brackets one call. The call's output may borrow from its input, so it never leaves
+	/// [`Measure::run`], which drops it once the bracket has closed.
+	#[derive(Clone, Copy)]
+	pub enum Measure<'a> {
+		/// The meter's requests, which count the call to the benchmark at this entry address.
+		Count(&'a Meter, usize),
+		/// The clock.
+		Time,
+		/// The clock and a profile's events.
+		Profile,
+	}
+
+	impl Measure<'_> {
+		/// Runs `call` once, returning the time it took, or none when it is counted instead.
+		#[inline(always)]
+		pub fn run<O>(self, call: impl FnOnce() -> O) -> Duration {
+			match self {
+				Self::Count(meter, entry) => {
+					meter.start_fn(entry);
+					let output = black_box(call());
+					meter.stop();
+					drop(output);
+					Duration::ZERO
+				}
+				Self::Time => timed_call::<false, _>(call),
+				Self::Profile => timed_call::<true, _>(call),
+			}
+		}
+	}
+
+	/// Times one call, dropping its output once the clock has stopped.
+	#[inline(always)]
+	fn timed_call<const PROFILED: bool, O>(call: impl FnOnce() -> O) -> Duration {
+		let start = clock::<PROFILED>();
+		let output = black_box(call());
+		let elapsed = since::<PROFILED>(start);
+		drop(output);
+		elapsed
+	}
+
 	/// A benchmark whose every call takes an input of its own, which `make` builds before the
 	/// count or the clock starts, or none.
 	struct Fresh<M, F> {
@@ -1289,10 +1353,7 @@ pub mod __private {
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
 		fn count(&mut self, meter: &Meter, entry: usize) {
 			let input = (self.make)();
-			meter.start_fn(entry);
-			let output = black_box((self.call)(input));
-			meter.stop();
-			drop(output);
+			Measure::Count(meter, entry).run(|| (self.call)(input));
 		}
 
 		fn window(&self) -> Window {
@@ -1337,10 +1398,7 @@ pub mod __private {
 			let mut total = Duration::ZERO;
 			for _ in 0..iterations {
 				let input = (self.make)();
-				let start = clock::<PROFILED>();
-				let output = black_box((self.call)(input));
-				total += since::<PROFILED>(start);
-				drop(output);
+				total += timed_call::<PROFILED, _>(|| (self.call)(input));
 			}
 			nanos(total)
 		}
@@ -1348,9 +1406,15 @@ pub mod __private {
 
 	/// A benchmark that borrows one input, built once, across every call, with steps on it
 	/// before and after each call that neither the count nor the clock sees.
-	struct Kept<I, F> {
+	struct Kept<I, F, M> {
 		input: I,
+		/// Whether an output needs dropping, which only the benchmark's own signature tells.
+		output_drop: bool,
+		/// Calls the benchmark and discards its output, for a loop under one clock.
 		call: F,
+		/// Calls the benchmark within the bracket it is given, a closure apart from `call` so that
+		/// loop never branches on a bracket.
+		measured: M,
 		before: Option<Step<I>>,
 		after: Option<Step<I>>,
 	}
@@ -1358,25 +1422,16 @@ pub mod __private {
 	/// A step on a kept input between calls.
 	type Step<I> = Box<dyn FnMut(&mut I)>;
 
-	impl<I, O, F: FnMut(&mut I) -> O> Sampler for Kept<I, F> {
+	impl<I, F: FnMut(&mut I), M: FnMut(&mut I, Measure) -> Duration> Sampler for Kept<I, F, M> {
 		fn count(&mut self, meter: &Meter, entry: usize) {
-			if let Some(before) = &mut self.before {
-				before(&mut self.input);
-			}
-			meter.start_fn(entry);
-			let output = black_box((self.call)(&mut self.input));
-			meter.stop();
-			drop(output);
-			if let Some(after) = &mut self.after {
-				after(&mut self.input);
-			}
+			self.once(Measure::Count(meter, entry));
 		}
 
 		fn window(&self) -> Window {
 			let reasons = CallReasons::EMPTY
 				.with(CallReasons::BEFORE, self.before.is_some())
 				.with(CallReasons::AFTER, self.after.is_some())
-				.with(CallReasons::OUTPUT_DROP, std::mem::needs_drop::<O>());
+				.with(CallReasons::OUTPUT_DROP, self.output_drop);
 			if reasons.is_empty() {
 				Window::Sample
 			} else {
@@ -1393,31 +1448,36 @@ pub mod __private {
 		}
 	}
 
-	impl<I, O, F: FnMut(&mut I) -> O> Kept<I, F> {
+	impl<I, F: FnMut(&mut I), M: FnMut(&mut I, Measure) -> Duration> Kept<I, F, M> {
+		/// Runs one call within `measure`, between its steps.
+		#[inline(always)]
+		fn once(&mut self, measure: Measure) -> Duration {
+			if let Some(before) = &mut self.before {
+				before(&mut self.input);
+			}
+			let elapsed = (self.measured)(&mut self.input, measure);
+			if let Some(after) = &mut self.after {
+				after(&mut self.input);
+			}
+			elapsed
+		}
+
 		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
 		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
 			if self.window() == Window::Sample {
 				// No step and nothing to drop, so one clock around every call.
 				let start = clock::<PROFILED>();
 				for _ in 0..iterations {
-					black_box((self.call)(&mut self.input));
+					(self.call)(&mut self.input);
 				}
 				return nanos(since::<PROFILED>(start));
 			}
 			// A step or a drop between calls, so a clock around each call: no output, such as a
 			// lock's guard, is still held when the next call runs.
+			let measure = if PROFILED { Measure::Profile } else { Measure::Time };
 			let mut total = Duration::ZERO;
 			for _ in 0..iterations {
-				if let Some(before) = &mut self.before {
-					before(&mut self.input);
-				}
-				let start = clock::<PROFILED>();
-				let output = black_box((self.call)(&mut self.input));
-				total += since::<PROFILED>(start);
-				drop(output);
-				if let Some(after) = &mut self.after {
-					after(&mut self.input);
-				}
+				total += self.once(measure);
 			}
 			nanos(total)
 		}
@@ -1495,16 +1555,22 @@ pub mod __private {
 		})
 	}
 
-	/// A benchmark that borrows `input` across every call, with optional steps between calls.
-	pub fn kept<I: 'static, O: 'static>(
+	/// A benchmark that borrows `input` across every call, with optional steps between calls:
+	/// `call` discards an output, and `measured` runs within a bracket one that may need dropping,
+	/// as `output_drop` says. Neither returns it, since it may borrow from `input`.
+	pub fn kept<I: 'static>(
 		input: I,
-		call: impl FnMut(&mut I) -> O + 'static,
+		output_drop: bool,
+		call: impl FnMut(&mut I) + 'static,
+		measured: impl FnMut(&mut I, Measure) -> Duration + 'static,
 		before: Option<Step<I>>,
 		after: Option<Step<I>>,
 	) -> Box<dyn Sampler> {
 		Box::new(Kept {
 			input,
+			output_drop,
 			call,
+			measured,
 			before,
 			after,
 		})
@@ -1526,9 +1592,15 @@ pub mod __private {
 		Box::new(KeptTimed { input, call })
 	}
 
-	/// A step on a kept input between calls, boxed.
-	pub fn step<I>(step: impl FnMut(&mut I) + 'static) -> Option<Step<I>> {
+	/// A step on a kept input between calls, boxed. `_input` gives a closure such as
+	/// `|b| b.clear()` its parameter's type.
+	pub fn step<I>(_input: &I, step: impl FnMut(&mut I) + 'static) -> Option<Step<I>> {
 		Some(Box::new(step))
+	}
+
+	/// The same for a step that takes the input by shared reference, as its benchmark does.
+	pub fn step_shared<I>(input: &I, mut step: impl FnMut(&I) + 'static) -> Option<Step<I>> {
+		self::step(input, move |input: &mut I| step(input))
 	}
 
 	/// Whether `path`, a `file!()`, is relative, so a benchmark's name holds no host's path.
@@ -1626,9 +1698,7 @@ mod tests {
 	use std::rc::Rc;
 	use std::time::Duration;
 
-	use super::__private::{
-		Bench, Meter, Sampler, cloned, each, fresh, fresh_timed, kept, kept_timed, relative, single, step,
-	};
+	use super::__private::{Bench, Meter, Sampler, cloned, each, fresh, fresh_timed, kept_timed, relative, single};
 	use super::*;
 
 	#[test]
@@ -1710,6 +1780,33 @@ mod tests {
 				.to_string(),
 			"own"
 		);
+	}
+
+	/// A step between calls, boxed.
+	type Step<I> = Box<dyn FnMut(&mut I)>;
+
+	/// [`__private::kept`] as `#[bench]` calls it, from the one closure both of its own run.
+	fn kept<I: 'static, O: 'static>(
+		input: I,
+		call: impl FnMut(&mut I) -> O + 'static,
+		before: Option<Step<I>>,
+		after: Option<Step<I>>,
+	) -> Box<dyn Sampler> {
+		let call = Rc::new(RefCell::new(call));
+		let measured = call.clone();
+		__private::kept(
+			input,
+			std::mem::needs_drop::<O>(),
+			move |input| __private::discard(call.borrow_mut()(input)),
+			move |input, measure| measure.run(|| measured.borrow_mut()(input)),
+			before,
+			after,
+		)
+	}
+
+	/// A step whose closure names its input's type.
+	fn step<I>(step: impl FnMut(&mut I) + 'static) -> Option<Step<I>> {
+		Some(Box::new(step))
 	}
 
 	fn nothing() -> Box<dyn Sampler> {

@@ -1121,8 +1121,8 @@ value included: the bytes it allocated less every byte it freed, blocks from its
 so a setup structure the call regrows counts only its growth, and a call that frees more than it
 keeps, such as one that drops its input, reads negative; and `setup_bytes`, the heap the call
 starts with that the process did not hold before the case's setup: the same net change, from just
-before the setup to just before the call, so it holds the input the call reads, whatever steps
-and the uncounted call before it left, and whatever else the process keeps from then, such as a
+before the setup to just before the call, so it holds the input the call reads, what a
+`before` or `after` closure captures, whatever steps and the uncounted call before it left, and whatever else the process keeps from then, such as a
 thread's, but not an arg's own heap, which swole builds as it lists the cases. A benchmark that defers its frees, as an epoch-based collector does, flushes them
 inside the call for them to count. Each process that counts them sets the benchmark up and
 calls it twice, and counts allocations during the second call, so neither

@@ -131,10 +131,14 @@ fn times_each_harness_benchmark() {
 			"alone",
 			"borrowed",
 			"dropped",
+			"fields[64]",
 			"generic[4000]",
 			"handed",
 			"inner::nested[a]",
 			"inner::nested[bc]",
+			"logged",
+			"parsed",
+			"seeded[1]",
 			"sized[1000]",
 			"sized[2000]",
 			"sized[4000]",
@@ -228,6 +232,21 @@ fn times_each_harness_benchmark() {
 		row("dropped")["windows"],
 		serde_json::json!({"head": {"window": "call", "reasons": ["output_drop"]}})
 	);
+	// An output that borrows from the input still says whether it needs dropping.
+	assert_eq!(
+		row("parsed")["windows"],
+		serde_json::json!({"head": {"window": "sample"}})
+	);
+	assert_eq!(
+		row("fields[64]")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["output_drop"]}})
+	);
+	assert_eq!(
+		row("logged")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["before", "after"]}})
+	);
+	// Each drop's million spins, a thousand times the call's, are outside its clock.
+	assert!(time("fields[64]") < 100.0 * time("alone"), "{times:?}");
 	assert_eq!(
 		row("generic[4000]")["windows"],
 		serde_json::json!({"head": {"window": "call", "reasons": ["setup"]}})
