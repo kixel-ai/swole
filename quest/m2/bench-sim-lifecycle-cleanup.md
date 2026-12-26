@@ -4,7 +4,7 @@
 
 Error returns and `SIGINT`/`SIGTERM` interruptions across `swole bench`, `swole sim`, `swole inspect`, and `swole compare` terminate child processes cleanly, remove `/tmp/swole-*` and compare scratch indexes, recover partial compare worktrees, write `--out`/`--report` atomically, and never deadlock forked children in the heap preload.
 
-Non-goals: introducing arbitrary execution timeouts; modifying `cores.rs`'s existing `/dev/shm/swole-bench.lock` wait notice or `0o644` permissions; adding defensive overflow checks to `dlsym` bootstrap allocation or rewriting worker thread panic handling; modifying `sim` fingerprints or `threads.so` bytes; changing `compare`'s worktree-sharing cache key (owned by [compare-shared-worktree](/quest/m2/compare-shared-worktree.md)).
+Non-goals: introducing arbitrary execution timeouts; modifying `cores.rs`'s existing `/dev/shm/swole-bench.lock` wait notice or `0o644` permissions; adding defensive overflow checks to `dlsym` bootstrap allocation or rewriting worker thread panic handling; modifying `sim` fingerprints or `threads.so` bytes; changing `compare`'s worktree-sharing cache key.
 
 ## Plan
 
@@ -25,7 +25,3 @@ Implementation guidance:
   - Register `__register_atfork` (calling `TABLE.forked()`, already implemented in `lock.rs`) in `preload.rs`'s `--cfg heap` init so a multithreaded benchmark that forks while another thread holds `allocs::TABLE` cannot deadlock in the child.
   - Verify `threads.so` stays byte-identical (since `heap` changes touch only `heap-threads.so`, which `sim` does not use).
 - **Tests:** Add unit and integration tests for `bench::Process` drop cleanup on error, partial compare worktree recovery (directory without `.git`), scratch index cleanup on git failure, atomic metrics write, and multithreaded `fork()` under the heap preload.
-
-## Related
-
-- [compare-shared-worktree](/quest/m2/compare-shared-worktree.md) - shares `compare.rs`

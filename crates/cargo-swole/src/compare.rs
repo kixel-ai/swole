@@ -20,6 +20,8 @@ struct Repo {
 impl Repo {
 	fn open(base: &str) -> Result<Self, String> {
 		let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+		// Git can print the common directory relative to the invocation directory.
+		let common = PathBuf::from(git(Path::new("."), &["rev-parse", "--git-common-dir"])?);
 		// Where the run is within the repository, so both sides run from the same place in the worktree.
 		let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
 		let sha = git(
@@ -31,10 +33,8 @@ impl Repo {
 				&format!("{base}^{{commit}}"),
 			],
 		)?;
-		let real = top
-			.canonicalize()
-			.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
-		let tree = worktree(&real)?;
+		let real = canonical(&top)?;
+		let tree = worktree(&real, &canonical(&common)?)?;
 		Ok(Self {
 			top,
 			real,
@@ -46,10 +46,19 @@ impl Repo {
 
 	/// Locks the shared worktree so another compare or time of this repository waits.
 	fn lock(&self) -> Result<std::fs::File, String> {
-		let lock = self.tree.with_extension("lock");
-		let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-		lock.lock()
-			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+		use std::fs::TryLockError;
+
+		let path = self.tree.with_added_extension("lock");
+		let lock = std::fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+		match lock.try_lock() {
+			Ok(()) => Ok(()),
+			Err(TryLockError::WouldBlock) => {
+				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
+				lock.lock()
+			}
+			Err(TryLockError::Error(e)) => Err(e),
+		}
+		.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
 		Ok(lock)
 	}
 }
@@ -65,7 +74,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	// long it waits for the lock or the base takes to count.
 	let head = snapshot(
 		&repo.top,
-		&repo.tree.with_extension(format!("index-{}", std::process::id())),
+		&repo.tree.with_added_extension(format!("index-{}", std::process::id())),
 	)?;
 	let lock = repo.lock()?;
 	let Repo {
@@ -86,7 +95,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		&sha[..12.min(sha.len())],
 		tree.display()
 	);
-	let picked = pick(&dir, &both, &args, base)?;
+	let picked = pick(&dir, &both, &args, base, Some(&tree))?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
 	let mut before = count(&dir, &both, &counter, &picked, base)?;
 	checkout(&top, &tree, &head)?;
@@ -95,7 +104,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		&head[..12.min(head.len())],
 		tree.display()
 	);
-	let head_picked = pick(&dir, &both, &args, "the working tree")?;
+	let head_picked = pick(&dir, &both, &args, "the working tree", Some(&tree))?;
 	neither(base, &picked, &head_picked)?;
 	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
 	drop(lock);
@@ -209,9 +218,9 @@ impl Checkout {
 	/// working tree's those of `options`, as compare selects each side.
 	pub fn select(&self, options: &Options) -> Result<Sides, String> {
 		let (base, head) = (parse(&self.options.cargo)?, parse(&options.cargo)?);
-		let before = pick(&self.dir, &self.options, &base, &self.base)?;
+		let before = pick(&self.dir, &self.options, &base, &self.base, None)?;
 		// The run's own directory is the working tree's whether or not Git tracks it yet.
-		let after = pick_in(Path::new("."), options, &head, "the working tree")?;
+		let after = pick_in(Path::new("."), options, &head, "the working tree", None)?;
 		neither(&self.base, &before, &after)?;
 		Ok(Sides {
 			base: before.args,
@@ -725,7 +734,7 @@ fn activated(member: &Member, name: &str, kept: &[&str], all: bool, no_default: 
 /// What the side checked out under `dir`, which the log calls `side`, builds of `args`, the Cargo
 /// args of `options`: what its workspace has of them, from its metadata, which Cargo reads in
 /// milliseconds.
-fn pick(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Selection, String> {
+fn pick(dir: &Path, options: &Options, args: &[Arg], side: &str, sim_tree: Option<&Path>) -> Result<Selection, String> {
 	if !options.programs.is_empty() {
 		return Ok(Selection {
 			args: Some(options.cargo.clone()),
@@ -740,11 +749,17 @@ fn pick(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Selec
 	if !dir.exists() || git(dir, &["ls-tree", "HEAD", "--", "."])?.is_empty() {
 		return none(args, side, dir.display().to_string());
 	}
-	pick_in(dir, options, args, side)
+	pick_in(dir, options, args, side, sim_tree)
 }
 
 /// What the side in `dir`, which has that directory, builds of `args`, as `pick` says.
-fn pick_in(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Selection, String> {
+fn pick_in(
+	dir: &Path,
+	options: &Options,
+	args: &[Arg],
+	side: &str,
+	sim_tree: Option<&Path>,
+) -> Result<Selection, String> {
 	// A manifest only one side has selects nothing on the other.
 	if let Some(manifest) = crate::cargo::manifest_path(&options.cargo).filter(|manifest| !dir.join(manifest).exists())
 	{
@@ -756,7 +771,15 @@ fn pick_in(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Se
 		dependencies: None,
 		enabled: None,
 	};
-	let selection = select(args, &crate::cargo::members(dir, &options.cargo)?, &mut cargo)?;
+	let mut selection = select(args, &crate::cargo::members(dir, &options.cargo)?, &mut cargo)?;
+	// A nested workspace shares bench and inspect's target unless the caller chose another
+	// directory, for instance to keep instruction builds separate.
+	if let Some(tree) = sim_tree
+		&& let Some(args) = &mut selection.args
+		&& !crate::cargo::configured_target_dir(dir, &options.cargo)?
+	{
+		args.insert(0, format!("--target-dir={}", tree.join("target").display()));
+	}
 	for lacked in &selection.lacks {
 		match selection.unmet.get(lacked) {
 			Some(off) => eprintln!(
@@ -915,25 +938,39 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 	Ok(())
 }
 
-/// Where the worktree both sides of a compare of the repository at `top` count in lives: in the
-/// user's cache, outside the repository, since Cargo reads every `.cargo/config.toml` above
-/// where it builds, and only each side's own may configure its build. `top` is canonical.
-fn worktree(top: &Path) -> Result<PathBuf, String> {
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+	path.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+}
+
+/// All linked worktrees share Git's common directory, so it identifies the repository even
+/// after the caller's checkout goes away. A bare repository is its own common directory.
+fn worktree(top: &Path, common: &Path) -> Result<PathBuf, String> {
+	let repo = if common.ends_with(".git") {
+		common.parent().expect("a .git directory has a parent")
+	} else {
+		common
+	};
 	let cache = crate::cache()?;
-	if cache
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?
-		.starts_with(top)
-	{
+	// Cargo reads every .cargo/config.toml above the build, including one in either checkout.
+	let real = canonical(&cache)?;
+	if real.starts_with(top) || real.starts_with(repo) {
 		return Err(format!(
 			"the cache {} is inside the repository, where its .cargo/config.toml would configure the base: point XDG_CACHE_HOME outside it",
 			cache.display()
 		));
 	}
 	let mut hash = Fnv::default();
-	hash.write(&top.to_string_lossy());
-	let name = top.file_name().map_or("repo".into(), |name| name.to_string_lossy());
-	Ok(cache.join(format!("{name}-{:012x}", hash.0 >> 16)))
+	hash.bytes(common.as_os_str().as_encoded_bytes());
+	let name = repo.file_name().map_or("repo".into(), |name| name.to_string_lossy());
+	let name = format!("{name}-{:012x}", hash.0 >> 16);
+	// The cached checkout itself now has the same key. Never force-checkout over the caller.
+	let entry = real.join(&name);
+	let entry = if entry.exists() { canonical(&entry)? } else { entry };
+	if top.starts_with(&entry) {
+		return Err("cannot compare from inside the cached worktree: run from another checkout".to_owned());
+	}
+	Ok(cache.join(name))
 }
 
 /// `args` for compare's worktree: an absolute `--manifest-path` in the repository at `top`
@@ -977,13 +1014,10 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 				.ancestors()
 				.find(|dir| dir.exists())
 				.ok_or_else(|| format!("cannot locate --manifest-path {}", path.display()))?;
-			let canonical = existing
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve {}: {e}", existing.display()))?
-				.join(
-					path.strip_prefix(existing)
-						.expect("an ancestor prefixes its descendant"),
-				);
+			let canonical = canonical(existing)?.join(
+				path.strip_prefix(existing)
+					.expect("an ancestor prefixes its descendant"),
+			);
 			let path = path.display();
 			let relative = canonical.strip_prefix(top).map_err(|_| {
 				format!("--manifest-path {path} is outside the repository, so compare would count it twice")
@@ -1021,6 +1055,11 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 		// Forget a worktree whose directory a cache cleanup removed, so it can be added again.
 		git(top, &["worktree", "prune"])?;
 		git(top, &["worktree", "add", "--quiet", "--detach", path, sha])?;
+	}
+	// Git copies the first caller's sparse patterns on add. Disable them only when active:
+	// disabling unconditionally would enable extensions.worktreeConfig for ordinary repos.
+	if git(tree, &["config", "--bool", "--default", "false", "core.sparseCheckout"])? == "true" {
+		git(tree, &["sparse-checkout", "disable"])?;
 	}
 	if tree.join(".gitmodules").exists() {
 		git(tree, &["submodule", "update", "--quiet", "--init", "--recursive"])?;

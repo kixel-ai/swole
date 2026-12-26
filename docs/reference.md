@@ -749,9 +749,16 @@ series.
 
 ## Compare
 
-`swole sim <base>` counts `<base>` and the working tree in one worktree kept under
-`~/.cache/swole` (or `$XDG_CACHE_HOME`), each from the directory there that matches where
-it runs, and print a Markdown table of each benchmark's base, head, and change, the largest
+All checkouts linked to one Git repository share a single compare worktree under
+`~/.cache/swole` (or `$XDG_CACHE_HOME/swole`), keyed by Git's common directory.
+`sim` builds both sides there, while `bench` and `inspect` build only the base there.
+Cargo builds there share its top-level `target/` even for nested workspaces. A `sim` comparison
+honors `--target-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and Cargo's `build.target-dir`
+setting. Keep the cache outside both the main checkout and the one you run from so Cargo cannot
+inherit either one's `.cargo/config.toml`.
+
+`swole sim <base>` counts `<base>` and the working tree from the same relative directory
+in that worktree and prints a Markdown table of each benchmark's base, head, and change, the largest
 changes first, then the benchmarks one side has, then those that held, with the [likely
 cause](#diagnostics) beside each regression; then one of every other measure that moved: for
 `sim`, each [simulated event](#simulated-cycles) and the estimated cycles, whose change moves a
@@ -767,9 +774,8 @@ both checkouts [paired](#bench). Both sides' harness targets must speak the runn
 [What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
 fails the run (a base on an unreleased Git revision between raises is not caught). One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
-each and moves neither count. The worktree sits outside the repository, so no
-`.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
-warm for the next side and the next compare: the head rebuilds only what differs from the base.
+each and moves neither count. The worktree keeps build products for the next side and the
+next compare, so the head rebuilds only what differs from the base.
 It first snapshots the working tree as a commit on `HEAD`, through an index of its own, so the
 caller's index and stash stay as they were: every tracked file as it is on disk, staged or not,
 and every untracked one Git does not ignore. An ignored file the caller has, such as a local
@@ -803,8 +809,9 @@ names, counts none, and its benchmarks read as added or removed. A selector neit
 fails, as does one compare cannot resolve by name alone, such as `name@1.0` or a glob, and a
 `--features package/feature` under Cargo's resolver 1, which also applies it to the current
 package.
-Another compare of the same repository waits, on a lock beside the worktree, until this one
-has counted both sides.
+The cached worktree checks out every tracked file even if its first caller uses sparse checkout.
+Another comparison of the same repository names the lock beside the worktree and waits until
+this one has counted both sides.
 
 ## Capabilities
 

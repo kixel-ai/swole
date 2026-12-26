@@ -25,7 +25,3 @@ Implementation guidance:
 ## Closes
 
 - [#440](https://github.com/kixel-ai/swole/issues/440)
-
-## Related
-
-- [compare-shared-worktree](/quest/m2/compare-shared-worktree.md) - shared compare worktree handling in `compare.rs`

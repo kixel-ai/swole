@@ -151,9 +151,9 @@ usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
 
 sim counts each benchmark under SwoleSim, the same on any host that shares its
 fingerprint; bench times each by wall clock, with basic perf counters on x86_64 Linux. With
-<base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help), and check
-builds and lints them as test does without running any (swole check --help). doctor
+<base>, a commit, each measures <base> too and prints each change. Comparisons share one
+worktree per Git repository under ~/.cache/swole. test runs the workspace's tests instead
+(swole test --help), and check builds and lints them without running any (swole check --help). doctor
 reports what this host lets swole measure and test, and how to grant what it lacks; a run this
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 

@@ -3,7 +3,7 @@
 // SwoleSim, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common;
@@ -43,8 +43,7 @@ fn swole(dir: &Path) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	command
 		.current_dir(dir.join("repo"))
-		// The base's worktree, outside the scratch repository, and one target directory both
-		// sides share, so the harness builds once.
+		// The base's worktree and the working tree's build products stay outside the repository.
 		.env("XDG_CACHE_HOME", dir.join("cache"))
 		.env("CARGO_TARGET_DIR", dir.join("target"))
 		.env("CARGO_NET_OFFLINE", "true");
@@ -110,6 +109,132 @@ fn commit_base(repo: &Path) {
 			"base",
 		],
 	);
+}
+
+#[test]
+fn linked_worktrees_share_one_compare_checkout_and_target() {
+	let dir = scratch("compare-shared");
+	let repo = dir.join("repo");
+	workspace(&repo.join("rs"));
+	std::fs::write(repo.join("rs/benches/loops.rs"), target(false)).unwrap();
+	std::fs::create_dir(repo.join("other")).unwrap();
+	std::fs::write(repo.join("other/input"), "data").unwrap();
+	commit_base(&repo);
+	let first = dir.join("first");
+	let second = dir.join("second");
+	for caller in [&first, &second] {
+		git(&repo, &["worktree", "add", "--detach", caller.to_str().unwrap()]);
+	}
+	git(&first, &["sparse-checkout", "set", "--cone", "rs"]);
+
+	let compare = |caller: &Path, args: &[&str], cargo: &[&str]| {
+		let out = swole(&dir)
+			.current_dir(caller.join("rs"))
+			.env_remove("CARGO_TARGET_DIR")
+			.env_remove("CARGO_BUILD_TARGET_DIR")
+			.args(args)
+			.args(["HEAD", "--", "--manifest-path"])
+			.arg(caller.join("rs/Cargo.toml"))
+			.args(cargo)
+			.output()
+			.unwrap();
+		assert!(
+			out.status.success(),
+			"{args:?}: {}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+	};
+	compare(&first, &["sim"], &[]);
+	let cache = dir.join("cache/swole").canonicalize().unwrap();
+	let cached = || {
+		git(&repo, &["worktree", "list", "--porcelain", "-z"])
+			.split('\0')
+			.filter_map(|entry| entry.strip_prefix("worktree "))
+			.map(PathBuf::from)
+			.filter(|path| path.starts_with(&cache))
+			.collect::<Vec<_>>()
+	};
+	let trees = cached();
+	let [tree] = trees.as_slice() else { panic!("{trees:?}") };
+	assert!(tree.file_name().unwrap().to_str().unwrap().starts_with("repo-"));
+	// The first caller's sparse checkout cannot hide files from later callers.
+	assert!(!first.join("other/input").exists());
+	assert!(tree.join("other/input").is_file());
+	let marker = tree.join("target/release/kept");
+	std::fs::write(&marker, "warm").unwrap();
+	// A caller can still isolate instruction builds with an explicit Cargo target.
+	let target = dir.join("instructions");
+	let custom = ["--target-dir", target.to_str().unwrap()];
+	compare(&second, &["sim"], &custom);
+	assert!(target.join("release").is_dir());
+	compare(&second, &["inspect", "sum"], &custom);
+	compare(&repo, &["bench"], &custom);
+	assert_eq!(cached(), trees);
+	assert!(marker.exists());
+	// An explicit Cargo config can opt back into the nested workspace's own target.
+	let nested = tree.join("rs/target/release");
+	assert!(!nested.exists());
+	compare(&second, &["sim"], &["--config", "build.target-dir='target'"]);
+	assert!(nested.is_dir());
+	// The same setting in the working tree only applies once sim checks out the snapshot.
+	std::fs::rename(&nested, dir.join("previous-release")).unwrap();
+	std::fs::create_dir_all(second.join("rs/.cargo")).unwrap();
+	std::fs::write(second.join("rs/.cargo/config.toml"), "build.target-dir = 'target'\n").unwrap();
+	compare(&second, &["sim"], &[]);
+	assert!(nested.is_dir());
+
+	// A compare started inside its own cache would force-checkout over the caller's changes.
+	let source = tree.join("rs/benches/loops.rs");
+	std::fs::write(&source, "unsaved").unwrap();
+	let out = swole(&dir).current_dir(tree).args(["bench", "HEAD"]).output().unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("inside the cached worktree"),
+		"{err}"
+	);
+	assert_eq!(std::fs::read_to_string(source).unwrap(), "unsaved");
+
+	// Moving the cache and leaving a link behind must still protect the same edits.
+	let moved = dir.join("moved");
+	git(
+		&repo,
+		&["worktree", "move", tree.to_str().unwrap(), moved.to_str().unwrap()],
+	);
+	std::os::unix::fs::symlink(&moved, tree).unwrap();
+	let out = swole(&dir)
+		.current_dir(&moved)
+		.args(["bench", "HEAD"])
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("inside the cached worktree"),
+		"{err}"
+	);
+	assert_eq!(
+		std::fs::read_to_string(moved.join("rs/benches/loops.rs")).unwrap(),
+		"unsaved"
+	);
+}
+
+#[test]
+fn linked_worktree_refuses_a_compare_cache_in_either_checkout() {
+	let dir = scratch("compare-inside");
+	let repo = dir.join("repo");
+	std::fs::create_dir(&repo).unwrap();
+	commit_base(&repo);
+	let caller = dir.join("caller");
+	git(&repo, &["worktree", "add", "--detach", caller.to_str().unwrap()]);
+	for checkout in [&caller, &repo] {
+		let out = swole(&dir)
+			.current_dir(&caller)
+			.env("XDG_CACHE_HOME", checkout.join("cache"))
+			.args(["sim", "HEAD"])
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains("inside the repository"), "{err}");
+	}
 }
 
 #[test]

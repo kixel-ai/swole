@@ -1813,6 +1813,25 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 	Ok(Config { files, cli })
 }
 
+/// Cargo metadata gives the same path for an explicit `target` and the workspace default.
+/// Check the sources of the setting to distinguish them.
+pub(crate) fn configured_target_dir(dir: &Path, args: &[String]) -> Result<bool, String> {
+	let env = variables(std::env::vars_os());
+	if arg_value(args, "--target-dir").is_some()
+		|| env.contains_key("CARGO_TARGET_DIR")
+		|| env.contains_key("CARGO_BUILD_TARGET_DIR")
+	{
+		return Ok(true);
+	}
+	let config = config(dir, args, &env)?;
+	Ok(config.files.iter().chain(&config.cli).any(|source| {
+		source
+			.table
+			.get("build")
+			.is_some_and(|build| build.get("target-dir").is_some())
+	}))
+}
+
 /// Every config file Cargo reads for a build of `args` in `dir`, includes and `--config` files
 /// among them, and the names their `[env]` tables and `--config`s set.
 #[cfg(unix)]
@@ -2572,6 +2591,26 @@ mod tests {
 		let args = ["--target-dir".to_owned(), "./custom".to_owned()];
 		let (_, target) = metadata_layout(&dir, &args, &workspace_metadata(&dir, &args).unwrap()).unwrap();
 		assert_eq!(target.as_os_str(), dir.join("./custom").as_os_str());
+	}
+
+	#[test]
+	fn detects_an_explicit_config_target_directory() {
+		for (files, args) in [
+			(
+				vec![("ws/.cargo/config.toml", "[build]\ntarget-dir = \"target\"\n")],
+				Vec::new(),
+			),
+			(
+				vec![],
+				vec!["--config".to_owned(), "build.target-dir='target'".to_owned()],
+			),
+		] {
+			let fixture = Fixture::new(&files);
+			assert!(
+				configured_target_dir(&fixture.dir(), &args).unwrap(),
+				"{files:?} {args:?}"
+			);
+		}
 	}
 
 	#[test]

@@ -40,7 +40,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Required
 
-- [compare-shared-worktree](/quest/m2/compare-shared-worktree.md)
 - [agent-skill](/quest/m2/agent-skill.md)
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md)
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md)
