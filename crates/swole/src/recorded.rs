@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
-/// A count a benchmark records itself, declared as a static and added to inside its call:
+/// A count your benchmark records alongside swole's own measurements.
+///
+/// Declare a static counter and call [`add`](Self::add) inside the measured function.
 ///
 /// ```
 /// static TURNS: swole::Counter = swole::Counter::new("worker_turns");
@@ -12,12 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 /// fn turns() {
 ///     TURNS.add(3);
 /// }
-/// # fn main() {}
+///
+/// fn main() {
+///     swole::main();
+/// }
 /// ```
 ///
-/// swole reports what each call added under the counter's name and the unit `count`, as zero in
-/// a call of the benchmark that never added to it. Its name takes only `[a-z0-9_]`, which a static checks
-/// as it compiles:
+/// swole reports the total per call in units of `count`. A call that skips the counter
+/// contributes zero. Names must be unique, use only `[a-z0-9_]`, and fit in 1 to 28 bytes.
+/// Avoid built-in measure names such as `instructions`. A static checks length and characters
+/// at compile time.
 ///
 /// ```compile_fail
 /// static TURNS: swole::Counter = swole::Counter::new("worker-turns");
@@ -41,7 +47,7 @@ pub struct Counter {
 }
 
 impl Counter {
-	/// A counter of `name`, which takes only lowercase ASCII letters, digits, and `_`.
+	/// Creates a counter named with 1 to 28 bytes of lowercase ASCII letters, digits, or `_`.
 	pub const fn new(name: &'static str) -> Self {
 		let bytes = name.as_bytes();
 		if bytes.is_empty() {

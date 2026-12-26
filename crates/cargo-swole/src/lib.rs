@@ -1,6 +1,30 @@
-//! swole: counts each benchmark's instructions under SwoleSim, its own x86_64 translator,
-//! simulating its caches and branches (`sim`), one process a job, in parallel, and times each by
-//! wall clock with basic perf counters on x86_64 Linux (`bench`), alone or beside a base commit's.
+//! Run Rust benchmarks with `swole` or `cargo swole`. Both commands use the same benchmark
+//! targets for simulated counts and native timing.
+//!
+//! ```sh
+//! cargo install --locked cargo-swole
+//! cargo add --dev swole
+//! ```
+//!
+//! Add a benchmark using the [`swole` harness guide](https://docs.rs/swole/), then run
+//! these commands from your Cargo workspace. Replace `checksum` with a unique part of a
+//! name from `swole list`.
+//!
+//! ```sh
+//! swole doctor            # Check host capabilities and permissions
+//! swole list              # List cases without measuring them
+//! swole sim               # Count instructions and estimate cycles under SwoleSim
+//! swole bench             # Measure wall-clock time and available hardware counters
+//! swole inspect checksum  # Find hot functions, source lines, and instructions
+//! ```
+//!
+//! Pass a Git revision to compare your working tree with a base commit. For example,
+//! `swole sim main` shows count changes and `swole bench main` pairs timing samples.
+//! `sim` and `inspect` require x86_64 Linux. `inspect` also needs `objdump` on `PATH`.
+//! `bench` runs on Linux, macOS, and Windows.
+//!
+//! See the [README](https://github.com/kixel-ai/swole/blob/main/README.md) for a complete
+//! example and sample output, or run `swole --help` for all commands and options.
 
 #![cfg(swole_supported)]
 
@@ -165,6 +189,7 @@ options:
                        for each (sim)";
 
 /// Runs swole's command line, as either of its binaries.
+#[doc(hidden)]
 pub fn main() -> ExitCode {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {

@@ -1,19 +1,35 @@
-//! Benchmarks as plain functions marked `#[bench]`, which [swole] counts in
-//! instructions under SwoleSim or with perf counters and times by wall clock. See the README.
-//!
-//! [swole]: https://github.com/kixel-ai/swole
-
-// Check the copyable README examples with the rest of the doctests.
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-mod readme {}
+#![doc = include_str!("../README.md")]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
-/// Marks a function as a benchmark: `#[bench]`, `#[bench(args = [..])]`, `#[bench(setup = f)]`,
-/// with `before = g` or `after = h` steps on setup's output, and `bytes = n` or `items = n` for
-/// what each call processes. See the README for what each passes the function.
+/// The optimizer hint swole already applies to benchmark inputs and return values.
+///
+pub use core::hint::black_box;
+
+/// Registers a free function as a benchmark that [`main`] runs.
+///
+/// Use `args` to run one case per argument and `setup` to build its input outside the measurement.
+/// If the function borrows that input, `before` and `after` can reset it between calls.
+/// Declare `bytes` or `items` per call to report throughput.
+///
+/// ```
+/// use swole::bench;
+///
+/// fn payload(size: usize) -> Vec<u8> {
+///     vec![1; size]
+/// }
+///
+/// #[bench(args = [64, 1024], setup = payload, bytes = |size| size)]
+/// fn checksum(data: &[u8]) -> u64 {
+///     data.iter().map(|&byte| u64::from(byte)).sum()
+/// }
+///
+/// fn main() {
+///     swole::main();
+/// }
+/// ```
+///
 pub use swole_macros::bench;
 
 pub use recorded::Counter;
@@ -72,13 +88,37 @@ const WINDOW: &str = "swole window ";
 /// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
 const RECORDED: &str = "swole recorded ";
 
-/// How many times a benchmark that times itself runs its work, as a loop takes it:
-/// `for _ in iterations`.
+/// The number of iterations to run in a benchmark that times itself.
+///
+/// Take `Iterations` last and return the **total** [`std::time::Duration`] for the loop.
+/// `swole bench` reports time per iteration. `swole sim` passes one iteration and counts
+/// the entire function, including code outside your timer.
+///
+/// ```
+/// use std::time::{Duration, Instant};
+/// use swole::{Iterations, bench, black_box};
+///
+/// #[bench]
+/// fn push(iterations: Iterations) -> Duration {
+///     let mut values = Vec::with_capacity(iterations.get() as usize);
+///     let start = Instant::now();
+///     for i in iterations {
+///         values.push(i);
+///     }
+///     let elapsed = start.elapsed();
+///     black_box(values);
+///     elapsed
+/// }
+///
+/// fn main() {
+///     swole::main();
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Iterations(u64);
 
 impl Iterations {
-	/// The count.
+	/// Returns the number of iterations, for example to size a buffer before timing.
 	pub fn get(self) -> u64 {
 		self.0
 	}
@@ -162,9 +202,22 @@ mod heap;
 #[cfg(target_os = "macos")]
 mod macos;
 
-/// Runs every benchmark the program's `#[bench]` functions declare, or only the one
-/// `SWOLE_BENCH` names, each counted alone under SwoleSim and once natively, or timed when
-/// `SWOLE_TIME` is set; with `SWOLE_LIST=1`, only lists them. Call it from a benchmark target's `main`.
+/// Runs the benchmarks registered with [`#[bench]`](bench).
+///
+/// Set `harness = false` for the `[[bench]]` target in `Cargo.toml` and call this from
+/// its `main`. Use `cargo bench` to check each case once, `swole sim` to count instructions,
+/// or `swole bench` to measure native time.
+///
+/// ```
+/// #[swole::bench(args = [1, 300])]
+/// fn encode(n: u64) -> [u8; 8] {
+///     n.to_le_bytes()
+/// }
+///
+/// fn main() {
+///     swole::main();
+/// }
+/// ```
 pub fn main() {
 	if let Err(err) = run() {
 		eprintln!("swole: {err}");

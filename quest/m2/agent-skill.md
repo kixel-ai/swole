@@ -33,7 +33,6 @@ Implementation guidance:
 - [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md) - settles constant `bytes`/`items` with `args` and `swole::with_bytes`/`with_items` documented in `SKILL.md`
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) - settles `each = prepare` and `#[bench(self_timed)]` documented in `SKILL.md`
 - [counter-max-units-const](/quest/m2/counter-max-units-const.md) - settles `Counter::max` and typed units documented in `SKILL.md`
-- [rustdoc-and-black-box](/quest/m2/rustdoc-and-black-box.md) - adds `swole::black_box` documented in `SKILL.md`
 - [cargo-flag-passthrough](/quest/m2/cargo-flag-passthrough.md) - settles direct `-p`/`--bench`/`--features` flags documented in `SKILL.md`
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) - adds `--filter` and `--benchmarks -` documented in `SKILL.md`
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md) - adds `--json` stdout documented in `SKILL.md`

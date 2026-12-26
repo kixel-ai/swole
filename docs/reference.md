@@ -36,7 +36,7 @@ cargo binstall cargo-swole
 nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
 
-The runner and harness share a wire protocol version rather than a release: the runner refuses a
+The runner and harness share a [wire protocol](#wire-protocol) version rather than a release: the runner refuses a
 harness speaking another protocol, which only changes when their contract breaks, and the error
 names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
 Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
@@ -1098,7 +1098,7 @@ an allocation of its new size and a free of the old block.
   inserts an interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux
   and Windows, `bench` reports that allocation counts are unavailable.
 
-A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
+A call no other thread ran beside, as the harness [watches](#thread-detection),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
 decides. One beside which another thread ran, even one that never allocates, or whose setup
 did, even one it started and joined, is sampled: SwoleSim's hooks and the
@@ -1294,6 +1294,111 @@ beside it says its costs can move.
 Every `--report` of `sim` and `bench` also records `text_bytes`, the size of the
 `.text` of the executable each benchmark ran in, by side, read after the run, so a regression
 in code size shows without inspecting.
+
+## Wire protocol
+
+The runner drives `swole::main()` through environment variables and, for timing, stdin.
+The harness accepts only Cargo's `--bench` and `--quiet` arguments. It starts each group of
+stdout records on a fresh line, even if the benchmark left a line unfinished. A case name
+can contain spaces and always occupies the rest of its line.
+
+### Listing and selection
+
+The runner sets `SWOLE_PROTOCOL` to its protocol number (currently `2`) and selects one
+of two operations. The harness rejects a missing or mismatched version before either operation.
+
+- `SWOLE_LIST=1` prints `swole protocol <n>` followed by `swole ran <name>` for each case in
+  name order, without running setup or calling a benchmark. The runner checks the version
+  in the listing before it measures anything.
+- `SWOLE_BENCH=<name>` selects a single case. For a count under SwoleSim the harness warms
+  up with one call, then counts the second. The native passes below also use this selector.
+
+With neither variable set, the harness runs every case once in name order, as for
+`cargo bench` and `cargo test --benches`. After a normal run or a simulated count, it prints
+`swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call
+added to, then `swole throughput <bytes|items> <n> <name>` if declared, then `swole ran <name>`.
+`--quiet` suppresses the final `swole ran` record. A runner-driven count also reports
+`swole timer own <name>` for a self-timed benchmark, since it counts the whole function,
+including work outside the benchmark's timer.
+
+On x86_64 and aarch64 the harness brackets the call with Callgrind client requests.
+They do nothing natively. SwoleSim counts all guest threads between `ZERO_STATS` and
+`START_INSTRUMENTATION` before the call and `STOP_INSTRUMENTATION` and
+`DUMP_STATS_AT <name>` after it, including call and request overhead. A harness run as
+`--program` can dump multiple named cases in one process. Other architectures issue no
+requests. A job that measures nothing fails, as does a measured call that
+[reads a file or environment variable](#what-a-benchmark-reads).
+
+### Timing and profiling
+
+With `SWOLE_TIME=1`, each line of stdin requests a sample with a positive `u64` iteration
+count. The harness replies on stdout and exits at EOF. The first reply begins with the
+optional throughput and own-timer records, followed by one timing window record.
+
+| Record | What the clock covers |
+| --- | --- |
+| `swole window sample` | All calls in a sample together |
+| `swole window call <reasons>` | Each call separately, with comma-separated reasons from `setup`, `before`, `after`, `input_drop`, `output_drop` |
+| `swole window own` | The duration the benchmark returns for its loop |
+
+Linux reports the process's mapped libc identity once as `swole libc <record>`. After any
+[thread record](#thread-detection), each reply ends with the following records in order.
+
+1. On 64-bit Unix, `swole rusage` gives user and system CPU nanoseconds, peak resident bytes,
+   minor and major page faults, and voluntary and involuntary context switches. A count
+   that fell during the sample reads `-`. If the CPU split is unknown, the first two fields
+   are `-` and total CPU nanoseconds. On 64-bit Windows, `swole rusage windows` gives user
+   and kernel CPU nanoseconds, peak working set bytes, page faults, and process cycles.
+2. Only for the `sample` window on these hosts, `swole wall <nanoseconds>` gives the wall
+   time covered by the usage measurement.
+3. A `swole recorded <value> <counter> <name>` line gives each counter's total over the
+   sample's calls, omitting counters untouched in that sample.
+4. `swole sample <nanoseconds>` ends the reply with the total measured duration.
+
+On Linux, `SWOLE_PROFILE=1` alongside `SWOLE_TIME=1` enables the runner's perf events with
+`prctl` just inside each clock interval, or around the whole function for a self-timed case.
+`swole inspect --native` reads the window and refuses `own` because those events could include
+work the benchmark left out of its duration.
+
+### Thread detection
+
+Native passes print `swole threaded <name>` when another thread is present at a measured
+call or sample boundary, or when the Linux preload or macOS interposer sees a thread
+start during it. The heap pass also watches setup. Windows checks for threads absent at
+process startup and leaves coverage unknown when it sees none, since a thread can start
+and finish within one sample. Under SwoleSim the simulator detects other guest threads
+itself, including for `--program`, so the runner can [sample threaded counts](#what-it-counts).
+
+### Hardware counters and heap
+
+For a [native counter pass](#bench), `SWOLE_COUNTERS` gives the number of Linux perf counters
+the runner opened and `SWOLE_ITERATIONS` the number of calls in one sample. The harness
+replays timing's warmup, one call followed by batches doubling from one up to the sample
+size. It then measures one sample, using `prctl` as for profiling. A self-timed benchmark
+gets one call with the requested iteration count. The runner supplies the privileges to
+open the counters and preloads thread tracking.
+
+The harness reads each counter once with `read()`, fails on multiplexing, and prints
+`swole counted <value>... <name>` in opening order after `swole libc` and before `swole ran`.
+If another thread ran beside a calling-thread-only pass, the harness skips the counter
+reads and reports the thread. The runner counts again with `SWOLE_INHERIT=1` so each
+thread inherits the counters and `read()` sums their work.
+
+For a separate [allocation pass](#allocations), `SWOLE_HEAP=1` requires the allocation
+interposer the runner preloads on Linux or inserts on macOS. The harness probes the global
+allocator with one allocation. If it bypasses the interposer, the harness reports
+`swole allocs bypassed <name>`. Otherwise it sets up the case and calls it twice, reporting
+three records for the second call.
+
+- `swole allocs <allocations> <bytes> <peak bytes> <name>` gives allocation count, requested
+  bytes, and peak live bytes.
+- `swole retained <bytes> <name>` gives bytes allocated less bytes freed during the call,
+  which can be negative.
+- `swole setup <bytes> <name>` gives the net change from before setup to just before the
+  second call, including steps and the warmup call.
+
+SwoleSim counts allocations through its own hooks on glibc's allocator during instruction
+counting, without a separate pass.
 
 ## Output
 

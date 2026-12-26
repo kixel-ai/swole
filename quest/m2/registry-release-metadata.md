@@ -28,5 +28,4 @@ Implementation guidance:
 ## Related
 
 - [announce-swole](/quest/m2/announce-swole.md) - gated on this quest
-- [rustdoc-and-black-box](/quest/m2/rustdoc-and-black-box.md) - pairs on crates.io / docs.rs polish
 - [release-dry-run-gate](/quest/m2/release-dry-run-gate.md) - also touches release pipeline

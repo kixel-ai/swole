@@ -5,7 +5,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Error, Expr, FnArg, ItemFn, Path, Safety, Type};
 
-/// Marks a function as a benchmark; see swole.
+/// See the [swole guide](https://docs.rs/swole/) for target setup and benchmark examples.
 #[proc_macro_attribute]
 pub fn bench(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	expand(attr.into(), item.into())
@@ -86,7 +86,8 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	if let Some(token) = &sig.asyncness {
 		return refuse(
 			token,
-			"a benchmark cannot be async: build its runtime in setup and block on the future inside it",
+			"a benchmark cannot be async. For exact `sim` counts, build a runtime with \
+			 `tokio::runtime::Builder::new_current_thread()` in setup and call `block_on` in the benchmark",
 		);
 	}
 	if let Safety::Unsafe(token) = &sig.safety {
@@ -303,8 +304,12 @@ mod tests {
 
 	#[test]
 	fn refuses_what_it_cannot_call() {
+		let err = error("", "async fn f() {}");
+		assert!(err.contains("cannot be async"), "{err}");
+		assert!(err.contains("tokio::runtime::Builder::new_current_thread()"), "{err}");
+		assert!(err.contains("setup") && err.contains("block_on"), "{err}");
+
 		for (attr, item, message) in [
-			("", "async fn f() {}", "cannot be async"),
 			("", "unsafe fn f() {}", "cannot be unsafe"),
 			("", "fn f<T>() {}", "cannot be generic"),
 			("", "fn f() where u8: Copy {}", "cannot be generic"),
