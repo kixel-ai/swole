@@ -29,8 +29,10 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
 6. `swole bench <base> --report target/swole-bench.json` when the change targets wall-clock
    time or hardware effects `sim` cannot model (SIMD paths, threads, I/O). Read each
    benchmark's `change.verdict` (`unchanged`, `slower`, `faster`, or `unresolved`) and its interval
-   in the report, not the point estimate. `unresolved` means no directional verdict was emitted;
-   inspect `change.reason` (`mixed_window` or `short_per_call_window`) and `windows`.
+   in the report. An `unchanged` verdict with an interval crossing either 2% cutoff is
+   inconclusive. For `unresolved`, inspect `change.reason` (`mixed_window` or
+   `short_per_call_window`) and `windows`. When identical sources time apart on Unix, compare the
+   two `executable_blake3` digests to check whether the builds produced identical files.
 
 Report the `sim <base>` table in the PR. When a regression's commit is unknown, start from a clean
 working tree and `git bisect run` a script that deletes `report.json`, runs `swole sim --benchmarks

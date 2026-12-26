@@ -406,9 +406,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 	String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-#[test]
-fn pairs_a_base_commit_with_the_working_tree() {
-	let dir = scratch("time-paired");
+fn paired_repo(dir: &Path, source: &str) -> std::path::PathBuf {
 	let repo = dir.join("repo");
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
@@ -427,11 +425,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
-	std::fs::write(
-		repo.join("benches/spin.rs"),
-		spins(1000, "gone") + &timer_cases("wall_to_own", "own_to_wall", "own_gone", 2),
-	)
-	.unwrap();
+	std::fs::write(repo.join("benches/spin.rs"), source).unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
 	git(&repo, &["init", "--quiet"]);
 	git(&repo, &["add", "."]);
@@ -449,6 +443,78 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			"-m",
 			"base",
 		],
+	);
+	repo
+}
+
+#[test]
+fn distinguishes_process_layout_from_a_repeatable_change() {
+	// Model #434 with identical sources and a stable time within each process. Start the
+	// sides eight launches apart on the same cycle. Four processes a side (even after four
+	// more for CPU selection) observe only one layout each, however many samples they take.
+	let dir = scratch("time-layout");
+	let repo = paired_repo(
+		&dir,
+		r#"
+		use std::time::Duration;
+		use swole::{Iterations, bench};
+
+		fn layout() -> u64 {
+			let launches = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+				.open("launches").unwrap();
+			let n = launches.metadata().unwrap().len();
+			launches.set_len(n + 1).unwrap();
+			if n % 16 < 8 { 1000 } else { 1158 }
+		}
+		#[bench(setup = layout)]
+		fn aa(micros: &mut u64, iterations: Iterations) -> Duration {
+			Duration::from_micros(*micros * iterations.get())
+		}
+
+		#[bench]
+		fn control(iterations: Iterations) -> Duration {
+			let micros = if std::path::Path::new("slower").exists() { 1030 } else { 1000 };
+			Duration::from_micros(micros * iterations.get())
+		}
+		fn main() { swole::main(); }
+	"#,
+	);
+	std::fs::write(repo.join("launches"), [0; 8]).unwrap();
+	std::fs::write(repo.join("slower"), []).unwrap();
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["bench", "HEAD", "--report", "report.json"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_TARGET_DIR", dir.join("target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	succeeded(&out);
+	let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+	let aa = &report["benchmarks"]["benches/spin.rs::aa"];
+	let change = &aa["change"];
+	assert_eq!(change["verdict"], "unchanged", "{aa}");
+	assert!(
+		change["lower"].as_f64().unwrap() < 1.0 && change["upper"].as_f64().unwrap() > 1.0,
+		"{aa}"
+	);
+	// A real change in a runtime input can move even byte-identical executables.
+	let control = &report["benchmarks"]["benches/spin.rs::control"];
+	assert_eq!(control["change"]["verdict"], "slower", "{control}");
+	assert_eq!(control["change"]["value"], 1.03);
+	for side in ["base", "head"] {
+		let digest = &aa["executable_blake3"][side];
+		assert_eq!(digest.as_str().unwrap().len(), 64);
+		assert_eq!(*digest, control["executable_blake3"][side]);
+	}
+}
+
+#[test]
+fn pairs_a_base_commit_with_the_working_tree() {
+	let dir = scratch("time-paired");
+	let repo = paired_repo(
+		&dir,
+		&(spins(1000, "gone") + &timer_cases("wall_to_own", "own_to_wall", "own_gone", 2)),
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
 	let run = |args: &[&str]| {

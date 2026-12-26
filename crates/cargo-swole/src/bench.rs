@@ -1,6 +1,6 @@
 //! Times of the working tree's benchmarks, each alone or paired with a base commit's when their
-//! timers match: a sample of one beside a sample of the other, in an order drawn anew for each
-//! pair, so host load that drifts or recurs biases neither side. Load still widens the change's interval.
+//! timers match. Each pair takes one sample per side in fresh processes in randomized order,
+//! so the interval includes variation between launches as well as host load.
 //! Beside each time, what the process used over its samples, and the basic perf counters the
 //! host lets swole open, a call's share of each, counted in processes of their own.
 
@@ -35,17 +35,15 @@ const FLOOR: Duration = Duration::from_millis(100);
 const CAP: Duration = Duration::from_secs(3);
 
 /// The fewest samples, or pairs, a benchmark takes however long they take, which the cap does not
-/// cut short: enough for [`ALPHA`]'s interval around their median to leave out the extremes on
-/// each side.
+/// cut short: enough for [`ALPHA`]'s interval around their median to exist.
 const MIN_SAMPLES: usize = 10;
 
 /// How tight a lone side's median interval must be to stop its samples, as half its width in logs,
 /// which is about a fraction of the median: 2%.
 const TIGHT: f64 = 0.02;
 
-/// How long the first `MIN_SAMPLES` may take for a benchmark to be given more: ten samples leave an
-/// interval as wide as their range, so a benchmark whose ten take this long stops there rather than
-/// sample for three times as long to a range that is no tighter.
+/// Stop a standalone benchmark whose first ten samples take this long. Pairs can spend most of
+/// this time on setup and still have time for another checkpoint to decide their verdict.
 const SLOW: Duration = Duration::from_secs(1);
 
 /// How many times the samples are tested: at `MIN_SAMPLES` and each doubling of that after, once
@@ -72,12 +70,6 @@ const WALL_CLOCK: &str = "swole wall ";
 /// How many bytes each timed process's arguments and environment are padded to: room for a dev
 /// shell's several hundred KiB, under the 1 MiB macOS takes in all, its own strings among them.
 pub(crate) const LAUNCH: usize = 960 * 1024;
-
-/// How many processes of each side a paired benchmark times, each from its own copy of its
-/// executable: where a process lands, such as its executable's pages, its stack, and its heap,
-/// moves a short benchmark by up to 15% now and then, and a pair of processes alone would carry that
-/// into the whole change.
-const REPLICAS: usize = 4;
 
 /// The unit every time is in.
 const UNIT: &str = "ns";
@@ -230,6 +222,10 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
+	#[cfg(unix)]
+	let mut digests: BTreeMap<PathBuf, String> = BTreeMap::new();
+	#[cfg(unix)]
+	let mut executables = BTreeMap::new();
 	// Each paired benchmark's changes its paired timing gives, by measure: each recorded count's,
 	// and its throughput's.
 	let mut changes: BTreeMap<String, BTreeMap<String, metrics::Paired>> = BTreeMap::new();
@@ -249,6 +245,25 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let started = Instant::now();
 		let base = before.as_mut().and_then(|jobs| jobs.remove(&name));
 		let head = after.remove(&name);
+		// One digest per built target, before making the timing copies. Equal executables may
+		// still load different libraries or inputs, so this diagnostic never decides a verdict.
+		#[cfg(unix)]
+		if options.report.is_some()
+			&& let (Some(base), Some(head)) = (&base, &head)
+		{
+			let mut digest = |job: &Job| -> Result<String, String> {
+				let path = Path::new(job.command.get_program());
+				if let Some(hash) = digests.get(path) {
+					return Ok(hash.clone());
+				}
+				let hash = std::fs::File::open(path)
+					.and_then(|mut file| crate::inputs::hash_contents(&mut file))
+					.map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
+				digests.insert(path.to_owned(), hash.clone());
+				Ok(hash)
+			};
+			executables.insert(name.clone(), [digest(base)?, digest(head)?]);
+		}
 		// Whether another thread first ran after the first call, which picks the CPUs, so both
 		// sides time and count again over the wider ones rather than serialized on one.
 		let mut widen = false;
@@ -269,60 +284,71 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			let first = spreading.clone().or_else(|| exclusive.clone());
 			let (timed, used, timed_threaded, declared, cpus) = match (&base, &head) {
 				(Some(base), Some(head)) => {
-					let spawn_pair = |cpus: Option<&[usize]>| -> Result<[Vec<Process>; 2], String> {
-						let side =
-							|which: Which, job| Process::replicas(&dir.join(which.name()), |dir| spawn(job, cpus, dir));
-						let base = side(Which::Base, base)?;
-						match side(Which::Head, head) {
-							Ok(head) => Ok([base, head]),
-							Err(err) => {
-								// Reaped before the head's error returns, which explains the run's failure.
-								let _ = Process::finish_all(base);
-								Err(err)
-							}
-						}
+					let spawn_pair = |cpus: Option<&[usize]>, index: usize, reverse: bool| {
+						let base = || spawn(base, cpus, &dir.join("base").join(index.to_string()));
+						let head = || spawn(head, cpus, &dir.join("head").join(index.to_string()));
+						Process::pair(base, head, reverse)
 					};
 					let mut cpus = first;
-					let [mut base, mut head] = spawn_pair(cpus.as_deref())?;
+					let mut initial = spawn_pair(cpus.as_deref(), 0, coin.flip())?;
 					if narrow(
 						spreading.as_deref(),
 						reservation.as_ref(),
 						&name,
-						widen || base.iter().chain(&head).any(|process| process.threaded),
+						widen || initial.iter().any(|process| process.threaded),
 					) {
-						// Every one reaped, even when one fails, before the narrow ones start.
-						Process::finish_all(base).and(Process::finish_all(head))?;
+						Process::finish_pair(initial)?;
 						spreading = None;
 						cpus = exclusive.clone();
-						[base, head] = spawn_pair(cpus.as_deref())?;
+						initial = spawn_pair(cpus.as_deref(), 0, coin.flip())?;
 					}
-					let declared = [base[0].throughput, head[0].throughput];
-					let sampled = (|| {
-						alike(
-							&name,
-							[&base, &head].map(|side| {
-								side.iter()
-									.map(|process| (process.timer, process.throughput, process.window()))
-									.collect()
-							}),
-						)?;
-						if base[0].timer != head[0].timer {
-							let before = time_one(&mut base[0])?;
-							let after = time_one(&mut head[0])?;
-							return Ok((
-								Times::Unlike {
-									base: before.time,
-									head: after.time,
-								},
-								[before.used, after.used],
-							));
+					let declarations = initial.each_ref().map(Process::declaration);
+					let [(timer, _, base_window), (other, _, head_window)] = declarations;
+					let declared = declarations.map(|(_, throughput, _)| throughput);
+					let mut threaded = [false; 2];
+					let mut finish = |mut pair: [Process; 2]| {
+						for (i, side) in ["base", "head"].into_iter().enumerate() {
+							threaded[i] |= pair[i].threaded;
+							libcs.push((format!("{name} ({side})"), pair[i].libc.take()));
 						}
-						let windows = (base[0].window(), head[0].window());
-						let (iterations, pairs) =
-							paired(&mut base, &mut head, &mut coin, windows, clock_resolution_ns)?;
+						Process::finish_pair(pair)
+					};
+					let (timed, used) = if timer != other {
+						let sampled = time_one(&mut initial[0])
+							.and_then(|before| time_one(&mut initial[1]).map(|after| (before, after)));
+						let finished = finish(initial);
+						let (before, after) = sampled?;
+						finished?;
+						(
+							Times::Unlike {
+								base: before.time,
+								head: after.time,
+							},
+							[before.used, after.used],
+						)
+					} else {
+						let [base, head] = &mut initial;
+						let calibrated = calibrate(&mut [base, head]);
+						let finished = finish(initial);
+						let iterations = calibrated?;
+						finished?;
+						let windows = (base_window, head_window);
+						let pairs = paired(iterations, windows, clock_resolution_ns, |index| {
+							let started = Instant::now();
+							let mut pair = spawn_pair(cpus.as_deref(), index, coin.flip())?;
+							let sampled = alike(&name, declarations, pair.each_ref().map(Process::declaration))
+								.and_then(|()| {
+									let [base, head] = &mut pair;
+									sample_pair(base, head, iterations, &mut coin)
+								});
+							let finished = finish(pair);
+							let samples = sampled?;
+							finished?;
+							Ok((samples, started.elapsed()))
+						})?;
 						let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
 						// A zero sample cuts sampling short, before the usage estimates have enough samples.
-						let timed = Times::pairs(base[0].timer, windows, iterations, &nanos, clock_resolution_ns)
+						let timed = Times::pairs(timer, windows, iterations, &nanos, clock_resolution_ns)
 							.map_err(|err| format!("{name}: {err}"))?;
 						let used = [
 							measured(pairs.iter().map(|(b, _)| b), iterations),
@@ -330,17 +356,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						];
 						let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
 						changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
-						Ok::<_, String>((timed, used))
-					})();
-					let threaded = [&base, &head].map(|side| side.iter().any(|process| process.threaded));
-					for (side, processes) in [("base", &mut base), ("head", &mut head)] {
-						for process in processes.iter_mut() {
-							libcs.push((format!("{name} ({side})"), process.libc.take()));
-						}
-					}
-					let finished = Process::finish_all(base).and(Process::finish_all(head));
-					let (timed, used) = sampled?;
-					finished?;
+						(timed, used)
+					};
 					(timed, used, threaded, declared, cpus)
 				}
 				(base, head) => {
@@ -576,6 +593,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	}
 	if let Some(path) = &options.report {
 		let profiles = BenchProfiles {
+			#[cfg(unix)]
+			executables: &executables,
 			findings: &findings,
 			clock_resolution_ns,
 		};
@@ -1131,7 +1150,7 @@ fn calibrate(sides: &mut [&mut dyn Side]) -> Result<u64, String> {
 /// short. A sample of no time has a log that is not finite, which stops them for whoever reads the
 /// samples to refuse by the benchmark's name.
 fn until<T>(
-	mut is_settled: impl FnMut(&[T], &[f64]) -> bool,
+	mut is_settled: impl FnMut(&[T], &[f64], Duration) -> bool,
 	mut take: impl FnMut() -> Result<(T, Duration, f64), String>,
 ) -> Result<Vec<T>, String> {
 	let mut taken = Vec::new();
@@ -1156,7 +1175,7 @@ fn until<T>(
 			next *= 2;
 			if spent >= FLOOR {
 				looks += 1;
-				if is_settled(&taken, &logs) || (taken.len() == MIN_SAMPLES && spent >= SLOW) {
+				if is_settled(&taken, &logs, spent) {
 					return Ok(taken);
 				}
 			}
@@ -1211,7 +1230,7 @@ fn paired_settled(
 fn alone(side: &mut dyn Side) -> Result<(u64, Vec<Sample>), String> {
 	let iterations = calibrate(&mut [&mut *side])?;
 	let samples = until(
-		|_, logs| settled(logs, false),
+		|_, logs, spent| (logs.len() == MIN_SAMPLES && spent >= SLOW) || settled(logs, false),
 		|| {
 			let sample = side.sample(iterations)?;
 			let log = (sample.nanos as f64 / iterations as f64).ln();
@@ -1239,58 +1258,56 @@ fn time_one(side: &mut Process) -> Result<Single, String> {
 	})
 }
 
-/// Samples `base` and `head`, as many processes of each, in pairs, in an order `coin` draws anew
-/// for each, until their change is known well enough: the iterations each sample took, and each
-/// pair, the base's first. Pair `i` takes base process `i mod n` and head process `i + i / n mod n`,
-/// so each process takes as many pairs as any other and, every `n²` pairs, pairs with each of the
-/// other side's: one that landed badly moves a minority of the pairs, which the median leaves out,
-/// rather than every one.
-fn paired<B: Side, H: Side>(
-	base: &mut [B],
-	head: &mut [H],
-	coin: &mut Coin,
+/// Each observation of the ratio needs independent processes. Reusing even a few processes per
+/// side makes more samples narrow the interval around the luck of those particular launches.
+/// Charge the whole lifetime of each fresh pair against the sampling budget.
+fn paired(
+	iterations: u64,
 	windows: (TimingWindow, TimingWindow),
 	clock_resolution_ns: f64,
-) -> Result<(u64, Vec<(Sample, Sample)>), String> {
-	let n = base.len();
-	assert!(n > 0 && head.len() == n, "each side has as many processes");
-	let iterations = {
-		let mut all: Vec<&mut dyn Side> = base
-			.iter_mut()
-			.map(|side| side as &mut dyn Side)
-			.chain(head.iter_mut().map(|side| side as &mut dyn Side))
-			.collect();
-		calibrate(&mut all)?
-	};
+	mut fresh: impl FnMut(usize) -> Result<((Sample, Sample), Duration), String>,
+) -> Result<Vec<(Sample, Sample)>, String> {
 	let mut index = 0;
-	let pairs = until(
-		|pairs, logs| paired_settled(pairs, logs, iterations, windows, clock_resolution_ns),
+	until(
+		|pairs, logs, _| paired_settled(pairs, logs, iterations, windows, clock_resolution_ns),
 		|| {
-			let (base, head) = (&mut base[index % n], &mut head[(index + index / n) % n]);
 			index += 1;
-			let (b, h) = if coin.flip() {
-				let b = base.sample(iterations)?;
-				(b, head.sample(iterations)?)
-			} else {
-				let h = head.sample(iterations)?;
-				(base.sample(iterations)?, h)
-			};
+			let ((b, h), wall) = fresh(index)?;
 			let log = (h.nanos as f64 / b.nanos as f64).ln();
-			let wall = b.wall + h.wall;
 			Ok(((b, h), wall, log))
 		},
-	)?;
-	Ok((iterations, pairs))
+	)
 }
 
-/// Fails unless every process of each side declared the timer, window, and throughput its first
-/// did, as processes of one executable do: a pair of unlike ones would time apart what no side
-/// changed.
-fn alike(name: &str, sides: [Vec<(Timer, Option<metrics::Throughput>, TimingWindow)>; 2]) -> Result<(), String> {
-	if sides
-		.iter()
-		.any(|side| side.iter().any(|declared| Some(declared) != side.first()))
-	{
+/// Both processes are set up before either timed sample. Each has already run one call at
+/// startup. Replay calibration through the full batch, as the counter pass does. Draw the timing
+/// order independently of the launch order so neither side consistently runs on the warmer CPU.
+fn sample_pair(
+	base: &mut dyn Side,
+	head: &mut dyn Side,
+	iterations: u64,
+	coin: &mut Coin,
+) -> Result<(Sample, Sample), String> {
+	let mut take = |batch| -> Result<_, String> {
+		if coin.flip() {
+			Ok((base.sample(batch)?, head.sample(batch)?))
+		} else {
+			let h = head.sample(batch)?;
+			Ok((base.sample(batch)?, h))
+		}
+	};
+	debug_assert!(iterations.is_power_of_two());
+	for power in 0..=iterations.ilog2() {
+		take(1 << power)?;
+	}
+	take(iterations)
+}
+
+type Declaration = (Timer, Option<metrics::Throughput>, TimingWindow);
+
+/// Every process must agree with the one that calibrated its side.
+fn alike(name: &str, expected: [Declaration; 2], observed: [Declaration; 2]) -> Result<(), String> {
+	if expected != observed {
 		return Err(format!(
 			"{name}: processes of one executable declared unlike timers, windows, or throughputs"
 		));
@@ -2178,6 +2195,13 @@ fn report(
 		}
 		entry.insert("timers".to_owned(), timers.into());
 		entry.insert("windows".to_owned(), windows.into());
+		#[cfg(unix)]
+		if let Some([base, head]) = profiles.executables.get(name) {
+			entry.insert(
+				"executable_blake3".to_owned(),
+				serde_json::json!({ "base": base, "head": head }),
+			);
+		}
 		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
@@ -2216,6 +2240,8 @@ fn report(
 }
 
 struct BenchProfiles<'a> {
+	#[cfg(unix)]
+	executables: &'a BTreeMap<String, [String; 2]>,
 	// Each benchmark's findings, of a standalone run alone.
 	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
 	// The host monotonic clock's tick resolution in nanoseconds.
@@ -2319,30 +2345,30 @@ impl Process {
 		Ok(process)
 	}
 
-	/// [`REPLICAS`] processes, each started by `spawn` in its own directory under `dir`. Every one
-	/// started is reaped when another fails to start.
-	fn replicas(dir: &Path, spawn: impl Fn(&Path) -> Result<Self, String>) -> Result<Vec<Self>, String> {
-		let mut processes = Vec::with_capacity(REPLICAS);
-		for replica in 0..REPLICAS {
-			match spawn(&dir.join(replica.to_string())) {
-				Ok(process) => processes.push(process),
-				Err(err) => {
-					let _ = Self::finish_all(processes);
-					return Err(err);
-				}
-			}
-		}
-		Ok(processes)
+	fn declaration(&self) -> Declaration {
+		(self.timer, self.throughput, self.window())
 	}
 
-	/// Finishes every one of `processes`, even after one fails, and fails with the first failure.
-	fn finish_all(processes: impl IntoIterator<Item = Self>) -> Result<(), String> {
-		let mut all = Ok(());
-		for process in processes {
-			let finished = process.finish();
-			all = all.and(finished);
+	/// Launch in either order but always return the base first. Reap the first process if the
+	/// second fails to start.
+	fn pair(
+		base: impl FnOnce() -> Result<Self, String>,
+		head: impl FnOnce() -> Result<Self, String>,
+		reverse: bool,
+	) -> Result<[Self; 2], String> {
+		let (first, second) = if reverse { (head()?, base()) } else { (base()?, head()) };
+		match second {
+			Ok(second) if reverse => Ok([second, first]),
+			Ok(second) => Ok([first, second]),
+			Err(err) => {
+				let _ = first.finish();
+				Err(err)
+			}
 		}
-		all
+	}
+
+	fn finish_pair([base, head]: [Self; 2]) -> Result<(), String> {
+		base.finish().and(head.finish())
 	}
 
 	/// What starts `job`'s target timing, as [`Process::spawn`] says, asked to profile when
@@ -2840,6 +2866,49 @@ mod tests {
 		pairs.iter().map(|(b, h)| b.wall + h.wall).sum()
 	}
 
+	fn fake_pairs(
+		base: &mut Fake<'_>,
+		head: &mut Fake<'_>,
+		coin: &mut Coin,
+		windows: (TimingWindow, TimingWindow),
+		clock_resolution_ns: f64,
+	) -> Result<(u64, Vec<(Sample, Sample)>), String> {
+		let iterations = calibrate(&mut [base, head])?;
+		let pairs = paired(iterations, windows, clock_resolution_ns, |_| {
+			let (b, h) = sample_pair(base, head, iterations, coin)?;
+			let wall = b.wall + h.wall;
+			Ok(((b, h), wall))
+		})?;
+		Ok((iterations, pairs))
+	}
+
+	#[test]
+	fn warms_fresh_processes_as_for_counters_even_for_one_call() {
+		let log = Default::default();
+		let mut base = Fake {
+			name: "base",
+			nanos: |index| (index + 1) as u64,
+			step: 0,
+			log: &log,
+		};
+		let mut head = Fake { name: "head", ..base };
+		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
+		for (iterations, expected) in [(1, vec![1, 1]), (8, vec![1, 2, 4, 8, 8])] {
+			log.borrow_mut().clear();
+			let (b, h) = sample_pair(&mut base, &mut head, iterations, &mut coin).unwrap();
+			for (side, sample) in [("base", b), ("head", h)] {
+				let batches: Vec<_> = log
+					.borrow()
+					.iter()
+					.filter(|(name, _)| *name == side)
+					.map(|(_, n)| *n)
+					.collect();
+				assert_eq!(batches, expected);
+				assert_eq!(sample.nanos, expected.len() as u64 * iterations);
+			}
+		}
+	}
+
 	#[test]
 	fn pairs_samples_in_both_orders_until_their_ratio_is_tight() {
 		let log = Default::default();
@@ -2857,9 +2926,9 @@ mod tests {
 			log: &log,
 		};
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (iterations, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
+		let (iterations, pairs) = fake_pairs(
+			&mut base,
+			&mut head,
 			&mut coin,
 			(TimingWindow::Sample, TimingWindow::Sample),
 			1.0,
@@ -2870,10 +2939,11 @@ mod tests {
 		// after it, 80, stops them far short of the cap.
 		assert_eq!(pairs.len(), 80);
 		let log = log.borrow();
-		let measured = &log[log.len() - 2 * pairs.len()..];
-		let firsts: Vec<&str> = measured.chunks(2).map(|pair| pair[0].0).collect();
+		// Skip calibration and each fresh pair's warm-up.
+		let measured = log[2..].chunks(4).map(|requests| &requests[2..]);
+		let firsts: Vec<&str> = measured.clone().map(|pair| pair[0].0).collect();
 		assert!(firsts.contains(&"base") && firsts.contains(&"head"), "{firsts:?}");
-		for pair in measured.chunks(2) {
+		for pair in measured {
 			assert_ne!(pair[0].0, pair[1].0, "a pair holds one sample of each side");
 		}
 	}
@@ -2914,61 +2984,13 @@ mod tests {
 			None,
 			TimingWindow::Call(CallReasons::from_list(&[CallReason::After]).unwrap()),
 		);
-		assert!(alike("b", [vec![wall; REPLICAS], vec![own; REPLICAS]]).is_ok());
-		let err = alike("b", [vec![wall, own], vec![wall, wall]]).unwrap_err();
+		assert!(alike("b", [wall, own], [wall, own]).is_ok());
+		let err = alike("b", [wall, wall], [own, wall]).unwrap_err();
 		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
-		let err = alike("b", [vec![wall, call_before], vec![wall, wall]]).unwrap_err();
+		let err = alike("b", [wall, wall], [wall, call_before]).unwrap_err();
 		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
-		let err = alike("b", [vec![call_before, call_after], vec![wall, wall]]).unwrap_err();
+		let err = alike("b", [call_before, wall], [call_after, wall]).unwrap_err();
 		assert!(err.contains("unlike timers, windows, or throughputs"), "{err}");
-	}
-
-	#[test]
-	fn pairs_every_process_of_one_side_with_each_of_the_other() {
-		let log = Default::default();
-		let fake = |name, nanos: fn(usize) -> u64| Fake {
-			name,
-			nanos,
-			step: 0,
-			log: &log,
-		};
-		let mut base = [
-			fake("b0", |_| 1_000_000),
-			fake("b1", |_| 1_000_000),
-			fake("b2", |_| 1_000_000),
-		];
-		// One head process landed badly, 15% slow, and the others vary a little about no change.
-		let mut head = [
-			fake("h0", |index| 995_000 + 1_000 * (index as u64 % 11)),
-			fake("h1", |_| 1_150_000),
-			fake("h2", |index| 1_005_000 - 1_000 * (index as u64 % 11)),
-		];
-		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (_, pairs) = paired(
-			&mut base,
-			&mut head,
-			&mut coin,
-			(TimingWindow::Sample, TimingWindow::Sample),
-			1.0,
-		)
-		.unwrap();
-		let log = log.borrow();
-		let measured = &log[log.len() - 2 * pairs.len()..];
-		let mut met = std::collections::BTreeMap::new();
-		for pair in measured.chunks(2) {
-			let mut names = [pair[0].0, pair[1].0];
-			names.sort();
-			*met.entry(names).or_insert(0) += 1;
-		}
-		// Every base process meets every head process, each as often as any other within one.
-		assert_eq!(met.len(), 9, "{met:?}");
-		let (least, most) = (met.values().min().unwrap(), met.values().max().unwrap());
-		assert!(most - least <= 1, "{met:?}");
-		// The slow process holds a third of the pairs, which the median ratio leaves out.
-		let mut ratios: Vec<f64> = pairs.iter().map(|(b, h)| h.nanos as f64 / b.nanos as f64).collect();
-		ratios.sort_by(f64::total_cmp);
-		let median = ratios[ratios.len() / 2];
-		assert!((median - 1.0).abs() < 0.01, "{median}");
 	}
 
 	#[test]
@@ -2987,9 +3009,9 @@ mod tests {
 			log: &log,
 		};
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (_, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
+		let (_, pairs) = fake_pairs(
+			&mut base,
+			&mut head,
 			&mut coin,
 			(TimingWindow::Sample, TimingWindow::Sample),
 			1.0,
@@ -3017,9 +3039,9 @@ mod tests {
 			log: &log,
 		};
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (_, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
+		let (_, pairs) = fake_pairs(
+			&mut base,
+			&mut head,
 			&mut coin,
 			(TimingWindow::Sample, TimingWindow::Sample),
 			1.0,
@@ -3031,33 +3053,45 @@ mod tests {
 	}
 
 	#[test]
-	fn stops_slow_pairs_at_the_first_check_rather_than_the_cap() {
-		let log = Default::default();
-		let mut base = Fake {
-			name: "base",
-			nanos: |_| 100_000_000,
-			step: 0,
-			log: &log,
+	fn slow_setup_leaves_time_to_resolve_a_regression_despite_one_odd_process() {
+		let sample = |nanos| Sample {
+			nanos,
+			wall: Duration::from_nanos(nanos),
+			usage: None,
+			window: None,
+			recorded: Vec::new(),
 		};
-		// A ratio no tighter than the ten pairs' range, which is wide.
-		let mut head = Fake {
-			name: "head",
+		let windows = (TimingWindow::Sample, TimingWindow::Sample);
+		let pairs = paired(1, windows, 1.0, |index| {
+			let base = sample(if index == 1 { 1_150_000 } else { 1_000_000 });
+			Ok(((base, sample(1_050_000)), Duration::from_millis(120)))
+		})
+		.unwrap();
+		// The ten-pair interval spans the full range. Twenty pairs still fit under the cap.
+		assert_eq!(pairs.len(), 20);
+		let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
+		let times = Times::pairs(Timer::Wall, windows, 1, &nanos, 1.0).unwrap();
+		assert!(matches!(
+			times,
+			Times::Both {
+				verdict: Verdict::Slower,
+				..
+			}
+		));
+	}
+
+	#[test]
+	fn stops_a_slow_standalone_benchmark_at_the_first_check() {
+		let log = Default::default();
+		let mut slow = Fake {
+			name: "slow",
 			nanos: |index| 100_000_000 + 30_000_000 * (index as u64 % 3),
 			step: 0,
 			log: &log,
 		};
-		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (_, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
-			&mut coin,
-			(TimingWindow::Sample, TimingWindow::Sample),
-			1.0,
-		)
-		.unwrap();
-		// Ten of them take over the 1 s the fixed budget took, so more would only run to the cap.
-		assert_eq!(pairs.len(), MIN_SAMPLES);
-		assert!(wall(&pairs) >= SLOW);
+		let (_, samples) = alone(&mut slow).unwrap();
+		assert_eq!(samples.len(), MIN_SAMPLES);
+		assert!(samples.iter().map(|s| s.wall).sum::<Duration>() >= SLOW);
 	}
 
 	#[test]
@@ -3251,7 +3285,7 @@ mod tests {
 		let mut found = 0;
 		for _ in 0..1000 {
 			let logs = until(
-				|_, logs| settled(logs, true),
+				|_, logs, _| settled(logs, true),
 				|| {
 					state ^= state << 13;
 					state ^= state >> 7;
@@ -3821,14 +3855,7 @@ mod tests {
 			log: &log,
 		};
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (_, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
-			&mut coin,
-			(TimingWindow::Sample, drop_out),
-			1.0,
-		)
-		.unwrap();
+		let (_, pairs) = fake_pairs(&mut base, &mut head, &mut coin, (TimingWindow::Sample, drop_out), 1.0).unwrap();
 		assert!(wall(&pairs) < Duration::from_millis(500), "{:?}", wall(&pairs));
 		assert_eq!(pairs.len(), 80);
 
@@ -3847,14 +3874,8 @@ mod tests {
 			log: &log,
 		};
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
-		let (iterations, pairs) = paired(
-			std::slice::from_mut(&mut base),
-			std::slice::from_mut(&mut head),
-			&mut coin,
-			(drop_out, drop_out),
-			125.0 / 3.0,
-		)
-		.unwrap();
+		let (iterations, pairs) =
+			fake_pairs(&mut base, &mut head, &mut coin, (drop_out, drop_out), 125.0 / 3.0).unwrap();
 		assert!(iterations > 1);
 		assert!(
 			wall(&pairs) >= FLOOR && wall(&pairs) < Duration::from_millis(500),
@@ -3968,6 +3989,8 @@ mod tests {
 			&Default::default(),
 			&BTreeMap::new(),
 			BenchProfiles {
+				#[cfg(unix)]
+				executables: &BTreeMap::new(),
 				findings: &BTreeMap::new(),
 				clock_resolution_ns: APPLE_TICK_NS,
 			},

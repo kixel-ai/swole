@@ -38,7 +38,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Required
 
-- [bench-aa-false-verdicts](/quest/m2/bench-aa-false-verdicts.md)
 - [compare-shared-worktree](/quest/m2/compare-shared-worktree.md)
 - [agent-skill](/quest/m2/agent-skill.md)
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md)

@@ -923,32 +923,32 @@ host lays the file's pages in memory is drawn anew for each process rather than 
 side's file as long as the host caches it. Each copy is removed once its process exits. On
 Windows, each runs its original executable, so a DLL beside it still loads.
 
-`swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
-and times each benchmark both have in four processes of each side, the base's and the head's, alive together,
-so a benchmark whose setup holds much memory holds it eight times over while it is timed.
-Both sides' harnesses must speak the runner's wire protocol, as for `sim`.
-It pairs samples when both sides use the same kind of timer, taking one sample of each side in
-an order drawn anew for each pair, from a process of each side that takes turns so every base
-process pairs with every head process as often as any other, so load
-that drifts or recurs on a shared host biases neither side, and load common to both samples of a
-pair cancels in its ratio. Load that slows one side more than the other, such as a neighbor
-contending for memory against a memory-bound side, still widens the change's interval, which
-pairing cannot remove, only balance; the interval takes the ratios as independent, so a run
-that such load spans for long holds less than it says. Two processes of one build still differ,
-by where each lands in memory and on the CPU, which no interval holds: unpadded, the path each
-ran from alone moved benchmarks of byte-identical executables by up to 9%, and padded, each
-side's own file still moved some by a percent or more, the same way in every run. Padded and
-copied, two processes still differ, by a few tenths of a percent for most benchmarks, and now and
-then a short one's process lands 5–15% off. With four processes a side, such a process moves a
-quarter of the pairs, which the median leaves out, rather than the whole change, and what
-remains is why a [verdict](#verdicts) flags only a change past 2%. Each side's time is its own samples' median, and the change
-is the median of each pair's ratio, head over base, with a 95% confidence interval from the
-order statistics around it, whatever the ratios' distribution, printed as a Markdown
-table. The pairs stop once that interval decides its [verdict](#verdicts), past 2% of no change or
-wholly within it, under the same checks, floor, and cap, and the interval is computed at
-the significance the 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
-change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
-time and the other times itself, each side calibrates and times independently. The table shows both
+`swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree.
+Both sides' harnesses must speak the runner's wire protocol, as for `sim`. When both sides have
+a benchmark and use the same kind of timer, they calibrate together, doubling until either
+side fills a sample. Then **each pair gets two fresh processes**, one per side. Each runs
+one startup call, then warm-up batches doubling from one through the calibrated size,
+even when that size is one. Once both are warm, each takes one measured sample and both
+exit. The runner randomizes launch order, the order of each warm-up batch and measurement
+order separately for each pair.
+
+Even with padding and fresh executable copies, the layout of a process can move a short
+benchmark by 5–15%. Repeated samples from the same processes can give a narrow interval
+around that difference [even on identical sources](https://github.com/kixel-ai/swole/issues/434).
+With fresh processes, a particular layout affects only one ratio. The two samples still run
+back to back so load common to both tends to cancel. Setup runs for every pair, with only
+two setups held in memory at once. The sampling budget includes launches, warm-up and exit
+after calibration. The reported times exclude them.
+
+Each side's time is the median of its samples per call. The change is the median of the
+pairs' log ratios, transformed back to head over base, with a 95% confidence interval from
+their order statistics. The pairs stop once that interval decides the [verdict](#verdicts),
+under the same checks, floor and cap as a standalone run. The interval shares the 5% error
+budget across nine looks at the data. This assumes independent ratios. Persistent asymmetric
+load can still bias a comparison, and the confidence level applies to one benchmark at a time.
+
+If one side uses wall-clock time and the other times itself, each side calibrates and times
+independently. The table shows both
 times and `timer changed`. A benchmark only one side has times alone, as added or removed, and a base's target that lists
 none times as none, as [What it counts](#what-it-counts) says, so a base from before a rewrite to
 the harness still has its head's times reported. A base builds into its worktree's own
@@ -964,9 +964,9 @@ The base's worktree stays locked until the last benchmark is timed.
 Each paired change has a verdict, `unchanged`, `slower`, `faster`, or `unresolved`. Normally it is
 read from its reported 95% interval, the one the pairs stop on: `slower` where the interval's lower
 bound is past 1.02, head over base, `faster` where its upper bound is under 0.98, and `unchanged`
-otherwise, whether the interval sits within 2% of no change or is too wide to tell. Two processes
-of byte-identical code differ by a few tenths of a percent and now and then more, which no interval
-of their own pairs holds, so a change under 2% is never one to gate on.
+otherwise, whether the interval sits within 2% of no change or is too wide to tell. Variation
+between processes can widen the interval across the cutoff. The table then says
+`(inconclusive)` and the report gives no directional verdict.
 
 A paired comparison withholds a directional verdict and marks the change `unresolved` in two cases:
 
@@ -987,8 +987,9 @@ quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Wind
 quantized steps where repeated back-to-back reads return identical timestamps.
 
 Paired sampling stops once the verdict is decided, past 2% or wholly within it, at the first
-checkpoint after the floor when the pair is already `unresolved`, at the cap, or after the first
-ten pairs when those took a second, since more would only run to the cap. The table marks each
+checkpoint after the floor when the pair is already `unresolved`, or at the 3 s cap with at
+least ten pairs. Even if the first ten take a second, another checkpoint can still rule out
+an outlying process and decide the verdict. The table marks each
 unflagged change `(unchanged)` where its interval lies within 2% of no change, `(inconclusive)`
 where it is too wide to tell, and `(unresolved)` where its verdict was withheld (with a note below
 the table explaining why), and only a change its verdict flags (`faster` or `slower`) ranks as
@@ -1481,6 +1482,11 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
    "windows":{"base":{"window":"sample"},"head":{"window":"sample"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster"}}}}
 ```
+
+On Unix, a `bench` report also records the full executable's BLAKE3 digest for each benchmark
+built on both sides, under `executable_blake3.base` and `executable_blake3.head`. Matching digests
+rule out a difference in those files. Libraries and runtime inputs can still differ. The digests
+are diagnostic only and never affect a verdict.
 
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
