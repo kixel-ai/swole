@@ -34,7 +34,7 @@ impl<T> Locked<T> {
 
 	/// Frees the lock in a child `fork` made, whose only thread holds nothing, though the thread
 	/// that held it in the parent may have.
-	#[cfg_attr(not(test_shim), expect(dead_code, reason = "only the test preload forks with a table"))]
+	#[cfg(test_shim)]
 	pub fn forked(&self) {
 		self.held.store(false, Release);
 	}

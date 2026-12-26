@@ -20,7 +20,17 @@ pkg-fmt = "tgz"
 
 # These sources belong to the preloaded libraries that build.rs compiles separately.
 [package.metadata.cargo-shear]
-ignored-paths = ["allocs.rs", "interpose.rs", "lock.rs", "pinned.rs", "preload.rs", "test_interpose.rs", "test_shim.rs"]
+ignored-paths = [
+  "allocs.rs",
+  "interpose.rs",
+  "lock.rs",
+  "pinned.rs",
+  "preload_bench.rs",
+  "preload_linux.rs",
+  "preload_test.rs",
+  "test_interpose.rs",
+  "test_shim.rs",
+]
 
 # One program under two names: `swole` on its own, and `cargo swole` as Cargo runs a subcommand.
 # The libraries own both rustdoc paths. Documenting the wrappers would overwrite the harness guide.

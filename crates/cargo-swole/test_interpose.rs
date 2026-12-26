@@ -12,7 +12,7 @@
 //! built from the virtual wall clock, which lies behind the host's, so a wait on one expires at
 //! once and aborts.
 //!
-//! The clock and the stream are pinned.rs's, which preload.rs shares.
+//! The clock and the stream are pinned.rs's, which preload_test.rs shares.
 
 #![no_std]
 

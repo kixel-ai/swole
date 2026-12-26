@@ -17,7 +17,7 @@ Decided 2026-12-26 (maintainer delegated the pick, `/quest-import` of [#478](htt
 
 Implementation guidance:
 
-- Add `cargo-semver-checks` and `cargo-deny` to the dev shell's packages. [adopt-quest-mkflake](/quest/m2/adopt-quest-mkflake.md) ([#488](https://github.com/kixel-ai/swole/pull/488)) moves `flake.nix` onto `quest.lib.mkFlake` with `rust.tools = false`, which keeps `mkFlake`'s `cargo-deny` out, so add both to `shell.packages` explicitly if it has landed.
+- Add `cargo-semver-checks` and `cargo-deny` to the dev shell's packages. adopt-quest-mkflake ([#488](https://github.com/kixel-ai/swole/pull/488)) moves `flake.nix` onto `quest.lib.mkFlake` with `rust.tools = false`, which keeps `mkFlake`'s `cargo-deny` out, so add both to `shell.packages` explicitly if it has landed.
 - Because `Plz` runs `nix develop --command just release`, the binary is then on `release-plz`'s `PATH`: set `semver_check = false` in `.release-plz.toml`'s `[workspace]`, with a comment naming the credential exposure, and prove `release-plz` no longer invokes it (for example `release-plz update` with `RUST_LOG=debug`).
 - Add a `just` recipe that `ci` runs: read the workspace version, and when `swole-v<version>` exists, print that it skipped and exit 0; otherwise run `cargo semver-checks --package swole --baseline-rev swole-v<highest published version below it>` and fail on any change the bump does not allow. An ordinary commit, including a pending `feat!`, keeps the published version and skips. The baseline is a local tag, so the check needs no registry access: confirm the merge queue's checkout has the tags (`kixel-ai/swole/.github/workflows/queue-build.yml` and Quest's queue-run), fetching them in the recipe only if not, and fail loud when the baseline tag is missing rather than skipping. Name both causes in the failure message: a release PR whose bump is too small is fixed by raising its version on the release branch, or by landing a `!` PR so release-plz regenerates it; any other PR queued after a release PR landed but before `release-plz` pushed its tag is refused until that tag exists (or the failed release run is repaired), then passes on a retry.
 - Only `swole` is checked: `swole-macros` is a proc-macro, and `cargo-swole`'s library is `#![cfg(swole_supported)]` and exports only a hidden `main`.
@@ -25,7 +25,6 @@ Implementation guidance:
 
 ## Related
 
-- [adopt-quest-mkflake](/quest/m2/adopt-quest-mkflake.md) - rewrites `flake.nix`, where the new packages go
 - [audit-deps](/quest/m3/audit-deps.md) - owns advisory and yanked-crate review, added in this PR
 
 ## Closes

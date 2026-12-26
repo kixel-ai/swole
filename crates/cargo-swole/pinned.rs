@@ -1,4 +1,4 @@
-//! The pinned clock and randomness of the libraries `swole test` inserts, preload.rs's on Linux
+//! The pinned clock and randomness of the libraries `swole test` inserts, preload_test.rs's on Linux
 //! and test_interpose.rs's on macOS, each of which declares it as a module and supplies `refuse`:
 //! randomness comes from a fixed-seed SplitMix64 stream, and time from a clock that starts at the
 //! same instant in every process and advances only as the process reads it.

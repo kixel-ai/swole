@@ -21,7 +21,7 @@ Implementation guidance:
   - In `compare::checkout`, handle a leftover partial/empty `tree` directory that exists *without* `.git` (from a crashed prior `git worktree add`) by removing and recreating it cleanly instead of failing forever with `already exists`.
 - **Atomic output files (`crates/cargo-swole/src/metrics.rs`):**
   - Write `--out` and `--report` files via a sibling temporary file + `rename` so interruptions never leave truncated JSON.
-- **Heap preload `fork()` safety (`crates/cargo-swole/preload.rs`, `lock.rs`):**
-  - Register `__register_atfork` (calling `TABLE.forked()`, already implemented in `lock.rs`) in `preload.rs`'s `--cfg heap` init so a multithreaded benchmark that forks while another thread holds `allocs::TABLE` cannot deadlock in the child.
+- **Heap preload `fork()` safety (`crates/cargo-swole/preload_bench.rs`, `lock.rs`):**
+  - Register `__register_atfork` (calling `TABLE.forked()`, already implemented in `lock.rs`) in `preload_bench.rs`'s `--cfg heap` init so a multithreaded benchmark that forks while another thread holds `allocs::TABLE` cannot deadlock in the child.
   - Verify `threads.so` stays byte-identical (since `heap` changes touch only `heap-threads.so`, which `sim` does not use).
 - **Tests:** Add unit and integration tests for `bench::Process` drop cleanup on error, partial compare worktree recovery (directory without `.git`), scratch index cleanup on git failure, atomic metrics write, and multithreaded `fork()` under the heap preload.

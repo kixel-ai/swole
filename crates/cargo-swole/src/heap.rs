@@ -4,12 +4,13 @@
 //! sampled: the pass repeats, and each measure is the median of its repeats, with their least and
 //! most. `sim` counts them in its one SwoleSim pass, through the translator's libc hooks.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use serde_json::{Map, Value};
 
 use crate::cargo::HARNESS_HEAP;
+pub use crate::preload::heap as library;
 use crate::{Job, Launch, Measure, SAMPLES, perf};
 
 /// What a harness target prints before what the interposer counted, and the benchmark's name.
@@ -68,12 +69,6 @@ pub enum Allocs {
 	Counted { measures: Vec<Measure> },
 	/// The program's global allocator never reaches the interposer, so it has no counts.
 	Bypassed,
-}
-
-/// The interposer for `bench`'s pass, or `None` where swole has none to load: Windows and aarch64 Linux.
-pub fn library() -> Result<Option<PathBuf>, String> {
-	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) || cfg!(target_os = "macos");
-	built.then(crate::preload::heap).transpose()
 }
 
 /// How an allocation pass launches: native and unpadded, as `bench`'s timing does, every run from
