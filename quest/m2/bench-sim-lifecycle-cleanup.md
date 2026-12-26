@@ -30,4 +30,3 @@ Implementation guidance:
 ## Related
 
 - [compare-shared-worktree](/quest/m2/compare-shared-worktree.md) - shares `compare.rs`
-- [sim-compare-report-attribution](/quest/m2/sim-compare-report-attribution.md) - touches staging and report writing

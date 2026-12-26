@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+use serde_json::{Map, Value, json};
+
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
 use crate::sites::Site;
@@ -38,36 +40,15 @@ pub fn table(before: &Counts, after: &Counts, names: &[String]) -> String {
 		} else {
 			shown
 		};
-		let measures = Costs::default().counts().map(|(measure, _, _)| measure);
-		for (index, measure) in measures.into_iter().enumerate() {
-			let (base, head) = (function_costs(base, index), function_costs(head, index));
-			let was: u64 = base.values().sum();
-			for Row {
-				function,
-				before,
-				after,
-			} in shifted(&base, &head)
-			{
-				if out.is_empty() {
-					out.push_str(
-						"\nFunctions behind each change, by self cost, up to five for each measure:\n\n\
-						 | benchmark | measure | function | base | head | change (of benchmark) |\n\
-						 |---|---|---|---:|---:|---:|\n",
-					);
-				}
-				let change = after as i128 - before as i128;
-				// A measure the base never had has no share to speak of.
-				let share = if was == 0 {
-					String::new()
-				} else {
-					format!(" ({:+.2}%)", change as f64 / was as f64 * 100.0)
-				};
-				writeln!(
-					out,
-					"| {shown} | {measure} | {function} | {before} | {after} | {change:+}{share} |"
-				)
-				.expect("a String takes every write");
+		for (measure, row) in moved_functions(base, head) {
+			if out.is_empty() {
+				out.push_str(
+					"\nFunctions behind each change, by self cost, up to five for each measure:\n\n\
+					 | benchmark | measure | function | base | head | change (of benchmark) |\n\
+					 |---|---|---|---:|---:|---:|\n",
+				);
 			}
+			writeln!(out, "| {shown} | {measure} | {row}").expect("a String takes every write");
 		}
 	}
 	out
@@ -92,13 +73,7 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		} else {
 			shown
 		};
-		let was: u64 = base.values().sum();
-		for Row {
-			function,
-			before,
-			after,
-		} in shifted(base, head)
-		{
+		for row in shifted(base, head, |&allocs| allocs) {
 			if out.is_empty() {
 				out.push_str(
 					"\nSites behind each allocation change, each the first function on the allocation's stack in the \
@@ -108,24 +83,59 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 					 |---|---|---:|---:|---:|\n",
 				);
 			}
-			let change = after as i128 - before as i128;
-			let share = if was == 0 {
-				String::new()
-			} else {
-				format!(" ({:+.2}%)", change as f64 / was as f64 * 100.0)
-			};
-			writeln!(out, "| {shown} | {function} | {before} | {after} | {change:+}{share} |")
-				.expect("a String takes every write");
+			writeln!(out, "| {shown} | {row}").expect("a String takes every write");
 		}
 	}
 	out
 }
 
-fn function_costs(functions: &Functions, index: usize) -> BTreeMap<Function, u64> {
-	functions
-		.iter()
-		.map(|(function, costs)| (function.clone(), costs.counts()[index].1))
-		.collect()
+/// The same movers as the tables, with the original names and objects before Markdown escaping.
+pub fn report(entry: &mut Map<String, Value>, before: &Counts, after: &Counts, name: &str) {
+	if before.spread.contains_key(name)
+		|| after.spread.contains_key(name)
+		|| allocations_sampled(before, name)
+		|| allocations_sampled(after, name)
+	{
+		entry.insert("first_run".to_owned(), true.into());
+	}
+	if let (Some(base), Some(head)) = (before.functions.get(name), after.functions.get(name)) {
+		let moved = moved_functions(base, head)
+			.map(|(measure, row)| {
+				json!({
+					"measure": measure, "name": row.key.name, "object": row.key.object,
+					"base": row.before, "head": row.after, "delta": row.delta(),
+				})
+			})
+			.collect();
+		entry.insert("moved_functions".to_owned(), moved);
+	}
+	if let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) {
+		let moved = shifted(base, head, |&allocs| allocs)
+			.into_iter()
+			.map(|row| {
+				json!({
+					"function": row.key.function, "calling": row.key.calling,
+					"base": row.before, "head": row.after, "delta": row.delta(),
+				})
+			})
+			.collect();
+		entry.insert("moved_sites".to_owned(), moved);
+	}
+}
+
+fn moved_functions<'a>(
+	base: &'a Functions,
+	head: &'a Functions,
+) -> impl Iterator<Item = (&'static str, Row<'a, Function>)> {
+	Costs::default()
+		.counts()
+		.into_iter()
+		.enumerate()
+		.flat_map(move |(index, (measure, _, _))| {
+			shifted(base, head, |costs| costs.counts()[index].1)
+				.into_iter()
+				.map(move |row| (measure, row))
+		})
 }
 
 fn allocations_sampled(counts: &Counts, name: &str) -> bool {
@@ -137,7 +147,7 @@ fn allocations_sampled(counts: &Counts, name: &str) -> bool {
 }
 
 /// What a row of a table names, among every one either side has.
-pub trait Label: Ord {
+trait Label: Ord {
 	/// Its name in Markdown, escaped for a cell.
 	fn label(&self, all: &BTreeSet<&Self>) -> String;
 }
@@ -168,42 +178,70 @@ impl Label for Site {
 	}
 }
 
-/// A function or site behind a benchmark's change, as its table row names it, with its base and
-/// head cost.
-#[derive(Debug, PartialEq)]
-pub struct Row {
-	/// Its [`Label`], marked when one side lacks it entirely.
-	pub function: String,
-	pub before: u64,
-	pub after: u64,
+/// A mover's raw identity and its table label, marked when one side lacks it entirely.
+struct Row<'a, K> {
+	key: &'a K,
+	label: String,
+	before: u64,
+	after: u64,
+	/// The benchmark's total base cost, for the mover's share of it.
+	was: u64,
+}
+
+impl<K> Row<'_, K> {
+	fn delta(&self) -> i128 {
+		self.after as i128 - self.before as i128
+	}
+}
+
+impl<K> std::fmt::Display for Row<'_, K> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			f,
+			"{} | {} | {} | {:+}",
+			self.label,
+			self.before,
+			self.after,
+			self.delta()
+		)?;
+		if self.was != 0 {
+			write!(f, " ({:+.2}%)", self.delta() as f64 / self.was as f64 * 100.0)?;
+		}
+		write!(f, " |")
+	}
 }
 
 /// The functions whose self cost moved the way the benchmark's did, base to head, largest first:
 /// at least [`LEAST`] and at most [`MOST`], and past the least only until they explain the
 /// majority of the benchmark's change. Empty when the benchmark's cost, its functions' added,
 /// did not move.
-pub fn shifted<K: Label>(base: &BTreeMap<K, u64>, head: &BTreeMap<K, u64>) -> Vec<Row> {
-	let (was, now): (u64, u64) = (base.values().copied().sum(), head.values().copied().sum());
+fn shifted<'a, K: Label, V>(
+	base: &'a BTreeMap<K, V>,
+	head: &'a BTreeMap<K, V>,
+	cost: impl Fn(&V) -> u64,
+) -> Vec<Row<'a, K>> {
+	let (was, now): (u64, u64) = (base.values().map(&cost).sum(), head.values().map(&cost).sum());
+	if was == now {
+		return Vec::new();
+	}
 	let names: BTreeSet<&K> = base.keys().chain(head.keys()).collect();
-	let value = |functions: &BTreeMap<K, u64>, function: &K| functions.get(function).copied().unwrap_or(0);
+	let value = |functions: &BTreeMap<K, V>, function: &K| functions.get(function).map_or(0, &cost);
 	let mut moved: Vec<(&K, u64, u64)> = names
 		.iter()
 		.map(|&function| (function, value(base, function), value(head, function)))
 		// What moved with the benchmark; a function that moved against it only offset some.
-		.filter(|(_, before, after)| {
-			if now > was {
-				after > before
-			} else {
-				now < was && after < before
-			}
-		})
+		.filter(
+			|(_, before, after)| {
+				if now > was { after > before } else { after < before }
+			},
+		)
 		.collect();
 	moved.sort_by(|a, b| b.2.abs_diff(b.1).cmp(&a.2.abs_diff(a.1)).then(a.0.cmp(b.0)));
 	let net = was.abs_diff(now);
 	let mut explained = 0;
 	let mut shown = Vec::new();
 	for (function, before, after) in moved {
-		if shown.len() >= MOST || (shown.len() >= LEAST && explained + explained > net) {
+		if shown.len() >= MOST || (shown.len() >= LEAST && explained > net / 2) {
 			break;
 		}
 		explained += before.abs_diff(after);
@@ -214,7 +252,9 @@ pub fn shifted<K: Label>(base: &BTreeMap<K, u64>, head: &BTreeMap<K, u64>) -> Ve
 			_ => "",
 		};
 		shown.push(Row {
-			function: format!("{}{kind}", function.label(&names)),
+			key: function,
+			label: format!("{}{kind}", function.label(&names)),
+			was,
 			before,
 			after,
 		});

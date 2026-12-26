@@ -1560,6 +1560,8 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 	let status = git(&repo, &["status", "--porcelain"]);
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "HEAD", "--program", &program("$(cat *.list)", "")])
+		.arg("--report")
+		.arg(cache.join("compare.json"))
 		// Each side's build resolves its own ignored lockfile, never the side's before.
 		.args(["--build", "! test -e Cargo.lock && touch Cargo.lock"])
 		.current_dir(&repo)
@@ -1584,6 +1586,15 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 	assert_eq!(change("b"), "added");
 	assert_eq!(change("c"), "added");
 	assert_eq!(change("d"), "removed");
+	let report: serde_json::Value =
+		serde_json::from_slice(&std::fs::read(cache.join("compare.json")).unwrap()).unwrap();
+	for name in ["b", "c", "d"] {
+		let row = &report["benchmarks"][name];
+		assert!(row.is_object());
+		for field in ["change", "cause", "moved_functions", "moved_sites", "first_run"] {
+			assert!(row.get(field).is_none(), "{row}");
+		}
+	}
 	// The caller's index, working tree, and stash are as they were.
 	assert_eq!(git(&repo, &["status", "--porcelain"]), status);
 	assert_eq!(git(&repo, &["stash", "list"]), "");
@@ -1729,19 +1740,57 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	std::fs::write(repo.join("a/src/lib.rs"), codec(1)).unwrap();
 	std::fs::write(
 		repo.join("a/benches/x.rs"),
-		"static ROUNDS: swole::Counter = swole::Counter::new(\"rounds\");\n\n\
-		 #[swole::bench]\nfn codec() -> u64 {\n\tROUNDS.add(a::ROUNDS);\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
-		 #[swole::bench]\nfn steady() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
-		 #[swole::bench]\nfn kept() -> Vec<Box<u64>> {\n\ta::keep(std::hint::black_box(2))\n}\n\n\
-		 fn main() {\n\tswole::main();\n}\n",
+		r#"
+use std::hint::black_box;
+static ROUNDS: swole::Counter = swole::Counter::new("rounds");
+static CALLS: swole::Counter = swole::Counter::new("calls");
+
+#[swole::bench]
+fn codec() -> u64 {
+	ROUNDS.add(a::ROUNDS);
+	a::encode(black_box(1000)) + a::decode(black_box(1000))
+}
+
+#[swole::bench]
+fn steady() -> u64 { a::encode(black_box(1000)) }
+
+// The base rereads one word. The head scans a buffer larger than the simulated L1.
+#[inline(never)]
+fn work(threaded: bool) -> Vec<Box<u64>> {
+	if threaded {
+		std::thread::spawn(|| ()).join().unwrap();
+	}
+	ROUNDS.add(a::ROUNDS);
+	CALLS.add(1);
+	static DATA: [u64; 16384] = [42; 16384];
+	let data = black_box(&DATA);
+	let mask = black_box(if a::ROUNDS == 1 { 0 } else { data.len() - 1 });
+	for i in 0..data.len() * a::ROUNDS as usize {
+		black_box(data[i & mask]);
+	}
+	a::keep(black_box(2))
+}
+
+#[swole::bench]
+fn kept() -> Vec<Box<u64>> { work(false) }
+
+#[swole::bench]
+fn sampled() -> Vec<Box<u64>> { work(true) }
+
+#[swole::bench]
+fn mixed() -> Vec<Box<u64>> { work(a::ROUNDS > 1) }
+
+fn main() { swole::main(); }
+"#,
 	)
 	.unwrap();
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
-	// Only `decode` does more, in a file of the same size, edited as soon as it was committed.
+	// Change the work in a file of the same size, edited as soon as it was committed.
 	std::fs::write(repo.join("a/src/lib.rs"), codec(3)).unwrap();
+	let report = repo.join("report.json");
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["sim", "HEAD"])
+		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", &cache)
 		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
@@ -1783,16 +1832,81 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	let (_, sites) = stdout
 		.split_once("Sites behind each allocation change")
 		.unwrap_or_else(|| panic!("{stdout}"));
-	let rows: Vec<&str> = sites.lines().filter(|row| row.starts_with("| a/")).collect();
+	let rows: Vec<&str> = sites
+		.lines()
+		.filter(|row| row.starts_with("| a/") && !row.contains(" (first run)"))
+		.collect();
 	assert_eq!(rows.len(), 1, "{sites}");
 	assert!(
 		rows[0].starts_with("| a/benches/x.rs::kept | `a::keep` → `") && rows[0].ends_with("| 3 | 7 | +4 (+133.33%) |"),
 		"{sites}"
 	);
 
+	let compared: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+	assert_eq!(compared["schema_version"], 3);
+	let row = |name: &str| &compared["benchmarks"][format!("a/benches/x.rs::{name}")];
+	let codec = row("codec");
+	let decode = &codec["moved_functions"][0];
+	assert_eq!(decode["measure"], "instructions");
+	assert_eq!(decode["name"], "a::decode");
+	assert_eq!(decode["object"], "x");
+	assert_eq!(decode["delta"], codec["change"]["instructions"]["delta"]);
+	assert_eq!(
+		decode["delta"].as_i64().unwrap(),
+		decode["head"].as_i64().unwrap() - decode["base"].as_i64().unwrap()
+	);
+	assert_eq!(
+		codec["change"]["rounds"],
+		serde_json::json!({"delta": 2, "ratio": 3.0, "unit": "count"})
+	);
+	assert!(codec.get("functions").is_none() && codec.get("findings").is_none());
+	for name in ["kept", "sampled", "mixed"] {
+		let row = row(name);
+		let sampled = name != "kept";
+		assert_eq!(row["threaded"], sampled);
+		assert_eq!(row.get("first_run").and_then(|v| v.as_bool()), sampled.then_some(true));
+		assert_eq!(row["change"]["rounds"]["delta"], 2);
+		assert_eq!(row["change"]["rounds"]["ratio"], 3.0);
+		for (measure, verdict) in [("rounds", "beyond_spread"), ("calls", "within_spread")] {
+			let change = &row["change"][measure];
+			assert_eq!(change.get("sampled").and_then(|v| v.as_bool()), sampled.then_some(true));
+			assert_eq!(
+				change.get("verdict").and_then(|v| v.as_str()),
+				(name == "sampled").then_some(verdict)
+			);
+		}
+		if name == "mixed" {
+			assert!(row.get("cause").is_none(), "{}", row["cause"]);
+		} else {
+			assert_eq!(row["cause"]["kind"], "memory-bound", "{}", row["cause"]);
+			let summary = row["cause"]["summary"].as_str().unwrap();
+			assert!(
+				stdout
+					.lines()
+					.any(|line| line.starts_with(&format!("| a/benches/x.rs::{name} |")) && line.contains(summary))
+			);
+		}
+		let function = &row["moved_functions"][0];
+		assert_eq!(function["measure"], "instructions");
+		assert_eq!(function["name"], "x::work");
+		let site = row["moved_sites"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|site| site["function"] == "a::keep")
+			.unwrap();
+		assert_eq!(site["base"], 3);
+		assert_eq!(site["head"], 7);
+		assert_eq!(site["delta"], 4);
+		let label = if sampled { " (first run)" } else { "" };
+		assert!(sites.contains(&format!(
+			"| a/benches/x.rs::{name}{label} | `a::keep` → `{}` | 3 | 7 | +4",
+			site["calling"].as_str().unwrap()
+		)));
+	}
+
 	// Alone, the working tree's run names each benchmark's hottest functions and their callers,
 	// from the records the comparison kept.
-	let report = repo.join("report.json");
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--report", report.to_str().unwrap()])
 		.current_dir(&repo)
@@ -1804,6 +1918,13 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let stdout = String::from_utf8(out.stdout).unwrap();
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	assert_eq!(report["schema_version"], 3);
+	for row in report["benchmarks"].as_object().unwrap().values() {
+		assert!(row["functions"].is_array() && row["findings"].is_array());
+		for field in ["change", "cause", "moved_functions", "moved_sites", "first_run"] {
+			assert!(row.get(field).is_none(), "{field} in {row}");
+		}
+	}
 	let hot = report["benchmarks"]["a/benches/x.rs::codec"]["functions"]
 		.as_array()
 		.unwrap_or_else(|| panic!("{report}"))

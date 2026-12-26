@@ -385,7 +385,6 @@ pub fn side(measures: &[Measure]) -> Value {
 /// The report of a `sim` count of the working tree, against `base`'s counts, from the commit
 /// `sha`, when given.
 pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Option<&str>) -> Report {
-	let point = |counts: &Counts, name: &str| -> Option<Value> { Some(side(&counts.measures(name)?)) };
 	let names: BTreeSet<&String> = counts
 		.counts
 		.keys()
@@ -406,11 +405,24 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 				found.iter().map(crate::diagnose::Finding::report).collect(),
 			);
 		}
-		if let Some(base) = base.and_then(|base| point(base, name)) {
-			entry.insert("base".to_owned(), base);
+		let before = base.and_then(|base| base.measures(name));
+		let after = counts.measures(name);
+		if let Some(measures) = &before {
+			entry.insert("base".to_owned(), side(measures));
 		}
-		if let Some(head) = point(counts, name) {
-			entry.insert("head".to_owned(), head);
+		if let Some(measures) = &after {
+			entry.insert("head".to_owned(), side(measures));
+		}
+		if let (Some(base), Some(before), Some(after)) = (base, before, after) {
+			entry.insert("change".to_owned(), changes(&before, &after));
+			if let Some(cause) = crate::diagnose::sim_cause(&before, &after) {
+				entry.insert("cause".to_owned(), json!(cause));
+			}
+			crate::attribution::report(&mut entry, base, counts, name);
+		} else if base.is_none()
+			&& let Some(hot) = crate::hot::report(counts, name)
+		{
+			entry.insert("functions".to_owned(), hot);
 		}
 		let mut sites = Map::new();
 		for (side, counts) in base.map(|base| ("base", base)).into_iter().chain([("head", counts)]) {
@@ -424,10 +436,6 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		inputs(&mut entry, counts, base, name);
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
-		}
-		// A standalone run's own triage; a comparison's attribution names what moved instead.
-		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
-			entry.insert("functions".to_owned(), hot);
 		}
 		// A job repeats as a whole, even for a serial benchmark beside a threaded one.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -448,6 +456,50 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 	sim_hid(&mut report, counter, counts, base);
 	report.capabilities(Ok(crate::doctor::counted(counter)));
 	report
+}
+
+/// Compare like measures before rounding either side for display. A ratio compares the
+/// reported medians, while a verdict compares the full spreads, including their endpoints.
+fn changes(base: &[Measure], head: &[Measure]) -> Value {
+	let mut changes = Map::new();
+	let mut add = |b: &Measure, h: &Measure, sampled: bool| {
+		// Two signed heap counts can each be exact but differ by more than an f64 can
+		// represent as an integer.
+		let delta = if [b.value, h.value]
+			.iter()
+			.all(|v| v.fract() == 0.0 && v.abs() < WHOLE_LIMIT as f64)
+		{
+			Value::from(h.value as i64 - b.value as i64)
+		} else {
+			number(h.value - b.value)
+		};
+		let mut change = json!({ "delta": delta, "unit": h.unit });
+		let ratio = h.value / b.value;
+		if ratio.is_finite() {
+			change["ratio"] = ratio.into();
+		}
+		if sampled || b.spread.is_some() || h.spread.is_some() {
+			change["sampled"] = true.into();
+		}
+		if let (Some(b), Some(h)) = (b.spread, h.spread) {
+			change["verdict"] = if overlap(b, h) {
+				"within_spread"
+			} else {
+				"beyond_spread"
+			}
+			.into();
+		}
+		changes.insert(h.name.clone(), change);
+	};
+	for h in head {
+		if let Some(b) = base.iter().find(|b| b.name == h.name && b.unit == h.unit) {
+			add(b, h, false);
+		}
+	}
+	if let (Some((b, bs)), Some((h, hs))) = (crate::heap::churn(base), crate::heap::churn(head)) {
+		add(&b, &h, bs || hs);
+	}
+	Value::Object(changes)
 }
 
 /// What SwoleSim hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
@@ -931,6 +983,9 @@ pub fn details(
 	}
 	out
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

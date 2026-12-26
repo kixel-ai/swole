@@ -549,12 +549,6 @@ impl Job {
 	pub(crate) fn command(&self) -> Command {
 		relaunch(&self.command, self.command.get_program())
 	}
-
-	/// A new command that launches the job as its own does, but runs `program` in its place.
-	#[cfg(unix)]
-	pub(crate) fn command_running(&self, program: &Path) -> Command {
-		relaunch(&self.command, program.as_os_str())
-	}
 }
 
 /// A new command that launches `program` with `command`'s arguments, environment, and directory.
@@ -577,7 +571,10 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 	not(all(target_os = "linux", target_arch = "x86_64")),
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
 )]
-/// A `sim` job's executable as it launches: a hardlink to it, or a copy where one cannot link, at a
+/// A job's executable and loader aliases, kept until its process (or heap pass) is done.
+/// Native processes get fresh copies on Unix and use the original on Windows.
+///
+/// A `sim` job gets a hardlink to its executable, or a copy where one cannot link, at a
 /// path of one length wherever the executable is, since its path, as `argv[0]` and `AT_EXECFN`,
 /// sits on the initial stack, and a program copies `argv[0]` to its heap, where a longer one can
 /// take another size class. Not a symlink, since `/proc/self/exe` and `/proc/self/maps` would
@@ -593,6 +590,9 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 /// same libraries, and `dlopen` too. SwoleSim shows the guest [`Launch::shown`] for its own
 /// path, whose digits, unlike the launch's, are the same every run. Removed when dropped.
 pub(crate) struct Launch {
+	/// Only sim owns the whole directory. A native process leaves its logs there.
+	#[cfg(unix)]
+	private: bool,
 	dir: PathBuf,
 	path: PathBuf,
 	/// The loader's search path through the links, when the command sets one.
@@ -604,67 +604,108 @@ pub(crate) struct Launch {
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
 )]
 impl Launch {
-	/// Only `sim` launches so, which needs Linux.
-	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command, _: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
-		Err(SIM_HOST.to_owned())
+	/// Native timing and profiling use a fresh copy per process, so where the file's pages
+	/// land in memory is drawn anew. A heap pass keeps one copy across all its samples.
+	/// Only timing and profiling equalize the build's loader paths.
+	#[cfg(unix)]
+	fn native(command: &Command, dir: &Path, owned: Option<&BTreeMap<PathBuf, String>>) -> Result<Self, String> {
+		let program = executable(command)?;
+		let mut launch = Self::at(&program, Some(dir))?;
+		copy(&program, &launch.path)?;
+		if let Some(owned) = owned
+			&& let Some((_, Some(paths))) = command.get_envs().find(|(key, _)| *key == LIBRARY_PATH)
+		{
+			launch.library_path = Some(link_library_path(paths, &launch.aliases(), owned)?);
+		}
+		Ok(launch)
 	}
 
-	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
-	/// and links each entry of its loader's search path under one of the directories `owned`.
+	/// Windows loads DLLs from beside the original executable.
+	#[cfg(windows)]
+	fn native(command: &Command, dir: &Path, _: Option<&BTreeMap<PathBuf, String>>) -> Result<Self, String> {
+		Ok(Self {
+			dir: dir.to_owned(),
+			path: command.get_program().into(),
+			library_path: None,
+		})
+	}
+
+	/// Own the destination before copying or linking, so partial staging is cleaned up too.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command, owned: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
-		use std::os::unix::fs::DirBuilderExt;
-		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-		let program = executable(command)?;
+	fn at(program: &Path, native: Option<&Path>) -> Result<Self, String> {
 		let name = program
 			.file_name()
 			.ok_or_else(|| format!("{} names no file", program.display()))?;
-		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
-		// whose relative target then names a file beside the link that does not exist.
-		let target =
-			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		let dir = match native {
+			Some(dir) => {
+				// Absolute, since the process runs in its package's directory.
+				let dir = std::path::absolute(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+				std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+				dir
+			}
+			None => Self::sim_dir()?,
+		};
+		Ok(Self {
+			path: dir.join(name),
+			dir,
+			private: native.is_none(),
+			library_path: None,
+		})
+	}
+
+	/// A private directory of fixed path length, even across hosts.
+	#[cfg(unix)]
+	fn sim_dir() -> Result<PathBuf, String> {
+		use std::os::unix::fs::DirBuilderExt;
+		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		noexec()?;
 		loop {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			// A pid fits in 8 hex digits, so every link's path is as long.
 			let dir = PathBuf::from(format!("/tmp/swole-{:08x}{n:08x}", std::process::id()));
 			match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-				Ok(()) => {}
+				Ok(()) => return Ok(dir),
 				// Another run's, or one a crashed run left.
 				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
 				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
 			}
-			let mut launch = Self {
-				path: dir.join(name),
-				dir,
-				library_path: None,
-			};
-			match std::fs::hard_link(&target, &launch.path) {
-				Ok(()) => {}
-				// `/tmp` on another filesystem, or a file another user owns under
-				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
-				Err(e)
-					if matches!(
-						e.kind(),
-						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
-					) =>
-				{
-					copy(&target, &launch.path)?;
-				}
-				Err(e) => {
-					return Err(format!(
-						"cannot link {} to {}: {e}",
-						launch.path.display(),
-						target.display()
-					));
-				}
-			}
-			if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
-				launch.library_path = Some(link_library_path(paths, &launch.aliases(), owned)?);
-			}
-			return Ok(launch);
 		}
+	}
+
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
+	/// and links each entry of its loader's search path under one of the directories `owned`.
+	#[cfg(unix)]
+	pub(crate) fn new(command: &Command, owned: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
+		let program = executable(command)?;
+		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+		// whose relative target then names a file beside the link that does not exist.
+		let target =
+			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		let mut launch = Self::at(&program, None)?;
+		match std::fs::hard_link(&target, &launch.path) {
+			Ok(()) => {}
+			// `/tmp` on another filesystem, or a file another user owns under
+			// `fs.protected_hardlinks`, such as a Nix store's `sh`.
+			Err(e)
+				if matches!(
+					e.kind(),
+					std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
+				) =>
+			{
+				copy(&target, &launch.path)?;
+			}
+			Err(e) => {
+				return Err(format!(
+					"cannot link {} to {}: {e}",
+					launch.path.display(),
+					target.display()
+				));
+			}
+		}
+		if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
+			launch.library_path = Some(link_library_path(paths, &launch.aliases(), owned)?);
+		}
+		Ok(launch)
 	}
 
 	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
@@ -727,11 +768,7 @@ pub(crate) const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// long wherever the build is. Split as glibc splits it, on `:` and `;`, each separator kept; an
 /// entry naming a token the loader expands, such as `$LIB`, stays.
 #[cfg(unix)]
-pub(crate) fn link_library_path(
-	paths: &OsStr,
-	aliases: &Path,
-	owned: &BTreeMap<PathBuf, String>,
-) -> Result<OsString, String> {
+fn link_library_path(paths: &OsStr, aliases: &Path, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
 	use std::os::unix::ffi::{OsStrExt, OsStringExt};
 	use std::os::unix::fs::DirBuilderExt;
 	let bytes = paths.as_bytes();
@@ -768,10 +805,17 @@ pub(crate) fn link_library_path(
 	Ok(OsString::from_vec(linked))
 }
 
+#[cfg(unix)]
 impl Drop for Launch {
 	fn drop(&mut self) {
-		// Only the launch's own files: the executable's link or copy, and links to directories.
-		let _ = std::fs::remove_dir_all(&self.dir);
+		if self.private {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		} else {
+			let _ = std::fs::remove_file(&self.path);
+			let _ = std::fs::remove_dir_all(self.aliases());
+			// The heap pass's exe directory is empty. A timed process keeps its output.
+			let _ = std::fs::remove_dir(&self.dir);
+		}
 	}
 }
 
@@ -779,7 +823,7 @@ impl Drop for Launch {
 /// writable descriptor, a process another of swole's threads forked meanwhile would keep it until
 /// that process execs, failing any exec of the copy with `ETXTBSY`.
 #[cfg(unix)]
-pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	let out = Command::new("cp")
 		.arg("--")
 		.arg(from)

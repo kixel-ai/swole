@@ -4,13 +4,13 @@
 
 Machine consumers and coding agents have authoritative JSON Schema Draft 2020-12 definitions under `docs/schemas/` for `sim` `--report` (v3, including compare attribution), `bench` `--report` (v4), `doctor --json` (v3, post-`objdump` retirement), `inspect --json` (v1), and `list --json` (v1), enforced by a zero-new-dependency structural drift test in `crates/cargo-swole/tests/integration/` against real CLI JSON outputs.
 
-Non-goals: changing any `schema_version` or report field; adding external schema-validator crate dependencies to `Cargo.toml`; duplicating [cli-json-stdout](/quest/m2/cli-json-stdout.md) or [sim-compare-report-attribution](/quest/m2/sim-compare-report-attribution.md).
+Non-goals: changing any `schema_version` or report field; adding external schema-validator crate dependencies to `Cargo.toml`; duplicating [cli-json-stdout](/quest/m2/cli-json-stdout.md).
 
 ## Plan
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ ship JSON Schema Draft 2020-12 files under `docs/schemas/` and validate real CLI JSON outputs against them with a lightweight in-test validator over `serde_json` (zero new dependencies) so schemas cannot drift from code (rejected: adding a heavy `jsonschema` crate dev-dependency; maintaining prose-only schema documentation in `docs/reference.md`).
 
-Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) (`doctor` v3), [cli-json-stdout](/quest/m2/cli-json-stdout.md) (`inspect`/`list` v1), and [sim-compare-report-attribution](/quest/m2/sim-compare-report-attribution.md) (`sim <base>` attribution fields) so `docs/schemas/` ships once against the final `m2` JSON surface without shipping a soon-broken `doctor-v2.schema.json` or failing the in-repo drift test (rejected: authoring `doctor-v2.schema.json` and conditional schemas before those three quests settle).
+Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ require [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) (`doctor` v3) and [cli-json-stdout](/quest/m2/cli-json-stdout.md) (`inspect`/`list` v1) so `docs/schemas/` ships once against the final `m2` JSON surface without shipping a soon-broken `doctor-v2.schema.json` or failing the in-repo drift test (rejected: authoring `doctor-v2.schema.json` and conditional schemas before those quests settle). The completed `sim-compare-report-attribution` quest supplied the comparison fields.
 
 Implementation guidance:
 
@@ -29,7 +29,6 @@ Implementation guidance:
 ## Required
 
 - [cli-json-stdout](/quest/m2/cli-json-stdout.md) - adds `inspect --json` and `list --json` v1 schemas validated here
-- [sim-compare-report-attribution](/quest/m2/sim-compare-report-attribution.md) - adds `sim <base>` `change`, `cause`, `moved_functions`, and `moved_sites` fields validated in `sim-report-v3.schema.json`
 
 ## Related
 

@@ -224,19 +224,19 @@ impl Sides<'_> {
 	}
 
 	/// The first of `names` that gained `points` percentage points or more.
-	fn gained(&self, names: &[&str], points: f64) -> Option<String> {
+	fn gained(&self, names: &[&str], points: f64) -> Option<Moved> {
 		names.iter().find_map(|name| {
 			let moved = self.get(name)?;
-			(moved.beyond() && moved.delta() >= points).then(|| moved.cited())
+			(moved.beyond() && moved.delta() >= points).then_some(moved)
 		})
 	}
 
 	/// The first of `names` that grew by `share` of itself and by `least` or more.
-	fn grew(&self, names: &[&str], (share, least): (f64, f64)) -> Option<String> {
+	fn grew(&self, names: &[&str], (share, least): (f64, f64)) -> Option<Moved> {
 		names.iter().find_map(|name| {
 			let moved = self.get(name)?;
 			let delta = moved.delta();
-			(moved.beyond() && delta >= least && delta >= share * moved.base.value).then(|| moved.cited())
+			(moved.beyond() && delta >= least && delta >= share * moved.base.value).then_some(moved)
 		})
 	}
 
@@ -247,17 +247,53 @@ impl Sides<'_> {
 	}
 }
 
+/// The first likely cause, the whole headline, and the measures it cites on both sides.
+#[derive(serde::Serialize)]
+pub struct Cause {
+	kind: String,
+	pub summary: String,
+	details: Vec<Detail>,
+}
+
+#[derive(serde::Serialize)]
+struct Detail {
+	kind: String,
+	measure: String,
+}
+
+/// Only a regression in instructions or estimated cycles gets a cause. One sampled side
+/// alongside an exact one has no verdict, even if the exact value lies outside the spread.
+pub fn sim_cause(base: &[Measure], head: &[Measure]) -> Option<Cause> {
+	let sides = Sides { base, head };
+	let regressed = ["instructions", crate::callgrind::ESTIMATED].iter().any(|name| {
+		sides
+			.get(name)
+			.is_some_and(|m| m.base.sampled == m.head.sampled && m.head.least > m.base.most)
+	});
+	regressed.then(|| diagnose(sides, None)).flatten()
+}
+
 /// Why a benchmark likely regressed from `base` to `head`, in a phrase or two citing the measures
 /// that say so, or none when none says: with `timed`, the time's relative change, as `bench`
 /// pairs it; without, a count's regression, whose headline is its instructions. A sampled measure
 /// counts only past its spread.
 pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<String> {
-	let sides = Sides { base, head };
+	diagnose(Sides { base, head }, timed).map(|cause| cause.summary)
+}
+
+fn diagnose(sides: Sides<'_>, timed: Option<f64>) -> Option<Cause> {
 	let at = |name: &str| format!("{name}:u");
-	let mut causes: Vec<String> = Vec::new();
-	let mut add = |label: &str, evidence: Option<String>| {
-		if let Some(evidence) = evidence {
-			causes.push(format!("{label} ({evidence})"));
+	let mut causes = Vec::new();
+	let mut details = Vec::new();
+	let mut add = |label: &str, evidence: Option<Moved>| {
+		if let Some(evidence) = evidence
+			&& causes.len() < 2
+		{
+			causes.push(format!("{label} ({})", evidence.cited()));
+			details.push(Detail {
+				kind: label.replace(' ', "-").to_ascii_lowercase(),
+				measure: evidence.name,
+			});
 		}
 	};
 	if timed.is_some() {
@@ -265,7 +301,7 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 			let (lost, under) = moved::BUSY;
 			busy.beyond() && -busy.delta() >= lost && busy.head.value < under
 		}) {
-			add("off-CPU", Some(busy.cited()));
+			add("off-CPU", Some(busy));
 		}
 		add(
 			"more instructions",
@@ -303,9 +339,17 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 				.collect();
 			!misses.is_empty() && misses.iter().all(|name| sides.held(name, moved::SAME_MPKI))
 		} {
-		causes.push("likely code alignment (same instructions, branches, and misses)".to_owned());
+		return Some(Cause {
+			kind: "code-alignment".to_owned(),
+			summary: "likely code alignment (same instructions, branches, and misses)".to_owned(),
+			details,
+		});
 	}
-	(!causes.is_empty()).then(|| causes.into_iter().take(2).collect::<Vec<_>>().join("; "))
+	Some(Cause {
+		kind: details.first()?.kind.clone(),
+		summary: causes.join("; "),
+		details,
+	})
 }
 
 /// The thresholds past which a single run flags a measure for investigation: far enough from what

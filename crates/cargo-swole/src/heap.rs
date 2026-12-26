@@ -10,7 +10,7 @@ use std::process::Stdio;
 use serde_json::{Map, Value};
 
 use crate::cargo::HARNESS_HEAP;
-use crate::{Job, Measure, SAMPLES, perf};
+use crate::{Job, Launch, Measure, SAMPLES, perf};
 
 /// What a harness target prints before what the interposer counted, and the benchmark's name.
 const ALLOCS: &str = "swole allocs ";
@@ -100,7 +100,8 @@ pub fn measure(
 	dir: &Path,
 ) -> Result<Allocs, String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
-	let staged = Staged::new(job, &dir.join("exe"))?;
+	let staged = Launch::native(&job.command, &dir.join("exe"), None)
+		.map_err(|err| format!("cannot run {}: {err}", job.label))?;
 	let mut runs = Vec::new();
 	for run in 1..=SAMPLES {
 		let dir = dir.join(format!("heap-{run}"));
@@ -138,7 +139,7 @@ enum Record {
 fn once(
 	job: &Job,
 	pass: Pass,
-	staged: &Staged,
+	staged: &Launch,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
 	name: &str,
@@ -147,7 +148,7 @@ fn once(
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let mut command = staged.command(job);
+	let mut command = staged.command(&job.command);
 	command.env(HARNESS_HEAP, "1");
 	let env = crate::environment(&command, pass.library);
 	if let Some(cpus) = pass.cpus {
@@ -185,61 +186,6 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	})
-}
-
-/// A native pass's copy of its job's executable, named as the original is, which a profile names
-/// its functions' object by; removed with its directory once the pass is done.
-struct Staged {
-	#[cfg(unix)]
-	path: PathBuf,
-}
-
-impl Staged {
-	/// Copies `job`'s executable into `dir`.
-	#[cfg(unix)]
-	fn new(job: &Job, dir: &Path) -> Result<Self, String> {
-		let copy = || {
-			let original = crate::executable(&job.command)?;
-			let name = original
-				.file_name()
-				.ok_or_else(|| format!("{} names no file", original.display()))?;
-			std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-			// Absolute, since the process runs in its package's directory.
-			let path =
-				std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-			crate::copy(&original, &path)?;
-			Ok(Self { path })
-		};
-		copy().map_err(|err: String| format!("cannot run {}: {err}", job.label))
-	}
-
-	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
-	/// its directory would fail to start.
-	#[cfg(windows)]
-	fn new(_: &Job, _: &Path) -> Result<Self, String> {
-		Ok(Self {})
-	}
-
-	/// `job`'s command, launching the copy.
-	#[cfg(unix)]
-	fn command(&self, job: &Job) -> std::process::Command {
-		job.command_running(&self.path)
-	}
-
-	#[cfg(windows)]
-	fn command(&self, job: &Job) -> std::process::Command {
-		job.command()
-	}
-}
-
-#[cfg(unix)]
-impl Drop for Staged {
-	fn drop(&mut self) {
-		let _ = std::fs::remove_file(&self.path);
-		if let Some(dir) = self.path.parent() {
-			let _ = std::fs::remove_dir(dir);
-		}
-	}
 }
 
 /// What a harness target's `stdout` says the interposer counted of `name`; whether another thread
@@ -346,19 +292,27 @@ pub fn label(measures: &[Measure], side: &mut Map<String, Value>) {
 			entry.insert("sampled".to_owned(), measure.spread.is_some().into());
 		}
 	}
-	if let (Some(bytes), Some(peak)) = (find("alloc_bytes"), find("peak_live_bytes"))
-		&& peak.value > 0.0
-	{
+	if let Some((churn, sampled)) = churn(measures) {
 		side.insert(
-			"alloc_churn".to_owned(),
+			churn.name,
 			serde_json::json!({
-				"value": crate::metrics::number(bytes.value / peak.value),
-				"unit": "bytes/peak byte",
+				"value": crate::metrics::number(churn.value),
+				"unit": churn.unit,
 				"pass": "allocation",
-				"sampled": bytes.spread.is_some(),
+				"sampled": sampled,
 			}),
 		);
 	}
+}
+
+/// The report's ratio of medians has a sampling flag but no spread of its own.
+pub fn churn(measures: &[Measure]) -> Option<(Measure, bool)> {
+	let bytes = measures.iter().find(|m| m.name == "alloc_bytes")?;
+	let peak = measures.iter().find(|m| m.name == "peak_live_bytes" && m.value > 0.0)?;
+	Some((
+		Measure::new("alloc_churn", bytes.value / peak.value, "bytes/peak byte"),
+		bytes.spread.is_some(),
+	))
 }
 
 /// What counts `sim`'s allocations, SwoleSim's libc allocator hooks, which a `sim` allocation

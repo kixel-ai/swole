@@ -1096,7 +1096,7 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 				// Two sampled counts move only past their spreads; one sampled beside an exact one
 				// has no verdict, so it moved without regressing.
 				// A moved benchmark sorts by the headlines that moved, a held one by every one.
-				let (mut moved, mut regressed) = (false, false);
+				let mut moved = false;
 				let (mut moved_impact, mut held_impact) = (0.0f64, 0.0f64);
 				// The estimated cycles' change, whenever they moved, beside the instructions', since either
 				// can be what regressed.
@@ -1107,7 +1107,6 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 						change += &format!(", cycles {}", metrics::change((b, b_spread), (a, a_spread)));
 					}
 					moved |= shifted;
-					regressed |= shifted && a_spread.is_some() == b_spread.is_some() && a > b;
 					let impact = if b == 0.0 { f64::INFINITY } else { (a - b).abs() / b };
 					held_impact = held_impact.max(impact);
 					if shifted {
@@ -1120,9 +1119,7 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 				if before.label(name) != after.label(name) {
 					change += ", environment changed";
 				}
-				let cause = regressed
-					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
-					.flatten();
+				let cause = crate::diagnose::sim_cause(&base[name], &head[name]).map(|cause| cause.summary);
 				(
 					if moved {
 						metrics::Rank::Moved
@@ -1336,9 +1333,9 @@ mod tests {
 
 	#[test]
 	fn names_the_likely_cause_beside_a_regression() {
-		let measures = |misses: f64| {
+		let measures = |instructions: f64, misses: f64| {
 			vec![
-				crate::Measure::new("instructions", 10_000.0, "instructions"),
+				crate::Measure::new("instructions", instructions, "instructions"),
 				crate::Measure::new("LL instruction misses", 0.0, "events"),
 				crate::Measure::new("LL read misses", misses, "events"),
 				crate::Measure::new("LL write misses", 0.0, "events"),
@@ -1346,21 +1343,21 @@ mod tests {
 		};
 		let mut before = counts("f", &[("a", 10_000), ("b", 10_000)]);
 		let mut after = counts("f", &[("a", 10_100), ("b", 9_000)]);
-		before.details.insert("a".to_owned(), measures(1.0));
-		after.details.insert("a".to_owned(), measures(20.0));
-		before.details.insert("b".to_owned(), measures(1.0));
-		after.details.insert("b".to_owned(), measures(20.0));
+		before.details.insert("a".to_owned(), measures(10_000.0, 1.0));
+		after.details.insert("a".to_owned(), measures(10_100.0, 20.0));
+		before.details.insert("b".to_owned(), measures(10_000.0, 1.0));
+		after.details.insert("b".to_owned(), measures(9_000.0, 20.0));
 		let (rendered, _) = table(&before, &after).unwrap();
 		// An improvement names none, even where its misses grew.
 		assert_eq!(
 			rendered,
 			"| benchmark | base | head | change | likely cause |\n|---|---:|---:|---:|---|\n\
 			 | b | 10000 | 9000 | -10.00% |  |\n\
-			 | a | 10000 | 10100 | +1.00% | memory-bound (LL MPKI 0.100 → 2.000) |\n"
+			 | a | 10000 | 10100 | +1.00% | memory-bound (LL MPKI 0.100 → 1.980) |\n"
 		);
 		// Sim's estimated cycles are a headline too: misses alone move them, and the benchmark.
 		let cycles = |misses: f64| {
-			let mut measures = measures(misses);
+			let mut measures = measures(10_000.0, misses);
 			measures.push(crate::Measure::new(
 				crate::callgrind::ESTIMATED,
 				10_000.0 + 100.0 * misses,

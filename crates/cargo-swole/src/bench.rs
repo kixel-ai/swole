@@ -15,7 +15,7 @@ use serde_json::Number;
 
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
-use crate::{Job, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, work};
+use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, work};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
 /// resolution vanish in it, short enough that a pair's two samples see the same host and that a
@@ -2272,38 +2272,6 @@ fn number(time: f64) -> Number {
 	Number::from_f64(rounded).expect("a time is finite")
 }
 
-/// A copy of a benchmark's executable that a process runs, removed when this drops: once its
-/// process exits and anything that reads its symbols is done.
-struct Copied(PathBuf);
-
-#[cfg(unix)]
-fn equalize_library_path(
-	command: &std::process::Command,
-	dir: &Path,
-	owned: &BTreeMap<PathBuf, String>,
-) -> Result<Option<std::ffi::OsString>, String> {
-	let Some(value) = command
-		.get_envs()
-		.find_map(|(key, value)| (key == std::ffi::OsStr::new(crate::LIBRARY_PATH)).then_some(value))
-		.flatten()
-	else {
-		return Ok(None);
-	};
-	let aliases =
-		std::path::absolute(dir.join(".lib")).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	crate::link_library_path(value, &aliases, owned).map(Some)
-}
-
-impl Drop for Copied {
-	fn drop(&mut self) {
-		// Remove the executable and any loader aliases left in its launch directory.
-		let _ = std::fs::remove_file(&self.0);
-		if let Some(parent) = self.0.parent() {
-			let _ = std::fs::remove_dir_all(parent.join(".lib"));
-		}
-	}
-}
-
 /// A harness target's process timing one benchmark, set up once, a sample for each request.
 struct Process {
 	label: String,
@@ -2325,7 +2293,7 @@ struct Process {
 	window: Option<TimingWindow>,
 	/// The copy of its executable it runs, removed once it finishes, so a run holds a copy for each
 	/// process alive rather than for every process it started.
-	copy: Option<Copied>,
+	copy: Option<Launch>,
 }
 
 impl Process {
@@ -2341,7 +2309,7 @@ impl Process {
 	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Path) -> Result<Self, String> {
 		let (command, copied) = Self::command(job, cpus, preload, dir, false)?;
 		let mut process = Self::start(&job.label, command, cpus, dir)?;
-		process.copy = copied;
+		process.copy = Some(copied);
 		Ok(process)
 	}
 
@@ -2379,9 +2347,9 @@ impl Process {
 		preload: Option<&Path>,
 		dir: &Path,
 		profile: bool,
-	) -> Result<(std::process::Command, Option<Copied>), String> {
-		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let (mut command, copied) = Self::copied(job, dir)?;
+	) -> Result<(std::process::Command, Launch), String> {
+		let copied = Launch::native(&job.command, dir, Some(&job.owned))?;
+		let mut command = copied.command(&job.command);
 
 		if let Some(cpus) = cpus {
 			perf::pin_command(&mut command, cpus);
@@ -2412,32 +2380,6 @@ impl Process {
 		};
 		command.env_clear().envs(env);
 		Ok((command, copied))
-	}
-
-	/// A command running a copy of `job`'s executable of its own in `dir`, so where the file's pages
-	/// land in memory is drawn anew for each process, as noise between processes, rather than fixed
-	/// for each side's executable for as long as the host caches it.
-	#[cfg(unix)]
-	fn copied(job: &Job, dir: &Path) -> Result<(std::process::Command, Option<Copied>), String> {
-		// Absolute, since the process runs in its package's directory, and named as the target is,
-		// which a profile names its functions' object by.
-		let original = Path::new(job.command.get_program());
-		let name = original.file_name().unwrap_or(std::ffi::OsStr::new("bench"));
-		let program =
-			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-		crate::copy(original, &program)?;
-		let mut command = job.command_running(&program);
-		if let Some(path) = equalize_library_path(&command, dir, &job.owned)? {
-			command.env(crate::LIBRARY_PATH, path);
-		}
-		Ok((command, Some(Copied(program))))
-	}
-
-	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
-	/// its directory would fail to start.
-	#[cfg(windows)]
-	fn copied(job: &Job, _dir: &Path) -> Result<(std::process::Command, Option<Copied>), String> {
-		Ok((job.command(), None))
 	}
 
 	/// Runs `command`, a target timing the benchmark `label`, as [`Process::spawn`] says: on
@@ -2728,13 +2670,21 @@ mod tests {
 		let mut command = std::process::Command::new("/bin/sh");
 		command.env(crate::LIBRARY_PATH, &owned);
 		let paths = BTreeMap::from([(owned.clone(), "build".to_owned())]);
-		let one = equalize_library_path(&command, &first, &paths).unwrap().unwrap();
-		let two = equalize_library_path(&command, &second, &paths).unwrap().unwrap();
+		let a = Launch::native(&command, &first, Some(&paths)).unwrap();
+		let b = Launch::native(&command, &second, Some(&paths)).unwrap();
+		let one = a.library_path.as_ref().unwrap();
+		let two = b.library_path.as_ref().unwrap();
 		assert_eq!(one.len(), two.len());
 		assert!(
 			one.as_encoded_bytes()
 				.starts_with(first.join(".lib").as_os_str().as_encoded_bytes())
 		);
+		std::fs::write(first.join("stdout"), "log").unwrap();
+		drop((a, b));
+		assert!(!first.join("sh").exists());
+		assert!(!first.join(".lib").exists());
+		assert_eq!(std::fs::read(first.join("stdout")).unwrap(), b"log");
+		assert!(owned.is_dir());
 		std::fs::remove_dir_all(root).unwrap();
 	}
 

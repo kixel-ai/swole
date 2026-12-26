@@ -1501,6 +1501,31 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 `skipped_by_sim`, the benchmarks either side lists natively alone, as
 [CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
+In a `swole sim <base> --report <file>` comparison, each benchmark counted on both sides
+also has the following fields, independent of which rows the Markdown tables show.
+Added and removed benchmarks have only their measured side.
+
+- `change` pairs every measure with the same name and unit on both sides. Each entry holds
+  `delta` (head minus base), `unit`, and `ratio` (head divided by base, omitted for a zero base).
+  A percentage's delta is in percentage points. For signed heap measures, use the delta to
+  tell which way the count moved. Changes use the values before display rounding.
+- A change with either side sampled has `"sampled": true`. Only two spreads give a `verdict`,
+  `"within_spread"` if they overlap or touch and `"beyond_spread"` if they are disjoint.
+  For example, `"instructions": {"delta": 20, "unit": "instructions", "ratio": 1.2,
+  "sampled": true, "verdict": "within_spread"}` means the medians rose from 100 to 120
+  but the samples overlap. The allocation churn ratio has no spread of its own.
+- `cause` appears when [diagnostics](#diagnostics) explain a regression in instructions or
+  estimated cycles. Its `kind` names the first cause (`memory-bound`, `branch-mispredicts`,
+  or `frontend-bound`), its `summary` matches the headline, and its `details` array gives
+  each cause's `kind` and the `measure` to look up in `base` and `head`, in headline order.
+- `moved_functions` lists the [top movers](#compare) for each simulated measure, largest
+  first per measure. Each has its `measure`, raw function `name` and `object`, and self costs
+  `base`, `head`, and `delta`. `moved_sites` lists the top [allocation sites](#sites) by
+  `function` and `calling`, with the same three counts in allocations. A mover absent on
+  one side counts as zero there. Each array is present when both sides have that profile
+  and empty when its totals held. With `"first_run": true` on the benchmark, the movers
+  come from the first run on each side and may differ from the change of the medians.
+
 `schema_version` is 3 for `sim` and 4 for `bench`. `bench` v4 adds top-level `clock_resolution_ns`,
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
 `reason` on `change` (and pairs with harness wire protocol 2). `sim` v3
