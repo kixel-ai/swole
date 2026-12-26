@@ -407,25 +407,15 @@ impl Flags {
 /// Gives `cargo` the rustflags `flags` around those the build otherwise gets: Cargo takes one
 /// source of rustflags and ignores the rest, so they join the first that sets any, in Cargo's own
 /// order (the environment's `CARGO_ENCODED_RUSTFLAGS`, then its `RUSTFLAGS`, then what Cargo's
-/// configuration gives the build's target, which Cargo itself says, through [`probe`]), or else
-/// are the only flags there are.
+/// configuration gives the build's target, which Cargo itself says, through [`probe`], unless
+/// `probed` already holds its answer), or else are the only flags there are.
 ///
 /// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
 /// a path with a space would otherwise split a remap in two.
 ///
 /// Returns the flags the host gave the build (the ones that are not `flags`), which can move a
 /// count and so enter its fingerprint, with what `rustc` resolves them to.
-pub(crate) fn rustflags(
-	cargo: &mut Command,
-	dir: &Path,
-	args: &[String],
-	env: &BTreeMap<String, String>,
-	flags: &Flags,
-) -> Result<HostFlags, String> {
-	rustflags_with_probe(cargo, dir, args, env, flags, None)
-}
-
-fn rustflags_with_probe(
+fn rustflags(
 	cargo: &mut Command,
 	dir: &Path,
 	args: &[String],
@@ -713,46 +703,18 @@ pub(crate) fn runner(
 		return Ok(parse_runner(value, dir));
 	}
 	let config = config(dir, args, env)?;
-	let mut exact = None;
-	let mut cfg = None;
-	let has_cfg = config.files.iter().chain(&config.cli).any(|source| {
-		source
-			.table
-			.get("target")
-			.and_then(toml::Value::as_table)
-			.is_some_and(|targets| targets.keys().any(|name| name.starts_with("cfg(")))
-	});
-	let features = has_cfg.then(|| rustc_cfg(rustc, triple, dir)).transpose()?;
-	for source in config.files.iter().chain(&config.cli) {
-		let Some(targets) = source.table.get("target").and_then(toml::Value::as_table) else {
-			continue;
-		};
-		if let Some(value) = targets.get(triple).and_then(|v| v.get("runner")) {
-			exact = Some((
-				value.clone(),
-				source.path.as_deref().and_then(Path::parent).and_then(Path::parent),
-			));
-		}
-		for (name, table) in targets {
-			if name.starts_with("cfg(")
-				&& let Some(features) = features.as_ref()
-				&& cfg_matches(name, features)?
-				&& let Some(value) = table.get("runner")
-			{
-				if cfg.is_some() {
-					return Err("several matching target cfg runners".to_owned());
-				}
-				cfg = Some((
-					value.clone(),
-					source.path.as_deref().and_then(Path::parent).and_then(Path::parent),
-				));
-			}
-		}
+	let matching = matching_runners(&config, triple, &[], rustc, dir)?;
+	let (cfgs, exact): (Vec<_>, Vec<_>) = matching.iter().partition(|one| one.is_cfg());
+	if cfgs.len() > 1 {
+		return Err("several matching target cfg runners".to_owned());
 	}
-	let value = exact.or(cfg);
+	let value = exact.last().or(cfgs.last()).map(|one| {
+		let path = one.source.path.as_deref();
+		(one.value, path.and_then(Path::parent).and_then(Path::parent))
+	});
 	match value {
 		None => Ok(Vec::new()),
-		Some((toml::Value::String(value), base)) => Ok(parse_runner(&value, base.unwrap_or(dir))),
+		Some((toml::Value::String(value), base)) => Ok(parse_runner(value, base.unwrap_or(dir))),
 		Some((toml::Value::Array(values), base)) => values
 			.iter()
 			.enumerate()
@@ -791,9 +753,59 @@ fn resolve_runner(value: &str, base: &Path) -> OsString {
 	}
 }
 
-fn rustc_cfg(rustc: &Path, triple: &str, dir: &Path) -> Result<BTreeSet<String>, String> {
+/// A `target.<triple or cfg>.runner` Cargo's configuration sets.
+struct ConfiguredRunner<'a> {
+	source: &'a Source,
+	/// The triple or `cfg()` it is set for.
+	name: &'a str,
+	value: &'a toml::Value,
+}
+
+impl ConfiguredRunner<'_> {
+	fn is_cfg(&self) -> bool {
+		self.name.starts_with("cfg(")
+	}
+}
+
+/// Each runner `config` sets that matches `triple`, by name or by a `cfg()` of a build with
+/// `rustflags`, lowest precedence first. Cargo takes one set by name over any `cfg()`.
+fn matching_runners<'a>(
+	config: &'a Config,
+	triple: &str,
+	rustflags: &[String],
+	rustc: &Path,
+	dir: &Path,
+) -> Result<Vec<ConfiguredRunner<'a>>, String> {
+	let targets = || {
+		config.files.iter().chain(&config.cli).flat_map(|source| {
+			let targets = source.table.get("target").and_then(toml::Value::as_table);
+			targets
+				.into_iter()
+				.flatten()
+				.map(move |(name, table)| (source, name, table))
+		})
+	};
+	let cfgs = targets()
+		.any(|(_, name, _)| name.starts_with("cfg("))
+		.then(|| rustc_cfg(rustc, triple, rustflags, dir))
+		.transpose()?;
+	let mut matching = Vec::new();
+	for (source, name, table) in targets() {
+		let matches = match &cfgs {
+			Some(cfgs) if name.starts_with("cfg(") => cfg_matches(name, cfgs)?,
+			_ => name == triple,
+		};
+		if let Some(value) = table.get("runner").filter(|_| matches) {
+			matching.push(ConfiguredRunner { source, name, value });
+		}
+	}
+	Ok(matching)
+}
+
+fn rustc_cfg(rustc: &Path, triple: &str, rustflags: &[String], dir: &Path) -> Result<BTreeSet<String>, String> {
 	let out = Command::new(rustc)
 		.args(["--print", "cfg", "--target", triple])
+		.args(rustflags)
 		.current_dir(dir)
 		.output()
 		.map_err(|e| format!("cannot run rustc: {e}"))?;
@@ -1923,24 +1935,72 @@ fn configured_env(
 	}))
 }
 
-/// Where Cargo's configuration sets a runner, for any target, if anywhere: which targets a build
-/// is for follows Cargo's own precedence across every config source, so any is refused rather
-/// than that re-implemented. It looks in the environment `env`, a `--config` among `args`, and
-/// the config files Cargo reads for a build in `dir`.
-fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Option<String>, String> {
-	for name in env.keys() {
-		if name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER") {
-			return Ok(Some(format!("the environment's {name}")));
+/// The environment variable that sets `triple`'s runner.
+pub(crate) fn runner_variable(triple: &str) -> String {
+	format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"))
+}
+
+/// Refuses a runner that Cargo's configuration or environment sets for a target the build of
+/// `args` in `dir` is for, which Cargo would run in place of swole's. Which targets those are is
+/// for [`probe`] to say, so where nothing sets a runner for any target, nothing runs. Returns what
+/// the probe found, if it ran.
+fn refuse_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Option<Vec<Probed>>, String> {
+	let config = config(dir, args, env)?;
+	let set = env
+		.keys()
+		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"))
+		|| config
+			.files
+			.iter()
+			.chain(&config.cli)
+			.any(|source| sets_per(&source.table, "target", "runner"));
+	if !set {
+		return Ok(None);
+	}
+	let probed = probe(dir, args, env).map_err(|e| format!("cannot tell which targets the build is for: {e}"))?;
+	for target in &probed {
+		if let Some((set, fix)) = configured_runner(&config, dir, env, target)? {
+			return Err(format!(
+				"{set}, which Cargo would run {}'s benchmarks through in place of swole's own runner: \
+				 {fix} while running swole",
+				target.target
+			));
 		}
 	}
-	let config = config(dir, args, env)?;
-	Ok(config
-		.cli
-		.iter()
-		.rev()
-		.chain(config.files.iter().rev())
-		.find(|source| sets_per(&source.table, "target", "runner"))
-		.map(|source| source.name.clone()))
+	Ok(Some(probed))
+}
+
+/// Where the runner Cargo would use for `target` is set, if anywhere, and how to unset it. By
+/// Cargo's precedence: a `--config` for the triple, the environment, a file for the triple, then
+/// a matching `cfg()`.
+fn configured_runner(
+	config: &Config,
+	dir: &Path,
+	env: &BTreeMap<String, String>,
+	target: &Probed,
+) -> Result<Option<(String, String)>, String> {
+	let matching = matching_runners(config, &target.target, &target.flags, &target.rustc, dir)?;
+	let exact = matching.iter().rfind(|one| !one.is_cfg());
+	let from_cli = exact.filter(|one| config.cli.iter().any(|source| std::ptr::eq(source, one.source)));
+	let variable = runner_variable(&target.target);
+	if from_cli.is_none() && env.contains_key(&variable) {
+		return Ok(Some((
+			format!("the environment sets {variable}"),
+			"unset it".to_owned(),
+		)));
+	}
+	Ok(exact.or(matching.last()).map(|one| {
+		let key = if one.is_cfg() {
+			format!("target.'{}'.runner", one.name)
+		} else {
+			format!("target.{}.runner", one.name)
+		};
+		let fix = match one.source.path {
+			Some(_) => format!("remove {key} from it"),
+			None => "drop that --config".to_owned(),
+		};
+		(format!("{} sets {key}", one.source.name), fix)
+	}))
 }
 
 /// A setting [`configured_cli`] looks for.
@@ -2152,13 +2212,8 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
 	// directory only this user can read, removed once read.
 	let env = variables(std::env::vars_os());
-	// Cargo would run a runner a config sets for the target instead of swole's, so any
-	// is refused before anything builds or runs.
-	if let Some(source) = configured_runner(dir, args, &env)? {
-		return Err(format!(
-			"{source} sets a runner, which could run the benchmarks in place of swole's own"
-		));
-	}
+	// Before anything builds or runs.
+	let probed = refuse_runner(dir, args, &env)?;
 	let captures = Scratch::create()?;
 	let captures = captures.0.as_path();
 	let runner = format!(
@@ -2200,7 +2255,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			cargo.envs(changed);
 		}
 	}
-	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(dir, workspace)?)?;
+	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(dir, workspace)?, probed)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -2751,21 +2806,60 @@ mod tests {
 		let home = root.join("home");
 		std::fs::create_dir_all(&home).unwrap();
 		let env = BTreeMap::from([("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned())]);
-		for (text, sets) in [
-			("[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n", true),
-			("[target.'cfg(unix)']\nrunner = [\"w\"]\n", true),
-			("[target.x86_64-unknown-linux-gnu]\nlinker = \"l\"\n", false),
-			("[build]\njobs = 4\n", false),
+		// The source of the runner set for a target, and its key.
+		let runner_for = |target: &Probed, args: &[String], env: &BTreeMap<String, String>| {
+			let config = super::config(&inner, args, env)?;
+			let found = configured_runner(&config, &inner, env, target)?;
+			Ok::<_, String>(found.map(|(set, _)| set))
+		};
+		let linux = probed("x86_64-unknown-linux-gnu", &["--cfg=flagged"], &[], "rustc");
+		for (text, key) in [
+			(
+				"[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n",
+				Some("target.x86_64-unknown-linux-gnu.runner"),
+			),
+			(
+				"[target.'cfg(unix)']\nrunner = [\"w\"]\n",
+				Some("target.'cfg(unix)'.runner"),
+			),
+			// A cfg the build's own rustflags set.
+			(
+				"[target.'cfg(flagged)']\nrunner = \"w\"\n",
+				Some("target.'cfg(flagged)'.runner"),
+			),
+			// Cargo takes the triple's over any cfg's.
+			(
+				"[target.x86_64-unknown-linux-gnu]\nrunner = \"w\"\n[target.'cfg(unix)']\nrunner = \"w\"\n",
+				Some("target.x86_64-unknown-linux-gnu.runner"),
+			),
+			("[target.x86_64-unknown-linux-gnu]\nlinker = \"l\"\n", None),
+			("[target.wasm32-unknown-unknown]\nrunner = \"w\"\n", None),
+			("[target.aarch64-unknown-linux-gnu]\nrunner = \"w\"\n", None),
+			("[target.'cfg(windows)']\nrunner = \"w\"\n", None),
+			("[build]\njobs = 4\n", None),
 		] {
 			std::fs::write(&config, text).unwrap();
 			// Found through the canonical path, as target/ may be a link.
 			let config = config.canonicalize().unwrap();
-			let found = configured_runner(&inner, &[], &env).unwrap();
-			assert_eq!(found.as_deref(), sets.then_some(config.to_str().unwrap()), "{text}");
+			let found = runner_for(&linux, &[], &env).unwrap();
+			let expected = key.map(|key| format!("{} sets {key}", config.display()));
+			assert_eq!(found, expected, "{text}");
 		}
+		// The target alone decides, not the host.
+		std::fs::write(&config, "[target.wasm32-unknown-unknown]\nrunner = \"w\"\n").unwrap();
+		let wasm = probed("wasm32-unknown-unknown", &[], &[], "rustc");
+		let found = runner_for(&wasm, &[], &env).unwrap().unwrap();
+		assert!(found.ends_with(" sets target.wasm32-unknown-unknown.runner"), "{found}");
+
+		// Which source sets `target.x.runner`, if any.
+		let x = probed("x", &[], &[], "rustc");
+		let source = |args: &[String], env: &BTreeMap<String, String>| {
+			let found = runner_for(&x, args, env).unwrap()?;
+			Some(found.strip_suffix(" sets target.x.runner").unwrap().to_owned())
+		};
 		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		std::fs::remove_file(&config).unwrap();
-		let found = configured_runner(&inner, &args(&["--config", "target.x.runner='w'"]), &env).unwrap();
+		let found = source(&args(&["--config", "target.x.runner='w'"]), &env);
 		assert_eq!(found.as_deref(), Some("--config target.x.runner='w'"));
 
 		// An include, in each of its forms, read relative to the including file.
@@ -2778,14 +2872,14 @@ mod tests {
 			"include = [{ path = \"flags.toml\", optional = true }]\n",
 		] {
 			std::fs::write(&config, text).unwrap();
-			let found = configured_runner(&inner, &[], &env).unwrap();
+			let found = source(&[], &env);
 			assert_eq!(found.as_deref(), Some(flags.to_str().unwrap()), "{text}");
 		}
 		std::fs::remove_file(&config).unwrap();
 
 		// A relative --config file is the build directory's, not the runner's.
 		std::fs::write(inner.join("extra.toml"), "include = \"../../.cargo/flags.toml\"\n").unwrap();
-		let found = configured_runner(&inner, &args(&["--config", "extra.toml"]), &env).unwrap();
+		let found = source(&args(&["--config", "extra.toml"]), &env);
 		let found = Path::new(&found.unwrap()).canonicalize().unwrap();
 		assert_eq!(found, flags);
 		std::fs::remove_file(inner.join("extra.toml")).unwrap();
@@ -2795,17 +2889,17 @@ mod tests {
 		let legacy = root.join(".cargo/config");
 		std::fs::write(&legacy, "[build]\njobs = 4\n").unwrap();
 		std::fs::write(&config, "[target.x]\nrunner = \"w\"\n").unwrap();
-		assert_eq!(configured_runner(&inner, &[], &env).unwrap(), None);
+		assert_eq!(source(&[], &env), None);
 		std::fs::write(&legacy, "[target.x]\nrunner = \"w\"\n").unwrap();
 		let legacy = legacy.canonicalize().unwrap();
-		let found = configured_runner(&inner, &[], &env).unwrap();
+		let found = source(&[], &env);
 		assert_eq!(found.as_deref(), Some(legacy.to_str().unwrap()));
 		std::fs::remove_file(&legacy).unwrap();
 		std::fs::remove_file(&config).unwrap();
 
 		// Cargo's home is read last.
 		std::fs::write(home.join("config.toml"), "[target.x]\nrunner = \"w\"\n").unwrap();
-		let found = configured_runner(&inner, &[], &env).unwrap();
+		let found = source(&[], &env);
 		assert!(Path::new(&found.unwrap()).ends_with("home/config.toml"));
 		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
 		let empty = BTreeMap::from([
@@ -2815,10 +2909,10 @@ mod tests {
 				home.to_str().unwrap().to_owned(),
 			),
 		]);
-		assert_eq!(configured_runner(&inner, &[], &empty).unwrap(), None);
+		assert_eq!(source(&[], &empty), None);
 		std::fs::create_dir_all(home.join(".cargo")).unwrap();
 		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
-		let found = configured_runner(&inner, &[], &empty).unwrap();
+		let found = source(&[], &empty);
 		assert!(Path::new(&found.unwrap()).ends_with("home/.cargo/config.toml"));
 		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
 
@@ -2840,13 +2934,24 @@ mod tests {
 		assert_eq!(found.as_deref(), Some("--config target.x.runner='w'"));
 		std::fs::remove_file(&config).unwrap();
 
-		// A runner from the environment, for any target.
-		let runner = |env: &BTreeMap<String, String>| configured_runner(&inner, &[], env).unwrap();
-		std::fs::write(&config, "[target.wasm32-unknown-unknown]\nlinker = \"l\"\n").unwrap();
-		assert_eq!(runner(&env), None);
-		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
-		let found = runner(&BTreeMap::from([(key.to_owned(), "w".to_owned())]));
-		assert_eq!(found, Some(format!("the environment's {key}")));
+		// The environment's runner, for the target it names, over a file's and under a `--config`'s.
+		std::fs::write(&config, "[target.x]\nrunner = \"w\"\n").unwrap();
+		let mut with = env.clone();
+		with.insert("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER".to_owned(), "w".to_owned());
+		assert_eq!(
+			runner_for(&wasm, &[], &with).unwrap().unwrap(),
+			"the environment sets CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER"
+		);
+		assert_eq!(source(&[], &with).as_deref(), config.canonicalize().unwrap().to_str());
+		with.insert("CARGO_TARGET_X_RUNNER".to_owned(), "w".to_owned());
+		assert_eq!(
+			runner_for(&x, &[], &with).unwrap().unwrap(),
+			"the environment sets CARGO_TARGET_X_RUNNER"
+		);
+		assert_eq!(
+			source(&args(&["--config", "target.x.runner='w'"]), &with).unwrap(),
+			"--config target.x.runner='w'"
+		);
 		std::fs::remove_file(&config).unwrap();
 
 		// An `[env]` entry for a variable a build script reruns on, and only such a one.
@@ -2862,7 +2967,7 @@ mod tests {
 
 		// An include cycle is refused rather than followed forever.
 		std::fs::write(&config, "include = \"config.toml\"\n").unwrap();
-		let err = configured_runner(&inner, &[], &env).unwrap_err();
+		let err = runner_for(&x, &[], &env).unwrap_err();
 		assert!(err.ends_with("includes itself"), "{err}");
 		std::fs::remove_file(&config).unwrap();
 	}
@@ -2988,7 +3093,7 @@ mod tests {
 		/// The rustflags the host gives the build, as swole reads them.
 		fn swole_flags(&self, env: &BTreeMap<String, String>, args: &[&str]) -> HostFlags {
 			let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-			rustflags(&mut Command::new("cargo"), &self.dir(), &args, env, &no_flags()).unwrap()
+			rustflags(&mut Command::new("cargo"), &self.dir(), &args, env, &no_flags(), None).unwrap()
 		}
 
 		/// The `--cfg` flags swole reads for the same build.
@@ -3228,7 +3333,7 @@ mod tests {
 		};
 		let set = |env: &[(&str, &str)]| {
 			let mut cargo = Command::new("cargo");
-			let given = rustflags(&mut cargo, &fixture.dir(), &[], &fixture.env(env), &flags).unwrap();
+			let given = rustflags(&mut cargo, &fixture.dir(), &[], &fixture.env(env), &flags, None).unwrap();
 			let (_, value) = cargo
 				.get_envs()
 				.find(|(key, _)| *key == "CARGO_ENCODED_RUSTFLAGS")
@@ -3292,7 +3397,7 @@ mod tests {
 		let given = |extra: &[(&str, &str)]| {
 			let mut env = fixture.env(extra);
 			env.insert("CARGO_HOME".to_owned(), "h".to_owned());
-			rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags())
+			rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags(), None)
 		};
 		// Cargo itself reads the relative home from the build directory.
 		assert_eq!(given(&[]).unwrap().flags, ["--cfg=m_home"]);
@@ -3331,6 +3436,55 @@ mod tests {
 		// And a target's rustflags are those Cargo gives it.
 		let found = probe(&fixture.dir(), &args(&["--target", &host]), &fixture.env(&[])).unwrap();
 		assert_eq!(found[0].flags, ["--cfg=m_build"]);
+	}
+
+	#[test]
+	fn refuses_a_runner_only_for_a_target_the_build_is_for() {
+		let host = host();
+		let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+		// Where nothing sets a runner, no Cargo runs, which this empty PATH would fail.
+		let fixture = Fixture::new(&[]);
+		assert_eq!(
+			refuse_runner(&fixture.dir(), &[], &fixture.env(&[("PATH", "")])).unwrap(),
+			None
+		);
+
+		let fixture = Fixture::new(&[
+			(
+				"home/config.toml",
+				"[target.wasm32-unknown-unknown]\nrunner = \"wasm-bindgen-test-runner\"\n",
+			),
+			(
+				"ws/crate/.cargo/config.toml",
+				"[target.'cfg(target_arch = \"wasm32\")']\nrunner = \"w\"\n",
+			),
+		]);
+		let refuse =
+			|env: &[(&str, &str)], list: &[&str]| refuse_runner(&fixture.dir(), &args(list), &fixture.env(env));
+		// Runners for other targets, wherever they are set, leave the build to the probe's answer.
+		let other = ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "w");
+		let found = refuse(&[other], &["--config", "target.wasm32-wasip1.runner='w'"]).unwrap();
+		assert_eq!(found.unwrap()[0].target, host);
+
+		// The host's own is refused, whether or not `--target` names it.
+		let variable = runner_variable(&host);
+		for list in [&[][..], &["--target", &host], &["--target=host-tuple"]] {
+			let err = refuse(&[(&variable, "w")], list).unwrap_err();
+			assert_eq!(
+				err,
+				format!(
+					"the environment sets {variable}, which Cargo would run {host}'s benchmarks through in place of \
+					 swole's own runner: unset it while running swole"
+				)
+			);
+		}
+		let set = format!("target.{host}.runner='w'");
+		let err = refuse(&[], &["--config", &set]).unwrap_err();
+		assert!(
+			err.starts_with(&format!("--config {set} sets target.{host}.runner, ")),
+			"{err}"
+		);
+		assert!(err.ends_with(": drop that --config while running swole"), "{err}");
 	}
 
 	// A Git URL in TOML, for a path Windows spells with backslashes, is more than this test needs.
@@ -3480,7 +3634,7 @@ mod tests {
 		);
 		let mut env = fixture.env(&[("RUSTFLAGS", "--cfg=a")]);
 		env.insert("PATH".to_owned(), "/nonexistent".to_owned());
-		let given = rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags()).unwrap();
+		let given = rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags(), None).unwrap();
 		assert!(given.resolved.is_empty());
 	}
 

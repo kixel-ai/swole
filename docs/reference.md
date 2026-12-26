@@ -311,9 +311,11 @@ It builds them with `cargo bench`, with itself as the targets' runner, which rec
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the
 same way. Those records live in a directory only the user can read, removed once read. A
-runner a config or the environment sets, for any target, fails the run before anything
-builds, as does, once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint
-reads from the environment, and an argument for the targets after Cargo's own `--`, which
+runner a config or the environment sets for a target being built, by its triple or a matching
+`cfg()`, fails the run before anything builds, naming where it is set and how to unset it; one
+for any other target, such as a `wasm32-unknown-unknown` runner on a native build, is left
+alone. Once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint reads from the
+environment, fails the run too, as does an argument for the targets after Cargo's own `--`, which
 the harness does not take: `--benchmarks` chooses benchmarks.
 
 Elsewhere, `sim` counts the programs `--program` names, each a shell command whose program brackets its

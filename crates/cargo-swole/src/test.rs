@@ -1222,7 +1222,7 @@ fn cross(options: &Options, build: Build, metadata: &Value) -> Result<Vec<Binary
 		for triple in &build.launched {
 			// The runner cross's image sets, which the triple's key here replaces, is still in
 			// the environment, so the script chains it, word-split as Cargo splits it.
-			let variable = runner_variable(triple);
+			let variable = cargo::runner_variable(triple);
 			// Cargo exits 101 however a test binary failed, so the script says how this one ended:
 			// a shell's 128 plus the signal, for a crash.
 			let script = format!(
@@ -1361,11 +1361,6 @@ fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<Str
 		env.insert("PATH".to_owned(), path);
 	}
 	Ok(env)
-}
-
-/// The environment variable that sets `triple`'s runner.
-fn runner_variable(triple: &str) -> String {
-	format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"))
 }
 
 /// `text` quoted for a POSIX shell.

@@ -2196,6 +2196,81 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
+#[test]
+fn refuses_only_a_runner_for_the_target_it_builds() {
+	let repo = scratch("target-runners");
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	let config = repo.join(".cargo/config.toml");
+	std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+	let run = |args: &[&str], runner: Option<&str>| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.args(args)
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("target-runners-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY");
+		if let Some(variable) = runner {
+			command.env(variable, "/nonexistent/runner");
+		}
+		let out = command.output().unwrap();
+		let text = |bytes| String::from_utf8(bytes).unwrap();
+		(out.status.success(), text(out.stdout), text(out.stderr))
+	};
+
+	// Runners for targets the build is not for, in a config file and the environment.
+	std::fs::write(
+		&config,
+		"[target.wasm32-unknown-unknown]\nrunner = \"wasm-bindgen-test-runner\"\n\n\
+		 [target.'cfg(target_arch = \"arm\")']\nrunner = \"probe-rs run\"\n",
+	)
+	.unwrap();
+	for args in [&["list"][..], &["sim"]] {
+		let (ok, stdout, err) = run(args, Some("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER"));
+		assert!(ok, "{args:?}: {err}");
+		assert!(stdout.contains("a/benches/x.rs::spin"), "{args:?}: {stdout}");
+	}
+
+	// One for the target it is for, refused before anything builds.
+	let refused = |args: &[&str], runner: Option<&str>, set: &str| {
+		let (ok, _, err) = run(args, runner);
+		assert!(!ok, "{args:?}: {err}");
+		assert!(
+			err.contains(set) && err.contains("while running swole"),
+			"{args:?}: {err}"
+		);
+		assert!(!err.contains("building benchmarks"), "{args:?}: {err}");
+	};
+	const HOST: &str = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
+	refused(&["list"], Some(HOST), HOST);
+	refused(&["sim", "--", "--target", "host-tuple"], Some(HOST), HOST);
+	for name in ["x86_64-unknown-linux-gnu", "'cfg(target_os = \"linux\")'"] {
+		std::fs::write(&config, format!("[target.{name}]\nrunner = \"/nonexistent/runner\"\n")).unwrap();
+		refused(
+			&["list"],
+			None,
+			&format!("{} sets target.{name}.runner", config.canonicalize().unwrap().display()),
+		);
+	}
+	std::fs::remove_file(&config).unwrap();
+	let set = "target.x86_64-unknown-linux-gnu.runner='/nonexistent/runner'";
+	refused(
+		&["list", "--", "--config", set],
+		None,
+		&format!("--config {set} sets target.x86_64-unknown-linux-gnu.runner"),
+	);
+}
+
 /// A benchmark whose args check for a CPU feature SwoleSim hides lists natively and not under
 /// SwoleSim: `sim` counts the rest, saying which it skipped and why, and fails where `--benchmarks`
 /// names it, unless `--allow-missing`.
