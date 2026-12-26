@@ -296,11 +296,74 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 		"{diff}"
 	);
 
+	// Both profiles use the resolved name and the same code sizes as the Markdown diff.
+	let profile = |args: &[&str]| {
+		let out = swole(&dir).arg("inspect").args(args).output().unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			out.status.success() && err.contains("profiling benches/loops.rs::sum"),
+			"{err}"
+		);
+		let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+		assert_eq!(doc["schema_version"], 1);
+		assert_eq!(doc["mode"], "sim");
+		assert_eq!(doc["benchmark"], "benches/loops.rs::sum");
+		assert!(doc["head"]["instructions"].as_u64().unwrap() > 0);
+		assert_eq!(doc["head"]["threaded"], false);
+		assert!(
+			doc["lines"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["file"] == "benches/loops.rs"
+					&& row["line"] == 8
+					&& row["source"].as_str().unwrap().starts_with("if *x % 7 == 3"))
+		);
+		doc
+	};
+	let alone = profile(&["--json", "sum", "--", "--bench", "loops"]);
+	assert_eq!(alone.get("base"), Some(&serde_json::Value::Null));
+	let compared = profile(&["sum", "HEAD", "--json"]);
+	assert_eq!(alone["head"], compared["head"]);
+	let sum = |doc: &serde_json::Value, key: &str| {
+		doc[key]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| row["function"] == "loops::sum")
+			.unwrap()
+			.clone()
+	};
+	let function = sum(&compared, "functions");
+	assert_eq!(function["status"], "paired");
+	assert_eq!(function["base"]["code_bytes"], was);
+	assert_eq!(function["head"]["code_bytes"], now);
+	assert_eq!(function["delta"]["code_bytes"], now - was);
+	let listing = sum(&alone, "disassembly");
+	assert_eq!(listing["kind"], "listing");
+	assert!(listing["entries"].as_array().unwrap().iter().any(|entry| {
+		let insn = &entry["head"];
+		insn["file"] == "benches/loops.rs"
+			&& insn["line"] == 8
+			&& insn["instructions"].as_u64().unwrap() > 0
+			&& insn["address"].as_str().unwrap().starts_with("0x")
+			&& !insn["text"].as_str().unwrap().is_empty()
+	}));
+	let diff = sum(&compared, "disassembly");
+	assert_eq!(diff["kind"], "diff");
+	assert!(
+		diff["entries"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["base"].is_null() && entry["head"].is_object())
+	);
+
 	// A compare builds both sides where the other did, so each side's code size is read as it
 	// ran: the branch grows what the base's `.text` held.
 	let report = dir.join("report.json");
 	let compared = swole(&dir)
-		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
+		.args(["sim", "HEAD", "--json", "--report", report.to_str().unwrap()])
 		.output()
 		.unwrap();
 	assert!(
@@ -308,14 +371,18 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 		"{}",
 		String::from_utf8_lossy(&compared.stderr)
 	);
-	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	assert_eq!(compared.stdout, std::fs::read(&report).unwrap());
+	let report: serde_json::Value = serde_json::from_slice(&compared.stdout).unwrap();
+	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["base"], git(&repo, &["rev-parse", "HEAD"]));
 	let text = &report["benchmarks"]["benches/loops.rs::sum"]["text_bytes"];
 	let (base, head) = (text["base"].as_u64().unwrap(), text["head"].as_u64().unwrap());
 	assert!(head > base, "{text}");
 
 	// A benchmark that is none fails, and names what it could be.
-	let none = swole(&dir).args(["inspect", "nothing"]).output().unwrap();
+	let none = swole(&dir).args(["inspect", "--json", "nothing"]).output().unwrap();
 	assert!(!none.status.success());
+	assert!(none.stdout.is_empty());
 	assert!(String::from_utf8_lossy(&none.stderr).contains("has no benchmark nothing"));
 }
 

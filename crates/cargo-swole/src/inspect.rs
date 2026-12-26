@@ -5,6 +5,7 @@
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod disasm;
+mod json;
 pub(crate) mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +35,7 @@ const DIFFED: usize = 4000;
 const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
-const USAGE: &str = "usage: swole inspect [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]\n\n\
+const USAGE: &str = "usage: swole inspect [--json] [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]\n\n\
                      selectors: -p <package>, --bench <name>, --features <list>, --all-features,\n\
                      --no-default-features, --manifest-path <path>";
 
@@ -81,8 +82,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		}
 		(None, _) => None,
 	};
-	print!("{}", render(&name, before.as_ref(), &after)?);
-	Ok(())
+	show(&name, before.as_ref(), &after, options.json)
 }
 
 /// What `swole inspect` was asked.
@@ -103,6 +103,8 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	while let Some(arg) = args.next() {
 		if arg == NATIVE {
 			native = true;
+		} else if arg == "--json" {
+			options.json = true;
 		} else if args::take("inspect <benchmark>", arg, &mut args, &mut options.cargo)? {
 		} else if arg.starts_with('-') || base.is_some() {
 			return Err(format!("unknown argument {arg}\n\n{USAGE}"));
@@ -648,24 +650,17 @@ fn moved(base: Option<u64>, head: u64) -> String {
 	format!("{} → {}{change}", group(base), group(head))
 }
 
-/// Everything `swole inspect` prints about the benchmark `name`.
-fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String> {
-	let mut out = String::new();
-	let (cycles, instructions) = (head.benchmark.costs.cycles(), head.benchmark.costs.ir());
-	let _ = writeln!(
-		out,
-		"{name}: {} cycles, {} instructions, simulated by one run under SwoleSim\n",
-		moved(base.map(|base| base.benchmark.costs.cycles()), cycles),
-		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
-	);
-	let sides = std::iter::once(head).chain(base);
-	if sides.clone().any(|side| side.threaded) {
-		let _ = write!(
-			out,
-			"Another thread ran beside the benchmark, whose work SwoleSim counts too: these costs can move between runs.\n\n",
-		);
-	}
-	let mut cache: BTreeMap<PathBuf, Option<Vec<String>>> = BTreeMap::new();
+/// One hot symbol and, for a matched pair, its counterpart in the base.
+struct Assembly<'a> {
+	spot: &'a Spot<'a>,
+	insns: Vec<Insn>,
+	before: Option<(&'a Spot<'a>, Vec<Insn>)>,
+	/// The base ran the function, but none of its copies matched this symbol.
+	unpaired: bool,
+}
+
+/// Resolve copies, rank rows and validate the disassembly before writing either format.
+fn show(name: &str, base: Option<&Side>, head: &Side, json: bool) -> Result<(), String> {
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	let pairs = match (base, &base_spots) {
@@ -682,11 +677,52 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		}
 		_ => Pairs::new(),
 	};
-	functions(&mut out, base, head, &pairs);
+	let rows = functions(base_spots.as_deref().unwrap_or_default(), &spots, &pairs);
+	let lines = source(base, head);
+	let mut assembly = Vec::new();
+	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
+		let after = head.elf.disassemble(spot)?;
+		let pair = base_spots.as_ref().and_then(|base_spots| {
+			let copy = pairs.get(&(spot.function, spot.copy))?;
+			base_spots
+				.iter()
+				.find(|other| other.function == spot.function && other.copy == *copy && other.symbol.is_some())
+		});
+		let before = match (base, pair) {
+			(Some(base), Some(before)) => Some((before, base.elf.disassemble(before)?)),
+			_ => None,
+		};
+		let unpaired = before.is_none() && base_spots.iter().flatten().any(|other| other.function == spot.function);
+		assembly.push(Assembly {
+			spot,
+			insns: after,
+			before,
+			unpaired,
+		});
+	}
+	if json {
+		return crate::print_json(&json::document(name, base, head, &rows, &lines, &assembly));
+	}
+	let mut out = String::new();
+	let (cycles, instructions) = (head.benchmark.costs.cycles(), head.benchmark.costs.ir());
+	let _ = writeln!(
+		out,
+		"{name}: {} cycles, {} instructions, simulated by one run under SwoleSim\n",
+		moved(base.map(|base| base.benchmark.costs.cycles()), cycles),
+		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
+	);
+	let sides = std::iter::once(head).chain(base);
+	if sides.clone().any(|side| side.threaded) {
+		let _ = write!(
+			out,
+			"Another thread ran beside the benchmark, whose work SwoleSim counts too: these costs can move between runs.\n\n",
+		);
+	}
+	function_table(&mut out, base, head, &rows);
 	if base.is_some() {
 		out.push_str("\nLines compare by number, so lines the change moved read as changed.\n");
 	}
-	source(&mut out, base, head, &mut cache);
+	source_table(&mut out, &lines, base.is_some());
 	let (now, was) = (head.unlocated(), base.map(Side::unlocated));
 	if now.ir() > 0 || was.is_some_and(|was| was.ir() > 0) {
 		let _ = writeln!(
@@ -697,36 +733,33 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			moved(was.map(|was| was.ir()), now.ir()),
 		);
 	}
-	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
-		let after = head.elf.disassemble(spot)?;
-		let pair = base_spots.as_ref().and_then(|base_spots| {
-			let copy = pairs.get(&(spot.function, spot.copy))?;
-			base_spots
-				.iter()
-				.find(|other| other.function == spot.function && other.copy == *copy && other.symbol.is_some())
-		});
-		match (base, pair) {
-			(Some(base), Some(before)) => {
-				let was = base.elf.disassemble(before)?;
-				diff(&mut out, (base, before, was), (head, spot, after));
-			}
-			(Some(_), None) => {
-				let runs = base_spots.iter().flatten().any(|other| other.function == spot.function);
-				listing(
-					&mut out,
-					head,
-					spot,
-					after,
-					if runs { ", no counterpart in the base" } else { ", new" },
-				);
-			}
-			(None, _) => listing(&mut out, head, spot, after, ""),
-		}
-	}
-	if spots.iter().all(|spot| spot.symbol.is_none()) {
+	if assembly.is_empty() {
 		out.push_str("\nNo hot function is in the benchmark's own executable, so there is no code to disassemble.\n");
 	}
-	Ok(out)
+	for Assembly {
+		spot,
+		insns,
+		before,
+		unpaired,
+	} in assembly
+	{
+		match (base, before) {
+			(Some(base), Some((other, was))) => diff(&mut out, (base, other, was), (head, spot, insns)),
+			(Some(_), None) => listing(
+				&mut out,
+				head,
+				spot,
+				insns,
+				if unpaired {
+					", no counterpart in the base"
+				} else {
+					", new"
+				},
+			),
+			(None, _) => listing(&mut out, head, spot, insns, ""),
+		}
+	}
+	crate::write_stdout(&out)
 }
 
 /// The pairs of a base copy and a head copy, by their indexes in `scores[base][head]`, that are each
@@ -811,24 +844,23 @@ fn pairs<'a>(
 	Ok(pairs)
 }
 
-/// Tables the hottest functions, by self cost, with each one's code size. A copy with no
+struct Row<'a> {
+	label: String,
+	was: Option<&'a Spot<'a>>,
+	is: Option<&'a Spot<'a>>,
+	/// What a side with no value says: none, `gone`, `new`, or `unpaired`.
+	missing: &'static str,
+}
+
+/// Ranks the hottest functions, by self cost, with each one's code size. A copy with no
 /// counterpart on the other side is a row of its own, marked as unpaired when the other side still
 /// runs the function, and as new or gone only when it does not.
-fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) {
-	struct Row<'a> {
-		label: String,
-		was: Option<&'a Spot<'a>>,
-		is: Option<&'a Spot<'a>>,
-		/// What a side with no value says: none, `gone`, `new`, or `unpaired`.
-		missing: &'static str,
-	}
-	let spots = head.spots();
-	let base_spots = base.map(Side::spots).unwrap_or_default();
+fn functions<'a>(base_spots: &'a [Spot<'a>], spots: &'a [Spot<'a>], pairs: &Pairs) -> Vec<Row<'a>> {
 	let mut by_function: BTreeMap<&Function, (Vec<&Spot>, Vec<&Spot>)> = BTreeMap::new();
-	for spot in &base_spots {
+	for spot in base_spots {
 		by_function.entry(spot.function).or_default().0.push(spot);
 	}
-	for spot in &spots {
+	for spot in spots {
 		by_function.entry(spot.function).or_default().1.push(spot);
 	}
 	let mut rows: Vec<Row> = Vec::new();
@@ -887,6 +919,10 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 		heat(b).cmp(&heat(a)).then_with(|| a.label.cmp(&b.label))
 	});
 	rows.truncate(FUNCTIONS);
+	rows
+}
+
+fn function_table(out: &mut String, base: Option<&Side>, head: &Side, rows: &[Row]) {
 	let _ = writeln!(
 		out,
 		"Hottest functions by self cost, and their code size in the benchmark's executable:\n\n\
@@ -929,8 +965,17 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 	);
 }
 
-/// Tables the source lines whose cost is greatest, or that moved most from the base.
-fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeMap<PathBuf, Option<Vec<String>>>) {
+struct Source {
+	file: String,
+	line: u64,
+	text: String,
+	base: Option<Costs>,
+	head: Costs,
+}
+
+/// The source lines whose cost is greatest, or that moved most from the base.
+fn source(base: Option<&Side>, head: &Side) -> Vec<Source> {
+	let mut cache = BTreeMap::new();
 	type Lines<'a> = BTreeMap<(String, u64), Line<'a>>;
 	let now = head.lines();
 	let was = base.map(Side::lines);
@@ -944,36 +989,52 @@ fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeM
 		keys.sort_by_key(|key| std::cmp::Reverse(cost(&now, key)));
 	}
 	keys.truncate(LINES);
-	if keys.is_empty() {
+	keys.into_iter()
+		.map(|key| {
+			let (file, line) = key;
+			// Where the line is, and what is there.
+			let found = match now.get(key) {
+				Some(found) => Some((head, found)),
+				None => base.zip(was.as_ref().and_then(|was| was.get(key))),
+			};
+			let text = found.map_or(String::new(), |(side, found)| {
+				side.tree.source(&mut cache, found.file, *line)
+			});
+			let of = |lines: &Lines| lines.get(key).map_or_else(Costs::default, |line| line.costs);
+			Source {
+				file: file.clone(),
+				line: *line,
+				text,
+				base: was.as_ref().map(of),
+				head: of(&now),
+			}
+		})
+		.collect()
+}
+
+fn source_table(out: &mut String, lines: &[Source], comparing: bool) {
+	if lines.is_empty() {
 		out.push_str("\nNo source line's cost moved.\n");
 		return;
 	}
 	let _ = writeln!(
 		out,
 		"\n{}:\n\n| line | source | cycles | instructions |\n|---|---|---:|---:|",
-		if was.is_some() {
+		if comparing {
 			"Source lines whose cost moved most"
 		} else {
 			"Hottest source lines"
 		}
 	);
-	for key in keys {
-		let (file, line) = key;
-		// Where the line is, and what is there.
-		let found = match now.get(key) {
-			Some(found) => Some((head, found)),
-			None => base.zip(was.as_ref().and_then(|was| was.get(key))),
-		};
-		let text = found.map_or(String::new(), |(side, found)| {
-			side.tree.source(cache, found.file, *line)
-		});
-		let show = |pick: fn(&Costs) -> u64| {
-			let of = |lines: &Lines| lines.get(key).map_or(0, |line| pick(&line.costs));
-			match &was {
-				Some(was) => moved(Some(of(was)), of(&now)),
-				None => group(of(&now)),
-			}
-		};
+	for Source {
+		file,
+		line,
+		text,
+		base,
+		head,
+	} in lines
+	{
+		let show = |pick: fn(&Costs) -> u64| moved(base.as_ref().map(pick), pick(head));
 		let _ = writeln!(
 			out,
 			"| {file}{} | `{}` | {} | {} |",
@@ -1046,19 +1107,31 @@ fn costs<'a>(spot: &Spot<'a>, insns: &[Insn]) -> Vec<Option<&'a Instr>> {
 		.collect()
 }
 
+/// The hottest executed or sampled instructions, in address order.
+fn hottest(insns: &[Insn], weight: impl Fn(u64) -> Option<u64>) -> Vec<usize> {
+	let mut ranked: Vec<_> = insns
+		.iter()
+		.enumerate()
+		.filter_map(|(i, insn)| Some((i, weight(insn.address)?)))
+		.collect();
+	if ranked.len() > LISTED {
+		ranked.sort_by_key(|&(_, weight)| std::cmp::Reverse(weight));
+		ranked.truncate(LISTED);
+		ranked.sort_unstable();
+	}
+	ranked.into_iter().map(|(i, _)| i).collect()
+}
+
+fn executed(spot: &Spot, insns: &[Insn]) -> Vec<usize> {
+	hottest(insns, |at| spot.instrs.get(&at).map(|instr| instr.costs.cycles()))
+}
+
 /// `spot`'s executed instructions with the cycles each cost, address order, the hottest
 /// [`LISTED`] when more ran, and where in the source each is.
 fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, note: &str) {
 	let size = spot.symbol.map_or(0, |(_, size)| size);
 	let _ = writeln!(out, "\n{} ({} code bytes{note}):\n\n```", spot.name(), group(size),);
-	let costs = costs(spot, &insns);
-	let mut executed: Vec<usize> = (0..insns.len()).filter(|&i| costs[i].is_some()).collect();
-	if executed.len() > LISTED {
-		executed.sort_by_key(|&i| std::cmp::Reverse(costs[i].map_or(0, |instr| instr.costs.cycles())));
-		executed.truncate(LISTED);
-		executed.sort_unstable();
-	}
-	let keep: BTreeSet<usize> = executed.iter().copied().collect();
+	let keep = executed(spot, &insns);
 	let _ = writeln!(
 		out,
 		"{:>8} {:>10} {:>10}  instruction  (source)",
@@ -1066,7 +1139,11 @@ fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, note: &
 	);
 	let mut skipped = 0;
 	for (i, insn) in insns.iter().enumerate() {
-		let Some(instr) = costs[i].filter(|_| keep.contains(&i)) else {
+		let Some(instr) = spot
+			.instrs
+			.get(&insn.address)
+			.filter(|_| keep.binary_search(&i).is_ok())
+		else {
 			skipped += 1;
 			continue;
 		};
@@ -1143,6 +1220,14 @@ fn lcs(a: &[Insn], b: &[Insn]) -> Vec<Step> {
 	steps
 }
 
+/// Keep the quadratic alignment bounded, and distinguish an oversized diff from identical code.
+fn edits(before: &[Insn], after: &[Insn]) -> Option<Vec<Step>> {
+	if before.len() > DIFFED || after.len() > DIFFED {
+		return None;
+	}
+	Some(settle(lcs(before, after), before, after))
+}
+
 /// Prints how a function's disassembly changed from the base's to the head's, each a side, the
 /// function there, and its instructions.
 fn diff(
@@ -1159,11 +1244,10 @@ fn diff(
 		moved(Some(before.len() as u64), after.len() as u64),
 		moved(Some(base_spot.costs.cycles()), spot.costs.cycles()),
 	);
-	if before.len() > DIFFED || after.len() > DIFFED {
+	let Some(steps) = edits(&before, &after) else {
 		let _ = writeln!(out, "Too many instructions to diff: more than {DIFFED} on a side.");
 		return;
-	}
-	let steps = settle(lcs(&before, &after), &before, &after);
+	};
 	if steps.iter().all(|step| matches!(step, Step::Same(..))) {
 		out.push_str("The instructions are the same.\n");
 		return;
@@ -1252,6 +1336,7 @@ mod tests {
 		let args = |list: &[&str]| strings(list);
 		let given = args(&["a::b", "main", "--", "-p", "x"]);
 		let parsed = arguments(&given).unwrap();
+		assert!(!parsed.options.json);
 		assert_eq!(
 			(parsed.query.as_str(), parsed.base, parsed.native),
 			("a::b", Some("main"), false)
@@ -1263,11 +1348,12 @@ mod tests {
 		assert!(arguments(&args(&["a", "b", "c"])).is_err());
 		// Sampled natively, the flag before or after the name, with cargo's args.
 		for given in [
-			&["--native", "a::b", "--", "-p", "x"][..],
-			&["a::b", "--native", "--", "-p", "x"],
+			&["--native", "--json", "a::b", "--", "-p", "x"][..],
+			&["a::b", "--json", "--native", "--", "-p", "x"],
 		] {
 			let given = args(given);
 			let parsed = arguments(&given).unwrap();
+			assert!(parsed.options.json);
 			assert_eq!(
 				(parsed.query.as_str(), parsed.base, parsed.native),
 				("a::b", None, true)

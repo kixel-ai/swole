@@ -355,9 +355,17 @@ impl Report {
 		};
 	}
 
-	/// Writes the report at `path`, creating its parent directory if needed.
-	pub fn write(&self, path: &Path) -> Result<(), String> {
-		write(path, &format!("{:#}\n", self.0))
+	/// Share the same bytes between the file and stdout. Finish any file before publishing stdout.
+	pub fn write(&self, path: Option<&Path>, stdout: bool) -> Result<(), String> {
+		let text = format!("{:#}\n", self.0);
+		if let Some(path) = path {
+			write(path, &text)?;
+			eprintln!("swole: wrote {}", path.display());
+		}
+		if stdout {
+			crate::write_stdout(&text)?;
+		}
+		Ok(())
 	}
 }
 

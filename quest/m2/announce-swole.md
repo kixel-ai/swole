@@ -41,7 +41,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 ## Required
 
 - [agent-skill](/quest/m2/agent-skill.md)
-- [cli-json-stdout](/quest/m2/cli-json-stdout.md)
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md)
 - [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)

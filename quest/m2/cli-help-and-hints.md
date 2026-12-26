@@ -32,4 +32,3 @@ Implementation guidance:
 ## Required
 
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) - adds `--filter` named in per-subcommand `--help` and the invalid-`<base>` recovery hint
-- [cli-json-stdout](/quest/m2/cli-json-stdout.md) - adds `--json` documented in per-subcommand `--help`

@@ -136,31 +136,30 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		after.host = before.host.clone();
 	}
 	crate::recorded::compare(&before.details, &after.details)?;
-	let (rendered, order) = table(&before, &after)?;
-	print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
-	let mut caveats = Counts::none(&counter);
-	caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
-	caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
-	print!("{}", crate::caveats(&caveats));
-	// The functions behind each change follow the details, of the same benchmarks in their order.
-	let pick = metrics::Pick::new(order, options.all_details, true);
-	let (base_shown, head_shown) = (before.shown(), after.shown());
-	print!(
-		"{}",
-		metrics::details(
-			Some(&base_shown),
-			&head_shown,
-			&std::collections::BTreeMap::new(),
-			&pick,
-		)
-	);
-	print!("{}", crate::attribution::table(&before, &after, pick.names()));
-	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
-	if let Some(report) = &options.report {
-		metrics::report(&after, Some(&before), &counter, Some(&sha)).write(report)?;
-		eprintln!("swole: wrote {}", report.display());
+	comparable(&before, &after)?;
+	if !options.json {
+		let (rendered, order) = table(&before, &after);
+		print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
+		let mut caveats = Counts::none(&counter);
+		caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
+		caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
+		print!("{}", crate::caveats(&caveats));
+		// The functions behind each change follow the details, of the same benchmarks in their order.
+		let pick = metrics::Pick::new(order, options.all_details, true);
+		let (base_shown, head_shown) = (before.shown(), after.shown());
+		print!(
+			"{}",
+			metrics::details(
+				Some(&base_shown),
+				&head_shown,
+				&std::collections::BTreeMap::new(),
+				&pick,
+			)
+		);
+		print!("{}", crate::attribution::table(&before, &after, pick.names()));
+		print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	}
-	Ok(())
+	options.write_report(|| metrics::report(&after, Some(&before), &counter, Some(&sha)))
 }
 
 /// A base commit checked out alone in compare's worktree for a time, which builds the working
@@ -1091,12 +1090,7 @@ fn output(args: &[&str], out: std::process::Output) -> Result<String, String> {
 		.map_err(|_| "git printed something not UTF-8".to_owned())
 }
 
-/// The change of each benchmark from `before` to `after`, a Markdown table, refusing counts from
-/// two environments, which do not compare: the largest changes first, sim's estimated cycles
-/// among them, then each benchmark one side has, then those that held, with the likely cause
-/// beside each regression its measures explain, and a count of several samples their least and
-/// most beside their median. And each benchmark in the table's order, with whether it moved.
-fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>), String> {
+fn comparable(before: &Counts, after: &Counts) -> Result<(), String> {
 	// Both sides' rustflags may differ, as a change to the repository's configuration does, which
 	// is what a comparison measures; the environment may not.
 	if before.environment != after.environment {
@@ -1105,6 +1099,14 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 			before.environment, after.environment
 		));
 	}
+	Ok(())
+}
+
+/// The change of each benchmark from `before` to `after`, a Markdown table: the largest changes first, sim's estimated cycles
+/// among them, then each benchmark one side has, then those that held, with the likely cause
+/// beside each regression its measures explain, and a count of several samples their least and
+/// most beside their median. And each benchmark in the table's order, with whether it moved.
+fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 	let names: BTreeSet<&String> = before.counts.keys().chain(after.counts.keys()).collect();
 	let cell = |counts: &Counts, name: &str| match (counts.counts.get(name), counts.spread.get(name)) {
 		(Some(count), Some((least, most))) => format!("{}{count} ({least} to {most})", metrics::SAMPLED),
@@ -1183,7 +1185,7 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 			cause,
 		});
 	}
-	Ok(metrics::headline("base | head | change", "---:|---:|---:", rows))
+	metrics::headline("base | head | change", "---:|---:|---:", rows)
 }
 
 #[cfg(test)]
@@ -1323,7 +1325,7 @@ mod tests {
 		let mut after = counts("f", &[("a", 150), ("new", 7), ("held", 9), ("small", 101)]);
 		after.spread.insert("a".to_owned(), (140, 160));
 		// The largest change first, then each benchmark one side has, then those that held.
-		let (table, order) = table(&before, &after).unwrap();
+		let (table, order) = table(&before, &after);
 		assert_eq!(
 			table,
 			"| benchmark | base | head | change |\n|---|---:|---:|---:|\n\
@@ -1353,7 +1355,7 @@ mod tests {
 		after.spread.insert("wide".to_owned(), (1400, 2500));
 		before.details.insert("wide".to_owned(), cycles(10_000.0));
 		after.details.insert("wide".to_owned(), cycles(10_500.0));
-		let (_, order) = table(&before, &after).unwrap();
+		let (_, order) = table(&before, &after);
 		assert_eq!(
 			order,
 			[("small", true), ("wide", true)].map(|(name, moved)| (name.to_owned(), moved))
@@ -1367,7 +1369,7 @@ mod tests {
 		let mut after = counts("f", &[("a", 9_900)]);
 		before.details.insert("a".to_owned(), cycles(10_000.0));
 		after.details.insert("a".to_owned(), cycles(15_000.0));
-		let (rendered, _) = table(&before, &after).unwrap();
+		let (rendered, _) = table(&before, &after);
 		assert!(rendered.contains("| -1.00%, cycles +50.00% |"), "{rendered}");
 	}
 
@@ -1387,7 +1389,7 @@ mod tests {
 		after.details.insert("a".to_owned(), measures(10_100.0, 20.0));
 		before.details.insert("b".to_owned(), measures(10_000.0, 1.0));
 		after.details.insert("b".to_owned(), measures(9_000.0, 20.0));
-		let (rendered, _) = table(&before, &after).unwrap();
+		let (rendered, _) = table(&before, &after);
 		// An improvement names none, even where its misses grew.
 		assert_eq!(
 			rendered,
@@ -1409,7 +1411,7 @@ mod tests {
 		let mut after = counts("f", &[("c", 10_000)]);
 		before.details.insert("c".to_owned(), cycles(1.0));
 		after.details.insert("c".to_owned(), cycles(20.0));
-		let (rendered, order) = table(&before, &after).unwrap();
+		let (rendered, order) = table(&before, &after);
 		assert!(
 			rendered
 				.ends_with("| c | 10000 | 10000 | +0.00%, cycles +18.81% | memory-bound (LL MPKI 0.100 → 2.000) |\n"),
@@ -1435,12 +1437,12 @@ mod tests {
 
 	#[test]
 	fn refuses_two_fingerprints() {
-		let err = table(&counts("f", &[("a", 1)]), &counts("g", &[("a", 1)])).unwrap_err();
+		let err = comparable(&counts("f", &[("a", 1)]), &counts("g", &[("a", 1)])).unwrap_err();
 		assert!(err.contains("do not compare"), "{err}");
 		// Two builds' rustflags are no other environment: the tree under test names the series.
 		let mut flagged = counts("f rustflags", &[("a", 1)]);
 		flagged.environment = "f".to_owned();
-		assert!(table(&counts("f", &[("a", 1)]), &flagged).is_ok());
+		assert!(comparable(&counts("f", &[("a", 1)]), &flagged).is_ok());
 	}
 
 	fn strings(list: &[&str]) -> Vec<String> {

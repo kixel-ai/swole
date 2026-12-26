@@ -32,7 +32,6 @@ Implementation guidance:
 
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) - settles `each = prepare` and `#[bench(self_timed)]` documented in `SKILL.md`
 - [inline-filter-target-prune](/quest/m2/inline-filter-target-prune.md) - adds `--filter` and `--benchmarks -` documented in `SKILL.md`
-- [cli-json-stdout](/quest/m2/cli-json-stdout.md) - adds `--json` stdout documented in `SKILL.md`
 
 ## Related
 

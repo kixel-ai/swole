@@ -711,8 +711,38 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
 	)
 	.unwrap();
-	let (head_metrics, head_report, head_out) = run(&selected);
+	let (head_metrics, head_report, head_out) = run(&["--json", selected[0], selected[1]]);
+	assert_eq!(head_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
+	assert_eq!(head_report["schema_version"], 4);
+	assert_eq!(head_report["mode"], "bench");
+	assert!(head_report.get("base").is_none());
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
+	let (_, json_report, json_out) = run(&["HEAD", "--json", selected[0], selected[1]]);
+	assert_eq!(json_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
+	assert_eq!(json_report["schema_version"], 4);
+	assert_eq!(json_report["base"], base);
+	assert_eq!(json_report["benchmarks"][&work]["change"]["unit"], "head/base");
+	let no_file = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args([
+			"bench",
+			"HEAD",
+			"--json",
+			selected[0],
+			selected[1],
+			"--out",
+			"metrics-json.json",
+		])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_TARGET_DIR", dir.join("target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	succeeded(&no_file);
+	let no_file_report: Value = serde_json::from_slice(&no_file.stdout).unwrap();
+	for side in ["base", "head"] {
+		assert!(no_file_report["benchmarks"][&work]["executable_blake3"][side].is_string());
+	}
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert_eq!(report["schema_version"], 4);

@@ -48,10 +48,10 @@ Run `swole --help` for the installed runner's full command and option list; ever
 also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
 
 ```text
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--all-details] [<selectors>] [-- <cargo bench args>]
-swole inspect [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]
-swole list [<selectors>] [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
+swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [--json | --all-details] [<selectors>] [-- <cargo bench args>]
+swole inspect [--json] [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]
+swole list [--json] [<selectors>] [-- <cargo bench args>]   # by default, each benchmark's name a line, as --benchmarks reads them
 swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--time-warp] [--shuffle <seed>] [--ignored] [--no-cache] [--cross] [-- <cargo test args>]
 swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>]
@@ -1283,7 +1283,7 @@ A comparison names causes instead, and writes no `findings`.
 
 ## Inspect
 
-`swole inspect [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--json] [--native] <benchmark> [<base>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
@@ -1451,7 +1451,87 @@ counting, without a separate pass.
 
 ## Output
 
-stdout leads with the run's [fingerprint](#fingerprints), `fingerprint: <label>`, a paragraph
+With `--json`, a successful command prints one JSON object and a trailing newline on stdout.
+Progress, warnings and hints stay on stderr. Pass the flag before the `--` that introduces Cargo arguments.
+
+```bash
+swole list --json | jq -r '.benchmarks[]'
+swole sim --json | jq '.benchmarks | map_values(.head.instructions)'
+swole bench main --json | jq '.benchmarks | map_values(.change.verdict)'
+swole inspect --json encode main | jq '.functions[] | {function, delta}'
+```
+
+`sim` (schema version 3) and `bench` (4) print their complete [report](#report-json), including in
+comparisons. `--report <file>` alone keeps Markdown on stdout. With both flags the file and stdout
+receive identical bytes. `--out <file>` still writes separate metrics wherever supported.
+`--all-details` controls Markdown only and fails with `--json`. [Doctor](#doctor) uses its own schema.
+
+### List JSON
+
+`swole list --json` lists the same names as the default one-per-line output, without timing or
+counting any benchmark. The object has integer `schema_version` (1) and `protocol` (the verified
+harness wire version), plus three sorted arrays. `benchmarks` contains the names as strings.
+`targets` contains one object per harness target, sorted by Cargo `name` then by its sorted
+`benchmarks` array, which can be empty. Different packages can have targets of the same name.
+`skipped_targets` lists the names of targets that printed no harness protocol. A listing with
+no benchmarks at all fails in either format.
+
+```json
+{"schema_version":1,"protocol":3,"benchmarks":["benches/codec.rs::encode"],
+ "targets":[{"name":"codec","benchmarks":["benches/codec.rs::encode"]}],"skipped_targets":[]}
+```
+
+### Inspect JSON
+
+`swole inspect --json` returns integer `schema_version` 1, the full `benchmark` name, `mode`
+(`"sim"` or `"native"`), `head` totals and the ranked arrays `functions` (up to five), `lines`
+(up to ten) and `disassembly` (up to three). These follow the same selection as [Inspect](#inspect).
+Each disassembly has `function`, `object`, an `entries` array and a boolean `truncated` indicating
+omitted entries. It lists up to 120 changes in diff order or the 120 hottest measured instructions
+in address order. Each instruction has an `address` (hex string starting with `0x`), disassembled
+`text`, and `file` and `line` (both null if no source file is known). Source rows have `file`,
+`line` and trimmed `source` text as shown by inspect, empty when unavailable. Line numbers are
+integers, with zero for an unknown line in a known file.
+
+#### Simulated profiles
+
+- A cost has integer `cycles` (estimated) and `instructions` (executed). Both `head` and `base`
+  are costs with `text_bytes`, boolean `threaded` and an `unlocated` cost for code with no known
+  file. A threaded profile includes other threads' work and can vary. `base` is null without a comparison.
+- Each function has `function`, `object`, `status` (`standalone`, `paired`, `new`, `gone` or
+  `unpaired`) and `base` and `head` self costs with one-based `copy` and nullable `code_bytes`.
+  A missing side is null. `unpaired` means the other side ran the function but no copy matched.
+  `delta` holds signed head minus base `cycles`, `instructions` and `code_bytes` (null if either
+  size is unknown). The whole delta is null unless paired.
+- Source rows have `base` and `head` costs and a signed `delta` cost. A comparison ranks by
+  absolute change in cycles at the same file and line, counting an absent line as zero.
+  Without a comparison both `base` and `delta` are null.
+- Each disassembly has `head` and nullable `base` as for functions, each adding the static
+  `instruction_count`. Its `kind` is `listing` for a standalone run, `new` or `unpaired` for a
+  head listing without a matching base symbol, or `diff` for matched symbols. With more than
+  4,000 instructions on either side of a pair, `kind` is `too_large`, `truncated` is true and
+  `entries` is empty. An empty `diff` means unchanged code. Each entry has nullable `base` and
+  `head` instructions with costs (zero for unexecuted code). A listing or addition has only
+  a head instruction, a deletion only a base instruction, and a retargeted branch has both.
+
+#### Native profiles
+
+`inspect --native --json` has no `base`. Its `head` contains the pinned `cpu` number, `pmu` name,
+`event` (`cycles:pp`), `sampler` (`PEBS` or `AMD IBS op`), `period_cycles`, `samples`, `target_samples`,
+`unweighed` (samples with no weight), `calls`, `timed_ns`, booleans `threaded` and `each_call`
+(sampling bracketed each call individually), `measure`, total `weight` and `unlocated_weight`
+(no source line). Counts, durations and weights are integers. For PEBS the measure is `cycles`,
+weighted by the sampling period. For IBS it is `latency`, weighted by the sampled ops'
+tag-to-complete latency in cycles. Overlapping waits can count multiple times.
+
+Each function (`function`, `object`), source row, disassembly (with `code_bytes`) and instruction
+in its `entries` has `weight` and `share`. Each share is a fraction of the whole profile's weight,
+including unlocated samples and any kernel work hidden from the function table when `each_call`
+is true. These are samples from one run and can move with host load.
+
+### Markdown and metrics
+
+By default, `sim` and `bench` lead stdout with the run's [fingerprint](#fingerprints), `fingerprint: <label>`, a paragraph
 above the tables, on their own stream so a reader that merges stdout and stderr through two pipes
 (PowerShell's `2>&1`) never splits it from them. It keeps a large suite's results short: each headline table prints every benchmark, sorted
 by its change. The details table shows benchmarks that moved, were added or removed, changed
@@ -1490,7 +1570,9 @@ name that side's build fingerprint. The comparison table marks paired rows
  "units":{"time (x86_64-1a2b3c4d5e6f)":"ns"}}
 ```
 
-`--report <file>` writes every measure of every benchmark, by side, as JSON: its
+### Report JSON
+
+`--report <file>` and `--json` write every measure of every benchmark, by side, as JSON: its
 `schema_version`, the mode, the
 fingerprint and its inputs, the base's commit when there is one, and for each benchmark, each
 side's measures by name, each a `value` and a `unit` (in `bench`, a call's share for sums and a

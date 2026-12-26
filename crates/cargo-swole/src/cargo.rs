@@ -1128,6 +1128,8 @@ pub(crate) struct Listed {
 /// What [`discover`] found.
 pub(crate) struct Discovered {
 	pub(crate) listed: Vec<Listed>,
+	/// Targets that printed no harness protocol, distinct from a harness listing zero names.
+	skipped: Vec<String>,
 	/// What the build read and wrote.
 	read: Read,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
@@ -1135,6 +1137,45 @@ pub(crate) struct Discovered {
 }
 
 impl Discovered {
+	/// The same sorted names for both formats of `swole list`.
+	pub fn names(&self) -> Vec<&str> {
+		let mut names: Vec<_> = self
+			.listed
+			.iter()
+			.flat_map(|target| target.names.iter().map(String::as_str))
+			.collect();
+		names.sort_unstable();
+		names
+	}
+
+	pub fn document(&self, names: &[&str]) -> Value {
+		// Separate targets can share a Cargo name, so keep an entry for each.
+		let mut targets: Vec<_> = self
+			.listed
+			.iter()
+			.map(|listed| {
+				let mut names: Vec<_> = listed.names.iter().collect();
+				names.sort_unstable();
+				(&listed.target.name, names)
+			})
+			.collect();
+		targets.sort_unstable();
+		let targets: Vec<_> = targets
+			.into_iter()
+			.map(|(name, names)| {
+				serde_json::json!({
+					"name": name, "benchmarks": names,
+				})
+			})
+			.collect();
+		let mut skipped: Vec<_> = self.skipped.iter().collect();
+		skipped.sort_unstable();
+		serde_json::json!({
+			"schema_version": 1, "protocol": PROTOCOL, "benchmarks": names,
+			"targets": targets, "skipped_targets": skipped,
+		})
+	}
+
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(&self) -> Vec<Job> {
 		let mut jobs = Vec::new();
@@ -1246,6 +1287,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
 			listed: Vec::new(),
+			skipped: Vec::new(),
 			read,
 			rustflags,
 		});
@@ -1263,12 +1305,14 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	});
 	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();
+	let mut skipped = Vec::new();
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some(names) = listed? else {
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole's harness, so adds none",
 				target.name
 			);
+			skipped.push(target.name);
 			continue;
 		};
 		if names.is_empty() {
@@ -1283,6 +1327,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	}
 	Ok(Discovered {
 		listed: found,
+		skipped,
 		read,
 		rustflags,
 	})
@@ -1318,18 +1363,6 @@ fn portable(name: &str) -> String {
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 	Ok(discover(dir, how)?.jobs())
-}
-
-/// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
-/// benchmarks they have, sorted, without running any.
-pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how)?
-		.listed
-		.into_iter()
-		.flat_map(|listed| listed.names)
-		.collect();
-	names.sort();
-	Ok(names)
 }
 
 /// The root of the workspace in `dir`.

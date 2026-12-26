@@ -538,6 +538,47 @@ fn swolesim_program_series_ignore_the_launch_id() {
 }
 
 #[test]
+fn sim_json_matches_the_report_and_keeps_build_output_on_stderr() {
+	let dir = scratch("sim-json");
+	let out = bench(
+		&dir,
+		"a=1000,b=2000",
+		"",
+		&[
+			"--build",
+			"echo building-fixture",
+			"--json",
+			"--report",
+			"reports/sim.json",
+			"--out",
+			"metrics.json",
+		],
+	);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success() && err.contains("building-fixture"), "{err}");
+	assert_eq!(out.stdout, std::fs::read(dir.join("reports/sim.json")).unwrap());
+	let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["mode"], "sim");
+	let metrics: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metrics.json")).unwrap()).unwrap();
+	let fingerprint = report["fingerprint"].as_str().unwrap();
+	for name in ["a", "b"] {
+		let env = report["benchmarks"][name]["env"]
+			.as_str()
+			.map_or(String::new(), |hash| format!(" env {hash}"));
+		let key = format!("instructions ({fingerprint}{env})");
+		let instructions = &report["benchmarks"][name]["head"]["instructions"]["value"];
+		assert!(instructions.as_u64().unwrap() > 0);
+		assert_eq!(instructions, &metrics["samples"][0]["metrics"][name][&key]["value"]);
+	}
+	// A requested file that cannot be written fails the run before publishing the report.
+	let failed = bench(&dir, "a=1000", "", &["--json", "--report", "reports"]);
+	assert!(!failed.status.success());
+	assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot write reports"));
+	assert!(failed.stdout.is_empty());
+}
+
+#[test]
 fn counts_each_benchmark_a_program_brackets() {
 	let dir = scratch("counts");
 	let out = bench(&dir, "a=1000,b=2000", "", &["--out", "metrics.json"]);
@@ -3004,6 +3045,50 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 			"{args:?}"
 		);
 	}
+	// Distinguish a harness with no names from a target that did not speak the protocol.
+	let path = repo.join("a/Cargo.toml");
+	let manifest = std::fs::read_to_string(&path).unwrap();
+	std::fs::write(
+		&path,
+		format!(
+			"{manifest}\n[[bench]]\nname = \"empty\"\nharness = false\n\n[[bench]]\nname = \"other\"\nharness = false\n"
+		),
+	)
+	.unwrap();
+	std::fs::write(repo.join("a/benches/empty.rs"), "fn main() { swole::main(); }").unwrap();
+	std::fs::write(
+		repo.join("a/benches/other.rs"),
+		"fn main() { println!(\"other output\"); }",
+	)
+	.unwrap();
+	let list = |target: &str| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["list", "-p", "a", "--json", "--", target])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap()
+	};
+	let out = list("--benches");
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	let names = [
+		"a/benches/x.rs::plain",
+		"a/benches/x.rs::sized[1]",
+		"a/benches/x.rs::sized[2]",
+	];
+	assert_eq!(
+		doc,
+		serde_json::json!({
+			"schema_version": 1, "protocol": 3, "benchmarks": names,
+			"targets": [{"name": "empty", "benchmarks": []}, {"name": "x", "benchmarks": names}],
+			"skipped_targets": ["other"],
+		})
+	);
+	let empty = list("--bench=empty");
+	assert!(!empty.status.success() && empty.stdout.is_empty());
+	assert!(String::from_utf8_lossy(&empty.stderr).contains("no benchmark to list"));
 	// A job lists the same way, so its failure is the measured run's, not the listing's.
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--", "-p", "a"])

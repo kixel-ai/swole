@@ -107,10 +107,12 @@ swole sim -p my-crate --bench parse   # only these, by Cargo's own flags
 | `swole bench [<base>]` | paired wall-clock timing, with basic hardware counters on x86_64 Linux, for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
 | `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
+| `swole list` | sorted benchmark names, one per line | Linux, macOS, Windows |
 | `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
 | `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
 | `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |
 
+Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON document](docs/reference.md#output) directly to tools like `jq`.
 `sim` and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
 `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 

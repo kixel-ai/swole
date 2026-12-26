@@ -219,7 +219,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
-	// The size of the code each benchmark's executable holds, by side, which `--report` records.
+	// The size of the code each benchmark's executable holds, by side, which the report emits.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
 	#[cfg(unix)]
@@ -248,7 +248,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		// One digest per built target, before making the timing copies. Equal executables may
 		// still load different libraries or inputs, so this diagnostic never decides a verdict.
 		#[cfg(unix)]
-		if options.report.is_some()
+		if options.writes_report()
 			&& let (Some(base), Some(head)) = (&base, &head)
 		{
 			let mut digest = |job: &Job| -> Result<String, String> {
@@ -562,40 +562,42 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	recorded::compare(&details[0], &details[1])?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
-	print!("{}", crate::fingerprint_line(&head_host));
 	let paired = checkout.is_some();
-	let environment_changed = base_host != head_host;
-	let (rendered, order) = table(&times, paired, &details, environment_changed);
-	print!("{rendered}");
-	print!("{}", unresolved_note(&times, clock_resolution_ns));
-	if !every.is_empty() {
-		let names: Vec<&str> = every.iter().map(String::as_str).collect();
-		println!(
-			"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
-			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.",
-			names.join(", "),
-			metrics::SAMPLED
-		);
-	}
 	let [base_details, head_details] = &details;
-	let pick = metrics::Pick::new(order, options.all_details, paired);
-	print!(
-		"{}",
-		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
-	);
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
 	let findings = if paired {
 		BTreeMap::new()
 	} else {
 		findings(&times, head_details)
 	};
-	print!("{}", crate::diagnose::table(&findings, options.all_details));
+	if !options.json {
+		print!("{}", crate::fingerprint_line(&head_host));
+		let environment_changed = base_host != head_host;
+		let (rendered, order) = table(&times, paired, &details, environment_changed);
+		print!("{rendered}");
+		print!("{}", unresolved_note(&times, clock_resolution_ns));
+		if !every.is_empty() {
+			let names: Vec<&str> = every.iter().map(String::as_str).collect();
+			println!(
+				"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
+			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.",
+				names.join(", "),
+				metrics::SAMPLED
+			);
+		}
+		let pick = metrics::Pick::new(order, options.all_details, paired);
+		print!(
+			"{}",
+			metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
+		);
+		print!("{}", crate::diagnose::table(&findings, options.all_details));
+	}
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
 		eprintln!("swole: wrote {}", out.display());
 	}
-	if let Some(path) = &options.report {
+	options.write_report(|| {
 		let profiles = BenchProfiles {
 			#[cfg(unix)]
 			executables: &executables,
@@ -612,10 +614,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			sha,
 		);
 		report.capabilities(capabilities);
-		report.write(path)?;
-		eprintln!("swole: wrote {}", path.display());
-	}
-	Ok(())
+		report
+	})
 }
 
 /// Whether `name`'s processes, started on `spreading`, narrow to the reserved CPU, since no other
@@ -3975,7 +3975,7 @@ mod tests {
 		);
 		let dir = std::env::temp_dir().join(format!("swole-report-v4-{}", std::process::id()));
 		let path = dir.join("paired.json");
-		paired_report.write(&path).unwrap();
+		paired_report.write(Some(&path), false).unwrap();
 		let text = std::fs::read_to_string(&path).unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
 

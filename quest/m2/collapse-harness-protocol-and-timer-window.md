@@ -30,4 +30,4 @@ Implementation guidance:
 
 - [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [sim-function-scoped-counting](/quest/m2/sim-function-scoped-counting.md)
-- [cli-json-stdout](/quest/m2/cli-json-stdout.md)
+- [cli-json-stdout](https://github.com/kixel-ai/swole/pull/461)

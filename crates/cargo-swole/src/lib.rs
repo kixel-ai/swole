@@ -20,7 +20,7 @@
 //!
 //! Pass a Git revision to compare your working tree with a base commit. For example,
 //! `swole sim main` shows count changes and `swole bench main` pairs timing samples.
-//! `sim` and `inspect` require x86_64 Linux. `inspect` also needs `objdump` on `PATH`.
+//! `sim` and `inspect` require x86_64 Linux.
 //! `bench` runs on Linux, macOS, and Windows.
 //!
 //! See the [README](https://github.com/kixel-ai/swole/blob/main/README.md) for a complete
@@ -141,8 +141,8 @@ const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs";
 const USAGE: &str = "\
 usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
        swole bench [<base>] [options] [selectors] [-- cargo bench args...]
-       swole inspect [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]
-       swole list [selectors] [-- cargo bench args...]
+       swole inspect [--json] [--native] <benchmark> [<base>] [selectors] [-- cargo bench args...]
+       swole list [--json] [selectors] [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole check [options] [-- cargo test args...]
        swole fingerprint sim|bench
@@ -185,6 +185,10 @@ options:
                        and estimated cycles for sim, time for bench, with heap allocations
                        and recorded counts (sim: no <base>)
   --report <file>      write every measure of every benchmark as JSON
+  --json               print one JSON object on stdout instead of text or Markdown:
+                       the complete --report (sim v3, bench v4), inspect profile (v1),
+                       or list of benchmarks and targets (v1). Keeps --report and --out
+                       files. Cannot be combined with --all-details.
   --all-details        print every measure of every benchmark, not only those that moved in a
                        suite of more than 10 (without a base, none moved), and every benchmark,
                        not only sim's 50 costliest without a base
@@ -318,21 +322,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new()?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
-				// The files hold every benchmark, stdout only the costliest.
-				let out = match &options.out {
-					Some(path) => Some((path, metrics::File::counts(&counts, &counter)?)),
-					None => None,
-				};
-				let report =
-					(options.report.as_ref()).map(|path| (path, metrics::report(&counts, None, &counter, None)));
-				print!("{}", standalone(counts, options.all_details));
-				if let Some((path, file)) = out {
-					file.write(path)?;
+				// Write every benchmark before standalone trims the Markdown to the costliest.
+				if let Some(path) = &options.out {
+					metrics::File::counts(&counts, &counter)?.write(path)?;
 					eprintln!("swole: wrote {}", path.display());
 				}
-				if let Some((path, report)) = report {
-					report.write(path)?;
-					eprintln!("swole: wrote {}", path.display());
+				options.write_report(|| metrics::report(&counts, None, &counter, None))?;
+				if !options.json {
+					print!("{}", standalone(counts, options.all_details));
 				}
 				Ok(())
 			}
@@ -347,10 +344,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 		"inspect" => inspect::inspect(rest),
 		"doctor" => doctor::doctor(rest),
 		"list" => {
+			let mut json = false;
 			let mut cargo = Vec::new();
 			let mut rest = rest.iter();
 			while let Some(arg) = rest.next() {
-				if !args::take("list", arg, &mut rest, &mut cargo)? {
+				if arg == "--json" {
+					json = true;
+				} else if !args::take("list", arg, &mut rest, &mut cargo)? {
 					return Err(format!("unknown argument {arg}\n\n{USAGE}"));
 				}
 			}
@@ -361,10 +361,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
 			#[cfg(windows)]
 			let dir = windows::ordinary(&dir)?;
-			let names = cargo::names(&dir, &cargo::Build { args: &cargo })?;
+			let listing = cargo::discover(&dir, &cargo::Build { args: &cargo })?;
+			let names = listing.names();
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
+			}
+			if json {
+				return print_json(&listing.document(&names));
 			}
 			use std::io::Write;
 			let mut out = std::io::stdout().lock();
@@ -412,6 +416,19 @@ fn cli(args: &[String]) -> Result<(), String> {
 	}
 }
 
+/// Write a single complete JSON document, reporting a closed pipe like any other I/O error.
+fn print_json(document: &serde_json::Value) -> Result<(), String> {
+	write_stdout(&format!("{document:#}\n"))
+}
+
+fn write_stdout(text: &str) -> Result<(), String> {
+	use std::io::Write;
+	std::io::stdout()
+		.lock()
+		.write_all(text.as_bytes())
+		.map_err(|e| format!("cannot write to stdout: {e}"))
+}
+
 /// What to measure, and how.
 #[derive(Clone, Default)]
 pub(crate) struct Options {
@@ -421,6 +438,8 @@ pub(crate) struct Options {
 	allow_missing: bool,
 	out: Option<PathBuf>,
 	report: Option<PathBuf>,
+	/// Whether to write the report document to stdout instead of the Markdown rendering.
+	json: bool,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -431,6 +450,18 @@ pub(crate) struct Options {
 }
 
 impl Options {
+	fn writes_report(&self) -> bool {
+		self.json || self.report.is_some()
+	}
+
+	/// Build the full report only when requested, once even if both destinations need it.
+	fn write_report(&self, build: impl FnOnce() -> metrics::Report) -> Result<(), String> {
+		if self.writes_report() {
+			build().write(self.report.as_deref(), self.json)?;
+		}
+		Ok(())
+	}
+
 	/// Reads what follows `sim` or `bench`: the base, when given, and the options, in any order.
 	fn parse(args: &[String], mode: Mode) -> Result<(Option<&str>, Self), String> {
 		let name = mode.name();
@@ -448,6 +479,7 @@ impl Options {
 				"--allow-missing" => options.allow_missing = true,
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
+				"--json" => options.json = true,
 				"--all-details" => options.all_details = true,
 				"--jobs" => {
 					let jobs = value()?;
@@ -496,6 +528,11 @@ impl Options {
 		if mode == Mode::Bench && options.allow_missing {
 			return Err(
 				"bench fails on any name --benchmarks lists that no benchmark has: --allow-missing is sim's".to_owned(),
+			);
+		}
+		if options.json && options.all_details {
+			return Err(
+				"--json emits the complete JSON report, so it cannot be combined with --all-details".to_owned(),
 			);
 		}
 		Ok((base, options))
@@ -2264,6 +2301,11 @@ mod tests {
 		assert_eq!(base, None);
 		assert_eq!(options.jobs, Some(3));
 		assert_eq!(options.cargo, ["-p", "net", "--features", "x"]);
+		let cargo = sim(&["--", "--json"]).unwrap();
+		assert!(!cargo.1.json);
+		assert_eq!(cargo.1.cargo, ["--json"]);
+		assert!(sim(&["--json"]).unwrap().1.json);
+		assert!(Options::parse(&args(&["--json", "--out", "m.json"]), Mode::Sim).is_ok());
 		assert!(sim(&["--program", "a", "--", "-p", "net"]).is_err());
 		for selector in [&["-p", "net"][..], &["--bench=x"], &["--all-features"]] {
 			let err = sim(&[&["--program", "a"], selector].concat()).err().unwrap();

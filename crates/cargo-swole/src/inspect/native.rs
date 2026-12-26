@@ -16,6 +16,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use serde_json::{Value, json};
+
 use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, group, pick};
 use crate::callgrind::Function;
 use crate::perf::Sampler;
@@ -90,8 +92,11 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 		pmu: &pmu.name,
 		cpu,
 	};
-	print!("{}", sampled.render(&name, &how, &tree));
-	Ok(())
+	if options.json {
+		crate::print_json(&sampled.document(&name, &how, &tree))
+	} else {
+		crate::write_stdout(&sampled.render(&name, &how, &tree))
+	}
 }
 
 /// This CPU's vendor, as CPUID names it, such as `GenuineIntel`; none off x86_64.
@@ -199,6 +204,12 @@ struct Listing {
 	sampled: BTreeMap<u64, (u64, Option<(String, u64)>)>,
 }
 
+impl Listing {
+	fn hottest(&self) -> Vec<usize> {
+		super::hottest(&self.insns, |at| self.sampled.get(&at).map(|(cycles, _)| *cycles))
+	}
+}
+
 impl Profile {
 	/// Rolls `sites` up by function, line, and symbol, and disassembles the hottest symbols, while
 	/// the files `taken` ran are there to read.
@@ -295,9 +306,21 @@ impl Profile {
 		})
 	}
 
+	fn hot_functions(&self) -> impl Iterator<Item = &(Function, u64)> {
+		self.functions
+			.iter()
+			.filter(|(function, _)| !(self.each_call && function.name == KERNEL))
+			.take(FUNCTIONS)
+	}
+
+	/// The denominator includes every sample, even the kernel's when its row is hidden.
+	fn fraction(&self, weight: u64) -> f64 {
+		weight as f64 / self.cycles as f64
+	}
+
 	/// `cycles` as a share of everything the samples weigh.
 	fn share(&self, cycles: u64) -> String {
-		format!("{:.2}%", cycles as f64 / self.cycles as f64 * 100.0)
+		format!("{:.2}%", self.fraction(cycles) * 100.0)
 	}
 
 	/// What its samples weigh, as its report names it.
@@ -314,6 +337,67 @@ impl Profile {
 			Sampler::IbsLatency => "sampled latency",
 			Sampler::Pebs => "samples",
 		}
+	}
+
+	/// Keep sampled weights separate from simulated counts. IBS weighs overlapping latencies.
+	fn document(&self, name: &str, how: &How, tree: &Tree) -> Value {
+		let functions: Vec<_> = self
+			.hot_functions()
+			.map(|(function, weight)| {
+				json!({
+					"function": function.name, "object": function.object,
+					"weight": weight, "share": self.fraction(*weight),
+				})
+			})
+			.collect();
+		let mut cache = BTreeMap::new();
+		let lines: Vec<_> = self
+			.lines
+			.iter()
+			.take(LINES)
+			.map(|((shown, line), (weight, file))| {
+				json!({
+					"file": shown, "line": line, "source": tree.source(&mut cache, file, *line),
+					"weight": weight, "share": self.fraction(*weight),
+				})
+			})
+			.collect();
+		let disassembly: Vec<_> = self
+			.listings
+			.iter()
+			.map(|listing| {
+				let entries: Vec<_> = listing
+					.hottest()
+					.into_iter()
+					.map(|i| {
+						let insn = &listing.insns[i];
+						let (weight, at) = &listing.sampled[&insn.address];
+						json!({
+							"address": format!("{:#x}", insn.address), "text": insn.text,
+							"file": at.as_ref().map(|(file, _)| tree.shown(file)),
+							"line": at.as_ref().map(|(_, line)| line),
+							"weight": weight, "share": self.fraction(*weight),
+						})
+					})
+					.collect();
+				json!({
+					"function": listing.name, "object": listing.object, "code_bytes": listing.size,
+					"weight": listing.cycles, "share": self.fraction(listing.cycles),
+					"truncated": listing.sampled.len() > LISTED, "entries": entries,
+				})
+			})
+			.collect();
+		json!({
+			"schema_version": 1, "mode": "native", "benchmark": name,
+			"head": {
+				"cpu": how.cpu, "pmu": how.pmu, "sampler": how.by, "event": perf::Sampling::NAME,
+				"measure": self.measure(), "period_cycles": self.period, "samples": self.samples,
+				"target_samples": crate::bench::INSPECTED, "unweighed": self.unweighed,
+				"calls": self.calls, "timed_ns": self.timed.as_nanos(), "threaded": self.threaded,
+				"each_call": self.each_call, "weight": self.cycles, "unlocated_weight": self.unlined,
+			},
+			"functions": functions, "lines": lines, "disassembly": disassembly,
+		})
 	}
 
 	/// Everything `swole inspect --native` prints about the benchmark `name`, sampled as `how` says.
@@ -377,11 +461,7 @@ impl Profile {
 			 standard library:\n\n| function | object | share |\n|---|---|---:|",
 			self.measure()
 		);
-		let shown = self
-			.functions
-			.iter()
-			.filter(|(function, _)| !(self.each_call && function.name == KERNEL));
-		for (function, cycles) in shown.take(FUNCTIONS) {
+		for (function, cycles) in self.hot_functions() {
 			let _ = writeln!(
 				out,
 				"| {} | {} | {} |",
@@ -449,12 +529,7 @@ impl Profile {
 			self.whole()
 		);
 		let sampled = |i: usize| listing.sampled.get(&listing.insns[i].address);
-		let mut kept: Vec<usize> = (0..listing.insns.len()).filter(|&i| sampled(i).is_some()).collect();
-		if kept.len() > LISTED {
-			kept.sort_by_key(|&i| std::cmp::Reverse(sampled(i).map_or(0, |(cycles, _)| *cycles)));
-			kept.truncate(LISTED);
-			kept.sort_unstable();
-		}
+		let kept = listing.hottest();
 		let _ = writeln!(out, "{:>8} {:>8}  instruction  (source)", "address", "share");
 		let mut skipped = 0;
 		let gap = |out: &mut String, skipped: &mut usize| {
@@ -536,6 +611,29 @@ mod tests {
 			cpu: 2,
 		};
 		let out = profile.render("a.rs::b", &how, &tree);
+		let doc = profile.document("a.rs::b", &how, &tree);
+		assert_eq!(doc["schema_version"], 1);
+		assert_eq!(doc["mode"], "native");
+		assert_eq!(doc["benchmark"], "a.rs::b");
+		let head = &doc["head"];
+		assert_eq!(head["sampler"], "PEBS");
+		assert_eq!(head["event"], "cycles:pp");
+		assert_eq!(head["measure"], "cycles");
+		assert_eq!(head["period_cycles"], period);
+		assert_eq!(head["samples"], 3);
+		assert_eq!(head["weight"], 5 * period);
+		assert_eq!(head["timed_ns"], 1_000_000_000);
+		assert_eq!(head["cpu"], 2);
+		assert_eq!(head["pmu"], "cpu_core");
+		assert_eq!(doc["functions"][0]["share"], 0.6);
+		let bare = &doc["disassembly"][0];
+		assert_eq!(bare["function"], "swole_profile_bare");
+		assert_eq!(bare["code_bytes"], 5);
+		let entry = &bare["entries"][0];
+		assert_eq!(entry["text"], "ret");
+		assert_eq!(entry["share"], 0.6);
+		assert_eq!(entry["weight"], 3 * period);
+		assert!(entry["file"].is_null() && entry["line"].is_null());
 		assert!(
 			out.starts_with(
 				"a.rs::b: 3 samples of cycles:pp by PEBS, every 250,007 cycles, over 1.00 s of 1,000 calls on CPU 2 \
@@ -575,9 +673,18 @@ mod tests {
 			..taken
 		};
 		let sites = samples.locate(&maps).unwrap();
-		let out = Profile::new(sites, &each_call, &tree)
-			.unwrap()
-			.render("a.rs::b", &how, &tree);
+		let profile = Profile::new(sites, &each_call, &tree).unwrap();
+		let doc = profile.document("a.rs::b", &how, &tree);
+		assert_eq!(doc["head"]["each_call"], true);
+		assert!(
+			doc["functions"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|f| f["function"] != KERNEL)
+		);
+		assert_eq!(doc["functions"][0]["share"], 0.6);
+		let out = profile.render("a.rs::b", &how, &tree);
 		assert!(!out.contains("| [kernel] |"), "{out}");
 		assert!(out.contains("no [kernel] row shows"), "{out}");
 		assert!(out.contains("| swole_profile_bare | cargo_swole | 60.00% |"), "{out}");
@@ -612,9 +719,15 @@ mod tests {
 			cpu: 2,
 		};
 		let sites = samples.locate(&maps).unwrap();
-		let out = Profile::new(sites, &taken, &tree)
-			.unwrap()
-			.render("a.rs::b", &how, &tree);
+		let profile = Profile::new(sites, &taken, &tree).unwrap();
+		let doc = profile.document("a.rs::b", &how, &tree);
+		assert_eq!(doc["head"]["measure"], "latency");
+		assert_eq!(doc["head"]["sampler"], "AMD IBS op");
+		assert_eq!(doc["head"]["threaded"], true);
+		assert_eq!(doc["head"]["unweighed"], 1);
+		assert_eq!(doc["head"]["weight"], 1000);
+		assert_eq!(doc["functions"][0]["share"], 0.9);
+		let out = profile.render("a.rs::b", &how, &tree);
 		assert!(
 			out.starts_with(
 				"a.rs::b: 2 samples of cycles:pp by AMD IBS op, every 250,007 cycles, each weighted by its op's \

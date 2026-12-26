@@ -1,8 +1,10 @@
 # Optimizing with swole: an agent playbook
 
 Copy the block below into a repository's `AGENTS.md` (or `CLAUDE.md`) so a coding agent optimizes
-with measurements rather than guesses. Every command is non-interactive, and every report is
-plain Markdown on stdout or JSON on disk. [reference.md](reference.md) specifies each in full.
+with measurements rather than guesses. Every command is non-interactive. Add `--json` to
+`sim`, `bench`, `inspect`, `list`, or `doctor` to read one object from stdout. Use `--report <file>`
+on `sim` and `bench` to keep a JSON artifact alongside Markdown logs. [reference.md](reference.md#output)
+specifies the formats.
 
 ````markdown
 ## Performance work

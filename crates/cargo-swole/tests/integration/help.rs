@@ -30,6 +30,12 @@ fn every_subcommand_prints_its_usage() {
 					String::from_utf8_lossy(&out.stderr)
 				);
 				assert!(stdout.starts_with("usage: swole"), "{args:?}: {stdout}");
+				if matches!(command, "sim" | "bench" | "list" | "inspect") {
+					assert!(
+						stdout.contains("--json ") && stdout.contains("JSON object on stdout"),
+						"{stdout}"
+					);
+				}
 			}
 		}
 	}
@@ -62,6 +68,28 @@ fn a_cargo_flag_before_the_dashes_prints_a_hint() {
 			err.starts_with("swole: unknown argument --frobnicate\n\nusage: swole"),
 			"{err}"
 		);
+	}
+}
+
+#[test]
+fn json_and_markdown_details_conflict_before_building() {
+	for command in ["sim", "bench"] {
+		if command == "sim" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+			continue;
+		}
+		for flags in [["--all-details", "--json"], ["--json", "--all-details"]] {
+			let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+				.arg(command)
+				.args(flags)
+				.output()
+				.unwrap();
+			let err = String::from_utf8_lossy(&out.stderr);
+			assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+			assert!(
+				err.contains("--json") && err.contains("--all-details") && err.contains("cannot be combined"),
+				"{err}"
+			);
+		}
 	}
 }
 

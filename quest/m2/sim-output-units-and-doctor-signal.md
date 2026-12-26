@@ -30,4 +30,3 @@ Implementation guidance:
 ## Related
 
 - [bench-threads-preload-and-window-dx](/quest/m2/bench-threads-preload-and-window-dx.md) - also updates `crates/cargo-swole/src/doctor.rs`
-- [cli-json-stdout](/quest/m2/cli-json-stdout.md) - provides structured `--json` output for scripts so stdout tables can optimize for human/agent readability
