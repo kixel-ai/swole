@@ -24,7 +24,7 @@ struct Options {
 	before: Option<Path>,
 	/// A step on setup's output after each call, neither counted nor timed.
 	after: Option<Path>,
-	/// What each call processes, `bytes` or `items`, and how many: a count, or with args, a
+	/// What each call processes, `bytes` or `items`, and how many: a count or, with args, a
 	/// function of the case's argument.
 	throughput: Option<(&'static str, Expr)>,
 }
@@ -189,16 +189,10 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		passed.push(quote!(#iterations));
 	}
 	let call = quote!(#pointer(#(#passed),*));
-	// What makes the input: setup, from the case's argument `arg` when there are args, or the
-	// argument itself. A new input each call is cloned from the argument, which stays the case's.
 	let taken = options
 		.args
 		.as_ref()
 		.map(|_| quote!(::core::clone::Clone::clone(&#arg)));
-	let made = match &options.setup {
-		Some(setup) => quote!(#setup(#taken)),
-		None => quote!(#taken),
-	};
 	let kept = options.args.as_ref().map(|_| &arg);
 	let step = |step: &Option<Path>| match (step, &pass) {
 		(Some(path), Some(Pass::Shared)) => quote!(#h::step(|#input: &mut _| #path(&*#input))),
@@ -206,39 +200,45 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		(None, _) => quote!(::core::option::Option::None),
 	};
 	let (before, after) = (step(&options.before), step(&options.after));
-	// One case's setup: what the harness runs once its name is known. The args expression is
-	// evaluated once, and each argument moves into the case it names, so no case can run
-	// another's. Its type is inferred from this body, so each argument gets the type and
-	// coercions it runs with, such as `u64` for `[4_294_967_296]`.
-	// Without setup, a new input is only a clone of the argument, which the harness may build
-	// for a whole sample at once.
-	let fresh = if options.setup.is_some() {
-		quote!(#h::fresh)
+	// Keep a borrowed input across calls. By value, keep the function that builds
+	// each input (or just clones the argument when there's no setup).
+	let (source, derived, declared) = (local("source"), local("derived"), local("declared"));
+	let setup = if let Some(setup) = &options.setup {
+		let ty = &*param.expect("a setup has a parameter").ty;
+		let make = match ty {
+			Type::Reference(reference) => {
+				let ty = &reference.elem;
+				quote!(#h::setup::<#ty, _>(move || #setup(#kept)).infer().kept())
+			}
+			_ => quote!(#h::setup::<#ty, _>(move || #setup(#taken)).infer().fresh()),
+		};
+		quote! {
+			use #h::IntoInput as _;
+			let (#derived, #source) = #make;
+		}
 	} else {
-		quote!(#h::cloned)
-	};
-	let build = match (&pass, timed) {
-		(None, None) => quote!(#h::cloned(|| (), move |()| #call)),
-		(None, Some(_)) => quote!(#h::fresh_timed(|| (), move |(), #iterations| #call)),
-		(Some(Pass::Value), None) => quote!(#fresh(move || #made, move |#input| #call)),
-		(Some(Pass::Value), Some(_)) => quote!(#h::fresh_timed(move || #made, move |#input, #iterations| #call)),
-		(Some(_), None) => {
-			let setup = options.setup.as_ref().expect("a borrowed input comes from setup");
-			quote!(#h::kept(#setup(#kept), move |#input: &mut _| #call, #before, #after))
-		}
-		(Some(_), Some(_)) => {
-			let setup = options.setup.as_ref().expect("a borrowed input comes from setup");
-			quote!(#h::kept_timed(#setup(#kept), move |#input: &mut _, #iterations| #call))
+		let cloned = taken.unwrap_or_else(|| quote!(()));
+		quote! {
+			let #derived = ::core::option::Option::None;
+			let #source = move || #cloned;
 		}
 	};
-	// What each call processes: the count itself, or with args, the count for the case's argument,
-	// from a clone of it, as setup takes it, before the case's setup moves it in.
+	let sampler = match (&pass, timed) {
+		(None, None) => quote!(#h::cloned(#source, move |()| #call)),
+		(None, Some(_)) => quote!(#h::fresh_timed(#source, move |(), #iterations| #call)),
+		(Some(Pass::Value), None) if options.setup.is_none() => quote!(#h::cloned(#source, move |#input| #call)),
+		(Some(Pass::Value), None) => quote!(#h::fresh(#source, move |#input| #call)),
+		(Some(Pass::Value), Some(_)) => quote!(#h::fresh_timed(#source, move |#input, #iterations| #call)),
+		(Some(_), None) => quote!(#h::kept(#source, move |#input: &mut _| #call, #before, #after)),
+		(Some(_), Some(_)) => quote!(#h::kept_timed(#source, move |#input: &mut _, #iterations| #call)),
+	};
+	// Evaluate an attribute before the selected case's setup takes the argument.
 	let throughput = match &options.throughput {
 		Some((unit, amount)) => {
 			let unit = proc_macro2::Ident::new(unit, proc_macro2::Span::call_site());
 			// A closure with a parameter of no type, or `_`, learns it from the helper's signature;
-			// anything else is called directly, which coerces the cloned argument, such as a `&&str`
-			// to the `&str` that `str::len` takes.
+			// otherwise let Rust distinguish a count from a function, calling it here
+			// so the argument can coerce, e.g. from `&&str` to `&str` for `str::len`.
 			let mut closure = amount;
 			while let Expr::Paren(inner) = closure {
 				closure = &inner.expr;
@@ -250,16 +250,30 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			}));
 			let amount = match &options.args {
 				Some(_) if untyped => quote!(#h::amount(&#arg, #amount)),
-				Some(_) => quote!((#amount)(::core::clone::Clone::clone(&#arg))),
+				Some(_) => {
+					let (f, value) = (local("f"), local("value"));
+					quote!({
+						use #h::ByArg as _;
+						let (mut #f, #value) = #h::Amount(#amount).resolve(&#arg);
+						#f(#value)
+					})
+				}
 				None => quote!(#amount),
 			};
 			quote!(::core::option::Option::Some(#h::#unit(#amount)))
 		}
 		None => quote!(::core::option::Option::None),
 	};
+	let build = quote!({
+		let #declared = #throughput;
+		#h::prepared(#declared, move || {
+			#setup
+			#h::Built { derived: #derived, sampler: #sampler }
+		})
+	});
 	let cases = match &options.args {
-		Some(args) => quote!(#h::each(#args, |#arg| (#throughput, move || #build))),
-		None => quote!(#h::single(#throughput, move || #build)),
+		Some(args) => quote!(#h::each(#args, |#arg| #build)),
+		None => quote!(#h::single(|| #build)),
 	};
 	let span = ident.span();
 	let registration = quote::quote_spanned! {span=>
@@ -369,14 +383,14 @@ mod tests {
 		let kept = by("fn f(x: &mut X) {}");
 		assert!(
 			kept.contains(&format!(
-				"{h} kept (s () , move | input : & mut _ | {h} black_box (f as fn (& mut X) -> _) ({h} black_box (& mut * input)) , :: core :: option :: Option :: None"
+				"{h} kept (source , move | input : & mut _ | {h} black_box (f as fn (& mut X) -> _) ({h} black_box (& mut * input)) , :: core :: option :: Option :: None"
 			)),
 			"{kept}"
 		);
 		assert!(by("fn f(x: &X) {}").contains("black_box (& * input)"));
 		let value = by("fn f(x: X) {}");
 		assert!(
-			value.contains(&format!("{h} fresh (move || s () , move | input | ")),
+			value.contains(&format!("{h} fresh (source , move | input | ")),
 			"{value}"
 		);
 		assert!(value.contains(&format!("({h} black_box (input))")), "{value}");
@@ -384,7 +398,7 @@ mod tests {
 		let arg = expands("args = [\"a\"]", "fn f(x: &str) {}");
 		assert!(
 			arg.contains(&format!(
-				"each ([\"a\"] , | arg | (:: core :: option :: Option :: None , move || {h} cloned (move || :: core :: clone :: Clone :: clone (& arg) , move | input |"
+				"let source = move || :: core :: clone :: Clone :: clone (& arg) ; {h} Built"
 			)),
 			"{arg}"
 		);
@@ -396,50 +410,12 @@ mod tests {
 		assert!(none.contains("(f as extern \"C\" fn () -> _) ()"), "{none}");
 		// A borrowed input is set up once, from the argument itself.
 		let both = expands("args = SIZES, setup = s", "fn f(x: &X) {}");
-		assert!(
-			both.contains(&format!(
-				"each (SIZES , | arg | (:: core :: option :: Option :: None , move || {h} kept (s (arg) ,"
-			)),
-			"{both}"
-		);
+		assert!(both.contains("move || s (arg)) . infer () . kept ()"), "{both}");
 		// And by value, each call's from a clone of it.
 		let fresh = expands("args = SIZES, setup = s", "fn f(x: X) {}");
 		assert!(
-			fresh.contains("fresh (move || s (:: core :: clone :: Clone :: clone (& arg)) ,"),
+			fresh.contains("move || s (:: core :: clone :: Clone :: clone (& arg))) . infer () . fresh ()"),
 			"{fresh}"
-		);
-	}
-
-	#[test]
-	fn declares_what_each_call_processes() {
-		let h = ":: swole :: __private ::";
-		let none = expands("", "fn f() {}");
-		assert!(
-			none.contains(&format!("{h} single (:: core :: option :: Option :: None ,")),
-			"{none}"
-		);
-		let constant = expands("bytes = 64 * 1024", "fn f() {}");
-		assert!(
-			constant.contains(&format!(
-				"{h} single (:: core :: option :: Option :: Some ({h} bytes (64 * 1024)) ,"
-			)),
-			"{constant}"
-		);
-		// With args, a function of a clone of the case's argument, before setup moves it.
-		let each = expands("args = [1, 2], items = | n | n * 2, setup = s", "fn f(x: &X) {}");
-		assert!(
-			each.contains(&format!(
-				"| arg | (:: core :: option :: Option :: Some ({h} items ({h} amount (& arg , | n | n * 2))) , move ||"
-			)),
-			"{each}"
-		);
-		// A path or a typed closure is called directly, so its argument can deref-coerce.
-		let path = expands("args = &WORDS, bytes = str::len", "fn f(s: &str) {}");
-		assert!(
-			path.contains(&format!(
-				"{h} bytes ((str :: len) (:: core :: clone :: Clone :: clone (& arg)))"
-			)),
-			"{path}"
 		);
 	}
 
@@ -461,7 +437,7 @@ mod tests {
 		let none = expands("", "fn f(n: Iterations) -> Duration {}");
 		assert!(
 			none.contains(&format!(
-				"{h} fresh_timed (|| () , move | () , iterations | {h} black_box (f as fn (Iterations) -> _) (iterations))"
+				"{h} fresh_timed (source , move | () , iterations | {h} black_box (f as fn (Iterations) -> _) (iterations))"
 			)),
 			"{none}"
 		);
@@ -471,15 +447,13 @@ mod tests {
 		);
 		assert!(
 			kept.contains(&format!(
-				"{h} kept_timed (s () , move | input : & mut _ , iterations | {h} black_box (f as fn (& mut X , swole :: Iterations) -> _) ({h} black_box (& mut * input) , iterations))"
+				"{h} kept_timed (source , move | input : & mut _ , iterations | {h} black_box (f as fn (& mut X , swole :: Iterations) -> _) ({h} black_box (& mut * input) , iterations))"
 			)),
 			"{kept}"
 		);
 		let arg = expands("args = [1]", "fn f(x: u64, n: Iterations) -> Duration {}");
 		assert!(
-			arg.contains(
-				"fresh_timed (move || :: core :: clone :: Clone :: clone (& arg) , move | input , iterations |"
-			),
+			arg.contains("fresh_timed (source , move | input , iterations |"),
 			"{arg}"
 		);
 	}

@@ -41,4 +41,3 @@ Implementation guidance:
 ## Related
 
 - [announce-swole](/quest/m2/announce-swole.md) - gated on this quest
-- [lazy-throughput-setup](/quest/m2/lazy-throughput-setup.md) - shares `#[bench]` macro expansion in `crates/swole-macros/src/lib.rs`

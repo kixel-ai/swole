@@ -11,7 +11,8 @@ pub use core::hint::black_box;
 ///
 /// Use `args` to run one case per argument and `setup` to build its input outside the measurement.
 /// If the function borrows that input, `before` and `after` can reset it between calls.
-/// Declare `bytes` or `items` per call to report throughput.
+/// Declare `bytes` or `items` per call to report throughput. If the count depends on the input,
+/// return it from setup with [`with_bytes`] or [`with_items`].
 ///
 /// ```
 /// use swole::bench;
@@ -33,8 +34,10 @@ pub use core::hint::black_box;
 pub use swole_macros::bench;
 
 pub use recorded::Counter;
+pub use throughput::{WithThroughput, with_bytes, with_items};
 
 mod recorded;
+mod throughput;
 
 /// The variable naming the one benchmark a run counts or times, which swole sets on each job.
 const ONLY: &str = "SWOLE_BENCH";
@@ -308,15 +311,11 @@ fn run() -> Result<(), String> {
 	}
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
-		let sampler = (case.build)();
-		let mut first = case
-			.throughput
-			.as_ref()
-			.and_then(|throughput| {
-				let n = throughput.amount?;
-				Some(format!("\n{THROUGHPUT}{} {n} {name}", throughput.unit))
-			})
-			.unwrap_or_default();
+		let (throughput, sampler) = case.prepare().build(&name)?;
+		let mut first = String::new();
+		if let Some(__private::Throughput { unit, amount }) = throughput {
+			first.push_str(&format!("\n{THROUGHPUT}{unit} {amount} {name}"));
+		}
 		if sampler.self_timed() {
 			first.push_str(&format!("\n{OWN_TIMER}{name}"));
 		}
@@ -371,11 +370,11 @@ fn run() -> Result<(), String> {
 		if reaches == Some(true) {
 			meter.heap = heap;
 		}
+		let case = case.prepare();
 		meter.open_setup();
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		valgrind::request(valgrind::SWOLE_SETUP, 0);
-		let built = std::mem::size_of_val(&*case.build) as i64;
-		let mut sampler = (case.build)();
+		let (throughput, mut sampler, built) = case.build_with_size(&name)?;
 		// The box that holds the sampler, its kept input inline, and the one that held its
 		// builder, which the window frees, are the harness's, not the setup's.
 		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64 - built);
@@ -438,10 +437,9 @@ fn run() -> Result<(), String> {
 		for reading in values {
 			record(format_args!("{RECORDED}{reading} {name}"))?;
 		}
-		// What each call processes is a measurement's input, not listing noise, so `--quiet` keeps
-		// it. `cases` refused any amount but a positive one.
-		if let Some(__private::Throughput { unit, amount: Some(n) }) = &case.throughput {
-			record(format_args!("{THROUGHPUT}{unit} {n} {name}"))?;
+		// The runner needs the divisor even with `--quiet`.
+		if let Some(__private::Throughput { unit, amount }) = throughput {
+			record(format_args!("{THROUGHPUT}{unit} {amount} {name}"))?;
 		}
 		if !quiet {
 			record(format_args!("{RAN}{name}"))?;
@@ -506,7 +504,7 @@ fn open(count: u64, every_thread: bool) -> Result<Counters, String> {
 #[cfg(target_os = "linux")]
 fn count(name: &str, case: __private::Case, counters: Counters, iterations: u64, quiet: bool) -> Result<(), String> {
 	use std::sync::atomic::Ordering::Relaxed;
-	let mut sampler = (case.build)();
+	let (throughput, mut sampler) = case.prepare().build(name)?;
 	time_sample(sampler.as_mut(), 1);
 	let mut batch = 1;
 	loop {
@@ -541,8 +539,8 @@ fn count(name: &str, case: __private::Case, counters: Counters, iterations: u64,
 		let values: Vec<String> = counters.read()?.iter().map(u64::to_string).collect();
 		records.push_str(&format!("\n{COUNTED}{} {name}", values.join(" ")));
 	}
-	if let Some(__private::Throughput { unit, amount: Some(n) }) = &case.throughput {
-		records.push_str(&format!("\n{THROUGHPUT}{unit} {n} {name}"));
+	if let Some(__private::Throughput { unit, amount }) = throughput {
+		records.push_str(&format!("\n{THROUGHPUT}{unit} {amount} {name}"));
 	}
 	if !quiet {
 		records.push_str(&format!("\n{RAN}{name}"));
@@ -816,8 +814,9 @@ fn cases<'a>(
 			continue;
 		}
 		// Empty args, such as a row the host lacks, are no cases.
-		for case in (bench.cases)() {
-			let name = match &case.arg {
+		for mut case in (bench.cases)() {
+			// Free the display string here, before the setup allocation window opens.
+			let name = match case.arg.take() {
 				Some(arg) => format!("{base}[{arg}]"),
 				None => base.clone(),
 			};
@@ -829,15 +828,6 @@ fn cases<'a>(
 			}
 			if cases.contains_key(&name) {
 				return Err(format!("two benchmarks are named {name}"));
-			}
-			// A call that processes nothing has no rate, and its measures none to divide by.
-			if let Some(throughput) = &case.throughput
-				&& !throughput.amount.is_some_and(|n| n > 0)
-			{
-				return Err(format!(
-					"{name}: its {} is not a positive count, which each call must process",
-					throughput.unit
-				));
 			}
 			cases.insert(name, case);
 		}
@@ -858,6 +848,7 @@ pub mod __private {
 	pub use inventory;
 
 	use crate::Iterations;
+	pub use crate::throughput::{Amount, ByArg, IntoInput, Throughput, amount, bytes, items, setup};
 
 	/// One `#[bench]` function, registered at link time.
 	pub struct Bench {
@@ -870,46 +861,61 @@ pub mod __private {
 		pub cases: fn() -> Vec<Case>,
 	}
 
-	/// Builds a case's sampler, running its setup.
-	type Build = Box<dyn FnOnce() -> Box<dyn Sampler>>;
-
 	/// One case of a benchmark, ready to set up.
 	pub struct Case {
-		/// Its argument, shown, when the benchmark declares args.
 		pub(crate) arg: Option<String>,
-		/// What each call processes, when the benchmark declares it.
-		pub(crate) throughput: Option<Throughput>,
-		pub(crate) build: Build,
+		pub(crate) build: Box<dyn FnOnce() -> Prepared>,
 	}
 
-	/// What each call of a case processes: `bytes` or `items`, and how many, which swole divides
-	/// its measures by.
-	pub struct Throughput {
-		pub(crate) unit: &'static str,
-		/// How many, or `None` for a number no `u64` holds, such as a negative one.
-		pub(crate) amount: Option<u64>,
+	/// A selected case evaluates its attribute before opening the setup allocation window.
+	pub struct Prepared {
+		declared: Option<Throughput>,
+		build: Box<dyn FnOnce() -> Built>,
 	}
 
-	/// Each call processes `n` bytes.
-	pub fn bytes<N: TryInto<u64>>(n: N) -> Throughput {
-		Throughput {
-			unit: "bytes",
-			amount: n.try_into().ok(),
+	/// Builds a selected case's setup and sampler after its attribute throughput was evaluated.
+	pub struct Built {
+		pub derived: Option<Throughput>,
+		pub sampler: Box<dyn Sampler>,
+	}
+
+	type PreparedResult = Result<(Option<Throughput>, Box<dyn Sampler>), String>;
+	type PreparedSizeResult = Result<(Option<Throughput>, Box<dyn Sampler>, i64), String>;
+
+	impl Case {
+		pub(crate) fn prepare(self) -> Prepared {
+			(self.build)()
 		}
 	}
 
-	/// Each call processes `n` items.
-	pub fn items<N: TryInto<u64>>(n: N) -> Throughput {
-		Throughput {
-			unit: "items",
-			amount: n.try_into().ok(),
+	impl Prepared {
+		pub(crate) fn build(self, name: &str) -> PreparedResult {
+			self.build_with_size(name)
+				.map(|(throughput, sampler, _)| (throughput, sampler))
+		}
+
+		pub(crate) fn build_with_size(self, name: &str) -> PreparedSizeResult {
+			let built = std::mem::size_of_val(&*self.build) as i64;
+			let Built { derived, sampler } = (self.build)();
+			let declared = self.declared;
+			if declared.is_some() && derived.is_some() {
+				return Err(format!("{name}: throughput declared both in #[bench] and by setup"));
+			}
+			let throughput = declared.or(derived);
+			if let Some(Throughput { unit, amount: 0 }) = throughput {
+				return Err(format!(
+					"{name}: its {unit} is not a positive count, which each call must process"
+				));
+			}
+			Ok((throughput, sampler, built))
 		}
 	}
 
-	/// Calls `amount` with a clone of a case's argument, which gives a closure such as `|s| s.len()`
-	/// its parameter's type, as calling the closure directly would not.
-	pub fn amount<A: Clone, N>(arg: &A, amount: impl FnOnce(A) -> N) -> N {
-		amount(arg.clone())
+	pub fn prepared(declared: Option<Throughput>, build: impl FnOnce() -> Built + 'static) -> Prepared {
+		Prepared {
+			declared,
+			build: Box::new(build),
+		}
 	}
 
 	inventory::collect!(Bench);
@@ -1534,32 +1540,23 @@ pub mod __private {
 		}
 	}
 
-	/// The one case of a benchmark without args, which `build` sets up, each call processing
-	/// `throughput`.
-	pub fn single(throughput: Option<Throughput>, build: impl FnOnce() -> Box<dyn Sampler> + 'static) -> Vec<Case> {
+	/// The one case of a benchmark without args.
+	pub fn single(build: impl FnOnce() -> Prepared + 'static) -> Vec<Case> {
 		vec![Case {
 			arg: None,
-			throughput,
 			build: Box::new(build),
 		}]
 	}
 
-	/// A case per argument among `args`, shown, each moving its argument into the setup `make`
-	/// builds from it, beside what each of its calls processes. `make`'s body gives the argument
-	/// the type it runs with.
-	pub fn each<A: Display, B: FnOnce() -> Box<dyn Sampler> + 'static>(
+	/// Display each argument once and keep it for that case's build.
+	pub fn each<A: Display + 'static>(
 		args: impl IntoIterator<Item = A>,
-		make: impl Fn(A) -> (Option<Throughput>, B),
+		build: impl Fn(A) -> Prepared + Copy + 'static,
 	) -> Vec<Case> {
 		args.into_iter()
-			.map(|arg| {
-				let shown = arg.to_string();
-				let (throughput, build) = make(arg);
-				Case {
-					arg: Some(shown),
-					throughput,
-					build: Box::new(build),
-				}
+			.map(|arg| Case {
+				arg: Some(arg.to_string()),
+				build: Box::new(move || build(arg)),
 			})
 			.collect()
 	}
@@ -1717,6 +1714,13 @@ mod tests {
 		fresh(|| (), |()| ())
 	}
 
+	fn empty_case() -> __private::Prepared {
+		__private::prepared(None, || __private::Built {
+			derived: None,
+			sampler: nothing(),
+		})
+	}
+
 	/// Holds every test that measures a call, since whether one is measured, and the counters
 	/// registered, are the process's.
 	fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -1729,7 +1733,7 @@ mod tests {
 			file: "benches/a.rs",
 			module,
 			name,
-			cases: || single(None, nothing),
+			cases: || single(empty_case),
 		}
 	}
 
@@ -1742,7 +1746,7 @@ mod tests {
 				file: "benches/a.rs",
 				module: "a",
 				name: "sized",
-				cases: || each(["16", "1024"], |_| (None, nothing)),
+				cases: || each(["16", "1024"], |_| empty_case()),
 			},
 		];
 		let cases = cases(&benches, None).unwrap();
@@ -1774,7 +1778,7 @@ mod tests {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each([1, 1], |_| (None, nothing)),
+			cases: || each([1, 1], |_| empty_case()),
 		}];
 		assert_eq!(
 			cases(&twice, None).err().unwrap(),
@@ -1790,27 +1794,16 @@ mod tests {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each(["a\nb"], |_| (None, nothing)),
+			cases: || each(["a\nb"], |_| empty_case()),
 		}];
 		assert!(cases(&lines, None).err().unwrap().contains("control character"));
 		let empty = [Bench {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
-			cases: || each(Vec::<u8>::new(), |_| (None, nothing)),
+			cases: || each(Vec::<u8>::new(), |_| empty_case()),
 		}];
 		assert!(cases(&empty, None).unwrap().is_empty());
-		// A count each call processes must be positive and fit a u64.
-		let nothing_processed = [Bench {
-			file: "benches/a.rs",
-			module: "a",
-			name: "f",
-			cases: || each([0, -1, 2], |n| (Some(__private::bytes(n)), nothing)),
-		}];
-		assert_eq!(
-			cases(&nothing_processed, None).err().unwrap(),
-			"benches/a.rs::f[0]: its bytes is not a positive count, which each call must process"
-		);
 		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
 		assert!(cases(&[], None).unwrap().is_empty());
 	}

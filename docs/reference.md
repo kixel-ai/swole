@@ -295,9 +295,9 @@ the build. The probe runs its build script from temporary storage in both modes.
 an executable filesystem if the system temporary directory is mounted `noexec`.
 The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
-Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
-does with no arguments, and lists none.
+Each target lists its benchmarks first. A harness target evaluates the args to name the cases
+(`SWOLE_LIST=1`), leaving throughput expressions, setups, and calls for execution. Any other
+target, such as Criterion's, runs as its `main` does with no arguments and lists none.
 swole runs a harness target only when the `swole` it was built with, whose wire protocol its
 listing prints (`swole protocol <n>`), speaks swole's own, and the harness refuses a swole of any
 other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
@@ -1099,7 +1099,7 @@ inside the call for them to count. Each process that counts them sets the benchm
 calls it twice, and counts only between the same requests that bracket a count, so neither
 setup, the first call, nor the call's output's drop counts toward the call's own measures: a
 structure kept across calls that the first call grows to fit reads no growth in the second, but
-in `setup_bytes`, which counts from just before setup to the first request. A `realloc` counts as
+in `setup_bytes`. A `realloc` counts as
 an allocation of its new size and a free of the old block.
 
 - `sim` counts them in the same SwoleSim pass as its instructions: SwoleSim traps glibc's
@@ -1160,6 +1160,22 @@ benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes.
+
+## Throughput
+
+A case can declare the bytes or items processed per call. The harness evaluates `bytes` or
+`items` once per selected case in each process, before the setup function and outside the
+timed or counted call. This work stays outside the [setup heap measurement](#allocations).
+Either takes an integer expression, or with `args`, a function of a clone of the case's argument. Only
+the selected case's throughput reads enter [its input trace](#what-a-benchmark-reads).
+
+Alternatively, setup can return `swole::with_bytes(value, n)` or `swole::with_items(value, n)`.
+The harness reads the count from the first fixture and passes the inner value to the benchmark
+and any steps. Borrowed inputs are built once. For an owned input the first call consumes that
+first fixture, and each later setup must repeat the same unit and count. A second declaration
+on the attribute, a change between calls, or a count outside `1..=u64::MAX` fails the run.
+Both forms produce the same `swole throughput <bytes|items> <n> <name>` record.
+See the [harness examples](../crates/swole/README.md#throughput) and [report fields](#output).
 
 ## Recorded counts
 
@@ -1341,8 +1357,8 @@ The runner sets `SWOLE_PROTOCOL` to its protocol number (currently `3`) and sele
 of two operations. The harness rejects a missing or mismatched version before either operation.
 
 - `SWOLE_LIST=1` prints `swole protocol <n>` followed by `swole ran <name>` for each case in
-  name order, without running setup or calling a benchmark. The runner checks the version
-  in the listing before it measures anything.
+  name order, without evaluating throughput, running setup, or calling a benchmark. The runner
+  checks the version in the listing before it measures anything.
 - `SWOLE_BENCH=<name>` selects a single case. For a count under SwoleSim the harness warms
   up with one call, then counts the second. The native passes below also use this selector.
 

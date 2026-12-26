@@ -147,9 +147,36 @@ including any work outside your timer.
 
 ## Throughput
 
-Use either `bytes` or `items` to declare how much work each call does. Without `args`,
-give a count such as `bytes = 1024`. With `args`, give a function or closure that takes
-a clone of the argument, as in `fill` above. Each count must fit in a positive `u64`.
+Declare how much each call processes with `bytes` or `items`. Use an integer expression
+such as `bytes = 64` or `items = BATCH`, even with `args`. For a count that depends on the
+argument, use a closure like `bytes = |s| s.len()` or a function like `bytes = str::len`.
+It receives a clone of the argument. The harness evaluates the expression once when it
+builds the selected case. Listing cases and running siblings leave it alone.
+
+When the count depends on the fixture, return `swole::with_bytes(value, n)` or
+`swole::with_items(value, n)` from setup. The benchmark and its steps still receive the
+inner value. For example, one setup can build the data and count its items together.
+
+```rust
+fn rows() -> swole::WithThroughput<Vec<u32>> {
+	let rows: Vec<_> = (0..100).filter(|i| i % 3 == 0).collect();
+	let count = rows.len();
+	swole::with_items(rows, count)
+}
+
+#[swole::bench(setup = rows)]
+fn total(rows: &[u32]) -> u32 {
+	rows.iter().sum()
+}
+
+fn main() {
+	swole::main();
+}
+```
+
+Declare throughput in just one place. A second declaration, a count of zero, a negative
+count, or a count too large for a `u64` fails the run. A by-value input is still built once
+per call, and every setup of the same case must report the same unit and count.
 
 swole reports counts per byte or item, including simulated instructions and cycles,
 hardware counters, and allocation counts and bytes where available. For wall-clock

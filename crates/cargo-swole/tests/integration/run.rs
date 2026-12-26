@@ -3402,8 +3402,10 @@ directory = "cargo/registry/src/local"
 pub fn spin() -> usize {
 	let file = std::panic::Location::caller().file();
 	let mut total = 0;
-	for byte in file.bytes() {
-		total += std::hint::black_box(byte as usize);
+	for _ in 0..8 {
+		for byte in file.bytes() {
+			total += std::hint::black_box(byte as usize);
+		}
 	}
 	total
 }
@@ -3457,7 +3459,7 @@ pub fn spin() -> usize {
 
 		if name == "a" {
 			let inspect = run(&["inspect", "spin"], None);
-			assert!(inspect.contains("location-1.0.0/src/lib.rs:6 | `total +="), "{inspect}");
+			assert!(inspect.contains("location-1.0.0/src/lib.rs:7 | `total +="), "{inspect}");
 			let flags = format!("--remap-path-prefix={}=/cargo", home.display());
 			run(&["list"], Some(&flags));
 			let bytes = std::fs::read(executable(&base)).unwrap();
@@ -4732,6 +4734,7 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 
 mod reactor;
 mod runtime;
+mod throughput;
 mod uring;
 
 #[test]
