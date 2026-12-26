@@ -698,7 +698,7 @@ pub(crate) fn runner(
 	triple: &str,
 	rustc: &Path,
 ) -> Result<Vec<OsString>, String> {
-	let key = format!("CARGO_TARGET_{}_RUNNER", triple.replace('-', "_").to_uppercase());
+	let key = runner_variable(triple);
 	if let Some(value) = env.get(&key) {
 		return Ok(parse_runner(value, dir));
 	}
@@ -3191,7 +3191,10 @@ mod tests {
 	#[test]
 	fn merges_the_target_flags_of_every_source_as_cargo_does() {
 		let host = host();
-		let triple_key = format!("CARGO_TARGET_{}_RUSTFLAGS", host.to_uppercase().replace('-', "_"));
+		let triple_key = format!(
+			"CARGO_TARGET_{}_RUSTFLAGS",
+			host.to_uppercase().replace(['-', '.'], "_")
+		);
 		let at = |table: &str, flags: &str| format!("[{table}]\nrustflags = {flags}\n");
 		let files = [
 			(

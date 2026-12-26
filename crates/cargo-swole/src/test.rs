@@ -2225,6 +2225,18 @@ fn run_batch(
 mod tests {
 	use super::*;
 
+	#[test]
+	fn reads_the_environment_runner_for_a_dotted_target_triple() {
+		let env = BTreeMap::from([(
+			"CARGO_TARGET_THUMBV8M_MAIN_NONE_EABI_RUNNER".to_owned(),
+			"runner".to_owned(),
+		)]);
+		assert_eq!(
+			cargo::runner(Path::new("."), &[], &env, "thumbv8m.main-none-eabi", Path::new("rustc"),).unwrap(),
+			[OsString::from("runner")]
+		);
+	}
+
 	fn args(list: &[&str]) -> Vec<String> {
 		list.iter().map(|s| (*s).to_owned()).collect()
 	}
