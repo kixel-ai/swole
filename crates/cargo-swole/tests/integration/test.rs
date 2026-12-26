@@ -1688,6 +1688,8 @@ mod cached {
 		// A stricter timeout is another key, recorded apart.
 		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
+		// The new actions reuse input blobs. Both 409 and 412 must still let them publish.
+		assert!(server.state.lock().unwrap().duplicate_blobs >= 2, "{report}");
 		assert_eq!(results(), 2 * batches);
 
 		// A host with fewer cores replays what one with more recorded.

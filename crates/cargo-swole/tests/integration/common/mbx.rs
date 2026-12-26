@@ -12,6 +12,7 @@ use mbx_cache_protocol::{ActionResult, TaskActionManifest};
 #[derive(Default)]
 pub struct State {
 	blobs: BTreeMap<String, Vec<u8>>,
+	pub duplicate_blobs: usize,
 	results: BTreeMap<String, Vec<u8>>,
 	manifests: BTreeMap<String, (Vec<u8>, String)>,
 	/// Every request, as `METHOD path`.
@@ -126,6 +127,12 @@ fn handle(state: &Mutex<State>, method: &str, path: &str, headers: &BTreeMap<Str
 			let (_, hash, size) = split(&key);
 			if !immutable || blake3::hash(&body).to_hex().as_str() != hash || body.len() as u64 != size {
 				return refuse(400, "a blob write needs If-None-Match: * and its digest's bytes");
+			}
+			if state.blobs.contains_key(&key) {
+				// Exercise both ways a peer can reject a conditional create that lost a race.
+				state.duplicate_blobs += 1;
+				let status = if state.duplicate_blobs == 1 { 409 } else { 412 };
+				return refuse(status, "the blob already exists");
 			}
 			state.blobs.insert(key, body);
 			(201, Vec::new(), Vec::new())

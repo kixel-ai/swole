@@ -535,7 +535,7 @@ impl Store {
 			payload: "{}".to_owned(),
 		};
 		let merge = |manifest: Option<TaskActionManifest>| merged(&key.identity, manifest, &prediction);
-		self.put_manifest(&merge(self.manifest(&key.identity)));
+		self.update_manifest(&key.identity, merge);
 		if let Some(remote) = self.remote()?.filter(|remote| remote.writes()) {
 			// Each step needs the last: a result needs its blobs, and a manifest its result.
 			let _ = (|| {
@@ -696,9 +696,23 @@ impl Store {
 		serde_json::from_slice(&bytes).ok()
 	}
 
-	fn put_manifest(&self, manifest: &TaskActionManifest) {
-		let bytes = serde_json::to_vec(manifest).expect("a manifest serializes");
-		self.write(&self.dir.join("manifests").join(&manifest.task), &bytes);
+	/// Lock the read, merge and rename together. One lock beside the manifests directory
+	/// survives both atomic replacements and eviction, without leaving a file per evicted task.
+	fn update_manifest(&self, identity: &str, merge: impl FnOnce(Option<TaskActionManifest>) -> TaskActionManifest) {
+		let Ok(lock) = std::fs::File::options()
+			.create(true)
+			.truncate(false)
+			.write(true)
+			.open(self.dir.join("manifests.lock"))
+		else {
+			return;
+		};
+		if lock.lock().is_err() {
+			return;
+		}
+		let manifest = merge(self.manifest(identity));
+		let bytes = serde_json::to_vec(&manifest).expect("a manifest serializes");
+		self.write(&self.dir.join("manifests").join(identity), &bytes);
 	}
 
 	fn path(&self, sub: &str, digest: &Digest) -> PathBuf {
@@ -2139,6 +2153,9 @@ mod tests {
 		assert!(touched(&path, &changed));
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod store_tests {

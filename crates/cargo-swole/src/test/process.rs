@@ -5,7 +5,7 @@ use std::io::{PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ unsafe extern "C" {
 static GROUPS: [AtomicI32; 4096] = [const { AtomicI32::new(0) }; 4096];
 
 /// Whether a signal is ending swole, so what its tests did since is no result.
-static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Waits for swole to die of the signal ending it, if one is, rather than report the tests it
 /// stopped as failures.
@@ -87,6 +87,9 @@ fn watch_signals() -> Result<(), String> {
 			return;
 		}
 		INTERRUPTED.store(true, Ordering::SeqCst);
+		// Wait for in-flight spawns to publish their groups or reap them, then keep new ones
+		// out until we die. Even a spawn stalled longer than GRACE cannot miss both sweeps.
+		let _stopped = SPAWN.write().unwrap_or_else(PoisonError::into_inner);
 		signal_groups(SIGTERM);
 		std::thread::sleep(GRACE);
 		signal_groups(SIGKILL);
@@ -238,6 +241,19 @@ fn poll(
 /// it marks it close-on-exec, and one started in between would hold another's output open.
 static SPAWN: RwLock<()> = RwLock::new(());
 
+/// Publish a newly started group while holding SPAWN. If an interrupt raced the spawn, kill
+/// the group and reap its leader before the watcher takes over.
+fn register(child: &mut std::process::Child, group: &AtomicI32, interrupted: &AtomicBool) {
+	let pid = child.id() as i32;
+	group.store(pid, Ordering::SeqCst);
+	if interrupted.load(Ordering::SeqCst) {
+		// SAFETY: the unreaped leader owns the process group this spawn just created.
+		unsafe { kill(-pid, SIGKILL) };
+		let _ = child.wait();
+		group.store(0, Ordering::SeqCst);
+	}
+}
+
 /// Starts `command` in a group of its own, its stdin empty. Its stdout, which libtest's lines
 /// are read from, stays apart from its stderr, where a test's children write progress that
 /// would otherwise split them.
@@ -264,19 +280,19 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 		})
 		.ok_or("more than 4096 processes at once")?;
 	let starting = SPAWN.read().unwrap_or_else(PoisonError::into_inner);
-	let spawned = command.spawn();
-	drop(starting);
-	let child = match spawned {
+	let mut child = match command.spawn() {
 		Ok(child) => child,
 		Err(e) => {
 			GROUPS[slot].store(0, Ordering::SeqCst);
 			return Err(format!("cannot run {:?}: {e}", command.get_program()));
 		}
 	};
+	register(&mut child, &GROUPS[slot], &INTERRUPTED);
+	drop(starting);
 	// The command holds the pipes' write ends, which would keep them open after the process exits.
 	drop(command);
+	yield_to_interrupt();
 	let pid = child.id();
-	GROUPS[slot].store(pid as i32, Ordering::SeqCst);
 	let (sender, messages) = std::sync::mpsc::sync_channel(QUEUED);
 	let alive = Arc::new(alive);
 	forward(out, alive.clone(), sender.clone(), Message::Output);
@@ -471,3 +487,6 @@ mod tests {
 		assert!(timed_out(deadline, Some(deadline), deadline));
 	}
 }
+
+#[cfg(test)]
+mod test;

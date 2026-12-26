@@ -282,7 +282,8 @@ impl Remote {
 		Ok(digest.matches_bytes(&body).unwrap_or(false).then_some(body))
 	}
 
-	/// Stores `bytes`, whose digest is `digest`.
+	/// Stores `bytes`, whose digest is `digest`. A conflict or failed If-None-Match means another
+	/// writer already stored the same bytes under that digest.
 	pub fn put_blob(&self, digest: &Digest, bytes: &[u8]) -> Result<(), Unavailable> {
 		let response = self.send("a blob write", |_| {
 			self.put(&format!("blobs/{}", digest.key()))
@@ -291,7 +292,7 @@ impl Remote {
 				.send(bytes)
 		})?;
 		match response.status().as_u16() {
-			200 | 201 | 204 => Ok(()),
+			200 | 201 | 204 | 409 | 412 => Ok(()),
 			status => Err(self.fail(&format!("refused a blob write with {status}"))),
 		}
 	}
