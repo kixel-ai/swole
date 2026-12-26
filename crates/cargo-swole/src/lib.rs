@@ -113,8 +113,6 @@ mod sites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod swolesim;
 #[cfg(unix)]
-mod task_cache;
-#[cfg(unix)]
 mod test;
 #[cfg(windows)]
 mod windows;

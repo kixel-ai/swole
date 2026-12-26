@@ -26,9 +26,9 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use super::cache::{Input, Key};
 use super::cache::{Roots, Store, observe, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
-use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
 pub(super) const SCHEMA: &str = "swole-test-pkg-v6";
