@@ -13,16 +13,11 @@ jobs:
     if: >-
       github.repository == 'kixel-ai/swole' &&
       github.event_name == 'push' && github.ref_protected &&
-      github.ref == 'refs/heads/quest-queue/main/candidate'
+      github.ref == 'refs/heads/quest-queue/main/candidate' &&
+      !github.event.deleted
     runs-on: [self-hosted, Linux, X64, public]
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
     steps:
-      # Actions expressions ignore case. Git ref names are case-sensitive.
-      - run: test "$GITHUB_REF" = refs/heads/quest-queue/main/candidate
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: mbx setup --yes
-      - run: nix develop --command just ci
+      - uses: kixel-ai/quest/.github/actions/queue-run@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36

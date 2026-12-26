@@ -44,4 +44,3 @@ Decided 2026-12-25 (`/quest-import` triage): ✅ track [#455](https://github.com
 ## Related
 
 - [adopt-quest-mkflake](/quest/m2/adopt-quest-mkflake.md) - also edits `flake.nix` and `.github/workflows/nix-cache.yml` and removes `.github/actions/nix`
-- [queue-run-action](/quest/m2/queue-run-action.md) - also awaits a `kixel-ai/quest` release tag for a shared GitHub workflow/action
