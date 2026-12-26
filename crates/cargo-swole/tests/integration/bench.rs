@@ -239,7 +239,7 @@ fn times_each_harness_benchmark() {
 	assert_eq!(row("timed")["windows"], serde_json::json!({"head": {"window": "own"}}));
 	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
 	let capabilities = &report["capabilities"];
-	assert_eq!(capabilities["schema_version"], 3, "{capabilities}");
+	assert_eq!(capabilities["schema_version"], 4, "{capabilities}");
 	let names: Vec<&str> = capabilities["checks"]
 		.as_array()
 		.unwrap()

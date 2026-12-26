@@ -1423,11 +1423,29 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	assert_eq!(some.keys().collect::<Vec<_>>(), [&format!("{file}sized[2000]")]);
 }
 
-/// Each name of the table `run` prints whose count is sampled (`~`).
+/// Each name of a standalone `sim`'s headline table whose instructions and estimated cycles are
+/// sampled (`~`), which mark together.
 fn sampled(stdout: &[u8]) -> Vec<String> {
-	rows(stdout)
-		.filter(|(_, _, sampled)| *sampled)
-		.map(|(name, _, _)| name)
+	let results = results(stdout);
+	let rows = results
+		.strip_prefix("| benchmark | instructions | estimated cycles |\n|---|---:|---:|\n")
+		.unwrap_or_else(|| panic!("{results}"));
+	rows.lines()
+		.take_while(|line| !line.is_empty())
+		.filter_map(|row| {
+			let cells: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
+			let [name, instructions, cycles] = cells[..] else {
+				panic!("{row}");
+			};
+			let sampled = instructions.starts_with('~');
+			assert_eq!(cycles.starts_with('~'), sampled, "{row}");
+			for cell in [instructions, cycles] {
+				let count = cell.trim_start_matches('~').split(' ').next().unwrap();
+				assert!(count.parse::<u64>().is_ok(), "{row}");
+				assert_eq!(cell.contains(" to "), sampled, "{row}");
+			}
+			sampled.then(|| name.to_owned())
+		})
 		.collect()
 }
 
@@ -1437,24 +1455,6 @@ fn results(stdout: &[u8]) -> String {
 	let (fingerprint, results) = stdout.split_once("\n\n").unwrap_or_else(|| panic!("{stdout}"));
 	assert!(fingerprint.starts_with("fingerprint: "), "{stdout}");
 	results.to_owned()
-}
-
-/// Each row of the table `run` prints: its name, count, and whether the count is sampled.
-fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
-	results(stdout)
-		.lines()
-		.map_while(|line| {
-			let (count, rest) = line.trim_start().split_once("  ")?;
-			// A sampled count's least and most follow its name.
-			let name = rest.split("  ").next()?;
-			let (count, sampled) = match count.strip_prefix('~') {
-				Some(count) => (count, true),
-				None => (count, false),
-			};
-			Some((name.to_owned(), count.parse().ok()?, sampled))
-		})
-		.collect::<Vec<_>>()
-		.into_iter()
 }
 
 #[test]
@@ -2406,14 +2406,25 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 			.contains(&"rdrand".into()),
 		"{report}"
 	);
-	// The run's capabilities name the features SwoleSim hides, as swole doctor does.
+	// The run's capabilities name the features SwoleSim hides, as swole doctor does: degraded by an
+	// ISA feature, not by the random sources it hides on every host.
+	let isa = report["hidden_cpu_features"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.any(|feature| feature != "rdrand" && feature != "rdseed");
 	let capabilities = &report["capabilities"];
-	assert_eq!(capabilities["schema_version"], 3, "{capabilities}");
+	assert_eq!(capabilities["schema_version"], 4, "{capabilities}");
 	assert_eq!(capabilities["checks"][0]["name"], "sim_cpu_features", "{capabilities}");
-	assert_eq!(capabilities["checks"][0]["state"], "unsupported", "{capabilities}");
-	assert_eq!(
-		capabilities["degraded"],
-		serde_json::json!(["sim_cpu_features"]),
+	let (state, degraded) = if isa {
+		("unsupported", serde_json::json!(["sim_cpu_features"]))
+	} else {
+		("available", serde_json::json!([]))
+	};
+	assert_eq!(capabilities["checks"][0]["state"], state, "{capabilities}");
+	assert_eq!(capabilities["degraded"], degraded, "{capabilities}");
+	assert!(
+		capabilities["checks"][0]["detail"].as_str().unwrap().contains("rdrand"),
 		"{capabilities}"
 	);
 	// SwoleSim counts allocations in the same pass, so it counts the fallback only it lists.
@@ -3955,7 +3966,7 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let out = run(&["--json"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-	assert_eq!(doctor["schema_version"], 3, "{doctor}");
+	assert_eq!(doctor["schema_version"], 4, "{doctor}");
 	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
 	let checks = doctor["checks"].as_array().unwrap();
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();

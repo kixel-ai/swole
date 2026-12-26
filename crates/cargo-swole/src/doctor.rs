@@ -26,7 +26,7 @@ options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
 
 /// The version of the JSON [`document`] writes, raised on any change a reader must handle.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,22 +382,33 @@ fn sim_cpu_features() -> Check {
 
 const FEATURES: &str = "sim_cpu_features";
 const FEATURES_UNLOCK: &str =
-	"sim counts the paths code picks by every CPU feature this host has, and lists every benchmark the host does";
+	"sim counts the paths code picks by this host's ISA features, and lists the benchmarks gated on them";
 
-/// The host's CPU features the CPU SwoleSim presents lacks.
+/// The host's CPU features the CPU SwoleSim presents lacks: unsupported when it cannot translate
+/// one, and available when it hides only the random sources, as it does on every host so counts
+/// repeat.
 fn hidden(features: &[&str]) -> Check {
 	let check = Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK);
-	if features.is_empty() {
-		return check.found(State::Available, "SwoleSim's CPU shows every feature this host has");
+	let (random, isa): (Vec<&str>, Vec<&str>) = features
+		.iter()
+		.partition(|feature| matches!(**feature, "rdrand" | "rdseed"));
+	let random = random.join(", ");
+	if isa.is_empty() {
+		let mut detail = "SwoleSim's CPU shows every ISA feature this host has".to_owned();
+		if !random.is_empty() {
+			detail += &format!(", and hides {random} by design, so counts repeat");
+		}
+		return check.found(State::Available, detail);
+	}
+	let mut detail = format!(
+		"SwoleSim hides {}, so sim counts code's fallback paths and lists no benchmark gated on them",
+		isa.join(", ")
+	);
+	if !random.is_empty() {
+		detail += &format!("; it also hides {random} by design, so counts repeat");
 	}
 	// SwoleSim's CPU, which no host setting changes.
-	check.found(
-		State::Unsupported,
-		format!(
-			"SwoleSim hides {}, so sim counts code's fallback paths and lists no benchmark gated on them",
-			features.join(", ")
-		),
-	)
+	check.found(State::Unsupported, detail)
 }
 
 /// Whether the stack limit lets `exec` take a padded `bench` launch.
@@ -672,7 +683,27 @@ mod tests {
 		let check = hidden(&["sha", "gfni"]);
 		assert_eq!(check.state, State::Unsupported);
 		assert!(check.detail.contains("sha, gfni"), "{check:?}");
+		assert!(!check.detail.contains("by design"), "{check:?}");
 		assert!(check.fix.is_empty());
+	}
+
+	#[test]
+	fn random_sources_hidden_by_design_do_not_degrade_sim() {
+		for features in [&["rdrand", "rdseed"][..], &["rdrand"], &["rdseed"]] {
+			let check = hidden(features);
+			assert_eq!(check.state, State::Available, "{check:?}");
+			let named = format!("hides {} by design", features.join(", "));
+			assert!(check.detail.contains(&named), "{check:?}");
+			let checks = [check];
+			assert_eq!(document(None, &checks)["degraded"], json!([]));
+			let text = text(&exe("/usr/bin/swole"), &checks);
+			assert!(text.ends_with("\n0 of 1 checks not available\n"), "{text}");
+		}
+		// Beside an ISA feature, as the table of features interleaves them, each is named apart.
+		let check = hidden(&["rdrand", "avx512f", "rdseed", "amx-tile", "apxf"]);
+		assert_eq!(check.state, State::Unsupported);
+		assert!(check.detail.contains("hides avx512f, amx-tile, apxf, so"), "{check:?}");
+		assert!(check.detail.contains("hides rdrand, rdseed by design"), "{check:?}");
 	}
 
 	#[test]
@@ -688,7 +719,7 @@ mod tests {
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");
 		assert!(hint.contains("`swole doctor`"), "{hint}");
 		let document = document(None, &checks);
-		assert_eq!(document["schema_version"], 3);
+		assert_eq!(document["schema_version"], 4);
 		assert_eq!(document["degraded"], json!(["sim_cpu_features"]));
 		assert_eq!(document["checks"][1]["state"], "unsupported");
 		assert!(document.get("executable").is_none(), "{document}");

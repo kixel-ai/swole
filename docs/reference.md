@@ -847,13 +847,13 @@ test sandbox through the executable batches run through, whose confinement decid
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
 | `stack_limit` | `bench` | room for a padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
-`--json` prints the same as one object: `schema_version` (3), `executable` (`path`, `cap_perfmon`,
+`--json` prints the same as one object: `schema_version` (4), `executable` (`path`, `cap_perfmon`,
 and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
@@ -1526,11 +1526,15 @@ by its change. The details table shows benchmarks that moved, were added or remo
 timer kind, or were unresolved. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
-and says so. A standalone `sim` of more than 50 benchmarks prints only the 50 costliest by
+and says so. A change from an exact zero shows the absolute change, as `+3`, rather than a
+percentage of none.
+
+A standalone `sim`'s headline table is `| benchmark | instructions | estimated cycles |`, a row a
+benchmark in the order of their names, both counts of a [sampled](#what-it-counts) one as
+`~<median> (<least> to <most>)`. A suite of more than 50 benchmarks prints only the 50 costliest by
 estimated cycles, ties by instructions then name, in every table, the counts, caveats, hot
 functions, and findings alike, so stdout stays a size an agent reads whole; one line under the
-counts says how many it left out. `--all-details` prints every benchmark. `--report` holds them all. A change from an exact zero shows the absolute change, as
-`+3`, rather than a percentage of none.
+counts says how many it left out. `--all-details` prints every benchmark. `--report` holds them all.
 
 `--out` writes each benchmark's headline measures, available heap allocation measures, and
 recorded counts. It fails if the file would exceed Kixel Quest's 8 MiB inflated limit (which a
@@ -1638,8 +1642,9 @@ Added and removed benchmarks have only their measured side.
 per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
 `reason` on `change`. `sim` v3
 renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 3.
-Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
+counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 4.
+Doctor v4 reports `sim_cpu_features` as `available`, not `unsupported`, when SwoleSim hides only
+RDRAND and RDSEED. Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
 `valgrind_cpu_features` to `sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`

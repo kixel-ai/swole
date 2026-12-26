@@ -4,7 +4,7 @@
 
 `swole bench` on GNU x86_64 Linux always loads `threads.so` even when perf counters are unavailable (so multi-threaded benchmarks with short-lived workers are never silently serialized onto 1 core on default Ubuntu/Debian or cloud VMs, and `--report` still records `threaded`), standalone `swole bench` emits a concise note when a `Window::Call` benchmark runs below clock resolution, and `swole doctor` reports `stack_limit` accurately on macOS instead of falsely claiming launch padding is Linux-only.
 
-Non-goals: changing paired `bench` statistical verdicts or `PRACTICAL` thresholds; adding verbose per-`CallReasons` hint prose or rewriting `calibrate`/`each` error copy; changing `doctor`'s `sim_cpu_features` policy (tracked in [sim-output-units-and-doctor-signal](/quest/m2/sim-output-units-and-doctor-signal.md)).
+Non-goals: changing paired `bench` statistical verdicts or `PRACTICAL` thresholds; adding verbose per-`CallReasons` hint prose or rewriting `calibrate`/`each` error copy; changing `doctor`'s `sim_cpu_features` policy.
 
 ## Plan
 
@@ -28,4 +28,3 @@ Implementation guidance:
 ## Related
 
 - [bench-sim-lifecycle-cleanup](/quest/m2/bench-sim-lifecycle-cleanup.md) - also edits `crates/cargo-swole/src/bench.rs`
-- [sim-output-units-and-doctor-signal](/quest/m2/sim-output-units-and-doctor-signal.md) - also edits `crates/cargo-swole/src/doctor.rs`

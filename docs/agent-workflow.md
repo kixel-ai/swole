@@ -67,6 +67,7 @@ alone.
 
 | output | read | means |
 |---|---|---|
+| standalone `sim`'s headline table | `estimated cycles` | the cost it ranks benchmarks and hot functions by, beside `instructions` |
 | headline table | `change` | for `sim`, instructions (and `cycles` when estimated cycles moved); for `bench`, time |
 | headline table | `likely cause` | `memory-bound`, `branch mispredicts`, `more instructions`, `off-CPU`, … with the measures that show it |
 | functions table | `(not in base)` | code the change added to the hot path |

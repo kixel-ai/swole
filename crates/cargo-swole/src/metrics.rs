@@ -597,29 +597,49 @@ fn rounded(value: f64) -> Value {
 	Number::from_f64(rounded).map_or(Value::Null, Value::Number)
 }
 
-/// Each benchmark's count, a line each, with the least and most of its samples when it took more
-/// than one, marked sampled (`~`).
+/// A standalone `sim`'s headline table: each benchmark's instructions and estimated cycles, in the
+/// order of their names.
 pub fn table(counts: &Counts) -> String {
-	let shown = |name: &String, count: &u64| match counts.spread.get(name) {
-		Some(_) => format!("{SAMPLED}{count}"),
-		None => count.to_string(),
-	};
-	let width = counts
-		.counts
+	let shown = counts.shown();
+	let rows = shown
 		.iter()
-		.map(|(name, count)| shown(name, count).chars().count())
-		.max()
-		.unwrap_or(0);
-	let mut out = String::new();
-	for (name, count) in &counts.counts {
-		let count = shown(name, count);
-		match counts.spread.get(name) {
-			Some((least, most)) => writeln!(out, "{count:>width$}  {name}  ({least} to {most})"),
-			None => writeln!(out, "{count:>width$}  {name}"),
-		}
-		.expect("a String takes every write");
+		.map(|(name, measures)| Row {
+			name,
+			cells: format!(
+				"{} | {}",
+				cell(find(measures, "instructions", "instructions"), "instructions"),
+				cell(find(measures, crate::callgrind::ESTIMATED, "cycles"), "cycles")
+			),
+			rank: Rank::Held,
+			impact: 0.0,
+			cause: None,
+		})
+		.collect();
+	headline("instructions | estimated cycles", "---:|---:", rows).0
+}
+
+/// The measure of `side` named `name` in `unit`.
+fn find<'a>(side: &'a [Measure], name: &str, unit: &str) -> Option<&'a Measure> {
+	side.iter().find(|measure| measure.name == name && measure.unit == unit)
+}
+
+/// A table's cell of a measure in `unit`: marked [`SAMPLED`] with the least and most of its samples
+/// when it took several, or `-` for none.
+fn cell(found: Option<&Measure>, unit: &str) -> String {
+	match found {
+		Some(Measure {
+			value,
+			spread: Some((least, most)),
+			..
+		}) => format!(
+			"{SAMPLED}{} ({} to {})",
+			shown(*value, unit),
+			shown(*least, unit),
+			shown(*most, unit)
+		),
+		Some(found) => shown(found.value, unit),
+		None => "-".to_owned(),
 	}
-	out
 }
 
 /// What marks a value sampled, the median of counts another thread or the scheduler moves, rather
@@ -896,24 +916,6 @@ pub fn details(
 			}
 		}
 		for (measure, unit) in measures {
-			fn find<'a>(side: &'a [Measure], name: &str, unit: &str) -> Option<&'a Measure> {
-				side.iter().find(|m| m.name == name && m.unit == unit)
-			}
-			// A sampled measure, the median of its samples, is marked as one.
-			let cell = |found: Option<&Measure>| match found {
-				Some(Measure {
-					value,
-					spread: Some((least, most)),
-					..
-				}) => format!(
-					"{SAMPLED}{} ({} to {})",
-					shown(*value, unit),
-					shown(*least, unit),
-					shown(*most, unit)
-				),
-				Some(found) => shown(found.value, unit),
-				None => "-".to_owned(),
-			};
 			match base {
 				Some(base) => {
 					let paired = paired.get(name).and_then(|measures| measures.get(measure));
@@ -942,21 +944,21 @@ pub fn details(
 					writeln!(
 						rows,
 						"| {shown_name} | {measure} | {} | {} | {change} |",
-						cell(found_base),
-						cell(found_head)
+						cell(found_base, unit),
+						cell(found_head, unit)
 					)
 				}
 				None if before.is_some() => {
 					writeln!(
 						rows,
 						"| {shown_name} | {measure} | - | {} | added |",
-						cell(find(head, measure, unit))
+						cell(find(head, measure, unit), unit)
 					)
 				}
 				None => writeln!(
 					rows,
 					"| {shown_name} | {measure} | {} |",
-					cell(find(head, measure, unit))
+					cell(find(head, measure, unit), unit)
 				),
 			}
 			.expect("a String takes every write");
@@ -1043,21 +1045,22 @@ mod tests {
 		let suite = || {
 			let mut counts = counts(&names.iter().map(|name| (name.as_str(), 100)).collect::<Vec<_>>());
 			// The cheapest two, and one threaded, whose caveat goes with it.
-			counts.counts.insert("bench000".to_owned(), 1);
-			counts.details.insert(
-				"bench000".to_owned(),
-				vec![Measure::new(crate::callgrind::ESTIMATED, 3.0, "cycles")],
-			);
-			counts.counts.insert("bench001".to_owned(), 2);
-			counts.details.insert(
-				"bench001".to_owned(),
-				vec![Measure::new(crate::callgrind::ESTIMATED, 6.0, "cycles")],
-			);
+			for (name, ir) in [("bench000", 1), ("bench001", 2)] {
+				counts.counts.insert(name.to_owned(), ir);
+				let details = counts.details.get_mut(name).unwrap();
+				details[0].value = ir as f64;
+				details[1].value = 3.0 * ir as f64;
+			}
 			counts.threaded.insert("bench001".to_owned());
 			counts
 		};
 		let out = crate::standalone(suite(), false);
-		let rows = |out: &str| names.iter().filter(|name| out.contains(&format!("  {name}\n"))).count();
+		let rows = |out: &str| {
+			names
+				.iter()
+				.filter(|name| out.contains(&format!("\n| {name} | ")))
+				.count()
+		};
 		assert_eq!(rows(&out), crate::TRIAGED, "{out}");
 		assert!(!out.contains("bench000") && !out.contains("bench001"), "{out}");
 		assert!(
@@ -1073,6 +1076,27 @@ mod tests {
 		assert!(
 			all.contains("Other threads ran beside bench001") && !all.contains("more benchmark"),
 			"{all}"
+		);
+	}
+
+	#[test]
+	fn standalone_heads_each_benchmarks_instructions_and_estimated_cycles() {
+		// More than `SMALL`, so no details table repeats the cycles.
+		let names: Vec<String> = (0..=SMALL).map(|n| format!("bench{n:02}")).collect();
+		let mut counts = counts(&names.iter().map(|name| (name.as_str(), 100)).collect::<Vec<_>>());
+		let sampled = counts.details.get_mut("bench01").unwrap();
+		sampled[0].spread = Some((90.0, 110.0));
+		sampled[1].spread = Some((280.0, 330.0));
+		let out = crate::standalone(counts, false);
+		assert!(
+			out.starts_with(
+				"fingerprint: x86_64-0123456789ab\n\n\
+				 | benchmark | instructions | estimated cycles |\n|---|---:|---:|\n\
+				 | bench00 | 100 | 300 |\n\
+				 | bench01 | ~100 (90 to 110) | ~300 (280 to 330) |\n\
+				 | bench02 | 100 | 300 |\n"
+			),
+			"{out}"
 		);
 	}
 
@@ -1445,7 +1469,6 @@ mod tests {
 	fn marks_a_sampled_value_and_compares_it_by_its_spread() {
 		let mut sampled = counts(&[("a", 10), ("b", 200)]);
 		sampled.spread.insert("b".to_owned(), (190, 210));
-		assert_eq!(table(&sampled), "  10  a\n~200  b  (190 to 210)\n");
 		assert_eq!(change((100.0, None), (150.0, None)), "+50.00%");
 		assert_eq!(change((100.0, Some((90.0, 110.0))), (150.0, None)), "~+50.00%");
 		assert_eq!(
@@ -1467,8 +1490,13 @@ mod tests {
 			change((1.0, Some((0.0, 2.0))), (2.0, Some((1.0, 3.0)))),
 			"~+1 (-1 to +3) (within spread)"
 		);
-		// A report gives each measure's spread, or with none to hold it, the count's.
+		// A table and a report give each measure's spread, or with none to hold it, the count's.
 		sampled.details.remove("b");
+		assert_eq!(
+			table(&sampled),
+			"| benchmark | instructions | estimated cycles |\n|---|---:|---:|\n\
+			 | a | 10 | 30 |\n| b | ~200 (190 to 210) | - |\n"
+		);
 		let report = report(&sampled, None, &sim(), None);
 		assert_eq!(
 			report.0["benchmarks"]["b"]["head"]["instructions"],
