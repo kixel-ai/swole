@@ -381,8 +381,6 @@ Elsewhere, `sim` counts the programs `--program` names, each a shell command who
 benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
 command builds them. Each program runs under SwoleSim, which follows every thread, `fork`, and
 `execve` its processes make, so a command may go through a shell or `just`.
-[`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/bench/ffi.rs) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
-this way.
 
 For a harness benchmark, `SWOLE_BENCH_FN` (`0x5357_0005`) gives SwoleSim the address the
 harness calls through its function pointer. SwoleSim starts the instruction, cache, branch and
@@ -400,7 +398,7 @@ a computation folded to a constant. Native `bench` keeps its timing windows and 
 the overhead of an empty call. Its calibration guard fails only if even `MAX_ITERATIONS`
 calls cannot fill a sample.
 
-External `--program` benchmarks can still bracket their own work with Callgrind's client
+External `--program` benchmarks, including Rust and C programs, can bracket their work with Callgrind's client
 requests. SwoleSim serves `ZERO_STATS` and `START_INSTRUMENTATION` before the work, and
 `STOP_INSTRUMENTATION` and `DUMP_STATS_AT` after it. A `--program` using swole's harness
 must also use the new function boundary. SwoleSim rejects a harness setup request followed
@@ -414,8 +412,7 @@ bisect step never reads a suspect it could not count as clean. With `--allow-mis
 instead names each such name on stderr, and in the job summary under GitHub Actions, counts
 the rest, and fails only when none is there: a bisect step at a commit before a suspect was
 added, or after a rename, keeps its other suspects' counts, and Kixel Quest reads one
-`metrics.json` lacks as unmeasured. rust2's [`sim` workflow](https://github.com/kixel-ai/rust2/blob/main/.github/workflows/valgrind.yml)
-passes it with the benchmarks a bisect dispatches it with. A compare fails on such a
+`metrics.json` lacks as unmeasured. A compare fails on such a
 name only when neither side has it, since a change may add or remove a benchmark. A program's benchmarks all
 run even when a filter or exact list selects only some. Only selected Cargo benchmarks run.
 
@@ -438,6 +435,11 @@ A benchmark that ran alone counts once: under SwoleSim's [pinned inputs](#random
 it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
+SwoleSim's kernel emulation is frozen to what Rust benchmarks need for compute, memory,
+allocation, and the reactor used by `moq`. This includes Tokio's `epoll`, `eventfd`, and
+`inotify` support, loopback TCP and UDP, `io_uring`, and the GStreamer plugin scanner.
+Use native `swole bench` for multi-language runtimes, real I/O, or kernel ABIs outside this scope.
+
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
 does not handle (`unsupported syscall N (name)` when known), a file a measured call opens for writing, a kernel file
 other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
@@ -455,9 +457,8 @@ three callers from the guest stack, skipping libc, the dynamic loader and Rust l
 Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
 which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.
 Its address space and data limits read as unlimited, whatever the host's.
-Inherited standard streams are reported non-seekable. `pidfd_open` fails as unsupported by the
-kernel, so asyncio waits for a child from a thread. A file setup only writes tells its position,
-but not its end or, opened to append, where that is.
+The `sysinfo` call reports the same pinned 16 GiB guest memory, and `pidfd_open` returns
+`ENOSYS`, so Tokio's process wait falls back to its signal reaper.
 
 TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process. The IPv4
 and IPv6 wildcard addresses, `0.0.0.0` and `::`, are emulated as their family loopback address.
@@ -480,25 +481,19 @@ SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT, without a minimum w
 opcode, setup, enter, SQE or register flag, or a request on a host descriptor, fails the run
 naming it.
 
-A pipe made nonblocking (`pipe2` with `O_NONBLOCK`), as libuv's signal pipes are, lives in memory
-too, with Linux's sixteen 4 KiB pages, so what a read or write finds in it follows the guest
-alone, and a measured call may use it. It stays nonblocking, reports that capacity to
-`F_GETPIPE_SZ`, and refuses `F_SETPIPE_SZ` with `EPERM`. Every other pipe is the host's, and so
-is a `SOCK_SEQPACKET` `socketpair`, over which Rust's `Command` learns of a child's failed exec:
-processes share them, each read or write waits its turn, and a measured call may read neither.
+The GStreamer plugin scanner uses blocking pipes. Rust's `Command` uses a `SOCK_SEQPACKET`
+socket pair to learn of a child's failed exec. Both stay on the host so processes can share
+them. A measured call may read neither. Writes through duplicated inherited standard streams
+remain supported. Creating a nonblocking pipe or changing an inherited standard stream's
+nonblocking flag fails the run.
 
-Setup may make an inherited standard stream nonblocking (`FIONBIO` or `F_SETFL`), as libuv does before
-it writes there. `F_GETFL` reports the flag through every copy of the stream, across `dup`, `fork`, and
-`exec`, but the host's pipe stays blocking, so each write goes whole whatever the host's timing.
-Changing the flag in a measured call, or on any other host pipe or socket, fails the run.
-
-These sockets, rings, and nonblocking pipes, and their `epoll`, `eventfd`, `socketpair`, and
-`inotify` files stay with the process that opened them. A forked child may close its copy of each descriptor (one by one
+Loopback sockets, rings, Unix stream socket pairs, and `epoll`, `eventfd`, and `inotify` files
+stay with the process that opened them. A forked child may close its copy of each descriptor (one by one
 or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
 close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
 
-`poll` and `ppoll` answer for these sockets, nonblocking pipes, `eventfd`s, and `inotify` files from
+`poll` and `ppoll` answer for these sockets, `eventfd`s, and `inotify` files from
 their readiness in memory (a closed one reads as invalid, as Linux reports it), and for the host's
 pipes from the host, in one wait that a change to either, a timeout, or a signal ends, as
 GStreamer's `GstPoll` waits on its plugin scanner. A timeout ends a wait on the files in memory alone
@@ -579,14 +574,10 @@ itself, in every process it runs, with no preload and no change to the executabl
   stream, and the auxiliary vector's `AT_RANDOM` bytes are fixed, so std's `HashMap` seeds and
   the `getrandom` crate's bytes repeat;
 - the clock: `clock_gettime`, `gettimeofday`, and `time` read one guest clock, whichever clock
-  they name, that starts at the same instant in every run and advances 1 µs a read, which
-  `clock_getres` gives as its resolution, and a sleep
+  they name, that starts at the same instant in every run and advances 1 µs a read, and a sleep
   (`nanosleep` or `clock_nanosleep`) moves it by what it asked without waiting, while the
   process's other threads take their turn; the guest has no vDSO, so every clock read reaches
   SwoleSim;
-- the CPU time a process used: `getrusage` of the process itself reads the guest clock, as its CPU
-  clock does, all of it user time, with every other field zero; of its children or one thread, it
-  fails the run;
 - `rdtsc` and `rdtscp` read a counter that steps 1 to 4,096 ticks a read, from a fixed seed, so
   the health tests of a jitter entropy source, such as aws-lc's, pass;
 - the process: `getpid` in the process swole starts returns the same id every run;
@@ -615,11 +606,9 @@ A `sim` job's executable also launches through a hardlink at
 filesystem or the file is another user's. SwoleSim shows the guest one fixed path for it,
 `/tmp/swole-0000000000000000/<its file name>`, as its `argv[0]`, `AT_EXECFN`, `/proc/self/exe`,
 and command line, so a benchmark that compares, hashes, or parses its own path counts the same
-on every run whatever its checkout's or target directory's path; `/proc/self/maps`, which glibc
-reads into the heap as a Rust program starts, names each mapped file by its file name alone. The
-same maps at `/proc/<its pid>/maps`, where libffi finds the path of its own code to open, name a
-file under `/nix/store`, `/usr`, `/lib`, or `/lib64` by its whole path, so a benchmark that reads
-them there takes those paths as [an input](#what-a-benchmark-reads).
+on every run whatever its checkout's or target directory's path. `/proc/self/maps`, which glibc
+reads into the heap as a Rust program starts, names each mapped file by its file name alone.
+Opening `/proc/<its pid>/maps` is unsupported, so it never falls through to a host process.
 The guest's reads of a path under that fixed directory (`open` to read, `access`, the `stat` and
 `statfs` calls, `readlink`, and `inotify_add_watch`) and its `execve` of one reach the same path
 in the launch's own directory, so `realpath` of its own path returns the fixed one, and any other
@@ -645,14 +634,9 @@ kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
 `/sys/devices/system/cpu/possible` read `0`, so glibc's `get_nprocs` counts one; `/proc/stat`
 names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
 which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the same way:
-`/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
-sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
-what the guest is told, not a limit: its allocations still come from the host, which may have less.
-The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, reports the same pinned
-16 GiB total and free memory, no swap, and uptime from the guest clock. `capget` reports an empty
-capability set for the guest process and its threads. Unknown positive IDs return `ESRCH`.
-`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo`
-crate's process refresh reads remain unsupported.
+`/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap. The `sysinfo`
+call reports the same pinned total and free memory. The size is what the guest is told, not a
+limit: its allocations still come from the host, which may have less.
 `/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
@@ -736,7 +720,7 @@ the guest process and fail the run inside a measured call or into the pinned lau
 SwoleSim observes system calls directly, including glibc's internal calls and raw `syscall`.
 It records `getcwd`, any errors, and link targets, naming paths relative to the directory swole
 runs in when under it. A process's look at itself, under
-`/proc/self`, is left out, but for a digest of the installed paths its maps name by its process id. It also marks, without a path or result, that the benchmark forked a
+`/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
 process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
 inside a measured call costs instructions that move with the host: glibc's `getenv` scans the
 environment in order, so another variable before it moves the count, and a file's contents are

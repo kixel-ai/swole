@@ -145,14 +145,13 @@ impl Poll {
 }
 
 /// A reactor file's readiness as `poll` reports it: its epoll events, with the normal-data bits
-/// Linux's sockets and pipes add, and the priority-band write bit its sockets but TCP's add.
+/// Linux's sockets add, and the priority-band write bit its sockets but TCP's add.
 fn readiness(d: &Dbt, file: &File) -> i16 {
 	let ready = file.ready(d);
 	let mut revents = ready as i16;
 	let band = match &file.kind {
 		Kind::Stream(_) => true,
 		Kind::Inet(socket) => socket.datagram(),
-		Kind::Pipe(_) => false,
 		_ => return revents,
 	};
 	if ready & INPUT != 0 {

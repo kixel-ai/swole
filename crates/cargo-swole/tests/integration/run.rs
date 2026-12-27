@@ -271,32 +271,9 @@ fn fixture() {
 			request(DUMP_STATS_AT, name.as_ptr() as u64);
 			return;
 		}
-		"runtime" => {
-			runtime::memory();
-			runtime::queries();
-			runtime::maps();
-			runtime::spawn();
-			request(ZERO_STATS, 0);
-			request(START_INSTRUMENTATION, 0);
-			// SwoleSim's pipes always hold Linux's default sixteen pages.
-			runtime::pipe(|end| {
-				// SAFETY: neither command takes a pointer.
-				let [size, resized] = unsafe {
-					[
-						libc::fcntl(end, libc::F_GETPIPE_SZ),
-						libc::fcntl(end, libc::F_SETPIPE_SZ, 2 * runtime::PAGE),
-					]
-				};
-				assert_eq!(runtime::failed(resized as isize), libc::EPERM);
-				assert_eq!(size as usize, 16 * runtime::PAGE);
-			});
-			runtime::no_pipe();
-			request(STOP_INSTRUMENTATION, 0);
-			request(DUMP_STATS_AT, c"runtime".as_ptr() as u64);
-			return;
-		}
+		"command=1" => runtime::spawn(),
+		"memory=1" => memory::faults(),
 		case if case.starts_with("uring-") => return uring::refuse(case),
-		case if case.starts_with("stdio-") => return stdio::fixture(case),
 		case if case.starts_with("order-") => return case["order-".len()..].bytes().for_each(ordered),
 		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
@@ -5568,9 +5545,9 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 	}
 }
 
+mod memory;
 mod reactor;
 mod runtime;
-mod stdio;
 mod throughput;
 mod uring;
 
@@ -5612,10 +5589,8 @@ fn epoll_wait_outlasts_signals() {
 		unsafe {
 			let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
 			let mut event: libc::epoll_event = std::mem::zeroed();
-			assert_eq!(
-				runtime::failed(libc::epoll_wait(ep, &mut event, 1, -1) as isize),
-				libc::EINTR
-			);
+			assert_eq!(libc::epoll_wait(ep, &mut event, 1, -1), -1);
+			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 			let start = Instant::now();
 			assert_eq!(epoll_wait(ep, std::slice::from_mut(&mut event), 50), 0);
 			let waited = start.elapsed();
@@ -5663,32 +5638,28 @@ fn program_benchmarks_count_the_same_in_any_order() {
 }
 
 #[test]
-fn linux_runtime() {
-	runtime::memory();
-	runtime::pipe(|_| ());
-	// What a new pipe holds once its user's pipes pass the soft limit.
-	runtime::pipe(|end| {
-		let two = 2 * runtime::PAGE;
-		// SAFETY: the command takes no pointer.
-		assert_eq!(unsafe { libc::fcntl(end, libc::F_SETPIPE_SZ, two) }, two as i32);
-	});
-	runtime::no_pipe();
-	runtime::queries();
-	runtime::maps();
+fn syscall_memory_faults_match_linux() {
+	memory::faults();
+	let dir = scratch("swolesim-memory-faults");
+	let out = bench(&dir, "memory=1", "", &[]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn linux_command() {
 	runtime::spawn();
 }
 
-/// SwoleSim answers what CPython, Node, and `Command` ask as they start as Linux does, and counts
-/// a nonblocking pipe the same each run, inside a measured call.
+/// SwoleSim keeps Rust's `Command` failed-exec channel host-backed and follows its child.
 #[test]
-fn swolesim_starts_language_runtimes() {
-	let dir = scratch("swolesim-runtime");
+fn swolesim_runs_rust_command() {
+	let dir = scratch("swolesim-command");
 	let run = || {
-		let out = bench(&dir, "runtime", "", &["--report", "report.json"]);
+		let out = bench(&dir, "command=1", "", &["--report", "report.json"]);
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		let report: serde_json::Value =
 			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-		report["benchmarks"]["runtime"].clone()
+		report["benchmarks"]["command"].clone()
 	};
 	let first = run();
 	assert_eq!(first["threaded"], false, "{first}");
@@ -5911,49 +5882,6 @@ fn swolesim_refuses_nonterminal_ioctls() {
 			&& !err.contains("panicked at"),
 		"{err}"
 	);
-}
-
-/// A guest's standard streams take `O_NONBLOCK` as Linux's do, and what it prints and its exit
-/// status match a native run's, though each write there goes whole.
-#[test]
-fn swolesim_emulates_nonblocking_standard_streams() {
-	let dir = scratch("swolesim-stdio");
-	for case in ["stdio-shared", "stdio-whole"] {
-		let out = bench(&dir, case, "", &[]);
-		let err = String::from_utf8_lossy(&out.stderr);
-		let kept = err
-			.split_once("its output kept in ")
-			.and_then(|(_, rest)| rest.lines().next())
-			.unwrap_or_else(|| panic!("{case}: {err}"));
-		assert!(err.contains("SwoleSim failed (exit status: 7)"), "{case}: {err}");
-		let [stdout, stderr] = ["stdout", "stderr"].map(|name| std::fs::read(Path::new(kept).join(name)).unwrap());
-		if case == "stdio-whole" {
-			assert_eq!(stdout.len(), stdio::WHOLE);
-			continue;
-		}
-		let native = Command::new(std::env::current_exe().unwrap())
-			.env(FIXTURE, case)
-			.output()
-			.unwrap();
-		assert_eq!(native.status.code(), Some(7), "{native:?}");
-		assert_eq!(
-			String::from_utf8_lossy(&stdout),
-			String::from_utf8_lossy(&native.stdout)
-		);
-		assert_eq!(
-			String::from_utf8_lossy(&stderr),
-			String::from_utf8_lossy(&native.stderr)
-		);
-	}
-}
-
-#[test]
-fn swolesim_refuses_other_nonblocking_descriptors() {
-	reject_epoll("stdio-measured", "its measured call made descriptor 1 nonblocking");
-	reject_epoll("stdio-measured-fcntl", "its measured call queried descriptor 1");
-	reject_epoll("stdio-append", "unsupported status flags on standard stream 1");
-	reject_epoll("stdio-closed", "which is not a standard stream");
-	reject_epoll("stdio-closed-fcntl", "which is not a file");
 }
 
 /// A program's shell forks and execs `env`, which execs one process, then execs a shell in its

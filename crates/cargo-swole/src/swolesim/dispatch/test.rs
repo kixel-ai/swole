@@ -276,32 +276,6 @@ fn ignored_signals_do_not_interrupt_a_wait() {
 }
 
 #[test]
-fn sysinfo_reports_the_pinned_guest_view() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = dbt(&mut code);
-	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
-	// SAFETY: this test owns the thread's scratch.
-	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
-	let mut out = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
-	let address = out.as_mut_ptr() as u64;
-	d.mem.insert(
-		address,
-		address + std::mem::size_of::<libc::sysinfo>() as u64,
-		libc::PROT_READ | libc::PROT_WRITE,
-		None,
-	);
-	s.gpr[reg::RAX] = libc::SYS_sysinfo as u64;
-	s.gpr[reg::RDI] = address;
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
-	// SAFETY: sysinfo filled the output after the guest range was registered.
-	let info = unsafe { out.assume_init() };
-	assert_eq!(info.totalram, 16 * 1024 * 1024 * 1024);
-	assert_eq!(info.freeram, info.totalram);
-	assert_eq!(info.procs, 1);
-	assert_eq!(info.mem_unit, 1);
-}
-
-#[test]
 fn prlimit64_tracks_nofile_and_rejects_untrusted_changes() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
@@ -316,6 +290,13 @@ fn prlimit64_tracks_nofile_and_rejects_untrusted_changes() {
 		d.mem
 			.insert(address, address + 16, libc::PROT_READ | libc::PROT_WRITE, None);
 	}
+	for resource in [libc::RLIMIT_AS, libc::RLIMIT_DATA] {
+		let args = [0, resource as u64, 0, old_address, 0, 0];
+		assert_eq!(call(&mut d, s, libc::SYS_prlimit64, args), 0);
+		assert_eq!(old_limit, [libc::RLIM_INFINITY; 2]);
+	}
+	let limit = [0, libc::F_DUPFD as u64, 1024, 0, 0, 0];
+	assert_eq!(call(&mut d, s, libc::SYS_fcntl, limit), -i64::from(libc::EINVAL));
 	s.gpr[reg::RAX] = libc::SYS_prlimit64 as u64;
 	s.gpr[reg::RDI] = 0;
 	s.gpr[reg::RSI] = libc::RLIMIT_NOFILE as u64;
@@ -362,130 +343,74 @@ fn call(d: &mut Dbt, s: &mut State, nr: i64, args: [u64; 6]) -> i64 {
 	ret
 }
 
-/// Queries whose every answer is the guest's own, whatever the host's limits, clocks, and usage.
+/// Startup must see only filenames, even for libraries installed at host-specific paths.
 #[test]
-fn startup_queries_answer_from_the_guest() {
+fn proc_self_maps_omits_directories() {
+	let mut mem = Mem::default();
+	for (start, file) in [(0x10000, "/usr/lib/libc.so.6"), (0x20000, "/work/target/program")] {
+		mem.insert(start, start + mem::PAGE, libc::PROT_READ, Some((file.to_owned(), 0)));
+	}
+	let maps = mem.proc_maps();
+	assert!(maps.contains(" libc.so.6\n") && maps.contains(" program\n"), "{maps}");
+	assert!(!maps.contains('/'), "{maps}");
+}
+
+#[test]
+fn sysinfo_reports_the_pinned_guest_view() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
 	// SAFETY: this test owns the thread's scratch.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
-	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
-	let out = page.as_ptr() as u64;
-	d.mem
-		.insert(out, out + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-	// SAFETY: the page is this test's, and each answer fits in it.
-	let words = || unsafe { (out as *const [u64; 18]).read_volatile() };
-	for resource in [libc::RLIMIT_AS, libc::RLIMIT_DATA] {
-		assert_eq!(
-			call(&mut d, s, libc::SYS_prlimit64, [0, resource as u64, 0, out, 0, 0]),
-			0
-		);
-		assert_eq!(words()[..2], [libc::RLIM_INFINITY; 2]);
-	}
-	let coarse = libc::CLOCK_MONOTONIC_COARSE as u64;
-	assert_eq!(call(&mut d, s, libc::SYS_clock_getres, [coarse, out, 0, 0, 0, 0]), 0);
-	assert_eq!(words()[..2], [0, 1000], "the guest clock's step");
-	d.clock = 5_000_007_000;
-	assert_eq!(call(&mut d, s, libc::SYS_getrusage, [0, out, 0, 0, 0, 0]), 0);
-	assert_eq!(words()[..2], [5, 8], "the guest's process CPU clock");
-	assert_eq!(words()[2..], [0; 16], "nothing of the host's usage");
-	let name = [
-		libc::PR_SET_VMA as u64,
-		libc::PR_SET_VMA_ANON_NAME as u64,
-		out,
-		4096,
-		0,
-		0,
-	];
-	assert_eq!(call(&mut d, s, libc::SYS_prctl, name), -(libc::EINVAL as i64));
-	// SAFETY: the page is this test's.
-	unsafe { (out as *mut i32).write_volatile(-1) };
-	assert_eq!(call(&mut d, s, libc::SYS_sched_getparam, [0, out, 0, 0, 0, 0]), 0);
-	assert_eq!(words()[0] as i32, 0, "the default policy's only priority");
-	for (args, expected) in [
-		([1, 0, 0, 0, 0, 0], i64::from(libc::SCHED_OTHER)),
-		([d.vpid(), 0, 0, 0, 0, 0], i64::from(libc::SCHED_OTHER)),
-		([2, 0, 0, 0, 0, 0], -i64::from(libc::ESRCH)),
-		([-1i64 as u64, 0, 0, 0, 0, 0], -i64::from(libc::EINVAL)),
-	] {
-		assert_eq!(call(&mut d, s, libc::SYS_sched_getscheduler, args), expected);
-	}
-	let limit = [out, libc::F_DUPFD as u64, 1024, 0, 0, 0];
-	assert_eq!(
-		call(&mut d, s, libc::SYS_fcntl, limit),
-		-i64::from(libc::EINVAL),
-		"the guest's limit"
+	let mut out = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
+	let address = out.as_mut_ptr() as u64;
+	d.mem.insert(
+		address,
+		address + std::mem::size_of::<libc::sysinfo>() as u64,
+		libc::PROT_READ | libc::PROT_WRITE,
+		None,
 	);
-	let pidfd = [d.vpid(), 0, 0, 0, 0, 0];
-	assert_eq!(call(&mut d, s, libc::SYS_pidfd_open, pidfd), -(libc::ENOSYS as i64));
+	assert_eq!(call(&mut d, s, libc::SYS_sysinfo, [address, 0, 0, 0, 0, 0]), 0);
+	// SAFETY: sysinfo filled the output after the guest range was registered.
+	let info = unsafe { out.assume_init() };
+	assert_eq!(info.totalram, 16 * 1024 * 1024 * 1024);
+	assert_eq!(info.freeram, info.totalram);
+	assert_eq!(info.procs, 1);
+	assert_eq!(info.mem_unit, 1);
 }
 
-/// The maps read by process id name each installed file by its path, which the series then
-/// follows. The rest of the text, and `/proc/self/maps`, follow the guest alone.
+/// Reject unsupported startup requests and keep host input out of measured calls.
 #[test]
-fn installed_paths_enter_the_series_only_by_process_id() {
-	let read = |name: &str, library: &str, workspace: u64| {
-		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-		let mut d = dbt(&mut code);
-		let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
-		// SAFETY: this test owns the thread's scratch.
-		let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
-		let file = |path: &str| Some((path.to_owned(), 0));
-		d.mem.insert(0x10000, 0x11000, libc::PROT_READ, file(library));
-		d.mem
-			.insert(0x20000, workspace, libc::PROT_READ, file("/work/target/program"));
-		let name_text = name.replace("PID", &d.vpid().to_string()) + "\0";
-		let mut page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
-		page[..name_text.len()].copy_from_slice(name_text.as_bytes());
-		let path = page.as_ptr() as u64;
-		d.mem.insert(path, path + mem::PAGE, libc::PROT_READ, None);
-		let cwd = libc::AT_FDCWD as u64;
-		let fd = call(&mut d, s, libc::SYS_openat, [cwd, path, 0, 0, 0, 0]);
-		assert!(fd >= 0);
-		let text = std::fs::read_to_string(format!("/proc/self/fd/{fd}")).unwrap();
-		assert!(text.contains(" program\n"), "{text}");
-		assert_eq!(text.contains(library), name.contains("PID"), "{text}");
-		std::mem::take(&mut d.observe.inputs.metadata)
-	};
-	let by_pid = |library, workspace| read("/proc/PID/maps", library, workspace);
-	let first = by_pid("/usr/lib/libffi.so.8", 0x21000);
-	assert_eq!(first.len(), 1);
-	assert_eq!(first, by_pid("/usr/lib/libffi.so.8", 0x22000));
-	assert_ne!(first, by_pid("/usr/lib64/libffi.so.8", 0x21000));
-	assert!(read("/proc/self/maps", "/usr/lib/libffi.so.8", 0x21000).is_empty());
-}
-
-/// What no runtime's trace asked for still fails the run, and so does a measured call that would
-/// change or read what only setup may.
-#[test]
-fn startup_calls_beyond_the_supported_fail() {
+fn unsupported_and_setup_only_calls_fail_with_a_hint() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
 	// SAFETY: this test owns the thread's scratch.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let mut page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
-	let maps = format!("/proc/{}/maps\0", d.vpid());
+	let maps = format!("/proc/{}/maps ", d.vpid());
 	page[64..64 + maps.len()].copy_from_slice(maps.as_bytes());
 	let out = page.as_ptr() as u64;
 	d.mem
 		.insert(out, out + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-	let [written, appended] = [0, libc::O_APPEND].map(|flags| {
-		// SAFETY: the path is NUL-terminated.
-		let fd = unsafe { libc::open(c".".as_ptr(), libc::O_TMPFILE | libc::O_WRONLY | flags, 0o600) };
-		assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-		d.written_fds.insert(fd);
-		fd as u64
-	});
-	// SAFETY: the page is this test's, and holds the two descriptors a call left there.
+	// SAFETY: the page is this test's and holds the two descriptors a call left there.
 	let pair = || unsafe { (out as *const [i32; 2]).read_volatile() }.map(|fd| fd as u64);
 	let nonblock = libc::O_NONBLOCK as u64;
-	assert_eq!(call(&mut d, s, libc::SYS_pipe2, [out, nonblock, 0, 0, 0, 0]), 0);
-	let signals = pair();
 	let packets = (libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC) as u64;
 	assert_eq!(call(&mut d, s, libc::SYS_socketpair, [1, packets, 0, out, 0, 0]), 0);
 	let exec = pair();
+	use std::os::unix::fs::OpenOptionsExt as _;
+	let file = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_TMPFILE)
+		.open(".")
+		.unwrap();
+	let written = std::os::fd::AsRawFd::as_raw_fd(&file) as u64;
+	d.written_fds.insert(written as i32);
+	let copy = call(&mut d, s, libc::SYS_dup, [1, 0, 0, 0, 0, 0]);
+	assert!(copy >= 0);
+	assert!(d.launch.outputs.contains(&(copy as i32)));
+	assert_eq!(call(&mut d, s, libc::SYS_close, [copy as u64, 0, 0, 0, 0, 0]), 0);
 	let peek = libc::MSG_PEEK as u64;
 	let measured = "its measured call";
 	for (mode, nr, args, expected) in [
@@ -497,42 +422,35 @@ fn startup_calls_beyond_the_supported_fail() {
 		),
 		(0, 400, [0; 6], "unsupported syscall 400\nhint:"),
 		(0, 9999, [0; 6], "unsupported syscall 9999\nhint:"),
+		(0, libc::SYS_getrusage, [0; 6], "unsupported syscall"),
+		(0, libc::SYS_clock_getres, [0; 6], "unsupported syscall"),
+		(0, libc::SYS_capget, [0; 6], "unsupported syscall"),
+		(0, libc::SYS_sched_getscheduler, [0; 6], "unsupported syscall"),
+		(0, libc::SYS_sched_getparam, [0; 6], "unsupported syscall"),
+		(0, libc::SYS_ioctl, [1, libc::FIOCLEX, 0, 0, 0, 0], "unsupported ioctl"),
 		(
 			0,
-			libc::SYS_getrusage,
-			[libc::RUSAGE_CHILDREN as u64, out, 0, 0, 0, 0],
-			"unsupported getrusage",
+			libc::SYS_ioctl,
+			[1, libc::FIONBIO, out, 0, 0, 0],
+			"unsupported ioctl",
 		),
-		(
-			0,
-			libc::SYS_clock_getres,
-			[-6i64 as u64, out, 0, 0, 0, 0],
-			"unsupported clock -6",
-		),
-		// How much an unread file holds, as an append's position tells too.
 		(
 			0,
 			libc::SYS_lseek,
-			[written, 0, libc::SEEK_END as u64, 0, 0, 0],
+			[1, 0, libc::SEEK_CUR as u64, 0, 0, 0],
 			"read from an unobserved",
 		),
 		(
 			0,
 			libc::SYS_lseek,
-			[appended, 0, libc::SEEK_CUR as u64, 0, 0, 0],
+			[written, 0, libc::SEEK_CUR as u64, 0, 0, 0],
 			"read from an unobserved",
 		),
 		(
 			0,
 			libc::SYS_pipe2,
-			[out, libc::O_DIRECT as u64, 0, 0, 0, 0],
+			[out, nonblock, 0, 0, 0, 0],
 			"unsupported pipe flags",
-		),
-		(
-			0,
-			libc::SYS_prctl,
-			[libc::PR_SET_VMA as u64, 1, 0, 0, 0, 0],
-			"unsupported prctl",
 		),
 		(
 			0,
@@ -543,8 +461,8 @@ fn startup_calls_beyond_the_supported_fail() {
 		(
 			0,
 			libc::SYS_fcntl,
-			[signals[0], libc::F_SETFL as u64, 0, 0, 0, 0],
-			"unsupported blocking use",
+			[1, libc::F_SETFL as u64, nonblock, 0, 0, 0],
+			"unsupported F_SETFL",
 		),
 		(
 			0,
@@ -553,8 +471,7 @@ fn startup_calls_beyond_the_supported_fail() {
 			"unsupported recvfrom",
 		),
 		(1, libc::SYS_recvfrom, [exec[0], out, 8, 0, 0, 0], measured),
-		(1, libc::SYS_ioctl, [exec[0], libc::FIOCLEX, 0, 0, 0, 0], measured),
-		(1, libc::SYS_open, [out + 64, 0, 0, 0, 0, 0], measured),
+		(0, libc::SYS_open, [out + 64, 0, 0, 0, 0, 0], "unsupported read of"),
 	] {
 		d.mode = mode;
 		let failure =
@@ -574,60 +491,19 @@ fn startup_calls_beyond_the_supported_fail() {
 			"{message}"
 		);
 	}
-	for fd in signals.into_iter().chain(exec) {
+	for fd in exec {
 		assert_eq!(call(&mut d, s, libc::SYS_close, [fd, 0, 0, 0, 0, 0]), 0);
 	}
-}
-
-#[test]
-fn capget_negotiates_versions_and_returns_no_capabilities() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = dbt(&mut code);
-	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
-	// SAFETY: this test owns the thread's scratch.
-	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
-	let mut header = [0xdead_beefu32, 0];
-	let mut data = [0xffff_ffffu32; 6];
-	let header_address = header.as_mut_ptr() as u64;
-	let data_address = data.as_mut_ptr() as u64;
-	d.mem.insert(
-		header_address,
-		header_address + 8,
-		libc::PROT_READ | libc::PROT_WRITE,
-		None,
+	assert_eq!(call(&mut d, s, libc::SYS_pidfd_open, [0; 6]), -(libc::ENOSYS as i64));
+	assert_eq!(
+		call(
+			&mut d,
+			s,
+			libc::SYS_prctl,
+			[libc::PR_SET_VMA as u64, libc::PR_SET_VMA_ANON_NAME as u64, 0, 0, 0, 0],
+		),
+		-(libc::EINVAL as i64)
 	);
-	d.mem.insert(
-		data_address,
-		data_address + 24,
-		libc::PROT_READ | libc::PROT_WRITE,
-		None,
-	);
-	s.gpr[reg::RAX] = libc::SYS_capget as u64;
-	s.gpr[reg::RDI] = header_address;
-	s.gpr[reg::RSI] = 0;
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
-	assert_eq!(header[0], 0x2008_0522);
-	s.gpr[reg::RSI] = data_address;
-	header[0] = 0xdead_beef;
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::EINVAL as i64)));
-	header[0] = 0x2008_0522;
-	std::hint::black_box(header[0]);
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
-	assert_eq!(data, [0; 6]);
-	header[0] = 0x1998_0330;
-	data = [0xffff_ffff; 6];
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
-	assert_eq!(&data[..3], &[0; 3]);
-	assert_eq!(&data[3..], &[0xffff_ffff; 3]);
-	header[0] = 0x2008_0522;
-	header[1] = (d.vpid() + 1) as u32;
-	std::hint::black_box(header[1]);
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(v) if v == -(libc::ESRCH as i64)));
-	let mut peer = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
-	scratch(&mut d, &mut peer, header[1] as u64);
-	data.fill(u32::MAX);
-	assert!(matches!(syscall(&mut d, s, 0), Outcome::Return(0)));
-	assert_eq!(data, [0; 6]);
 }
 
 #[test]

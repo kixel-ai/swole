@@ -42,9 +42,8 @@ pub struct Launch {
 	pub ignored: u64,
 	/// The guest's descriptors of host pipes it made, which an `execve` keeps unless close-on-exec.
 	pub pipes: BTreeMap<i32, Pipe>,
-	/// The guest's descriptors of the standard streams the runner gave it, which an `execve` keeps
-	/// unless close-on-exec.
-	pub stdio: BTreeSet<i32>,
+	/// Inherited standard streams, including duplicates that survive an exec.
+	pub outputs: BTreeSet<i32>,
 	/// The guest's virtual soft `RLIMIT_NOFILE`, whose hard limit is pinned at 4096.
 	pub nofile_soft: u64,
 	/// The runner's launch's own path and the one the guest sees, when it staged one.
@@ -97,7 +96,7 @@ impl Launch {
 			sigmask: 0,
 			ignored: 0,
 			pipes: BTreeMap::new(),
-			stdio: BTreeSet::from([0, 1, 2]),
+			outputs: BTreeSet::from([0, 1, 2]),
 			nofile_soft: 1024,
 		}
 	}
@@ -277,7 +276,7 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 			.map(|(&fd, &pipe)| (fd, pipe))
 			.filter(|&(fd, _)| kept(fd))
 			.collect(),
-		stdio: d.launch.stdio.iter().copied().filter(|&fd| kept(fd)).collect(),
+		outputs: d.launch.outputs.iter().copied().filter(|&fd| kept(fd)).collect(),
 		..d.launch.clone()
 	};
 	let request = super::Request {

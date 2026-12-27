@@ -130,8 +130,9 @@ A benchmark is a synchronous, non-generic function with at most one input:
   Add only inside the measured call.
 - Names are `<file>::<module>::<function>[<arg>]`, such as `benches/codec.rs::sum[16]` at the crate root.
 
-`swole sim --program '<command>'` counts a program outside Cargo, in any language, whose benchmarks bracket themselves
-with Callgrind's client requests. `--build '<command>'` builds it first.
+`swole sim --program '<command>'` counts an external program, such as a Rust or C binary, that brackets its
+benchmarks with Callgrind's client requests. `--build '<command>'` builds it first. Use native `swole bench`
+for multi-language runtimes, real I/O, or unsupported kernel calls.
 
 ### Migrate from Criterion or Divan
 
