@@ -1,5 +1,4 @@
-# cargo-deny policy. `just check` runs licenses, bans, and sources against the lockfile alone. The
-# audit quest runs advisories separately against the live RustSec database.
+# cargo-deny policy. `just check` runs licenses, bans, and sources against the lockfile alone.
 
 [licenses]
 # These identifiers satisfy the current lockfile's license expressions. Keep this list explicit so

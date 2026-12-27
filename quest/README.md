@@ -39,6 +39,8 @@ Decided 2026-12-12 (maintainer, `/quest-run`, closing the `swole test` epic in [
 
 Decided 2026-12-26 (maintainer): ✅ drop `quest/m2/retire-swole-test.md` because `kixel-ai/rust2` (and `vango test`) is archived and being retired; keep `swole test` / `swole check` active with no scheduled retirement quest and remove the `quest` label from [kixel-ai/swole#294](https://github.com/kixel-ai/swole/issues/294) (superseding the 2026-12-10 decision to track `vango`-triggered retirement in `m2`).
 
+Decided 2026-12-26 (maintainer): ✅ drop all recurring audit quests (`quest/m3/audit-code.md`, `quest/m3/audit-cost.md`, `quest/m3/audit-deps.md`, `quest/m3/audit-docs.md`, `quest/m3/audit-instructions.md`) and the empty `quest/m3/` milestone as part of retiring recurring audits across Quest repositories.
+
 Decided 2026-11-28 (maintainer, `/quest-run`, from what [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)'s move from Criterion lost): ✅ plan the heap a call still holds when it returns (`retained_bytes`) and counts a benchmark records itself (`swole::Counter`) in m0 (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
 
 Decided 2026-12-01 (maintainer, `/quest-plan`): ✅ add native Windows `bench` to m1 (landed by [#244](https://github.com/kixel-ai/swole/pull/244)): wall clock and process usage, hardware counters through ETW when elevated, and heap allocations through an injected DLL, while `quick`, `sim`, and `swole test` fail on Windows naming what they need (rejected: WSL; macOS-level `bench` parity alone; dropping Windows).
