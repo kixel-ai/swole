@@ -11,6 +11,7 @@ _lint:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
     cargo fmt --all --check
     cargo shear
+    cargo deny --locked --offline check licenses bans sources
     actionlint
     # crabx builds Windows archives from a checkout, where Git writes a symlink as a file holding its path.
     cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
@@ -46,8 +47,57 @@ test *args:
 doc:
     cargo test --color=never --locked --workspace {{lint_flags}} --doc 2>&1 | {{warnings}}
 
-# Run what CI runs: lint, then test.
-ci: _lint test doc
+# Run what CI runs: lint, check a release's semver, then test.
+ci: _lint semver test doc
+
+# Ensure a release version permits every public API change since its last published tag. Ordinary
+# commits keep the published version and skip this check. The baseline source is a local tag, while
+# cargo-semver-checks may still resolve its dependencies from the registry.
+semver:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    version=$(yq -oy -e '.workspace.package.version' Cargo.toml)
+    current_tag="swole-v$version"
+    if ! git rev-parse --verify --quiet "refs/tags/$current_tag" >/dev/null; then
+        echo "semver: $current_tag is not local; fetching release tags from kixel-ai/swole" >&2
+        git fetch --quiet --no-tags https://github.com/kixel-ai/swole.git 'refs/tags/swole-v*:refs/tags/swole-v*'
+    fi
+    if git rev-parse --verify --quiet "refs/tags/$current_tag" >/dev/null; then
+        echo "semver: $current_tag exists; skipping release check"
+        exit 0
+    fi
+
+    tags=$(git tag --list 'swole-v*' --sort=-v:refname)
+
+    baseline_tag=
+    while IFS= read -r tag; do
+        [[ "$tag" =~ ^swole-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        candidate=${tag#swole-v}
+        [[ "$candidate" != "$version" ]] || continue
+        if [[ "$(printf '%s\n%s\n' "$candidate" "$version" | sort -V | tail -n1)" == "$version" ]]; then
+            baseline_tag=$tag
+            break
+        fi
+    done <<<"$tags"
+
+    if [[ -z "$baseline_tag" ]]; then
+        echo "semver: no published swole tag below workspace version $version" >&2
+        echo "semver: this can mean a missing local tag checkout or an unreleased first version; refusing to skip" >&2
+        exit 1
+    fi
+
+    echo "semver: checking swole $baseline_tag -> $current_tag"
+    if cargo semver-checks --color never --package swole --baseline-rev "$baseline_tag"; then
+        exit 0
+    fi
+    cat >&2 <<'EOF'
+    semver: cargo-semver-checks failed. If its output above reports a breaking swole API change,
+    semver: regenerate a too-small release PR by landing a `!` PR. Never push to the release PR branch.
+    semver: Another PR queued after a release PR landed but before release-plz pushed its tag must wait
+    semver: for that tag (or repair the failed release run), then retry the queue.
+    EOF
+    exit 1
 
 # Run swole from the development checkout: `just run sim --out metrics.json`.
 run *args:

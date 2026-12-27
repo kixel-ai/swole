@@ -1,6 +1,9 @@
 [workspace]
 # Publish only the commit of a merged release PR, so an ordinary merge to `main` never publishes.
 release_always = false
+# `just ci` owns this check. release-plz builds rustdoc and runs build scripts beside the GitHub App
+# token and `id-token: write`, so running cargo-semver-checks here would expose those credentials.
+semver_check = false
 # The merge queue's CI built this commit, and a verify build would run build scripts beside the
 # crates.io token.
 publish_no_verify = true

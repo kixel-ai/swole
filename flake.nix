@@ -76,6 +76,8 @@
           checks.quest-tree = self.checks.${system}.quest;
           shell.packages = with pkgs; [
             cargo-shear
+            cargo-deny
+            cargo-semver-checks
             release-plz
             yq-go
             tombi

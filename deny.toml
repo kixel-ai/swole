@@ -1,0 +1,26 @@
+# cargo-deny policy. `just check` runs licenses, bans, and sources against the lockfile alone. The
+# audit quest runs advisories separately against the live RustSec database.
+
+[licenses]
+# These identifiers satisfy the current lockfile's license expressions. Keep this list explicit so
+# a new dependency cannot introduce an unreviewed license.
+include-dev = true
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[graph]
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
