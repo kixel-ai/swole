@@ -6,100 +6,121 @@
 [![docs.rs](https://img.shields.io/docsrs/swole)](https://docs.rs/swole)
 [![license](https://img.shields.io/crates/l/cargo-swole.svg)](#license)
 
-swole measures plain `#[bench]` functions two ways from one build, compares any commit with
-your working tree, and says *why* a benchmark got slower, in output an agent can act on.
+Wall-clock times vary with CI load, so a coding agent can mistake a quieter runner for a faster edit.
+swole [replaced Valgrind](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
+with SwoleSim to speed up repeatable measurements by counting instructions and heap allocations
+in one pass.
 
-- 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under SwoleSim, swole's own x86_64 translator: the same
-  count on every x86_64 Linux host that shares a fingerprint, so even a tiny change is real.
-  A benchmark other threads ran beside is sampled instead, marked `~` with its spread.
-- 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside the
-  basic hardware counters the host allows.
-- 🧭 **Explains itself.** A regression names its likely cause and the functions and allocation
-  sites behind it, and `inspect` diffs the hot assembly, or samples it on real hardware with `--native`.
-- 🧩 **Zero config, zero SaaS.** No config file, no account, no service: one binary, local or
-  in CI.
+- 🎯 **Repeatable counts.** `swole sim` counts instructions and simulates cycles. For the same
+  build, exact counts repeat bit for bit on x86_64 Linux hosts that share a fingerprint. If other threads run
+  alongside the benchmark, swole marks the sampled result `~` and shows its spread.
+- 🔬 **Real hardware.** `swole bench` times the same compiled `#[bench]` functions.
+  Give it a base commit to pair its samples with those of your working tree.
+- 🧭 **Find the cause.** See which functions and allocation sites account for a regression.
+  `swole inspect` diffs the hot assembly or samples it on hardware with `--native`.
+- 🧩 **No configuration.** Run locally or in CI without a config file, account, or service.
 
-**Coding agents:** run `swole skill`, or install it with `npx skills add kixel-ai/swole --skill swole`.
+**Coding agents** can read [the skill](https://github.com/kixel-ai/swole/blob/main/skills/swole/SKILL.md) (`swole skill`) and the [agent workflow](https://github.com/kixel-ai/swole/blob/main/docs/agent-workflow.md).
 
 ## See it
 
-A change made `fields` allocate a `String` per field and `checksum` walk its table with a
-stride. One command finds both, against `main`:
+Both versions of the [Quickstart](#quickstart) benchmark find 256 errors in a 4 KiB log.
+One small edit more than doubles the instruction count.
 
-```console
-$ swole sim main
-| benchmark | base | head | change | likely cause |
-|---|---:|---:|---:|---|
-| benches/parse.rs::checksum | 77871 | 86064 | +10.52%, cycles +414.05% | memory-bound (LL MPKI 13.330 → 95.348) |
-| benches/parse.rs::fields[256] | 43637 | 140574 | +222.14%, cycles +157.55% |  |
-| benches/parse.rs::fields[16] | 3707 | 6046 | +63.10%, cycles +28.22% |  |
-…
-Sites behind each allocation change, …
+```diff
+-    log.lines().filter(|line| line.eq_ignore_ascii_case(target)).count()
++    log.lines().filter(|line| line.to_ascii_lowercase() == target).count()
+```
+
+`swole sim HEAD` compares the working tree with the last commit. In this run on x86_64 Linux,
+SwoleSim v5 counted from entry to `errors` through its return. Here are the key rows.
+
+| benchmark | measure | base | head | change |
+|---|---|---:|---:|---:|
+| benches/log.rs::errors | instructions | 108029 | 227323 | +110.43% |
+| benches/log.rs::errors | estimated cycles | 133969 | 251323 | +87.60% |
+| benches/log.rs::errors | alloc_count | 0 allocations | 768 allocations | +768 |
+| benches/log.rs::errors | alloc_bytes | 0 bytes | 3328 bytes | +3328 |
+| benches/log.rs::errors | instructions/byte | 26.374 instructions/byte | 55.499 instructions/byte | +110.43% |
 
 | benchmark | site | base | head | change (of benchmark) |
 |---|---|---:|---:|---:|
-| benches/parse.rs::fields[256] | `demo::fields` → `Map<Split<char>, to_owned>::next` (not in base) | 0 | 256 | +256 (+3657.14%) |
-| benches/parse.rs::fields[16] | `demo::fields` → `Map<Split<char>, to_owned>::next` (not in base) | 0 | 16 | +16 (+533.33%) |
-```
+| benches/log.rs::errors | `log::errors` → `__rustc::__rust_alloc` (not in base) | 0 | 768 | +768 |
 
-Then down to the line and the instruction:
+`to_ascii_lowercase()` creates a new string for every line, even the 512 that don't match.
+`swole inspect errors HEAD` shows the extra work down to the jump to `malloc`.
 
 ```console
-$ swole inspect checksum main
-benches/parse.rs::checksum: 192,391 → 988,984 (+414.0%) cycles, 77,871 → 86,064 (+10.5%) instructions, simulated by one run under SwoleSim
+$ swole inspect errors HEAD
+benches/log.rs::errors: 133,969 → 251,323 (+87.6%) cycles, 108,029 → 227,323 (+110.4%) instructions, simulated by one run under SwoleSim
+…
+__rustc::__rdl_alloc (93 code bytes, new):
 
-| function | cycles | instructions | code bytes |
-|---|---:|---:|---:|
-| demo::checksum | 191,280 → 987,763 (+416.4%) | 77,840 → 86,033 (+10.5%) | 213 → 215 (+0.9%) |
-
-| line | source | cycles | instructions |
-|---|---|---:|---:|
-| library/core/src/iter/traits/accum.rs:55 | `\|a, b\| a + b,` | 120,942 → 909,312 (+651.9%) | 8,192 → 8,192 (+0.0%) |
-| src/lib.rs:12 | `(0..n).map(\|i\| table[i * STRIDE % table.len()]).sum()` | 0 → 61,761 | 0 → 61,441 |
-
-+ mov    $0x407,%r9d  ; 1 cycles, library/core/src/iter/range.rs:900
-+ add    $0x80e,%r9  ; 4,096 cycles, library/core/src/iter/range.rs:900
+ address   executed     cycles  instruction  (source)
+   …
+   472c4        768        768  mov %rdx,%rdi  (library/std/src/sys/alloc/unix.rs:14)
+   472c7        768        898  jmpq *malloc(%rip)  (library/std/src/sys/alloc/unix.rs:14)
 …
 ```
 
-Real output, trimmed: `…` marks cut rows, and long symbols are shortened.
-
 ## Quickstart
 
+Install the prebuilt runner with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall).
+
 ```bash
-cargo install --locked cargo-swole   # the runner, as `swole` and `cargo swole`
-cargo add --dev swole                # the harness, in the crate with benchmarks
+cargo binstall cargo-swole
 ```
 
-Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
-`nix run github:kixel-ai/swole --`. Keep the runner and harness on one wire protocol (the runner names the side to upgrade on a mismatch).
+Or build it with `cargo install --locked cargo-swole`. For Nix, run `nix run github:kixel-ai/swole --`
+in place of the `swole` command and append `--git https://github.com/kixel-ai/swole` to
+`cargo add` below to get the [matching harness](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#wire-protocol).
+
+In the crate you want to benchmark, add the harness and declare a benchmark target.
+
+```bash
+cargo add --dev swole
+```
 
 ```toml
 # Cargo.toml
 [[bench]]
-name = "example"
+name = "log"
 harness = false
 ```
 
 ```rust
-// benches/example.rs
+// benches/log.rs
+use std::hint::black_box; // also re-exported as swole::black_box
 use swole::bench;
 
-#[bench(args = [1, 300, 70000])]
-fn encode(n: u64) -> [u8; 8] {
-	n.to_le_bytes()
+const LEVELS: &str = "INFO\nwarn\nError\n";
+const REPEATS: usize = 256;
+
+fn make_log() -> String {
+    LEVELS.repeat(REPEATS)
+}
+
+#[bench(setup = make_log, bytes = LEVELS.len() * REPEATS)]
+fn errors(log: &str) -> usize {
+    let target = black_box("error");
+    log.lines().filter(|line| line.eq_ignore_ascii_case(target)).count()
 }
 
 fn main() {
-	swole::main();
+    swole::main();
 }
 ```
 
-```bash
-swole sim           # count every benchmark in the working tree
-swole sim main      # once main has them: each one's change from main
-swole sim -p my-crate --bench parse   # only these, by Cargo's own flags
-```
+`setup` builds the log once outside the measurement. `bytes` tells swole how much each call
+processes so it can report instructions per byte in `sim` and bytes per second in `bench`.
+
+| Platform | First run | Compare an edit with the last commit |
+|---|---|---|
+| x86_64 Linux (glibc) | `swole sim` | `swole sim HEAD` |
+| macOS, x86_64 Windows (MSVC), aarch64 Linux (glibc) | `swole bench` | `swole bench HEAD` |
+
+To reproduce [the comparison above](#see-it), commit the benchmark and manifest first,
+then apply the one-line edit. You can also run `swole bench` on x86_64 Linux to check the timing.
 
 ## Commands
 
@@ -119,15 +140,16 @@ Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON
 
 ## Compared
 
-| | swole | Criterion | CodSpeed | gungraun (iai-callgrind) | cargo-flamegraph |
-|---|:-:|:-:|:-:|:-:|:-:|
-| Deterministic CPU simulation | ✅ | ❌ | ✅ | ✅ | ❌ |
-| Wall-clock timing | ✅ paired | ✅ | ✅ | ❌ | ❌ |
-| Compare a commit locally, in one command | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Likely cause of a regression | ✅ local, in each compare | ❌ | ✅ hosted AI agent, on request | ❌ | ❌ |
-| Hot functions | ✅ | ❌ | ✅ flamegraphs | ✅ Callgrind profiles | ✅ flamegraphs |
-| Assembly diff against a base | ✅ | ❌ | ❌ | ❌ | ❌ |
-| No external service | ✅ | ✅ | ❌ | ✅ | ✅ |
+| | swole | Criterion | Divan | CodSpeed | Gungraun (iai-callgrind) | cargo-flamegraph |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| Deterministic CPU simulation | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| Wall-clock timing | ✅ paired | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Compare a commit locally in one command | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Likely cause of a regression | ✅ local | ❌ | ❌ | ✅ hosted agent | ❌ | ❌ |
+| Hot functions | ✅ | ❌ | ❌ | ✅ flamegraphs | ✅ Callgrind profiles | ✅ flamegraphs |
+| Built-in heap allocations + allocation sites | ✅ [`sim`](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#sites) | ❌ | [Totals, no sites](https://docs.rs/divan/latest/divan/struct.AllocProfiler.html) | ✅ [memory flamegraphs](https://codspeed.io/docs/instruments/memory) | [Valgrind DHAT](https://valgrind.org/docs/manual/dh-manual.html) | ❌ |
+| Assembly diff against a base | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Full reports without an external service | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ |
 
 ## Learn more
 
