@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn setup_allowance_ends_at_the_second_checkpoint_or_either_time_limit() {
+	let run = |wall_ms, sample_nanos, steady| {
+		let sample = |nanos| Sample {
+			nanos,
+			wall: Duration::from_millis(50),
+			usage: None,
+			window: None,
+			recorded: Vec::new(),
+		};
+		paired(1, (TimingWindow::Sample, TimingWindow::Sample), 1.0, |i| {
+			let head = if steady || i % 2 == 0 {
+				sample_nanos * 11 / 10
+			} else {
+				sample_nanos * 9 / 10
+			};
+			Ok(((sample(sample_nanos), sample(head)), Duration::from_millis(wall_ms)))
+		})
+		.unwrap()
+		.len()
+	};
+	// A clear change still stops at ten. Alternating ratios never settle.
+	assert_eq!(run(650, 1_000, true), 10);
+	assert_eq!(run(650, 1_000, false), 20);
+	assert_eq!(run(250, 1_000, false), 20); // Cap crossed between checkpoints.
+	assert_eq!(run(1000, 1_000, false), 15); // 15 s of total wall.
+	assert_eq!(run(2000, 1_000, false), 10); // Even that cap respects the minimum.
+	assert_eq!(run(300, 1_000, false), 20); // Setup wall is excluded when each timed call is short.
+	assert_eq!(run(300, 50_000_000, false), 10); // Measured time still ends the allowance.
+}
+
+#[test]
 fn standalone_note_names_only_calls_below_the_clock_threshold() {
 	let row = |nanos, window| {
 		Times::Head(Time {

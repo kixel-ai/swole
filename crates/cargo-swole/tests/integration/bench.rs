@@ -556,6 +556,55 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 }
 
 #[test]
+fn heavy_setup_pairs_reach_a_second_checkpoint() {
+	let dir = scratch("time-heavy-setup");
+	let repo = paired_repo(
+		&dir,
+		r#"
+		use std::time::Duration;
+		use swole::{Iterations, bench};
+
+		fn setup() -> u64 {
+			// Twenty fresh setups consume the full 3 s budget at ten pairs. Only the
+			// working tree has this file. One unusually fast launch masks its slowdown
+			// at ten pairs, whether CPU selection took one or two launches up front.
+			std::thread::sleep(Duration::from_millis(150));
+			if !std::path::Path::new("launches").exists() {
+				return 1000;
+			}
+			let file = std::fs::OpenOptions::new().write(true).open("launches").unwrap();
+			let n = file.metadata().unwrap().len();
+			file.set_len(n + 1).unwrap();
+			if n == 5 { 950 } else { 1100 }
+		}
+
+		#[bench(setup = setup, self_timed)]
+		fn heavy(micros: &u64, iterations: Iterations) -> Duration {
+			Duration::from_micros(*micros * iterations.count() as u64)
+		}
+		fn main() { swole::main(); }
+	"#,
+	);
+	std::fs::write(repo.join("launches"), []).unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	let out = command
+		.args(["bench", "HEAD", "--json"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_TARGET_DIR", dir.join("target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	succeeded(&out);
+	let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+	let change = &report["benchmarks"]["benches/spin.rs::heavy"]["change"];
+	assert_eq!(change["verdict"], "slower", "{change}");
+	assert_eq!(change["lower"], 1.1, "{change}");
+	assert!(std::fs::metadata(repo.join("launches")).unwrap().len() >= 20);
+}
+
+#[test]
 fn pairs_a_base_commit_with_the_working_tree() {
 	let dir = scratch("time-paired");
 	let repo = paired_repo(

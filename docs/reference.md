@@ -1060,8 +1060,8 @@ after calibration. The reported times exclude them.
 
 Each side's time is the median of its samples per call. The change is the median of the
 pairs' log ratios, transformed back to head over base, with a 95% confidence interval from
-their order statistics. The pairs stop once that interval decides the [verdict](#verdicts),
-under the same checks, floor and cap as a standalone run. The interval shares the 5% error
+their order statistics. The pairs use the same checkpoints and 100 ms floor as a standalone
+run, with [extra time for expensive setup](#verdicts). The interval shares the 5% error
 budget across nine looks at the data. This assumes independent ratios. Persistent asymmetric
 load can still bias a comparison, and the confidence level applies to one benchmark at a time.
 
@@ -1107,10 +1107,16 @@ quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Wind
 `clock_getres(CLOCK_MONOTONIC)` on Linux combined with `CNTFRQ_EL0` on Linux aarch64 and observed
 quantized steps where repeated back-to-back reads return identical timestamps.
 
-Paired sampling stops once the verdict is decided, past 2% or wholly within it, at the first
-checkpoint after the floor when the pair is already `unresolved`, or at the 3 s cap with at
-least ten pairs. Even if the first ten take a second, another checkpoint can still rule out
-an outlying process and decide the verdict. The table marks each
+Paired sampling takes at least ten pairs. It stops at a checkpoint after the floor if the
+interval is past 2% or wholly within it, or the pair is already `unresolved`. The usual
+sampling budget is 3 s. At ten pairs the interval spans the full range, so one unusual
+launch can mask a change. If the budget runs out before the second checkpoint and the
+interval is still inconclusive, sampling can continue until the first of 20 pairs, 1 s
+spent on measured benchmark time across both sides, or
+15 s of total pair time. These limits are checked after each complete pair. The 15 s
+allowance includes 12 s for 40 setups of 300 ms each plus the usual 3 s.
+
+The table marks each
 unflagged change `(unchanged)` where its interval lies within 2% of no change, `(inconclusive)`
 where it is too wide to tell, and `(unresolved)` where its verdict was withheld (with a note below
 the table explaining why), and only a change its verdict flags (`faster` or `slower`) ranks as

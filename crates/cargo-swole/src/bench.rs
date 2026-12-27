@@ -34,9 +34,13 @@ const WALL: Duration = Duration::from_millis(50);
 /// may stop them: long enough that drift or periodic load on the host still has a chance to show.
 const FLOOR: Duration = Duration::from_millis(100);
 
-/// How long a benchmark's samples take at most, both sides of a pair together, however wide their
-/// interval is, so a noisy benchmark cannot stall a run.
+/// The sampling budget, including fresh launches. Setup-heavy pairs may extend it to the
+/// second checkpoint, where the interval can exclude an outlying process.
 const CAP: Duration = Duration::from_secs(3);
+
+/// Twenty pairs with 300 ms of setup per process need 12 s for setup alone. Allow that on
+/// top of the usual budget, checking after every pair once the minimum is in.
+const SETUP_CAP: Duration = Duration::from_secs(12 + CAP.as_secs());
 
 /// The fewest samples, or pairs, a benchmark takes however long they take, which the cap does not
 /// cut short: enough for [`ALPHA`]'s interval around their median to exist.
@@ -46,8 +50,8 @@ const MIN_SAMPLES: usize = 10;
 /// which is about a fraction of the median: 2%.
 const TIGHT: f64 = 0.02;
 
-/// Stop a standalone benchmark whose first ten samples take this long. Pairs can spend most of
-/// this time on setup and still have time for another checkpoint to decide their verdict.
+/// Stop a standalone benchmark whose first ten samples take this long. A pair that has spent
+/// this much on timed benchmark work alone no longer qualifies for extra setup time.
 const SLOW: Duration = Duration::from_secs(1);
 
 /// How many times the samples are tested: at `MIN_SAMPLES` and each doubling of that after, once
@@ -1125,12 +1129,11 @@ fn calibrate(sides: &mut [&mut dyn Side]) -> Result<u64, String> {
 	}
 }
 
-/// Takes what `take` returns, each with the wall it took and its logarithm, a time's or a pair's
-/// ratio, until `is_settled` returns `true` at a checkpoint after the floor, or until the cap or,
-/// short of that, [`MIN_SAMPLES`], from the first checkpoint on, which none of those stops cuts
-/// short. A sample of no time has a log that is not finite, which stops them for whoever reads the
-/// samples to refuse by the benchmark's name.
+/// Take at least [`MIN_SAMPLES`], stopping when the interval settles at a checkpoint after
+/// the floor or the wall reaches [`CAP`]. Only `extend` can allow another sample past that
+/// cap. A non-finite log stops immediately so the caller can refuse the sample by name.
 fn until<T>(
+	extend: impl Fn(&[T], Duration) -> bool,
 	mut is_settled: impl FnMut(&[T], &[f64], Duration) -> bool,
 	mut take: impl FnMut() -> Result<(T, Duration, f64), String>,
 ) -> Result<Vec<T>, String> {
@@ -1149,9 +1152,6 @@ fn until<T>(
 		if taken.len() < MIN_SAMPLES {
 			continue;
 		}
-		if spent >= CAP {
-			return Ok(taken);
-		}
 		if looks < CHECKPOINTS && taken.len() == next {
 			next *= 2;
 			if spent >= FLOOR {
@@ -1160,6 +1160,9 @@ fn until<T>(
 					return Ok(taken);
 				}
 			}
+		}
+		if spent >= CAP && !extend(&taken, spent) {
+			return Ok(taken);
 		}
 	}
 }
@@ -1211,6 +1214,7 @@ fn paired_settled(
 fn alone(side: &mut dyn Side) -> Result<(u64, Vec<Sample>), String> {
 	let iterations = calibrate(&mut [&mut *side])?;
 	let samples = until(
+		|_, _| false,
 		|_, logs, spent| (logs.len() == MIN_SAMPLES && spent >= SLOW) || settled(logs, false),
 		|| {
 			let sample = side.sample(iterations)?;
@@ -1245,7 +1249,8 @@ fn time_one(side: &mut Process) -> Result<Single, String> {
 
 /// Each observation of the ratio needs independent processes. Reusing even a few processes per
 /// side makes more samples narrow the interval around the luck of those particular launches.
-/// Charge the whole lifetime of each fresh pair against the sampling budget.
+/// Charge the whole lifetime of each fresh pair. If timed benchmark work was short, let
+/// an inconclusive run reach the second checkpoint even when setup used the normal budget.
 fn paired(
 	iterations: u64,
 	windows: (TimingWindow, TimingWindow),
@@ -1254,6 +1259,15 @@ fn paired(
 ) -> Result<Vec<(Sample, Sample)>, String> {
 	let mut index = 0;
 	until(
+		|pairs: &[(Sample, Sample)], spent| {
+			pairs.len() < 2 * MIN_SAMPLES
+				&& spent < SETUP_CAP
+				&& pairs
+					.iter()
+					.map(|(b, h)| Duration::from_nanos(b.nanos.saturating_add(h.nanos)))
+					.sum::<Duration>()
+					< SLOW
+		},
 		|pairs, logs, _| paired_settled(pairs, logs, iterations, windows, clock_resolution_ns),
 		|| {
 			index += 1;
@@ -3160,6 +3174,7 @@ mod tests {
 		let mut found = 0;
 		for _ in 0..1000 {
 			let logs = until(
+				|_, _| false,
 				|_, logs, _| settled(logs, true),
 				|| {
 					state ^= state << 13;
