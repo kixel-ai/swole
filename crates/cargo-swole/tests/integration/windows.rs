@@ -15,7 +15,9 @@ use serde_json::Value;
 fn times_the_harness_fixture_alone() {
 	let dir = scratch("windows-wall");
 	let path = dir.join("report.json");
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	let out = command
 		.args(["bench", "--report"])
 		.arg(&path)
 		.args(["--", "-p", "swole", "--bench", "fixture"])

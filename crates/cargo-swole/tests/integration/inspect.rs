@@ -41,6 +41,7 @@ fn target(branch: bool) -> String {
 
 fn swole(dir: &Path) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
 	command
 		.current_dir(dir.join("repo"))
 		// The base's worktree and the working tree's build products stay outside the repository.

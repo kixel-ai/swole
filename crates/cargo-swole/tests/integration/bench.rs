@@ -90,7 +90,9 @@ fn times<'a>(sample: &Value, kind: impl Fn(&str) -> &'a str) -> Vec<(String, f64
 
 /// swole run in this workspace with `args` on the harness's fixture benchmark target.
 fn fixture(args: &[&std::ffi::OsStr]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	command
 		.arg("bench")
 		.args(args)
 		.args(["--", "-p", "swole", "--bench", "fixture"])
@@ -523,7 +525,9 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 	);
 	std::fs::write(repo.join("launches"), [0; 8]).unwrap();
 	std::fs::write(repo.join("slower"), []).unwrap();
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	let out = command
 		.args(["bench", "HEAD", "--report", "report.json"])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", dir.join("cache"))
@@ -560,7 +564,9 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
 	let run = |args: &[&str]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		common::clean_cargo_env(&mut command);
+		let out = command
 			.arg("bench")
 			.args(args)
 			.args(["--out", "metrics.json", "--report", "report.json"])
@@ -568,8 +574,6 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", dir.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
-			.env_remove("CARGO_ENCODED_RUSTFLAGS")
-			.env_remove("RUSTFLAGS")
 			.output()
 			.unwrap();
 		succeeded(&out);
@@ -767,7 +771,9 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_eq!(json_report["schema_version"], 5);
 	assert_eq!(json_report["base"], base);
 	assert_eq!(json_report["benchmarks"][&work]["change"]["unit"], "head/base");
-	let no_file = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let mut no_file = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut no_file);
+	let no_file = no_file
 		.args([
 			"bench",
 			"HEAD",
@@ -941,7 +947,9 @@ fn times_a_selection_only_one_side_has() {
 	std::fs::write(&manifest, a).unwrap();
 	std::fs::write(repo.join("a/benches/w.rs"), spins(1000, "other")).unwrap();
 	let time = |cargo: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		common::clean_cargo_env(&mut command);
+		command
 			.args(["bench", "HEAD", "--"])
 			.args(cargo)
 			.current_dir(&repo)
@@ -1085,7 +1093,9 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 
 	// Standalone run records windows and call reasons with no Drop stderr warning.
 	let run = |args: &[&str]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		common::clean_cargo_env(&mut command);
+		let out = command
 			.arg("bench")
 			.args(args)
 			.args(["--report", "report.json"])
@@ -1233,7 +1243,9 @@ fn lifecycle_interrupts_live_benchmarks_and_removes_launches() {
 	] {
 		let writer = File::options().read(true).write(true).open(repo.join("ready")).unwrap();
 		let mut reader = BufReader::new(File::open(repo.join("ready")).unwrap());
-		let mut runner = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut runner = Command::new(env!("CARGO_BIN_EXE_swole"));
+		common::clean_cargo_env(&mut runner);
+		let mut runner = runner
 			.args(args)
 			.args(["--", "--offline", "--bench", "spin"])
 			.current_dir(&repo)

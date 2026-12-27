@@ -539,6 +539,7 @@ fn bench(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Output {
 /// The command [`bench`] runs.
 fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
 	command
 		.arg("sim")
 		.args(["--program", &program(benches, wrap)])
@@ -902,6 +903,7 @@ fn harness(args: &[&str]) -> Output {
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
 fn target(bench: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
 	command
 		.args(args)
 		.args(["--", "-p", "swole", "--bench", bench])
@@ -1307,17 +1309,24 @@ fn rejects_recorded_counter_overflow() {
 	}
 }
 
-/// The fingerprint a `sim` of the harness's fixture counted under, built with `RUSTFLAGS` and
-/// `--config`s as given, in a target directory of its own so another test's build is not rebuilt.
-fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
-	let mut command = target("fixture", &["sim"]);
-	command.env("CARGO_TARGET_DIR", common::tmpdir().join("rustflags-target"));
+/// The fingerprint and host description a `sim` of the harness's fixture reports, built with
+/// `RUSTFLAGS` and `--config`s as given. Its target and Cargo home are scratch directories so a
+/// persistent test cache cannot retain a fixture linked against another mapped libc.
+struct SimFingerprint {
+	fingerprint: String,
+	host: Vec<String>,
+}
+
+fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> SimFingerprint {
+	let target_dir = common::scratch("rustflags-target");
+	let report = target_dir.join("report.json");
+	let mut command = target("fixture", &["sim", "--report", report.to_str().unwrap()]);
 	// No flags from this host's own environment or Cargo home, so only the ones given count: a
 	// home of links to the real one's crates, without its configuration.
 	let real = std::env::var_os("CARGO_HOME")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"));
-	let home = common::tmpdir().join("rustflags-cargo-home");
+	let home = common::scratch("rustflags-cargo-home");
 	std::fs::create_dir_all(&home).unwrap();
 	for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
 		let name = entry.file_name();
@@ -1325,10 +1334,8 @@ fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
 			std::os::unix::fs::symlink(entry.path(), home.join(&name)).unwrap();
 		}
 	}
-	command
-		.env("CARGO_HOME", &home)
-		.env_remove("CARGO_ENCODED_RUSTFLAGS")
-		.env_remove("RUSTFLAGS");
+	common::clean_cargo_env(&mut command);
+	command.env("CARGO_TARGET_DIR", &*target_dir).env("CARGO_HOME", &*home);
 	if let Some(rustflags) = rustflags {
 		command.env("RUSTFLAGS", rustflags);
 	}
@@ -1337,31 +1344,78 @@ fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
 	}
 	let out = command.output().unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	String::from_utf8_lossy(&out.stdout)
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+	let fingerprint = String::from_utf8_lossy(&out.stdout)
 		.lines()
 		.find_map(|line| line.strip_prefix("fingerprint: "))
 		.unwrap()
-		.to_owned()
+		.to_owned();
+	assert_eq!(report["fingerprint"].as_str(), Some(fingerprint.as_str()), "{report}");
+	let host = report["host"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|line| line.as_str().unwrap().to_owned())
+		.collect();
+	SimFingerprint { fingerprint, host }
 }
 
 #[test]
 fn counts_the_rustflags_a_build_was_given_in_another_series() {
-	let host = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["fingerprint", "sim"])
-		.output()
-		.unwrap();
-	let host = String::from_utf8(host.stdout).unwrap().trim().to_owned();
-	// A build with none is the host's alone.
+	let mut host_command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut host_command);
+	let host = host_command.args(["fingerprint", "sim"]).output().unwrap();
+	assert!(host.status.success(), "{}", String::from_utf8_lossy(&host.stderr));
+	let host_fingerprint = String::from_utf8(host.stdout).unwrap().trim().to_owned();
+	let mut host_description: Vec<String> = String::from_utf8(host.stderr)
+		.unwrap()
+		.lines()
+		.map(str::to_owned)
+		.collect();
+	assert!(
+		host_description.pop().is_some_and(|line| line.starts_with("note: ")),
+		"fingerprint sim stderr has no trailing note: {host_description:?}"
+	);
+	let without_libc = |lines: &[String]| {
+		lines
+			.iter()
+			.filter(|line| !line.starts_with("libc: "))
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+	// A build with none has the host's inputs except that its mapped libc can legitimately be
+	// different from swole's own probe libc.
 	let none = fingerprint_of(None, &[]);
-	assert_eq!(none, host);
+	assert!(
+		none.host
+			.iter()
+			.all(|line| !line.starts_with("rustflags: ") && !line.starts_with("resolved: ")),
+		"none host unexpectedly has rustflags:\n{}",
+		none.host.join("\n")
+	);
+	assert_eq!(
+		without_libc(&none.host),
+		without_libc(&host_description),
+		"none host differs"
+	);
+	let none_libc = none.host.iter().find(|line| line.starts_with("libc: ")).unwrap();
+	let host_libc = host_description.iter().find(|line| line.starts_with("libc: ")).unwrap();
+	if none_libc == host_libc {
+		assert_eq!(none.fingerprint, host_fingerprint);
+	}
 	// Flags from the environment, and the same flags from Cargo's configuration, are one series
 	// that is not the host's; other flags are another.
 	let env = fingerprint_of(Some("--cfg=swole_a"), &[]);
 	let config = fingerprint_of(None, &["build.rustflags=['--cfg=swole_a']"]);
 	let other = fingerprint_of(None, &["build.rustflags=['--cfg=swole_b']"]);
-	assert_ne!(env, none);
-	assert_eq!(env, config);
-	assert_ne!(other, env);
+	assert_ne!(env.fingerprint, none.fingerprint);
+	assert_eq!(env.fingerprint, config.fingerprint);
+	assert_ne!(other.fingerprint, env.fingerprint);
+	assert!(
+		env.host.iter().any(|line| line == "rustflags: \"--cfg=swole_a\""),
+		"env host missing rustflags:\n{}",
+		env.host.join("\n")
+	);
 }
 
 #[test]
@@ -3655,7 +3709,9 @@ fn checkout(dir: &Path) {
 
 /// swole in the checkout `dir` with `args`, offline.
 fn swole(dir: &Path, args: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	command
 		.args(args)
 		.current_dir(dir)
 		.env("CARGO_NET_OFFLINE", "true")
@@ -4002,15 +4058,14 @@ pub fn spin() -> usize {
 		.unwrap();
 		let run = |args: &[&str], flags: Option<&str>| {
 			let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+			common::clean_cargo_env(&mut command);
 			command
 				.current_dir(&repo)
 				.env("PATH", &path)
 				.env_remove("RUSTC_WRAPPER")
-				.env("CARGO_HOME", &home)
 				.env("CARGO_NET_OFFLINE", "true")
-				.env("CARGO_TARGET_DIR", repo.join("target"))
-				.env_remove("CARGO_ENCODED_RUSTFLAGS")
-				.env_remove("RUSTFLAGS");
+				.env("CARGO_TARGET_DIR", repo.join("target"));
+			command.env("CARGO_HOME", &home);
 			if let Some(flags) = flags {
 				command
 					.env("RUSTFLAGS", flags)
@@ -5097,9 +5152,8 @@ fn main() { swole::main(); }
 			command
 		};
 		if static_reloc {
-			command
-				.env_remove("CARGO_ENCODED_RUSTFLAGS")
-				.env("RUSTFLAGS", "-C relocation-model=static");
+			common::clean_cargo_env(&mut command);
+			command.env("RUSTFLAGS", "-C relocation-model=static");
 		}
 		command
 			.args([

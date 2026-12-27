@@ -10,6 +10,9 @@ pub mod mbx;
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 /// The fixture benchmarks whose measured calls run another thread.
 #[cfg(unix)]
@@ -23,6 +26,48 @@ pub struct Scratch(PathBuf);
 /// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
 pub fn tmpdir() -> PathBuf {
 	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
+}
+
+/// Removes Cargo rustflags supplied by the host and gives Cargo a home without host config files.
+/// Scratch workspaces still provide any project-local config they are testing.
+pub fn clean_cargo_env(command: &mut Command) {
+	command
+		.env_remove("CARGO_ENCODED_RUSTFLAGS")
+		.env_remove("RUSTFLAGS")
+		.env_remove("CARGO_BUILD_RUSTFLAGS");
+	for (name, _) in std::env::vars_os() {
+		let name = name.to_string_lossy();
+		if name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS") {
+			command.env_remove(name.as_ref());
+		}
+	}
+	#[cfg(unix)]
+	command.env("CARGO_HOME", cargo_home_without_config());
+}
+
+#[cfg(unix)]
+fn cargo_home_without_config() -> &'static Path {
+	static HOME: OnceLock<PathBuf> = OnceLock::new();
+	HOME.get_or_init(|| {
+		let real = std::env::var_os("CARGO_HOME")
+			.map(PathBuf::from)
+			.unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"));
+		let home = tmpdir().join("cargo-home-without-config");
+		std::fs::create_dir_all(&home).unwrap();
+		if let Ok(entries) = std::fs::read_dir(real) {
+			for entry in entries.flatten() {
+				let name = entry.file_name();
+				if name.to_string_lossy().starts_with("config") {
+					continue;
+				}
+				let destination = home.join(&name);
+				if std::fs::symlink_metadata(&destination).is_err() {
+					std::os::unix::fs::symlink(entry.path(), destination).unwrap();
+				}
+			}
+		}
+		home
+	})
 }
 
 pub fn scratch(name: &str) -> Scratch {

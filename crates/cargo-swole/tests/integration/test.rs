@@ -197,6 +197,7 @@ fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
 
 /// `command`, which runs swole, running `swole test` in `dir` with `args`, as [`installed`] does.
 fn isolated(mut command: Command, dir: &Path, args: &[&str]) -> Command {
+	common::clean_cargo_env(&mut command);
 	command
 		.arg("test")
 		.args(args)
@@ -2135,11 +2136,9 @@ fn reads_schema() {
 		] {
 			let dir = root_fixture(name, false);
 			if lock {
-				let status = Command::new("cargo")
-					.arg("generate-lockfile")
-					.current_dir(&dir)
-					.status()
-					.unwrap();
+				let mut command = Command::new("cargo");
+				common::clean_cargo_env(&mut command);
+				let status = command.arg("generate-lockfile").current_dir(&dir).status().unwrap();
 				assert!(status.success());
 			}
 			if target {
@@ -2322,7 +2321,10 @@ fn reads_schema() {
 				"a config file",
 				Edit::Create(
 					".cargo",
-					&[("config.toml", "[build]\nrustflags = [\"--cfg\", \"fx\"]\n")],
+					&[(
+						"config.toml",
+						"[target.'cfg(all())']\nrustflags = [\"--cfg\", \"fx\"]\n",
+					)],
 				),
 				&[],
 				&[],

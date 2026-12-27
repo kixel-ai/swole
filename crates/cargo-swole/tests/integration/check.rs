@@ -58,6 +58,7 @@ const ABORTS: &str = "#[test]\nfn it() {\n\tstd::process::abort();\n}\n";
 /// one, outside any mbx reservation.
 fn swole(dir: &Path, command: &str, args: &[&str]) -> Command {
 	let mut swole = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut swole);
 	swole
 		.arg(command)
 		.args(args)
