@@ -1779,6 +1779,11 @@ mod valgrind {
 	}
 }
 
+/// Runs the agent skill's Rust examples as doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../skills/swole/SKILL.md")]
+struct Skill;
+
 #[cfg(test)]
 extern crate self as swole;
 

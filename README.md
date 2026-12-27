@@ -19,6 +19,8 @@ your working tree, and says *why* a benchmark got slower, in output an agent can
 - 🧩 **Zero config, zero SaaS.** No config file, no account, no service: one binary, local or
   in CI.
 
+**Coding agents:** run `swole skill`, or install it with `npx skills add kixel-ai/swole --skill swole`.
+
 ## See it
 
 A change made `fields` allocate a `String` per field and `checksum` walk its table with a
@@ -108,9 +110,8 @@ swole sim -p my-crate --bench parse   # only these, by Cargo's own flags
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
 | `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole list` | sorted benchmark names, one per line | Linux, macOS, Windows |
-| `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
-| `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
-| `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |
+| `swole doctor` | what this host lets swole measure, and how to grant the rest | Linux, macOS, Windows |
+| `swole skill` | the [agent skill](https://github.com/kixel-ai/swole/blob/main/skills/swole/SKILL.md), which teaches a coding agent all of this | Linux, macOS, Windows |
 
 Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON document](docs/reference.md#output) directly to tools like `jq`.
 `sim` and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
@@ -130,7 +131,7 @@ Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON
 
 ## Learn more
 
-- [Agent workflow](https://github.com/kixel-ai/swole/blob/main/docs/agent-workflow.md): the optimization loop to paste into your `AGENTS.md`.
+- [Agent workflow](https://github.com/kixel-ai/swole/blob/main/docs/agent-workflow.md): how to give the skill to your agent, and why its loop runs in that order.
 - [Reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md): everything swole measures, guarantees, and writes.
 - [Harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md): writing benchmarks with `#[bench]`.
 

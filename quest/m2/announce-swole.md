@@ -46,5 +46,4 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Required
 
-- [agent-skill](/quest/m2/agent-skill.md)
 - [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)

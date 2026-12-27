@@ -11,6 +11,7 @@ fn every_subcommand_prints_its_usage() {
 		"inspect",
 		"list",
 		"fingerprint",
+		"skill",
 		"doctor",
 		"check",
 		"help",
@@ -204,4 +205,30 @@ fn both_binaries_print_their_version() {
 			);
 		}
 	}
+}
+
+/// `swole skill` prints the repository's skill byte for byte, from a copy Cargo packages.
+#[test]
+fn skill_prints_the_packaged_agent_skill() {
+	let skill = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_swole")).args(args).output().unwrap();
+	let out = skill(&["skill"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert_eq!(
+		String::from_utf8(out.stdout).unwrap(),
+		include_str!("../../../../skills/swole/SKILL.md")
+	);
+	assert!(out.stderr.is_empty());
+
+	let out = skill(&["skill", "extra"]);
+	assert!(!out.status.success() && out.stdout.is_empty());
+	assert!(String::from_utf8_lossy(&out.stderr).starts_with("swole: usage: swole skill"));
+
+	let cargo = std::env::var_os("CARGO").expect("cargo sets CARGO for tests");
+	let out = Command::new(cargo)
+		.args(["package", "--list", "--allow-dirty", "--offline", "-p", "cargo-swole"])
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let files = String::from_utf8(out.stdout).unwrap();
+	assert!(files.lines().any(|file| file == "SKILL.md"), "{files}");
 }

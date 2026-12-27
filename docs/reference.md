@@ -1,6 +1,6 @@
 # swole reference
 
-The complete specification of what swole measures and how: every mode, measure, guarantee, and output format. [README.md](../README.md) is the overview, and [agent-workflow.md](agent-workflow.md) the optimization loop for coding agents.
+The complete specification of what swole measures and how: every mode, measure, guarantee, and output format. [README.md](../README.md) is the overview, [the agent skill](../skills/swole/SKILL.md) (`swole skill`) teaches coding agents to use swole, and [agent-workflow.md](agent-workflow.md) says how to install it.
 
 Measures each benchmark in one of two modes over the same compiled benchmark targets, and
 writes the measures as Kixel Quest's `metrics.json`, or compares a base commit with the working
@@ -79,6 +79,7 @@ swole fingerprint sim|bench
 swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--shuffle <seed>] [--ignored] [--no-cache] [-- <cargo test args>]
 swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>]
 swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
+swole skill             # the agent skill for this version, a SKILL.md
 swole --version
 ```
 
@@ -99,6 +100,9 @@ spellings there so its metadata and Cargo's build always select the same manifes
 
 `swole test` and `swole check` [build and run the workspace's tests](#test) rather than its
 benchmarks.
+
+`swole skill` prints [skills/swole/SKILL.md](../skills/swole/SKILL.md) as this version of swole shipped
+it, byte for byte, and takes no arguments.
 
 `cargo swole <command>` is the same as `swole <command>`.
 

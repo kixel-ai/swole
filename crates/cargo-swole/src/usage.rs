@@ -44,6 +44,7 @@ commands:
   fingerprint sim|bench            print the label this host's results compare under
   doctor                           report what this host lets swole measure and test, and how to
                                    grant what it lacks
+  skill                            print the agent skill: how to write, run, and read benchmarks
   help, --version                  print this, or swole's version
 
 With <base>, a git commit, sim, bench, and inspect measure it too and print each change. Such
@@ -171,6 +172,12 @@ compare only under one label.
 examples:
   swole fingerprint sim
   swole fingerprint bench";
+
+pub(crate) const SKILL: &str = "\
+usage: swole skill
+
+Prints the agent skill for this version of swole, a SKILL.md: how to write, run, and read
+benchmarks.";
 
 #[cfg(test)]
 mod test;

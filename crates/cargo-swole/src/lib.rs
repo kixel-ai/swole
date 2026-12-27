@@ -228,6 +228,10 @@ impl Mode {
 	}
 }
 
+/// What `swole skill` prints: the crate's copy of `skills/swole/SKILL.md`, since Cargo packages no file
+/// outside the crate and Windows checkouts write a symlink as its path. `just check` keeps them equal.
+const SKILL: &str = include_str!("../SKILL.md");
+
 fn cli(args: &[String]) -> Result<(), String> {
 	let (command, rest) = args.split_first().ok_or(usage::SWOLE)?;
 	// Every subcommand answers `--help` or `-h` before `--`, which passes the rest to Cargo.
@@ -248,6 +252,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			"inspect" => usage::INSPECT,
 			"list" => usage::LIST,
 			"fingerprint" => usage::FINGERPRINT,
+			"skill" => usage::SKILL,
 			"-h" | "--help" | "help" | "-V" | "--version" => usage::SWOLE,
 			_ => return Err(usage::SWOLE.to_owned()),
 		};
@@ -343,6 +348,12 @@ fn cli(args: &[String]) -> Result<(), String> {
 				}
 			}
 			Ok(())
+		}
+		"skill" => {
+			if !rest.is_empty() {
+				return Err(usage::SKILL.to_owned());
+			}
+			write_stdout(SKILL)
 		}
 		"-h" | "--help" | "help" => {
 			println!("{}", usage::SWOLE);

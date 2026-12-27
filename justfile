@@ -15,7 +15,8 @@ _lint:
     actionlint
     # crabx builds Windows archives from a checkout, where Git writes a symlink as a file holding its path.
     cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
-    ! git ls-files -s crates/cargo-swole/LICENSE-MIT crates/cargo-swole/LICENSE-APACHE | grep -v '^100644 '
+    cmp skills/swole/SKILL.md crates/cargo-swole/SKILL.md
+    ! git ls-files -s crates/cargo-swole/LICENSE-MIT crates/cargo-swole/LICENSE-APACHE crates/cargo-swole/SKILL.md | grep -v '^100644 '
     # Every action pins a release's commit and names its tag, which Dependabot moves; it cannot move a branch's.
     # The public runners admit our reusable queue build only from main.
     # yq parses every form of a job's, step's, or composite step's `uses`, such as a quoted key or an inline mapping.

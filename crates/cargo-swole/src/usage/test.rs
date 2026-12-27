@@ -70,9 +70,37 @@ fn a_page_shows_two_examples_and_fits_a_terminal() {
 			}
 		}
 	}
-	for page in [SWOLE, SIM, BENCH, INSPECT, LIST, FINGERPRINT] {
+	for page in [SWOLE, SIM, BENCH, INSPECT, LIST, FINGERPRINT, SKILL] {
 		for line in page.lines().filter(|line| !line.contains("cargo bench args")) {
 			assert!(line.len() <= 100, "{line}");
 		}
 	}
+}
+
+/// Every command in the agent skill's shell blocks parses, so a CLI change cannot leave it stale.
+/// `crates/swole` compiles its Rust.
+#[test]
+fn the_skill_shows_valid_commands() {
+	let mut shell = false;
+	let mut seen = std::collections::BTreeSet::new();
+	for line in crate::SKILL.lines() {
+		if line.starts_with("```") {
+			shell = line == "```bash";
+		} else if shell && line.starts_with("swole ") {
+			let command = line.split(['#', '|']).next().unwrap();
+			let words: Vec<String> = command
+				.split_whitespace()
+				// Parsing reads the list, so name a file that exists.
+				.map(|word| if word == "names.txt" { "Cargo.toml" } else { word }.to_owned())
+				.collect();
+			let valid = match words[1].as_str() {
+				"doctor" => words[2..] == ["--json"],
+				"list" => Options::arguments(&words[2..], true).is_ok(),
+				mode => Options::parse(&words[2..], Mode::parse(mode).unwrap()).is_ok(),
+			};
+			assert!(valid, "{line}");
+			seen.insert(words[1].clone());
+		}
+	}
+	assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bench", "doctor", "list", "sim"]);
 }
