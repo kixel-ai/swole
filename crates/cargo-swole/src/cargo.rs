@@ -2808,7 +2808,7 @@ mod tests {
 		assert!(newer.contains("speaking protocol 4"), "{newer}");
 		assert!(newer.contains("cargo install --locked cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
-		let own = format!("swole protocol 1{version}swole ran benches/a.rs::f\n");
+		let own = format!("swole protocol 2{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
 	}
 

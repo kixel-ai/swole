@@ -25,6 +25,13 @@ fn borrows_slices(bytes: &[u8]) -> Vec<&[u8]> {
 	bytes.split(|&byte| byte == 0).collect()
 }
 
+/// An inline setup builds the state, and the result borrows the input prepared for this call.
+#[bench(args = [3], setup = |len| vec![1u8; len], each = Vec::clone)]
+fn borrows_prepared(bytes: &[u8]) -> &[u8] {
+	assert_eq!(bytes.len(), 3);
+	&bytes[1..]
+}
+
 /// An output whose type has no name to write, which owns what it holds.
 #[bench(setup = text)]
 fn returns_unnamed(text: &str) -> impl Iterator<Item = u8> + use<> {
@@ -86,7 +93,7 @@ fn lends_to_steps(items: &mut Vec<u8>) {
 	items.push(1);
 }
 
-#[bench(args = [3], setup = |len| vec![0u8; len])]
+#[bench(self_timed, args = [3], setup = |len| vec![0u8; len])]
 fn times_itself(items: &mut [u8], iterations: Iterations) -> Duration {
 	assert_eq!(items.len(), 3);
 	let start = Instant::now();

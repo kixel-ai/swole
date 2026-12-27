@@ -12,6 +12,8 @@ pub use core::hint::black_box;
 /// Use `args` to run one case per argument and `setup` to build its input outside the measurement.
 /// If the function borrows that input, its return value can borrow from it too, and `before` and
 /// `after` can reset it between calls. Each takes a function's name or an inline closure.
+/// Use `each = prepare` to give each call a fresh value that can borrow from the setup.
+/// A `#[bench(self_timed)]` takes [`Iterations`] last and returns a [`std::time::Duration`].
 /// Declare `bytes` or `items` per call to report throughput. If the count depends on the input,
 /// return it from setup with [`with_bytes`] or [`with_items`].
 ///
@@ -34,9 +36,11 @@ pub use core::hint::black_box;
 ///
 pub use swole_macros::bench;
 
+pub use iterations::Iterations;
 pub use recorded::Counter;
 pub use throughput::{WithThroughput, with_bytes, with_items};
 
+mod iterations;
 mod recorded;
 mod throughput;
 
@@ -82,7 +86,7 @@ const PROFILE: &str = "SWOLE_PROFILE";
 
 /// What a timed run prints before its first sample, with what its clock brackets: `sample`, a
 /// sample's calls at once, `call <reasons>`, each call alone with the comma-separated reasons it
-/// runs per-call (`setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`), or `own`,
+/// runs per-call (`setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`, `each`), or `own`,
 /// each run of a benchmark that times itself. Every window but `own` starts any profile events inside the
 /// harness's clock and stops them there, so what they record lies within its time.
 const WINDOW: &str = "swole window ";
@@ -90,51 +94,6 @@ const WINDOW: &str = "swole window ";
 /// What a run prints before a [`Counter`]'s aggregation, unit, value, name and benchmark name,
 /// once per counter touched in a measured call or sample.
 const RECORDED: &str = "swole recorded ";
-
-/// The number of iterations to run in a benchmark that times itself.
-///
-/// Take `Iterations` last and return the **total** [`std::time::Duration`] for the loop.
-/// `swole bench` reports time per iteration. `swole sim` passes one iteration and counts
-/// the entire function, including code outside your timer.
-///
-/// ```
-/// use std::time::{Duration, Instant};
-/// use swole::{Iterations, bench, black_box};
-///
-/// #[bench]
-/// fn push(iterations: Iterations) -> Duration {
-///     let mut values = Vec::with_capacity(iterations.get() as usize);
-///     let start = Instant::now();
-///     for i in iterations {
-///         values.push(i);
-///     }
-///     let elapsed = start.elapsed();
-///     black_box(values);
-///     elapsed
-/// }
-///
-/// fn main() {
-///     swole::main();
-/// }
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Iterations(u64);
-
-impl Iterations {
-	/// Returns the number of iterations, for example to size a buffer before timing.
-	pub fn get(self) -> u64 {
-		self.0
-	}
-}
-
-impl IntoIterator for Iterations {
-	type Item = u64;
-	type IntoIter = std::ops::Range<u64>;
-
-	fn into_iter(self) -> Self::IntoIter {
-		0..self.0
-	}
-}
 
 /// How many perf counters swole opened for `SWOLE_BENCH`, which the harness starts and stops
 /// around one sample of `SWOLE_ITERATIONS` calls and reads with `read()`.
@@ -383,10 +342,10 @@ fn run() -> Result<(), String> {
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
 		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
 		if watched {
-			time_sample(sampler.as_mut(), 1);
+			time_sample(&name, sampler.as_mut(), 1)?;
 		}
 		recorded::reset();
-		sampler.count(&meter, entry);
+		sampler.count(&meter, entry).map_err(|err| format!("{name}: {err}"))?;
 		let values = recorded::values();
 		let self_timed = sampler.self_timed();
 		drop(sampler);
@@ -503,10 +462,10 @@ fn open(count: u64, every_thread: bool) -> Result<Counters, String> {
 fn count(name: &str, case: __private::Case, counters: Counters, iterations: u64, quiet: bool) -> Result<(), String> {
 	use std::sync::atomic::Ordering::Relaxed;
 	let (throughput, mut sampler) = case.prepare().build(name)?;
-	time_sample(sampler.as_mut(), 1);
+	time_sample(name, sampler.as_mut(), 1)?;
 	let mut batch = 1;
 	loop {
-		time_sample(sampler.as_mut(), batch);
+		time_sample(name, sampler.as_mut(), batch)?;
 		if batch >= iterations {
 			break;
 		}
@@ -514,8 +473,9 @@ fn count(name: &str, case: __private::Case, counters: Counters, iterations: u64,
 	}
 	let before = Activity::now()?;
 	__private::PROFILING.store(true, Relaxed);
-	time_sample(sampler.as_mut(), iterations);
+	let result = time_sample(name, sampler.as_mut(), iterations);
 	__private::PROFILING.store(false, Relaxed);
+	result?;
 	let threaded = Activity::now()?.ran_since(&before);
 	let self_timed = sampler.self_timed();
 	drop(sampler);
@@ -707,9 +667,9 @@ fn number(key: &str) -> Result<Option<u64>, String> {
 }
 
 /// Measures one timed sample with fresh recorded counts, even when the caller discards them.
-fn time_sample(sampler: &mut dyn __private::Sampler, iterations: u64) -> u64 {
+fn time_sample(name: &str, sampler: &mut dyn __private::Sampler, iterations: u64) -> Result<u64, String> {
 	recorded::reset();
-	sampler.time(iterations)
+	sampler.time(iterations).map_err(|err| format!("{name}: {err}"))
 }
 
 /// Times `sampler` once for each line of `commands`, an iteration count, printing each sample's
@@ -736,7 +696,7 @@ fn serve(
 		let before = (watch_threads && !reported_threaded).then(Activity::now).transpose()?;
 		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
-		let nanos = time_sample(sampler.as_mut(), iterations);
+		let nanos = time_sample(name, sampler.as_mut(), iterations)?;
 		let values = recorded::values();
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		// What the process used, and over how long, goes before the sample's line, which ends what
@@ -973,14 +933,16 @@ pub mod __private {
 		pub const INPUT_DROP: Self = Self(1 << 3);
 		pub const OUTPUT_DROP: Self = Self(1 << 4);
 		pub const INPUT_CLONE: Self = Self(1 << 5);
+		pub const EACH: Self = Self(1 << 6);
 
-		const ALL: [(Self, &'static str); 6] = [
+		const ALL: [(Self, &'static str); 7] = [
 			(Self::SETUP, "setup"),
 			(Self::BEFORE, "before"),
 			(Self::AFTER, "after"),
 			(Self::INPUT_DROP, "input_drop"),
 			(Self::OUTPUT_DROP, "output_drop"),
 			(Self::INPUT_CLONE, "input_clone"),
+			(Self::EACH, "each"),
 		];
 
 		pub const fn is_empty(self) -> bool {
@@ -1030,9 +992,9 @@ pub mod __private {
 	/// A case set up, which runs its benchmark once counted or many times timed.
 	pub trait Sampler {
 		/// Calls the benchmark at `entry` once between the meter's requests.
-		fn count(&mut self, meter: &Meter, entry: usize);
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String>;
 		/// Calls the benchmark `iterations` times, returning the nanoseconds its timed part took.
-		fn time(&mut self, iterations: u64) -> u64;
+		fn time(&mut self, iterations: u64) -> Result<u64, String>;
 		/// Whether the benchmark returns its own time, rather than its calls' wall clock.
 		fn self_timed(&self) -> bool {
 			self.window() == Window::Own
@@ -1045,6 +1007,8 @@ pub mod __private {
 	/// Natively each request is an instruction sequence that does nothing.
 	pub struct Meter {
 		name: CString,
+		/// Allocate the counted call's tally before opening the setup heap window.
+		ran: std::sync::Arc<std::sync::atomic::AtomicU64>,
 		/// The allocation interposer, when the meter has it count over each call.
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
@@ -1102,6 +1066,7 @@ pub mod __private {
 			});
 			Ok(Self {
 				name,
+				ran: Default::default(),
 				heap: None,
 				#[cfg(unix)]
 				setup: std::cell::Cell::new(None),
@@ -1281,16 +1246,33 @@ pub mod __private {
 		elapsed
 	}
 
-	/// What a benchmark that times itself returns, with a profile's events running around it,
-	/// which cannot start with its clock.
-	#[inline(always)]
-	fn own(call: impl FnOnce() -> Duration) -> u64 {
-		crate::recorded::open();
-		profile(true);
-		let elapsed = call();
-		profile(false);
-		crate::recorded::close();
-		nanos(elapsed)
+	/// A self-timed count still brackets the whole call. Verify only after stopping the meter.
+	fn count_own(meter: &Meter, entry: usize, call: impl FnOnce(Iterations) -> Duration) -> Result<(), String> {
+		let elapsed = Iterations::verify(&meter.ran, 1, |iterations| {
+			meter.start_fn(entry);
+			let elapsed = black_box(call(iterations));
+			meter.stop();
+			elapsed
+		})?;
+		// SwoleSim advances on every clock read. A native count or warm-up may finish
+		// within one tick. The runner rejects zero in every sample it keeps.
+		if elapsed.is_zero() && crate::swolesim() {
+			return Err("a self-timed benchmark returned Duration::ZERO".to_owned());
+		}
+		Ok(())
+	}
+
+	/// A profile's events run around the benchmark, since they cannot start with its clock.
+	fn own(iterations: u64, call: impl FnOnce(Iterations) -> Duration) -> Result<u64, String> {
+		Iterations::verify(&Default::default(), iterations, |iterations| {
+			crate::recorded::open();
+			profile(true);
+			let elapsed = call(iterations);
+			profile(false);
+			crate::recorded::close();
+			elapsed
+		})
+		.map(nanos)
 	}
 
 	/// The nanoseconds in `elapsed`, as a sample reports them.
@@ -1338,6 +1320,37 @@ pub mod __private {
 		elapsed
 	}
 
+	/// One monomorphized closure over both prepare and call. A separate FnMut for prepare
+	/// could not return a different borrow of the input on each invocation.
+	pub fn per_call<I: 'static>(input: I, call: impl FnMut(&mut I, Measure) -> Duration + 'static) -> Box<dyn Sampler> {
+		struct Each<I, F> {
+			input: I,
+			call: F,
+		}
+
+		impl<I, F: FnMut(&mut I, Measure) -> Duration> Sampler for Each<I, F> {
+			fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
+				(self.call)(&mut self.input, Measure::Count(meter, entry));
+				Ok(())
+			}
+
+			fn time(&mut self, iterations: u64) -> Result<u64, String> {
+				let measure = if profiling() { Measure::Profile } else { Measure::Time };
+				let mut total = Duration::ZERO;
+				for _ in 0..iterations {
+					total += (self.call)(&mut self.input, measure);
+				}
+				Ok(nanos(total))
+			}
+
+			fn window(&self) -> Window {
+				Window::Call(CallReasons::EACH)
+			}
+		}
+
+		Box::new(Each { input, call })
+	}
+
 	/// A call with no setup or cloning between iterations.
 	trait Repeat {
 		type Output;
@@ -1363,8 +1376,9 @@ pub mod __private {
 	}
 
 	impl<T: Repeat> Sampler for T {
-		fn count(&mut self, meter: &Meter, entry: usize) {
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
 			Measure::Count(meter, entry).run(self.calls());
+			Ok(())
 		}
 
 		fn window(&self) -> Window {
@@ -1375,12 +1389,12 @@ pub mod __private {
 			}
 		}
 
-		fn time(&mut self, iterations: u64) -> u64 {
-			if profiling() {
+		fn time(&mut self, iterations: u64) -> Result<u64, String> {
+			Ok(if profiling() {
 				self.timed::<true>(iterations)
 			} else {
 				self.timed::<false>(iterations)
-			}
+			})
 		}
 	}
 
@@ -1419,9 +1433,10 @@ pub mod __private {
 	}
 
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
-		fn count(&mut self, meter: &Meter, entry: usize) {
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
 			let input = (self.make)();
 			Measure::Count(meter, entry).run(|| (self.call)(input));
+			Ok(())
 		}
 
 		fn window(&self) -> Window {
@@ -1432,12 +1447,12 @@ pub mod __private {
 			)
 		}
 
-		fn time(&mut self, iterations: u64) -> u64 {
-			if profiling() {
+		fn time(&mut self, iterations: u64) -> Result<u64, String> {
+			Ok(if profiling() {
 				self.timed::<true>(iterations)
 			} else {
 				self.timed::<false>(iterations)
-			}
+			})
 		}
 	}
 
@@ -1475,8 +1490,9 @@ pub mod __private {
 	type Step<I> = Box<dyn FnMut(&mut I)>;
 
 	impl<I, F: FnMut(&mut I), M: FnMut(&mut I, Measure) -> Duration> Sampler for Kept<I, F, M> {
-		fn count(&mut self, meter: &Meter, entry: usize) {
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
 			self.once(Measure::Count(meter, entry));
+			Ok(())
 		}
 
 		fn window(&self) -> Window {
@@ -1491,12 +1507,12 @@ pub mod __private {
 			}
 		}
 
-		fn time(&mut self, iterations: u64) -> u64 {
-			if profiling() {
+		fn time(&mut self, iterations: u64) -> Result<u64, String> {
+			Ok(if profiling() {
 				self.timed::<true>(iterations)
 			} else {
 				self.timed::<false>(iterations)
-			}
+			})
 		}
 	}
 
@@ -1543,16 +1559,14 @@ pub mod __private {
 	}
 
 	impl<I, M: FnMut() -> I, F: FnMut(I, Iterations) -> Duration> Sampler for FreshTimed<M, F> {
-		fn count(&mut self, meter: &Meter, entry: usize) {
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
 			let input = (self.make)();
-			meter.start_fn(entry);
-			black_box((self.call)(input, Iterations(1)));
-			meter.stop();
+			count_own(meter, entry, |iterations| (self.call)(input, iterations))
 		}
 
-		fn time(&mut self, iterations: u64) -> u64 {
+		fn time(&mut self, iterations: u64) -> Result<u64, String> {
 			let input = (self.make)();
-			own(|| (self.call)(input, Iterations(iterations)))
+			own(iterations, |iterations| (self.call)(input, iterations))
 		}
 
 		fn window(&self) -> Window {
@@ -1568,14 +1582,12 @@ pub mod __private {
 	}
 
 	impl<I, F: FnMut(&mut I, Iterations) -> Duration> Sampler for KeptTimed<I, F> {
-		fn count(&mut self, meter: &Meter, entry: usize) {
-			meter.start_fn(entry);
-			black_box((self.call)(&mut self.input, Iterations(1)));
-			meter.stop();
+		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
+			count_own(meter, entry, |iterations| (self.call)(&mut self.input, iterations))
 		}
 
-		fn time(&mut self, iterations: u64) -> u64 {
-			own(|| (self.call)(&mut self.input, Iterations(iterations)))
+		fn time(&mut self, iterations: u64) -> Result<u64, String> {
+			own(iterations, |iterations| (self.call)(&mut self.input, iterations))
 		}
 
 		fn window(&self) -> Window {
@@ -2040,10 +2052,10 @@ mod tests {
 			},
 		);
 		// An output to drop, so each call's input is built before it, and its output dropped after.
-		sampler.time(2);
+		sampler.time(2).unwrap();
 		assert_eq!(*log.borrow(), ["make", "call", "drop", "make", "call", "drop"]);
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", false).unwrap(), 0);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		assert_eq!(*log.borrow(), ["make", "call", "drop"]);
 
 		// Setup still runs just before each call, since it may reset what the call reads.
@@ -2060,7 +2072,7 @@ mod tests {
 				n
 			},
 		);
-		sampler.time(2);
+		sampler.time(2).unwrap();
 		assert_eq!(*log.borrow(), ["make", "call", "make", "call"]);
 	}
 
@@ -2079,11 +2091,11 @@ mod tests {
 			step(move |_: &mut u64| before.borrow_mut().push("before")),
 			step(move |_: &mut u64| after.borrow_mut().push("after")),
 		);
-		sampler.time(2);
+		sampler.time(2).unwrap();
 		let each = ["before", "call", "drop", "after"];
 		assert_eq!(*log.borrow(), [each, each].concat());
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", false).unwrap(), 0);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		assert_eq!(*log.borrow(), each);
 
 		// Without steps, every output still drops before the next call, so a guard it holds never
@@ -2099,7 +2111,7 @@ mod tests {
 			None,
 			None,
 		);
-		sampler.time(2);
+		sampler.time(2).unwrap();
 		assert_eq!(*log.borrow(), ["call", "drop", "call", "drop"]);
 	}
 
@@ -2108,14 +2120,14 @@ mod tests {
 		let _serial = serial();
 		let mut sampler = kept_timed(0u64, |runs: &mut u64, iterations: Iterations| {
 			*runs += 1;
-			Duration::from_nanos(iterations.into_iter().map(|i| i + 1).sum())
+			Duration::from_nanos(iterations.map(|i| i + 1).sum())
 		});
-		assert_eq!(sampler.time(3), 6);
+		assert_eq!(sampler.time(3).unwrap(), 6);
 		let mut sampler = fresh_timed(
 			|| 7u64,
-			|seven: u64, iterations: Iterations| Duration::from_nanos(seven * iterations.get()),
+			|seven: u64, iterations: Iterations| Duration::from_nanos(seven * iterations.count() as u64),
 		);
-		assert_eq!(sampler.time(2), 14);
+		assert_eq!(sampler.time(2).unwrap(), 14);
 	}
 
 	#[test]
@@ -2129,7 +2141,7 @@ mod tests {
 		let _serial = serial();
 		let mut out = Vec::new();
 		let sampler = kept_timed((), |_: &mut (), iterations: Iterations| {
-			Duration::from_nanos(10 * iterations.get())
+			Duration::from_nanos(10 * iterations.count() as u64)
 		});
 		let throughput = format!("\n{THROUGHPUT}bytes 8 a");
 		serve("a", sampler, throughput, "1\n4\n".as_bytes(), &mut out, false).unwrap();
@@ -2198,7 +2210,7 @@ mod tests {
 		recorded::forgive();
 		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
 		recorded::reset();
-		sampler.count(&Meter::new("a", false).unwrap(), 0);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		assert!(
 			recorded::values()
 				.iter()
@@ -2206,7 +2218,7 @@ mod tests {
 		);
 		// A counter registered before, but added to by no call since, is no later benchmark's.
 		recorded::reset();
-		nothing().count(&Meter::new("b", false).unwrap(), 0);
+		nothing().count(&Meter::new("b", false).unwrap(), 0).unwrap();
 		assert!(recorded::values().is_empty());
 		recorded::check().unwrap();
 
@@ -2243,7 +2255,7 @@ mod tests {
 		);
 		// A benchmark that times itself records over its own iterations.
 		let sampler = kept_timed((), |_: &mut (), iterations: Iterations| {
-			TURNS.add(iterations.get());
+			TURNS.add(iterations.count() as u64);
 			Duration::from_nanos(1)
 		});
 		let mut out = Vec::new();
@@ -2262,7 +2274,7 @@ mod tests {
 		let mut sampler = kept((), |_: &mut ()| TOTAL.add(1 << 63), None, None);
 		// Keeping the sampler through calibration must still give each sample its own total.
 		for _ in 0..2 {
-			time_sample(sampler.as_mut(), 1);
+			time_sample("a", sampler.as_mut(), 1).unwrap();
 			recorded::check().unwrap();
 		}
 		let mut out = Vec::new();
@@ -2314,9 +2326,9 @@ mod tests {
 
 		// Between samples, which no call covers.
 		let mut sampler = nothing();
-		sampler.time(1);
+		sampler.time(1).unwrap();
 		BETWEEN.add(1);
-		sampler.time(1);
+		sampler.time(1).unwrap();
 		outside("test_between", recorded::check().unwrap_err());
 
 		// From a thread its call started, which adds once the call has returned.
@@ -2335,7 +2347,7 @@ mod tests {
 			None,
 			None,
 		);
-		sampler.count(&Meter::new("a", false).unwrap(), 0);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		recorded::check().unwrap();
 		go.send(()).unwrap();
 		worker.borrow_mut().take().unwrap().join().unwrap();
@@ -2365,7 +2377,7 @@ mod tests {
 				SECOND.add(1);
 			},
 		);
-		sampler.count(&Meter::new("a", false).unwrap(), 0);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		assert_eq!(
 			recorded::check().unwrap_err(),
 			"two swole::Counters are named test_twice"

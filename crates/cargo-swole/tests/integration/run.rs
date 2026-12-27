@@ -1452,6 +1452,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 			"inner::nested[bc]",
 			"logged",
 			"parsed",
+			"prepared[1000]",
 			"seeded[1]",
 			"sized[1000]",
 			"sized[2000]",
@@ -1501,6 +1502,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	near("generic[4000]", alone);
 	near("word[word]", alone);
 	near("stepped", alone);
+	near("prepared[1000]", alone);
 	near("timed", alone);
 	near("inner::nested[a]", alone);
 	near("inner::nested[bc]", alone);
@@ -3660,6 +3662,82 @@ fn swole(dir: &Path, args: &[&str]) -> Output {
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap()
+}
+
+#[test]
+fn self_timed_checks_every_call_and_compares_exactly() {
+	let dir = scratch("self-timed");
+	let repo = dir.join("repo");
+	std::fs::create_dir(&repo).unwrap();
+	checkout(&repo);
+	let source = repo.join("a/benches/x.rs");
+	let base = include_str!("run/self_timed.rs.in");
+	std::fs::write(&source, base).unwrap();
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	std::fs::write(&source, base.replace("0..1000", "0..2000")).unwrap();
+	let report = dir.join("report.json");
+	let list = dir.join("names");
+	let run = |name: &str, args: &[&str]| {
+		std::fs::write(&list, format!("a/benches/x.rs::{name}\n")).unwrap();
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.arg("--benchmarks")
+			.arg(&list)
+			.arg("--report")
+			.arg(&report)
+			.current_dir(&repo)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.output()
+			.unwrap()
+	};
+	for mode in ["sim", "bench"] {
+		let zero = if mode == "sim" {
+			"returned Duration::ZERO"
+		} else {
+			"iterations took no time"
+		};
+		for (name, error) in [
+			("ignored", "expected 1 iterations, ran 0"),
+			("short", "expected 1 iterations, ran 0"),
+			("zero", zero),
+		] {
+			let out = run(name, &[mode]);
+			let err = String::from_utf8_lossy(&out.stderr);
+			assert!(!out.status.success() && err.contains(error), "{mode} {name}: {err}");
+			assert!(!report.exists(), "{mode} reported an invalid time");
+		}
+	}
+	let out = run("coarse", &["bench"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let out = run("single[1]", &["sim", "HEAD"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let table = String::from_utf8(out.stdout).unwrap();
+	let name = "a/benches/x.rs::single[1]";
+	let row = table
+		.lines()
+		.find(|line| line.starts_with(&format!("| {name} |")))
+		.unwrap();
+	assert!(
+		row.contains(" | +") && !row.contains('~') && !row.contains("spread"),
+		"{row}"
+	);
+	assert!(table.contains("each count spans the whole call"), "{table}");
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+	let entry = &report["benchmarks"][name];
+	assert_eq!(entry["self_timed"], true);
+	for side in ["base", "head"] {
+		let instructions = &entry[side]["instructions"];
+		assert!(
+			instructions["value"].is_number() && instructions.get("lower").is_none(),
+			"{entry}"
+		);
+		assert_eq!(entry[side]["setup_bytes"]["value"], 0, "{entry}");
+	}
+	assert!(entry["head"]["instructions"]["value"].as_u64() > entry["base"]["instructions"]["value"].as_u64());
 }
 
 /// The benchmark target `x`'s executable in the checkout `dir`.

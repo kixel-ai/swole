@@ -578,6 +578,37 @@ fn fails_on_a_read_of_the_host_inside_the_measured_call() {
 	}
 }
 
+#[test]
+fn inspects_just_the_call_with_a_borrowed_step() {
+	let dir = scratch("inspect-each");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::write(repo.join("benches/loops.rs"), include_str!("inspect/each.rs.in")).unwrap();
+	commit_base(&repo);
+	for args in [
+		&["inspect", "body"][..],
+		&["inspect", "moved"],
+		&["inspect", "--native", "body"],
+	] {
+		let result = swole(&dir).args(args).output().unwrap();
+		let err = String::from_utf8_lossy(&result.stderr);
+		if !result.status.success()
+			&& args.contains(&"--native")
+			&& err.contains("swole: swole inspect --native samples ")
+		{
+			eprintln!("this host takes no precise samples: {err}");
+			continue;
+		}
+		assert!(result.status.success(), "{err}");
+		let out = String::from_utf8(result.stdout).unwrap();
+		assert!(out.contains(&format!("| loops::{} |", args.last().unwrap())), "{out}");
+		assert!(!out.contains("| loops::outside |"), "{out}");
+		if args.contains(&"--native") {
+			assert!(out.contains("Its clock brackets each call alone"), "{out}");
+		}
+	}
+}
+
 /// A benchmark target whose loop stalls on a dependent 64-bit divide among dependent adds.
 const DIVIDE: &str = "use std::hint::black_box;\n\
                       use swole::bench;\n\

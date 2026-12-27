@@ -138,6 +138,7 @@ fn times_each_harness_benchmark() {
 			"inner::nested[bc]",
 			"logged",
 			"parsed",
+			"prepared[1000]",
 			"seeded[1]",
 			"sized[1000]",
 			"sized[2000]",
@@ -155,6 +156,8 @@ fn times_each_harness_benchmark() {
 	let time = |name: &str| times.iter().find(|(n, _)| n == &format!("{file}{name}")).unwrap().1;
 	// Eight times the spins, which no load makes look like under twice.
 	assert!(time("unstable[8000]") > 2.0 * time("unstable[1000]"), "{times:?}");
+	// Neither million-spin step belongs to the thousand-spin call.
+	assert!(time("prepared[1000]") < time("unstable[8000]"), "{times:?}");
 	let stdout = String::from_utf8(out.stdout).unwrap();
 	// The fingerprint leads stdout on the table's own stream, as a paragraph of its own.
 	let (fingerprint, table) = stdout.split_once("\n\n").unwrap();
@@ -202,7 +205,7 @@ fn times_each_harness_benchmark() {
 	}
 	// How busy a sample kept the CPUs only where one clock times the whole sample: a step between
 	// calls, or a benchmark's own timer, leaves the sample wider than its time.
-	for name in ["stepped", "timed"] {
+	for name in ["stepped", "prepared[1000]", "timed"] {
 		assert!(head(name)["CPUs busy"].is_null(), "{name}: {}", head(name));
 	}
 	// A benchmark that sleeps through its calls waits off the CPU, and one that spins does not.
@@ -257,6 +260,10 @@ fn times_each_harness_benchmark() {
 		serde_json::json!({"head": {"window": "call", "reasons": ["before", "after"]}})
 	);
 	assert_eq!(row("timed")["windows"], serde_json::json!({"head": {"window": "own"}}));
+	assert_eq!(
+		row("prepared[1000]")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["each"]}})
+	);
 	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
 	let capabilities = &report["capabilities"];
 	assert_eq!(capabilities["schema_version"], 4, "{capabilities}");
@@ -357,6 +364,8 @@ fn times_each_harness_benchmark() {
 		let instructions = head("alone")["instructions:u"]["value"].as_f64().unwrap();
 		assert!((3600.0..4400.0).contains(&instructions), "{instructions}");
 		let unstable = head("unstable[8000]")["instructions:u"]["value"].as_f64().unwrap();
+		// The profiling bracket used by inspect --native must leave out both long steps.
+		assert!(head("prepared[1000]")["instructions:u"]["value"].as_f64().unwrap() < unstable);
 		assert!(
 			(7.5..8.5).contains(&(unstable / instructions)),
 			"{unstable} {instructions}"
@@ -427,9 +436,9 @@ fn timer_cases(wall: &str, own: &str, only: &str, millis: u64) -> String {
 		     for _ in iterations {{ TIMER.add(7); black_box(spin(1000)); total += Duration::from_millis({millis}); }}\n\
 		     total\n\
 		 }}\n\
-		 #[bench] fn {own}(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
-		 #[bench] fn own_to_own(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
-		 #[bench] fn {only}(iterations: Iterations) -> Duration {{ own(iterations) }}\n"
+		 #[bench(self_timed)] fn {own}(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench(self_timed)] fn own_to_own(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench(self_timed)] fn {only}(iterations: Iterations) -> Duration {{ own(iterations) }}\n"
 	)
 }
 
@@ -499,15 +508,15 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 			launches.set_len(n + 1).unwrap();
 			if n % 16 < 8 { 1000 } else { 1158 }
 		}
-		#[bench(setup = layout)]
+		#[bench(setup = layout, self_timed)]
 		fn aa(micros: &mut u64, iterations: Iterations) -> Duration {
-			Duration::from_micros(*micros * iterations.get())
+			Duration::from_micros(*micros * iterations.count() as u64)
 		}
 
-		#[bench]
+		#[bench(self_timed)]
 		fn control(iterations: Iterations) -> Duration {
 			let micros = if std::path::Path::new("slower").exists() { 1030 } else { 1000 };
-			Duration::from_micros(micros * iterations.get())
+			Duration::from_micros(micros * iterations.count() as u64)
 		}
 		fn main() { swole::main(); }
 	"#,

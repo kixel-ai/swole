@@ -9,7 +9,11 @@ specifies the formats.
 ````markdown
 ## Performance work
 
-Benchmarks are `#[bench]` functions run by `swole`. Measure before and after every change:
+Benchmarks are `#[bench]` functions run by `swole`. Use `#[bench(setup = make, each = prepare)]`
+for a fresh input that borrows from long-lived state. Take it by reference to exclude both
+preparation and drop from the measurement. Use `#[bench(self_timed)]` only for your own clock,
+consume every `swole::Iterations` index (including all worker shares from `split`), and return
+the total nonzero duration. Measure before and after every change:
 
 1. `swole doctor --json` once per host. `degraded` names each check that limits a mode; that
    check's entry in `checks` lists the commands that grant it under `fix`. Ask before running
@@ -78,4 +82,5 @@ alone.
 | functions table | `(not in base)` | code the change added to the hot path |
 | sites table | `demo::fields` → `…` | the workspace function whose allocations changed, and what it called |
 | any value | `~` | sampled across runs because other threads ran: compare by spread, not as an exact count |
+| `sim --report` | `self_timed: true` | counts the whole call, including work outside its own timer. Single-threaded comparisons remain exact. Use `each` to narrow the window and enable `inspect --native`. |
 | `--report` | `findings` | standalone runs only: where to look first, with `severity` and `evidence` |

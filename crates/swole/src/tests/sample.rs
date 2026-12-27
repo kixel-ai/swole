@@ -103,7 +103,7 @@ fn samples_use_constant_storage_and_call_once_per_iteration() {
 			assert_eq!(sampler.window(), Window::Sample, "{name}");
 		}
 		let before = ALLOCATIONS.get();
-		time_sample(sampler.as_mut(), ITERATIONS);
+		time_sample(name, sampler.as_mut(), ITERATIONS).unwrap();
 		assert_eq!(ALLOCATIONS.get(), before, "{name}");
 		assert_eq!(CALLS.load(Relaxed), ITERATIONS as usize, "{name}");
 		let clones = if name == "clone_only" { ITERATIONS as usize } else { 0 };
@@ -113,6 +113,6 @@ fn samples_use_constant_storage_and_call_once_per_iteration() {
 	let mut raw = argument([7u8; 256], |bytes| bytes[0]).sampler();
 	assert_eq!(raw.window(), Window::Sample);
 	let before = ALLOCATIONS.get();
-	time_sample(raw.as_mut(), ITERATIONS);
+	time_sample("raw", raw.as_mut(), ITERATIONS).unwrap();
 	assert_eq!(ALLOCATIONS.get(), before);
 }

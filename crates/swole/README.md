@@ -57,7 +57,17 @@ fn split(request: &[u8]) -> Vec<&[u8]> {
 	request.split(|&byte| byte == b' ').collect()
 }
 
-#[bench]
+// Each call gets a fresh iterator borrowing the frames set up once.
+fn prepare(frames: &[Vec<u8>]) -> std::slice::Iter<'_, Vec<u8>> {
+	frames.iter()
+}
+
+#[bench(args = [100, 16384], setup = frames, each = prepare)]
+fn lengths(frames: &mut std::slice::Iter<'_, Vec<u8>>) -> usize {
+	frames.map(Vec::len).sum()
+}
+
+#[bench(self_timed)]
 fn checksum(iterations: Iterations) -> Duration {
 	let payload = [1_u8; 1024];
 	let start = Instant::now();
@@ -105,6 +115,13 @@ the count. `swole bench` times many calls in samples. A benchmark takes at most 
   closure. It takes the case's argument if you specified `args`. Borrow its result with `&`
   or `&mut` to reuse one input across calls. Mutations carry over to the next call. Take the
   result by value to build a fresh input just before every call.
+- `setup = <function>, each = <path>` keeps the setup across all calls. Before every call,
+  including warm-up, `each` receives `&mut Setup` or `&Setup` and returns the input to that
+  call. It can own the input or borrow from setup, as `prepare` does above. Take it by
+  `&` or `&mut` to leave both preparation and destruction outside the count, clock, and
+  native profile. The harness drops the output first, then the prepared input. Taking
+  the input by value transfers ownership to the benchmark. Return the value to defer
+  its drop. Use `each` without `before`, `after`, or `self_timed`.
 
 For borrowed inputs, use `before = <function>` or `after = <function>` to run a step outside
 the measurement before or after each call. The step takes the same kind of reference as the
@@ -113,8 +130,9 @@ benchmark and returns nothing. In the example, a closure empties the buffer befo
 
 Return the result you want to keep the optimizer from discarding. The harness passes the
 input and return value through `black_box` and calls the function through an opaque pointer.
-The result can own its data or, as in `split`, borrow from the input `setup` built. To
-borrow, name the result's type. An `impl Trait` result of a function that borrows its input
+The result can own its data or, as in `split`, borrow from the input `setup` built.
+With `each`, it can borrow the prepared input. Name a borrowing result's type.
+An `impl Trait` result of a function that borrows its input
 must own its data, and edition 2024 needs `+ use<>` on it to say so. The harness drops the
 result after measurement and before the next call, so returning a guard releases it in time
 for the next call. Use `swole::black_box` inside the function for intermediate results that
@@ -135,7 +153,7 @@ and marks it `~`. Use a multithreaded runtime when concurrency is part of the wo
 ## Timing windows
 
 By default, `swole bench` times a whole sample of calls together
-(`Window::Sample`). It times each call separately (`Window::Call`) when you use `before`
+(`Window::Sample`). It times each call separately (`Window::Call`) when you use `each`, `before`
 or `after`, take a `setup` result by value, pass a non-`Copy` argument without `setup`, or
 return a value that needs dropping. That keeps setup, steps, cloning, and destruction of
 the returned value outside the timer. Dropping an input inside your function still counts.
@@ -148,12 +166,40 @@ when the windows differ or when a per-call time is too short for the host clock'
 
 ### Timing your own loop
 
-To measure a different interval, such as a server's busy time, take `Iterations` as the last
-parameter after any input. Loop over it and return the total `std::time::Duration`, as
-`checksum` does above. Handle any steps between iterations yourself. `swole bench --out`
-records nanoseconds per iteration in `own time (<host>)`. When only one side times itself,
-the two sides run independently. `sim` passes one iteration and counts the entire function,
-including any work outside your timer.
+Use `#[bench(self_timed)]` for a measure such as a server's busy time. Take `swole::Iterations`
+last, after any input. Return the **total** `std::time::Duration` for all iterations,
+as `checksum` does above. Combine `self_timed` with `args`, `setup`, `bytes` or `items`, and run
+any steps between iterations yourself. Rust accepts type aliases and rejects unrelated types
+with the same name.
+
+```compile_fail
+struct Iterations;
+#[swole::bench(self_timed)]
+fn wrong(_: Iterations) -> std::time::Duration { std::time::Duration::from_secs(1) }
+# fn main() {}
+```
+
+```compile_fail
+struct Duration;
+#[swole::bench(self_timed)]
+fn wrong(_: swole::Iterations) -> Duration { Duration }
+# fn main() {}
+```
+
+Run one operation per index in `for i in iterations`. Use `iterations.remaining()` to
+size a fixture. `iterations.split(workers)` divides the remaining indices into contiguous
+shares as evenly as possible. Earlier workers get one extra index each until the remainder
+is gone. A share may be empty. Consume and drop every share and wait for the workers
+before returning. Reading the count or handing work out consumes nothing. A short loop
+fails the run, including during warm-up. The harness checks indices consumed, so the
+benchmark still has to do the work and time it correctly. A zero duration fails the counted
+call in `sim` and any sample `bench` keeps. A native warm-up can take less than a clock tick.
+
+`swole bench --out` records nanoseconds per iteration in `own time (<host>)`. When only one
+side times itself, the two sides run independently. `sim` passes one iteration and counts
+the entire function, including work outside your timer. It labels that scope with
+`self_timed: true` in the report. Counts remain exact when the call runs alone.
+`inspect --native` requires a harness-timed call.
 
 ## Throughput
 
@@ -230,7 +276,7 @@ collect values locally and record once per call when possible.
 
 The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
 second counter takes the same name, or if an add lands while no call is measured: in setup, a
-`before` or `after` step, between samples, in the drop of what the call returned, or from a thread
+`before`, `after` or `each` step, between samples, in the drop of what the call returned, or from a thread
 that outlived its call. A late add that lands while a later call is measured counts toward that
 call, so gather a worker's count in the call itself, such as from the worker's stats before and
 after it.

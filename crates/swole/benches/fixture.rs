@@ -152,9 +152,35 @@ fn seeded(seed: u64) -> u64 {
 	spin(1000)
 }
 
+/// A call borrows the setup until its step drops. Both preparing and dropping cost a
+/// thousand times the call, so either would dominate if it landed inside the bracket.
+struct Step<'a>(&'a mut u64);
+
+fn prepare(state: &mut u64) -> Step<'_> {
+	assert_eq!(*state, 1000);
+	spin(1_000_000);
+	Step(state)
+}
+
+impl Drop for Step<'_> {
+	fn drop(&mut self) {
+		assert_eq!(*self.0, 0);
+		*self.0 = 1000;
+		spin(1_000_000);
+	}
+}
+
+#[bench(args = [1000], setup = same, each = prepare, items = |n| n)]
+fn prepared(step: &mut Step<'_>) -> u64 {
+	spin(std::mem::take(step.0))
+}
+
+type Runs = Iterations;
+type Elapsed = Duration;
+
 /// Counts near `alone`, called for one iteration: its clock's reads count too.
-#[bench(items = 1000)]
-fn timed(iterations: Iterations) -> Duration {
+#[bench(self_timed, items = 1000)]
+fn timed(iterations: Runs) -> Elapsed {
 	let start = Instant::now();
 	for _ in iterations {
 		black_box(spin(1000));

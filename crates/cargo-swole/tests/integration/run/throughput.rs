@@ -59,6 +59,18 @@ fn fixture() -> WithThroughput<Vec<u8>> {
 #[bench(setup = fixture)]
 fn shared(data: &[u8]) -> u64 { spin() + data.len() as u64 }
 
+fn prepare(data: &mut [u8]) -> std::slice::Iter<'_, u8> { data.iter() }
+
+#[bench(setup = fixture, each = prepare)]
+fn prepared(input: std::slice::Iter<'_, u8>) -> u64 { spin() + input.count() as u64 }
+
+#[bench(setup = fixture, self_timed)]
+fn timed(data: &[u8], runs: swole::Iterations) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    for _ in runs { std::hint::black_box(spin() + data.len() as u64); }
+    start.elapsed()
+}
+
 #[bench(setup = fixture, before = Vec::clear, after = Vec::clear)]
 fn changed(data: &mut Vec<u8>) -> u64 {
 	data.push(1);
@@ -96,6 +108,8 @@ fn main() { swole::main(); }
 		("word[abc]", "byte", 3.0),
 		("corpus[corpus]", "byte", 4096.0),
 		("shared", "item", 4.0),
+		("prepared", "item", 4.0),
+		("timed", "item", 4.0),
 		("changed", "item", 4.0),
 		("moved[3]", "item", 3.0),
 		("bytes", "byte", 6.0),
@@ -117,8 +131,11 @@ fn main() { swole::main(); }
 				Some(192.0 / amount),
 				"{name}: {head}"
 			);
-			if mode == "bench" {
-				assert_eq!(head["throughput"]["unit"], format!("{unit}s/s"));
+			if mode == "bench" && name == "timed" {
+				// The declared amount still divides counters, but an own timer needn't measure wall time.
+				assert!(head.get("throughput").is_none(), "{name}: {head}");
+			} else if mode == "bench" {
+				assert_eq!(head["throughput"]["unit"], format!("{unit}s/s"), "{name}: {head}");
 				let rate = head["throughput"]["value"].as_f64().unwrap();
 				let time = head["time"]["value"].as_f64().unwrap();
 				assert_eq!((rate * time / 1e9).round(), amount, "{name}: {head}");

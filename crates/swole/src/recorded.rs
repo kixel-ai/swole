@@ -54,7 +54,7 @@ enum Unit {
 /// ```
 ///
 /// An add fails the benchmark, naming the counter, when no call is being measured: in setup, a
-/// `before` or `after` step, between samples, or from a thread that outlived its call. Exceeding
+/// `before`, `after` or `each` step, between samples, or from a thread that outlived its call. Exceeding
 /// [`u64::MAX`] over a measurement or using a name another counter took also fails the benchmark.
 /// A late add that lands while a later call is measured counts toward that call, so gather a
 /// worker's count in the call itself.
@@ -311,7 +311,7 @@ pub(crate) fn check() -> Result<(), String> {
 		format!("the swole::Counter {name} overflowed")
 	} else {
 		format!(
-			"the swole::Counter {name} was added to while no call was measured: in setup, a before or after step, \
+			"the swole::Counter {name} was added to while no call was measured: in setup, a before, after or each step, \
 			 between samples, or from a thread that outlived its call"
 		)
 	})

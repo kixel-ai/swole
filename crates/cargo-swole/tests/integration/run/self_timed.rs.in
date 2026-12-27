@@ -1,0 +1,49 @@
+use std::time::Duration as Elapsed;
+use swole::{bench, Iterations as Runs};
+
+// An unrelated Iterations is just an ordinary input.
+struct Iterations(u64);
+fn setup(n: u64) -> Iterations { Iterations(n) }
+
+#[bench(args = [1], setup = setup)]
+fn ordinary(input: Iterations) -> u64 { input.0 }
+
+#[bench(self_timed, args = [1], setup = setup, bytes = |n| n)]
+fn single(input: &Iterations, runs: Runs) -> Elapsed {
+	for _ in runs {
+		for i in 0..1000 {
+			std::hint::black_box(input.0 + i);
+		}
+	}
+	Elapsed::from_nanos(1)
+}
+
+#[bench(self_timed)]
+fn ignored(_: Runs) -> Elapsed { Elapsed::from_nanos(1) }
+
+// Warm-up succeeds. Only the counted call or next timed sample is short.
+fn first() -> bool { true }
+
+#[bench(setup = first, self_timed)]
+fn short(first: &mut bool, runs: Runs) -> Elapsed {
+	if std::mem::take(first) {
+		for _ in runs {}
+	}
+	Elapsed::from_nanos(1)
+}
+
+#[bench(self_timed)]
+fn zero(runs: Runs) -> Elapsed {
+	for i in runs { swole::black_box(i); }
+	Elapsed::ZERO
+}
+
+// A single iteration is shorter than a clock tick. Calibration can measure a batch.
+#[bench(self_timed)]
+fn coarse(runs: Runs) -> Elapsed {
+	let ticks = runs.remaining() / 2;
+	for i in runs { swole::black_box(i); }
+	Elapsed::from_nanos(ticks)
+}
+
+fn main() { swole::main(); }

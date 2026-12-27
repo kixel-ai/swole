@@ -1539,16 +1539,18 @@ pub(crate) enum CallReason {
 	InputDrop,
 	OutputDrop,
 	InputClone,
+	Each,
 }
 
 impl CallReason {
-	const ALL: [(Self, u8, &'static str); 6] = [
+	const ALL: [(Self, u8, &'static str); 7] = [
 		(Self::Setup, 1 << 0, "setup"),
 		(Self::Before, 1 << 1, "before"),
 		(Self::After, 1 << 2, "after"),
 		(Self::InputDrop, 1 << 3, "input_drop"),
 		(Self::OutputDrop, 1 << 4, "output_drop"),
 		(Self::InputClone, 1 << 5, "input_clone"),
+		(Self::Each, 1 << 6, "each"),
 	];
 
 	fn bit(self) -> u8 {

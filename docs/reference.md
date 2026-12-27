@@ -21,6 +21,28 @@ swole has an allocation interposer (not on Windows or aarch64 Linux).
 
 Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md).
 
+Use `#[bench(setup = make, each = prepare)]` to give each call a fresh input that can
+borrow from a setup built once. The harness passes the setup to `prepare` by mutable or
+shared reference, then measures the benchmark. With a borrowed input it drops the output
+and then the input after measurement, before preparing the next call. By value, the
+benchmark owns the input and any drop inside the benchmark counts. This per-call window
+applies to `sim`, the clock and hardware counters in `bench`, and both forms of `inspect`.
+A sample's process usage still covers all its steps. `each` requires `setup` and excludes
+`before`, `after` and `self_timed`.
+
+Use `#[bench(self_timed)]` for a benchmark that takes `swole::Iterations` last and returns
+the total `std::time::Duration` it timed. It may declare `args`, `setup`, `bytes` or `items`.
+The harness rejects incomplete iteration consumption on every call, including warm-up.
+`sim` rejects a zero duration in the counted call. `bench` rejects it in every sample it
+keeps, allowing calibration to grow a batch past one tick of the host clock.
+Reading `remaining()` or splitting the work with `split(workers)`
+consumes no indices. Workers must consume and drop their shares before the call returns.
+`sim` requests one iteration and counts the whole call, as do the allocation pass and
+the hardware counters over their respective calls. The report's `self_timed: true` and
+the note under the table describe this wider scope. A single-threaded `sim` count and
+its comparison remain exact. Only other threads running alongside it make it sampled.
+`inspect --native` refuses self-timed benchmarks because it cannot see their clock boundaries.
+
 Three crates:
 
 - [`swole`](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md), the harness a benchmark target puts in its `[dev-dependencies]`;
@@ -1064,7 +1086,7 @@ A paired comparison withholds a directional verdict and marks the change `unreso
 
 - **Mixed timing windows**: one side timed per-`sample` (one clock bracket around `iterations`
   calls) and the other timed per-`call` (one clock bracket per individual call). Per-call timing
-  applies when the benchmark returns a value that needs dropping, has `before` or `after` hooks,
+  applies when the benchmark returns a value that needs dropping, uses `each`, `before` or `after`,
   takes a setup result by value, or takes an argument that needs cloning. The extra clock reads
   prevent a directional verdict even well above clock resolution.
 - **Short per-call window near clock resolution**: both sides timed per-`call` and either side's
@@ -1449,6 +1471,9 @@ The harness accepts only Cargo's `--bench` and `--quiet` arguments. It starts ea
 stdout records on a fresh line, even if the benchmark left a line unfinished. A case name
 can contain spaces and always occupies the rest of its line.
 
+Protocol 2 introduced timing windows. Protocol 3 adds `swole window call each` for
+per-call preparation and includes the aggregation and unit in each `swole recorded` line.
+
 ### Listing and selection
 
 The runner sets `SWOLE_PROTOCOL` to its protocol number (currently `3`) and selects one
@@ -1487,7 +1512,7 @@ runner and harness revision on both sides, even within an unreleased protocol ve
 | Record | What the clock covers |
 | --- | --- |
 | `swole window sample` | All calls in a sample together |
-| `swole window call <reasons>` | Each call separately, with comma-separated reasons from `setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone` |
+| `swole window call <reasons>` | Each call separately, with comma-separated reasons from `setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`, `each` |
 | `swole window own` | The duration the benchmark returns for its loop |
 
 Linux reports the process's mapped libc identity once as `swole libc <record>`. After any
@@ -1691,7 +1716,7 @@ run without `<base>` each benchmark's [hot functions](#hot-functions) as `functi
 the top-level `clock_resolution_ns` records the host monotonic clock's probed tick resolution in
 nanoseconds, and each side's `time` is the duration it measured. The benchmark's `windows` object records each measured
 side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
-`setup`, `before`, `after`, `input_drop`, `output_drop`, and `input_clone`, or `{"window":"own"}`) on every
+`setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`, and `each`, or `{"window":"own"}`) on every
 standalone and paired row. Both `sample` and `call` use the wall clock. Only `own` uses the
 duration returned by the benchmark. Use `change` for the timing comparison and its raw 95% interval,
 which are available when both sides use the same kind of timer, and its `verdict` for whether

@@ -28,10 +28,6 @@ Implementation guidance:
 - Streamline `docs/agent-workflow.md` so it links to `skills/swole/SKILL.md` / `swole skill` rather than maintaining a drifting duplicate playbook.
 - Add integration tests verifying `swole skill` prints the embedded `SKILL.md` verbatim, exits 0, and `cargo package --list -p cargo-swole` includes the skill file cleanly.
 
-## Required
-
-- [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md) - settles `each = prepare` and `#[bench(self_timed)]` documented in `SKILL.md`
-
 ## Related
 
 - [announce-swole](/quest/m2/announce-swole.md)

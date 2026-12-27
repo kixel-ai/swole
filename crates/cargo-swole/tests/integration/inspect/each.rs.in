@@ -1,0 +1,42 @@
+use std::hint::black_box;
+
+fn setup() -> u64 { 1 }
+
+struct Step<'a>(&'a mut u64);
+
+#[inline(never)]
+fn outside(state: &mut u64) {
+	for _ in 0..100_000 {
+		*state = black_box(state.wrapping_add(1));
+	}
+}
+
+fn prepare(state: &mut u64) -> Step<'_> {
+	outside(state);
+	Step(state)
+}
+
+impl Drop for Step<'_> {
+	fn drop(&mut self) { outside(self.0); }
+}
+
+#[swole::bench(setup = setup, each = prepare)]
+fn body(step: &Step<'_>) -> u64 {
+	let mut sum = *step.0;
+	for i in 0..10_000 {
+		sum = black_box(sum.wrapping_add(i));
+	}
+	sum
+}
+
+// The pointer must preserve the input lifetime through the return. Returning ownership
+// leaves the destructor outside the measured call just as borrowing the step does.
+#[swole::bench(setup = setup, each = prepare)]
+fn moved(step: Step<'_>) -> Step<'_> {
+	for _ in 0..10_000 {
+		*step.0 = black_box(*step.0).wrapping_add(1);
+	}
+	step
+}
+
+fn main() { swole::main(); }

@@ -12,13 +12,19 @@ Decided 2026-12-17 (maintainer, /quest-run): ✅ hold announcement until a post-
 
 Decided 2026-12-17 (maintainer, /quest-run): ✅ fold `quest/m2/promote-native-inspect.md` into this quest after AMD Ryzen 9 9950X AVX-512/IBS verification passed on `rind` (`aes128_gcm::rind[16KB]` printed function, source-line, and `vaesenc` disassembly shares labeled latency) and skip bare-metal Intel PEBS verification since `azure-x64` exposes no PMU and `windows` is Windows 11 (rejected: wait for bare-metal Intel Linux hardware, drop without folding).
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467), lazy throughput ([#469](https://github.com/kixel-ai/swole/pull/469)), [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md), and [counter-max-units-const](https://github.com/kixel-ai/swole/pull/465)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ gate announcement on the pre-announcement breaking harness/protocol quests ([sim-function-scoped-counting](https://github.com/kixel-ai/swole/pull/467), lazy throughput ([#469](https://github.com/kixel-ai/swole/pull/469)), [each-handoff-self-timed](https://github.com/kixel-ai/swole/pull/464), and [counter-max-units-const](https://github.com/kixel-ai/swole/pull/465)) so the cleaned-up API ships before announcing (rejected: leaving `## Required` unchanged and announcing before those breaking changes land; keeping `sample-defer-drop`, which was dropped after review showed guard deadlocks and allocation working-set bias).
 
 Decided 2026-12-25 (maintainer, `/quest-plan`): ✅ also gate announcement on the three public storefront and harness-API polish quests ([registry-release-metadata](https://github.com/kixel-ai/swole/pull/466), [rustdoc-and-black-box](https://github.com/kixel-ai/swole/pull/474), and [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)) so GitHub metadata, `Latest` release, `docs.rs/swole`, `swole::black_box`, and the runnable README demo are clean before announcing, while keeping the remaining DX/docs/benchmark/eval quests unblocked in `m2` (rejected: announcing with stale Valgrind GitHub metadata, a 2-sentence `docs.rs/swole` page, and a non-runnable README demo; gating announcement on every `m2` docs/eval quest).
 
 Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ add [swolesim-syscall-mem-safety](https://github.com/kixel-ai/swole/pull/462) (fixes guest `brk(u64::MAX)` memory unmapping and translator SIGSEGVs), [remap-cargo-registry](https://github.com/kixel-ai/swole/pull/470) (ships the single pre-announcement `sim` fingerprint shift alongside `sim-function-scoped-counting`), and [inline-filter-target-prune](https://github.com/kixel-ai/swole/pull/463) (`--filter` and fail-loud `harness = true`, now required by `agent-skill`) to `## Required` while preserving [#449](https://github.com/kixel-ai/swole/pull/449)'s decision to keep [inspect-iced-x86-disasm](https://github.com/kixel-ai/swole/pull/471) independent of announcement and keeping the remaining `m2` polish, benchmark, eval, and Nix quests unblocked (rejected: announcing with a known `brk(u64::MAX)` memory-safety bug or shifting `sim` fingerprints again right after announcement; overriding `#449`'s settled independence of `inspect-iced-x86-disasm`).
 
 Decided 2026-12-26 (PR #482 review, W8-P6): ✅ gate announcement on the two pre-announcement breaking cleanup quests ([drop-unused-test-cross-and-time-warp](https://github.com/kixel-ai/swole/pull/492) and [collapse-harness-protocol-and-timer-window](https://github.com/kixel-ai/swole/pull/486)) so `--cross`/`--time-warp` removal, the timed `PROTOCOL` cleanup, and bench report schema v5 (`"timers"` removal) ship before announcing, while keeping the two internal cleanups (`split-preload-sources-and-simplify-build` and `collapse-test-cache-and-build-inputs`) unblocked (rejected: announcing before removing redundant `"timers"` JSON and unused test modes).
+
+When upgrading downstream pins after the protocol 3 release, move `push` in
+`moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
+in moq (`kuic`, `kuic-sock`, `kio`, `moq-uring`, `moq-relay`), rind (`rustls.rs`),
+and rattle2 (`threads.rs`). In `edge/benches/wall.rs`, also return the total duration
+instead of a quantile.
 
 Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
 
@@ -41,5 +47,4 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 ## Required
 
 - [agent-skill](/quest/m2/agent-skill.md)
-- [each-handoff-self-timed](/quest/m2/each-handoff-self-timed.md)
 - [runnable-demo-and-readme](/quest/m2/runnable-demo-and-readme.md)

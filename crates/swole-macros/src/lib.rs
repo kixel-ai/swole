@@ -20,6 +20,10 @@ struct Options {
 	args: Option<Expr>,
 	/// The function that builds the benchmark's input, from its argument when it has args.
 	setup: Option<Expr>,
+	/// Build the input to one call, possibly borrowing from setup's output.
+	each: Option<syn::Path>,
+	/// The benchmark takes Iterations last and returns its own Duration.
+	self_timed: bool,
 	/// A step on setup's output before each call, neither counted nor timed.
 	before: Option<Expr>,
 	/// A step on setup's output after each call, neither counted nor timed.
@@ -34,6 +38,18 @@ fn options(attr: TokenStream) -> syn::Result<Options> {
 	let parser = syn::meta::parser(|meta| {
 		let (slot, name) = if meta.path.is_ident("setup") {
 			(&mut options.setup, "setup")
+		} else if meta.path.is_ident("each") {
+			if options.each.is_some() {
+				return Err(meta.error("each is given twice"));
+			}
+			options.each = Some(meta.value()?.parse()?);
+			return Ok(());
+		} else if meta.path.is_ident("self_timed") {
+			if options.self_timed {
+				return Err(meta.error("self_timed is given twice"));
+			}
+			options.self_timed = true;
+			return Ok(());
 		} else if meta.path.is_ident("before") {
 			(&mut options.before, "before")
 		} else if meta.path.is_ident("after") {
@@ -51,7 +67,7 @@ fn options(attr: TokenStream) -> syn::Result<Options> {
 			options.throughput = Some((unit, meta.value()?.parse()?));
 			return Ok(());
 		} else {
-			return Err(meta.error("#[bench] takes args, setup, before, after, and bytes or items alone"));
+			return Err(meta.error("#[bench] takes args, setup, each, before, after, self_timed, and bytes or items"));
 		};
 		if slot.is_some() {
 			return Err(meta.error(format!("{name} is given twice")));
@@ -71,11 +87,6 @@ enum Pass {
 	Shared,
 	/// By mutable reference, the same.
 	Mut,
-}
-
-/// Whether `ty` names the harness's `Iterations`, which a benchmark that times itself takes.
-fn iterations(ty: &Type) -> bool {
-	matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.segments.last().is_some_and(|last| last.ident == "Iterations" && last.arguments.is_none()))
 }
 
 /// The reference `ty` is, through the parentheses or the invisible group a `macro_rules` type is in.
@@ -154,29 +165,28 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			FnArg::Typed(param) => typed.push(param),
 		}
 	}
-	// A last parameter of `Iterations` makes a benchmark that times itself; the one before it,
-	// if any, is its input.
-	let timed = typed.last().filter(|param| iterations(&param.ty)).copied();
-	let inputs: Vec<_> = typed.iter().take(typed.len() - usize::from(timed.is_some())).collect();
-	if let Some(extra) = inputs.get(1) {
+	// Only the attribute selects the timer. Rust checks the last parameter and return type
+	// through the function pointer below, including when either is an alias.
+	let timed = options.self_timed;
+	if timed && typed.pop().is_none() {
 		return refuse(
-			*extra,
-			"a benchmark takes one input at most: its argument, or with setup, setup's output, then Iterations if it times itself",
+			sig,
+			"#[bench(self_timed)] takes swole::Iterations as its last parameter",
 		);
 	}
-	let param = inputs.first().copied();
-	if let Some(timed) = timed {
-		let returns = match &sig.output {
-			syn::ReturnType::Type(_, ty) => {
-				matches!(&**ty, Type::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "Duration"))
-			}
-			syn::ReturnType::Default => false,
-		};
-		if !returns {
-			return refuse(
-				timed,
-				"a benchmark that takes Iterations returns the Duration they took",
-			);
+	if let Some(extra) = typed.get(1) {
+		return refuse(
+			*extra,
+			"a benchmark takes one input at most, then swole::Iterations for #[bench(self_timed)]",
+		);
+	}
+	let param = typed.first().copied();
+	if let Some(each) = &options.each {
+		if options.setup.is_none() {
+			return refuse(each, "each requires setup to supply the state it prepares a call from");
+		}
+		if timed || options.before.is_some() || options.after.is_some() {
+			return refuse(each, "each cannot be combined with before, after, or self_timed");
 		}
 	}
 	// Without setup the argument moves in as args holds it, whatever its type; with setup,
@@ -191,7 +201,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		(Some(param), None, None) => {
 			return refuse(
 				*param,
-				"nothing supplies this parameter: declare args or setup in #[bench]",
+				"nothing supplies this parameter: declare args, setup, or self_timed in #[bench]",
 			);
 		}
 		(None, Some(args), None) => return refuse(args, "the benchmark takes no parameter for its argument"),
@@ -208,7 +218,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		);
 	}
 	for step in [&options.before, &options.after].into_iter().flatten() {
-		if timed.is_some() {
+		if timed {
 			return refuse(step, "a benchmark that times itself takes its own steps between calls");
 		}
 		if !matches!(pass, Some(Pass::Shared | Pass::Mut)) {
@@ -232,10 +242,16 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	// for `[1000]`. Its return is too, which ties an output that borrows to the input of each
 	// call, as `_` cannot; only an `impl Trait`, which a pointer cannot name, is left to infer.
 	let abi = &sig.abi;
-	let types = typed.iter().map(|param| &param.ty);
-	let returns = match &sig.output {
-		syn::ReturnType::Type(arrow, ty) if names_impl(ty.to_token_stream()) => quote!(#arrow _),
-		output => quote!(#output),
+	let ty = param.map(|param| &param.ty);
+	let signature = if timed {
+		let input = ty.map(|ty| quote!(#ty,));
+		quote!(#abi fn(#input ::swole::Iterations) -> ::core::time::Duration)
+	} else {
+		let returns = match &sig.output {
+			syn::ReturnType::Type(arrow, ty) if names_impl(ty.to_token_stream()) => quote!(#arrow _),
+			output => quote!(#output),
+		};
+		quote!(#abi fn(#ty) #returns)
 	};
 	let pointer = local("function");
 	let mut passed = Vec::new();
@@ -245,7 +261,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		Some(Pass::Shared) => passed.push(quote!(#h::black_box(&*#input))),
 		Some(Pass::Mut) => passed.push(quote!(#h::black_box(&mut *#input))),
 	}
-	if timed.is_some() {
+	if timed {
 		passed.push(quote!(#iterations));
 	}
 	let call = quote!(#h::black_box(#pointer)(#(#passed),*));
@@ -261,7 +277,11 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	// Keep a borrowed input across calls. For a by-value setup, keep its builder.
 	let (source, derived, declared) = (local("source"), local("derived"), local("declared"));
 	let setup = if let Some(setup) = &options.setup {
-		let make = if let Some(reference) = borrows {
+		// With each, setup builds the state once. The parameter only describes the prepared value.
+		let make = if options.each.is_some() {
+			let made = apply(setup, options.args.as_ref().map(|_| quote!(#arg)));
+			quote!(#h::setup::<(), _>(move || #made).kept())
+		} else if let Some(reference) = borrows {
 			let ty = &reference.elem;
 			let made = apply(setup, options.args.as_ref().map(|_| quote!(#arg)));
 			quote!(#h::setup::<#ty, _>(move || #made).infer().kept())
@@ -288,7 +308,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 			use #h::IntoInput as _;
 			let (#derived, #source) = #make;
 		}
-	} else if timed.is_some() {
+	} else if timed {
 		let cloned = taken.clone().unwrap_or_else(|| quote!(()));
 		quote! {
 			let #derived = ::core::option::Option::None;
@@ -308,18 +328,34 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	};
 	let (before_step, after_step) = (step(&options.before), step(&options.after));
 	let (before, after, measure) = (local("before"), local("after"), local("measure"));
-	let sampler = match (&pass, timed) {
-		(None, None) => quote!(#h::plain(move || #call)),
-		(None, Some(_)) => quote!(#h::fresh_timed(#source, move |(), #iterations| #call)),
+	let sampler = match (&pass, timed, &options.each) {
+		(Some(pass), _, Some(prepare)) => {
+			let (state, step) = (local("state"), local("step"));
+			let value = match pass {
+				Pass::Value => quote!(#step),
+				Pass::Shared => quote!(&#step),
+				Pass::Mut => quote!(&mut #step),
+			};
+			let mutable = matches!(pass, Pass::Mut).then(|| quote!(mut));
+			// Keep the borrow local to this invocation. Only the duration escapes, so even a
+			// step borrowing the state mutably can drop after the output and before the next call.
+			quote!(#h::per_call(#source, move |#state, #measure| {
+				let #mutable #step = #prepare(#state);
+				let #input: #ty = #h::black_box(#value);
+				#measure.run(move || #h::black_box(#pointer)(#input))
+			}))
+		}
+		(None, false, _) => quote!(#h::plain(move || #call)),
+		(None, true, _) => quote!(#h::fresh_timed(#source, move |(), #iterations| #call)),
 		// Resolve the method here, where Rust knows the concrete argument type.
-		(Some(Pass::Value), None) if options.setup.is_none() => quote!({
+		(Some(Pass::Value), false, _) if options.setup.is_none() => quote!({
 			use #h::BuildArgument as _;
 			#h::argument(#arg, move |#input| #call).sampler()
 		}),
-		(Some(Pass::Value), None) => quote!(#h::fresh(#source, move |#input| #call)),
-		(Some(Pass::Value), Some(_)) => quote!(#h::fresh_timed(#source, move |#input, #iterations| #call)),
+		(Some(Pass::Value), false, _) => quote!(#h::fresh(#source, move |#input| #call)),
+		(Some(Pass::Value), true, _) => quote!(#h::fresh_timed(#source, move |#input, #iterations| #call)),
 		// The output may borrow from the input, so each closure ends with it, rather than return it.
-		(Some(_), None) => quote!({
+		(Some(_), false, _) => quote!({
 			let (#before, #after) = (#before_step, #after_step);
 			#h::kept(
 				#source,
@@ -330,7 +366,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 				#after,
 			)
 		}),
-		(Some(_), Some(_)) => quote!(#h::kept_timed(#source, move |#input: &mut _, #iterations| #call)),
+		(Some(_), true, _) => quote!(#h::kept_timed(#source, move |#input: &mut _, #iterations| #call)),
 	};
 	// Evaluate an attribute before the selected case's setup takes the argument.
 	let throughput = match &options.throughput {
@@ -385,7 +421,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 					module: ::core::module_path!(),
 					name: ::core::stringify!(#ident),
 					cases: || {
-						let #pointer = #ident as #abi fn(#(#types),*) #returns;
+						let #pointer = #ident as #signature;
 						#cases
 					},
 				}
@@ -435,12 +471,26 @@ mod tests {
 			(
 				"arg = [1]",
 				"fn f(a: u8) {}",
-				"takes args, setup, before, after, and bytes or items alone",
+				"takes args, setup, each, before, after, self_timed",
 			),
 			("bytes = 1, items = 1", "fn f() {}", "one of bytes and items, once"),
 			("bytes = 1, bytes = 2", "fn f() {}", "one of bytes and items, once"),
 			("args = [1], args = [2]", "fn f(a: u8) {}", "args is given twice"),
 			("setup = a, setup = b", "fn f(a: u8) {}", "setup is given twice"),
+			("each = a, each = b", "fn f(a: u8) {}", "each is given twice"),
+			("each = a", "fn f(a: u8) {}", "each requires setup"),
+			("setup = s, each = a, before = b", "fn f(a: &u8) {}", "each cannot"),
+			("setup = s, after = b, each = a", "fn f(a: &u8) {}", "each cannot"),
+			(
+				"setup = s, each = a, self_timed",
+				"fn f(a: &u8, n: Runs) {}",
+				"each cannot",
+			),
+			(
+				"self_timed, self_timed",
+				"fn f(n: Runs) {}",
+				"self_timed is given twice",
+			),
 			(
 				"setup = s, before = a, before = b",
 				"fn f(a: &mut u8) {}",
@@ -457,6 +507,8 @@ mod tests {
 				"which the benchmark must borrow",
 			),
 			("before = b", "fn f() {}", "which the benchmark must borrow"),
+			("", "fn f(n: Iterations) {}", "nothing supplies"),
+			("self_timed", "fn f() {}", "takes swole::Iterations"),
 			(
 				"args = [1]",
 				"fn f(a: &mut u8) {}",
@@ -467,10 +519,8 @@ mod tests {
 				"fn f(a: (&'static mut u8)) {}",
 				"add `setup = ...` to build an input to borrow",
 			),
-			("", "fn f(n: Iterations) {}", "returns the Duration they took"),
-			("", "fn f(n: Iterations) -> u64 {}", "returns the Duration they took"),
 			(
-				"setup = s, after = b",
+				"self_timed, setup = s, after = b",
 				"fn f(a: &mut u8, n: Iterations) -> Duration {}",
 				"takes its own steps",
 			),
@@ -611,9 +661,13 @@ mod tests {
 	}
 
 	#[test]
-	fn a_benchmark_that_takes_iterations_times_itself() {
+	fn self_timed_checks_the_signature_through_its_pointer() {
 		let h = ":: swole :: __private ::";
-		let none = expands("", "fn f(n: Iterations) -> Duration {}");
+		let none = expands("self_timed", "fn f(n: Runs) -> Duration {}");
+		assert!(
+			none.contains("function = f as fn (:: swole :: Iterations) -> :: core :: time :: Duration"),
+			"{none}"
+		);
 		assert!(
 			none.contains(&format!(
 				"{h} fresh_timed (source , move | () , iterations | {h} black_box (function) (iterations))"
@@ -621,7 +675,7 @@ mod tests {
 			"{none}"
 		);
 		let kept = expands(
-			"setup = s",
+			"setup = s, self_timed",
 			"fn f(x: &mut X, n: swole::Iterations) -> std::time::Duration {}",
 		);
 		assert!(
@@ -630,7 +684,7 @@ mod tests {
 			)),
 			"{kept}"
 		);
-		let arg = expands("args = [1]", "fn f(x: u64, n: Iterations) -> Duration {}");
+		let arg = expands("args = [1], self_timed", "fn f(x: u64, n: Iterations) -> Duration {}");
 		assert!(
 			arg.contains("fresh_timed (source , move | input , iterations |"),
 			"{arg}"
