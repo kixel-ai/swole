@@ -12,6 +12,13 @@ const RTLD_NEXT: *mut c_void = -1isize as *mut c_void;
 unsafe extern "C" {
 	fn abort() -> !;
 	fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+	#[cfg(heap)]
+	fn __register_atfork(
+		prepare: Option<extern "C" fn()>,
+		parent: Option<extern "C" fn()>,
+		child: Option<extern "C" fn()>,
+		dso: *mut c_void,
+	) -> c_int;
 }
 
 #[panic_handler]

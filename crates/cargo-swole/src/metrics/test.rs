@@ -3,6 +3,51 @@ use crate::callgrind::{Costs, Function};
 use crate::sites::Site;
 
 #[test]
+fn writes_metrics_by_replacing_the_destination_atomically() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let path = scratch.0.join("metrics.json");
+	let witness = scratch.0.join("witness");
+	std::fs::write(&path, "old\n").unwrap();
+	std::fs::hard_link(&path, &witness).unwrap();
+	write(&path, "new\n").unwrap();
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+	assert_eq!(std::fs::read_to_string(&witness).unwrap(), "old\n");
+	assert!(!scratch.0.join(format!(".swole-{}-0.tmp", std::process::id())).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn writes_through_a_symlink_to_a_regular_destination() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let target = scratch.0.join("target.json");
+	let link = scratch.0.join("link.json");
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::write(&target, "old\n").unwrap();
+	std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+	std::os::unix::fs::symlink(&target, &link).unwrap();
+	write(&link, "new\n").unwrap();
+	assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+	assert!(link.is_symlink());
+	assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o077, 0);
+	// An ordinary file cannot replace a stream. Use a fixture FIFO, never a system device.
+	let pipe = scratch.0.join("stream");
+	assert!(
+		std::process::Command::new("mkfifo")
+			.arg(&pipe)
+			.status()
+			.unwrap()
+			.success()
+	);
+	let mut reader = std::fs::File::options().read(true).write(true).open(&pipe).unwrap();
+	write(&pipe, "json").unwrap();
+	use std::os::unix::fs::FileTypeExt;
+	assert!(pipe.metadata().unwrap().file_type().is_fifo());
+	let mut bytes = [0; 4];
+	std::io::Read::read_exact(&mut reader, &mut bytes).unwrap();
+	assert_eq!(&bytes, b"json");
+}
+
+#[test]
 fn changes_pair_only_like_measures_and_omit_undefined_ratios() {
 	let base = [
 		Measure::new("misses", 0.0, "events"),

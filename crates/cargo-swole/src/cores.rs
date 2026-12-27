@@ -126,7 +126,7 @@ impl Lock {
 			Ok(()) => {}
 			Err(TryLockError::WouldBlock) => {
 				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
-				locked(file.lock())?;
+				locked(crate::lifecycle::lock(&file))?;
 			}
 			Err(TryLockError::Error(e)) => locked(Err(e))?,
 		}

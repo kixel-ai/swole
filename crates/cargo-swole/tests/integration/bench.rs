@@ -1188,3 +1188,84 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 		assert!(stdout.contains("Unresolved (per-call timing window below"), "{stdout}");
 	}
 }
+
+/// The fixture and runner share a FIFO so a launch failure gives EOF with diagnostics.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn lifecycle_interrupts_live_benchmarks_and_removes_launches() {
+	use std::fs::{self, File};
+	use std::io::{BufRead, BufReader};
+	use std::os::unix::process::ExitStatusExt;
+
+	let dir = scratch("interrupt-benchmarks");
+	let repo = paired_repo(
+		&dir,
+		r#"
+		#[swole::bench]
+		fn block() {
+			std::fs::write("ready", b"started\n").unwrap();
+			std::fs::File::open("park").unwrap();
+		}
+		fn main() { swole::main(); }
+	"#,
+	);
+	assert!(
+		Command::new("mkfifo")
+			.args(["ready", "park"])
+			.current_dir(&repo)
+			.status()
+			.unwrap()
+			.success()
+	);
+	for (args, signal) in [
+		(&["bench"][..], libc::SIGTERM),
+		(&["sim"][..], libc::SIGINT),
+		(&["inspect", "block"][..], libc::SIGHUP),
+	] {
+		let writer = File::options().read(true).write(true).open(repo.join("ready")).unwrap();
+		let mut reader = BufReader::new(File::open(repo.join("ready")).unwrap());
+		let mut runner = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.args(["--", "--offline", "--bench", "spin"])
+			.current_dir(&repo)
+			.stderr(writer)
+			.spawn()
+			.unwrap();
+		let mut log = String::new();
+		while !log.ends_with("started\n") {
+			assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{args:?}: {log}");
+		}
+		let pid = runner.id();
+		let children: Vec<_> = fs::read_dir(format!("/proc/{pid}/task"))
+			.unwrap()
+			.flat_map(|task| {
+				fs::read_to_string(task.unwrap().path().join("children"))
+					.unwrap()
+					.split_whitespace()
+					.map(str::to_owned)
+					.collect::<Vec<_>>()
+			})
+			.collect();
+		let prefix = format!("swole-{pid:08x}");
+		let launches: Vec<_> = fs::read_dir("/tmp")
+			.unwrap()
+			.flatten()
+			.filter(|entry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()))
+			.map(|entry| entry.path())
+			.collect();
+		// SAFETY: only our unreaped runner receives the signal. It must stop the worker itself.
+		assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+		assert_eq!(runner.wait().unwrap().signal(), Some(signal), "{log}");
+		assert!(!children.is_empty(), "{args:?}: {log}");
+		for child in children {
+			assert!(!Path::new(&format!("/proc/{child}")).exists(), "{args:?}: {child}");
+		}
+		if args[0] != "bench" {
+			assert!(!launches.is_empty(), "{args:?}: {log}");
+		}
+		for launch in launches {
+			assert!(!launch.exists(), "{}", launch.display());
+		}
+		assert!(!repo.join(format!("target/swole/jobs-{pid}-0")).exists());
+	}
+}

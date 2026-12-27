@@ -889,6 +889,8 @@ fn fails_on_a_program_that_measures_nothing() {
 	assert!(!out.status.success());
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("measured no benchmark"), "{err}");
+	let logs = err.split_once("its output is in ").unwrap().1.lines().next().unwrap();
+	assert!(Path::new(logs).join("stderr").is_file(), "{err}");
 }
 
 /// swole, run in this workspace with `args` on the harness's fixture benchmark target,

@@ -10,6 +10,13 @@ include!("preload_linux.rs");
 extern "C" fn init() {
 	create();
 	let _ = thrd_create_real();
+	#[cfg(heap)]
+	{
+		// SAFETY: glibc's registration behind pthread_atfork. This preload is never unloaded.
+		if unsafe { __register_atfork(None, None, Some(allocs::forked), core::ptr::null_mut()) } != 0 {
+			refuse(b"swole preload: cannot register fork handler\n\0");
+		}
+	}
 }
 
 #[used]

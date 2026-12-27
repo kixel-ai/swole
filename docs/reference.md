@@ -482,9 +482,10 @@ streams, which asks for no events and waits for none. `fsync` and `fdatasync` re
 Linux does, and pass a file setup wrote to the host.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
-images writes. Each
-run takes a directory of its own there, so runs in one tree never read each other's reports, and removes it when it
-succeeds; a failed run keeps it and names it.
+images writes. Each run takes a directory of its own there, so runs in one tree never read each
+other's reports. A job error that names a directory keeps the logs there. All other exits,
+including interrupts, remove the temporary jobs. `--out` and `--report` replace regular files
+atomically after writing a complete JSON document. Streams and devices receive the JSON directly.
 
 ## Simulated cycles
 

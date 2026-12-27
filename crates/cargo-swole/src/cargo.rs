@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::fingerprint::HostFlags;
+use crate::lifecycle::{Capture as _, Child};
 use crate::protocol::{self, PROTOCOL, Record};
 use crate::{Job, inputs};
 
@@ -594,7 +595,7 @@ pub(crate) fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>)
 pub(crate) fn host_triple(rustc: &Path) -> Result<String, String> {
 	let out = Command::new(rustc)
 		.args(["-vV"])
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run rustc: {e}"))?;
 	if !out.status.success() {
 		return Err(format!("rustc -vV failed ({})", out.status));
@@ -758,7 +759,7 @@ fn rustc_cfg(rustc: &Path, triple: &str, rustflags: &[String], dir: &Path) -> Re
 		.args(["--print", "cfg", "--target", triple])
 		.args(rustflags)
 		.current_dir(dir)
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run rustc: {e}"))?;
 	if !out.status.success() {
 		return Err(format!("rustc --print cfg failed ({})", out.status));
@@ -871,7 +872,7 @@ fn probe_with_env(
 		.env("SWOLE_PROBE", &nonce)
 		.env("SWOLE_PROBE_ENV", names.join("\n"))
 		.stdin(Stdio::null())
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run cargo: {e}"))?;
 	if !out.status.success() {
 		return Err(format!(
@@ -1769,11 +1770,15 @@ fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, S
 			cargo.arg(arg);
 		}
 	}
-	let out = cargo
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo: {e}"))?;
+	let out = Child::spawn(
+		cargo
+			.current_dir(dir)
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::inherit()),
+	)
+	.and_then(Child::output)
+	.map_err(|e| format!("cannot run cargo: {e}"))?;
 	if !out.status.success() {
 		return Err(format!("cargo {} failed ({})", command.join(" "), out.status));
 	}
@@ -2260,7 +2265,7 @@ fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&
 	let output = command
 		.args(args)
 		.current_dir(dir)
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run {}: {e}", program.display()))?;
 	if !output.status.success() {
 		return Err(format!(
@@ -2384,8 +2389,8 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	}
 	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(dir, workspace)?, probed)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
-	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
-	let stdout = child.stdout.take().expect("stdout is piped");
+	let mut child = Child::spawn(&mut cargo).map_err(|e| format!("cannot run cargo: {e}"))?;
+	let stdout = child.inner.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
 	let built = (|| {
 		let mut targets = Vec::new();
@@ -2399,16 +2404,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			}
 		}
 		Ok::<_, String>(targets)
-	})();
-	let built = match built {
-		Ok(built) => built,
-		Err(err) => {
-			// Stop the build rather than leave it writing the target directory the next step uses.
-			let _ = child.kill();
-			let _ = child.wait();
-			return Err(err);
-		}
-	};
+	})()?;
 	let status = child.wait().map_err(|e| format!("cannot wait for cargo: {e}"))?;
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
@@ -2560,7 +2556,7 @@ fn list_command(target: &Target, launch: &Launch) -> Command {
 /// Runs `command`, `target`'s listing, `under` whatever it runs under, and reads what it listed.
 fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Option<Vec<String>>, String> {
 	let out = command
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run benchmark target {}{under}: {e}", target.name))?;
 	listed_output(target, out, under)
 }

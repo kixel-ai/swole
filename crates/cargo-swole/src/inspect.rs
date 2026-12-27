@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::{Checkout, Sides};
+use crate::lifecycle::Capture as _;
 use crate::{Job, Options, args, cargo, usage};
 
 /// The most hot functions tabled, and the most of them disassembled.
@@ -240,7 +241,7 @@ fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn profile(job: &Job, run: &Path) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
+fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
 	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
 		.try_into()
 		.map(|[one]: [_; 1]| one)
@@ -248,7 +249,7 @@ fn profile(job: &Job, run: &Path) -> Result<(crate::Found, Costs, crate::callgri
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn profile(_: &Job, _: &Path) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
+fn profile(_: &Job, _: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
 	Err(HOST.to_owned())
 }
 
@@ -275,7 +276,7 @@ fn measure(
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
 	let work = crate::work(&dir)?;
-	let run = work.join("0");
+	let run = work.job("0");
 	eprintln!("swole: profiling {name} by line and instruction");
 	let (found, costs, detail) = profile(&job, &run)?;
 	let threaded = found.threaded;
@@ -287,7 +288,7 @@ fn measure(
 		stacks: found.stacks,
 		detail,
 	};
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
+	work.remove()?;
 	let side = Side {
 		tree: Tree::find(&dir, build.args, prepared)?,
 		benchmark,
@@ -349,7 +350,7 @@ impl Tree {
 		Command::new("git")
 			.args(["rev-parse", "--show-toplevel"])
 			.current_dir(workspace)
-			.output()
+			.capture()
 			.ok()
 			.filter(|out| out.status.success())
 			.and_then(|out| {

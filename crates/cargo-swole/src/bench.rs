@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Stdio};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::process::{ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Number;
@@ -17,6 +19,7 @@ use crate::compare::Checkout;
 use crate::fingerprint::Native;
 use crate::protocol::{self, Record};
 use crate::{Job, Launch, Measure, Mode, Options, SAMPLES, cargo, metrics, perf, recorded, select, work};
+use crate::{Work, lifecycle::Child};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
 /// resolution vanish in it, short enough that a pair's two samples see the same host and that a
@@ -216,7 +219,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		);
 	}
 	let work = work(Path::new("."))?;
-	let spawn = |job: &Job, cpus: Option<&[usize]>, dir: &Path| Process::spawn(job, cpus, preload.as_deref(), dir);
+	let spawn = |job: &Job, cpus: Option<&[usize]>, dir: &Work| Process::spawn(job, cpus, preload.as_deref(), dir);
 	let mut coin = Coin::seeded();
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
@@ -274,7 +277,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let mut saw_worker = [false; 2];
 		let libcs_before = libcs.len();
 		let (timed, declared) = loop {
-			let dir = work.join(if widen {
+			let dir = work.job(if widen {
 				format!("{index}-spread")
 			} else {
 				index.to_string()
@@ -287,8 +290,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			let (timed, used, timed_threaded, declared, cpus) = match (&base, &head) {
 				(Some(base), Some(head)) => {
 					let spawn_pair = |cpus: Option<&[usize]>, index: usize, reverse: bool| {
-						let base = || spawn(base, cpus, &dir.join("base").join(index.to_string()));
-						let head = || spawn(head, cpus, &dir.join("head").join(index.to_string()));
+						let base = || spawn(base, cpus, &dir.job("base").job(index.to_string()));
+						let head = || spawn(head, cpus, &dir.job("head").job(index.to_string()));
 						Process::pair(base, head, reverse)
 					};
 					let mut cpus = first;
@@ -316,11 +319,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						Process::finish_pair(pair)
 					};
 					let (timed, used) = if base_window.is_own() != head_window.is_own() {
-						let sampled = time_one(&mut initial[0])
-							.and_then(|before| time_one(&mut initial[1]).map(|after| (before, after)));
-						let finished = finish(initial);
-						let (before, after) = sampled?;
-						finished?;
+						let before = time_one(&mut initial[0])?;
+						let after = time_one(&mut initial[1])?;
+						finish(initial)?;
 						(
 							Times::Unlike {
 								base: before.time,
@@ -330,22 +331,16 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						)
 					} else {
 						let [base, head] = &mut initial;
-						let calibrated = calibrate(&mut [base, head]);
-						let finished = finish(initial);
-						let iterations = calibrated?;
-						finished?;
+						let iterations = calibrate(&mut [base, head])?;
+						finish(initial)?;
 						let windows = (base_window, head_window);
 						let pairs = paired(iterations, windows, clock_resolution_ns, |index| {
 							let started = Instant::now();
 							let mut pair = spawn_pair(cpus.as_deref(), index, coin.flip())?;
-							let sampled = alike(&name, declarations, pair.each_ref().map(Process::declaration))
-								.and_then(|()| {
-									let [base, head] = &mut pair;
-									sample_pair(base, head, iterations, &mut coin)
-								});
-							let finished = finish(pair);
-							let samples = sampled?;
-							finished?;
+							alike(&name, declarations, pair.each_ref().map(Process::declaration))?;
+							let [base, head] = &mut pair;
+							let samples = sample_pair(base, head, iterations, &mut coin)?;
+							finish(pair)?;
 							Ok((samples, started.elapsed()))
 						})?;
 						let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
@@ -372,7 +367,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						_ => unreachable!("every name is one side's"),
 					};
 					let mut cpus = first;
-					let mut process = spawn(job, cpus.as_deref(), &dir.join(side.name()))?;
+					let mut process = spawn(job, cpus.as_deref(), &dir.job(side.name()))?;
 					if narrow(
 						spreading.as_deref(),
 						reservation.as_ref(),
@@ -382,15 +377,13 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						process.finish()?;
 						spreading = None;
 						cpus = exclusive.clone();
-						process = spawn(job, cpus.as_deref(), &dir.join(side.name()))?;
+						process = spawn(job, cpus.as_deref(), &dir.job(side.name()))?;
 					}
-					let sampled = time_one(&mut process);
+					let Single { time, used } = time_one(&mut process)?;
 					let side_threaded = process.threaded;
 					libcs.push((name.clone(), process.libc.take()));
 					let declared = process.throughput;
-					let finished = process.finish();
-					let Single { time, used } = sampled?;
-					finished?;
+					process.finish()?;
 					let (timed, used, threaded, declared) = match side {
 						Which::Base => (
 							Times::Base(time),
@@ -431,7 +424,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 								throughput: declared[i],
 								threaded: timed_threaded[i],
 							},
-							&dir.join(side.name()),
+							&dir.job(side.name()),
 						)?;
 						libcs.push((format!("{name} ({} counters)", side.name()), count_libc));
 						if counted.every_thread {
@@ -451,7 +444,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
-						&dir.join(side.name()),
+						&dir.job(side.name()),
 					)? {
 					measures.extend(allocs);
 				}
@@ -556,7 +549,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		None => native,
 	};
 	// Every process exited cleanly, so the run's output is no longer evidence.
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
+	work.remove()?;
 	recorded::compare(&details[0], &details[1])?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
@@ -746,9 +739,9 @@ struct Counting<'a> {
 /// counters every thread inherits when its samples saw another thread run, or once a count of the
 /// calling thread's counters sees one, whose work they miss. Counted by every thread, what the
 /// scheduler runs beside a call moves the count, so it counts [`SAMPLES`] times.
-fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Counted, Option<String>), String> {
+fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Work) -> Result<(Counted, Option<String>), String> {
 	if !how.threaded
-		&& let Some((values, libc)) = counted(job, &perf.events, how, &dir.join("count"), false)?
+		&& let Some((values, libc)) = counted(job, &perf.events, how, &dir.job("count"), false)?
 	{
 		let measures = perf::measures(&perf.events, &values, how.iterations);
 		let every_thread = false;
@@ -758,7 +751,7 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	for round in 1..=SAMPLES {
 		let label = format!("{} (every thread, count {round})", job.label);
-		let (values, libc) = counted(job, &perf.events, how, &dir.join(format!("threads-{round}")), true)?
+		let (values, libc) = counted(job, &perf.events, how, &dir.job(format!("threads-{round}")), true)?
 			.expect("counters every thread inherits count a threaded call");
 		rounds.push(perf::measures(&perf.events, &values, how.iterations));
 		libcs.push((label, libc));
@@ -850,7 +843,7 @@ fn backoff<T>(mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, S
 fn sample<T>(
 	job: &Job,
 	how: Profiling,
-	dir: &Path,
+	dir: &Work,
 	resolve: impl FnOnce(&Taken) -> Result<T, String>,
 ) -> Result<T, Failure> {
 	#[cfg(target_os = "linux")]
@@ -860,7 +853,7 @@ fn sample<T>(
 		let armed = crate::sampling::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, None, dir)?;
 		let sampler = how.sampling.sampler;
-		let mut rings = armed.rings(process.child.id(), sampler)?;
+		let mut rings = armed.rings(process.child.inner.id(), sampler)?;
 		let window = process.window();
 		if window.is_own() {
 			process.finish()?;
@@ -885,7 +878,7 @@ fn sample<T>(
 			calls += how.iterations;
 			samples.add(taken);
 		}
-		let path = format!("/proc/{}/maps", process.child.id());
+		let path = format!("/proc/{}/maps", process.child.inner.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
 		let threaded = process.threaded;
 		process.finish()?;
@@ -960,15 +953,13 @@ pub(crate) fn inspect<T>(
 	sampling: &perf::Sampling,
 	cpu: usize,
 	preload: &Path,
-	dir: &Path,
+	dir: &Work,
 	mut resolve: impl FnMut(&Taken) -> Result<T, String>,
 ) -> Result<T, String> {
 	let cpus = [cpu];
-	let mut process = Process::spawn(job, Some(&cpus), Some(preload), &dir.join("time"))?;
-	let timed = time_one(&mut process);
-	let finished = process.finish();
-	let Single { time, .. } = timed?;
-	finished?;
+	let mut process = Process::spawn(job, Some(&cpus), Some(preload), &dir.job("time"))?;
+	let Single { time, .. } = time_one(&mut process)?;
+	process.finish()?;
 	let how = Profiling {
 		sampling,
 		cpus: &cpus,
@@ -983,7 +974,7 @@ pub(crate) fn inspect<T>(
 				sampling: &sampling.every(period),
 				..how
 			},
-			&dir.join("profile"),
+			&dir.job("profile"),
 			&mut resolve,
 		)
 	})
@@ -999,7 +990,7 @@ fn counted(
 	job: &Job,
 	events: &[perf::Event],
 	how: Counting,
-	dir: &Path,
+	dir: &Work,
 	every_thread: bool,
 ) -> Result<Option<Count>, String> {
 	let Counting {
@@ -1027,13 +1018,15 @@ fn counted(
 		.stdin(Stdio::null())
 		.stdout(file("stdout")?)
 		.stderr(file("stderr")?);
-	let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	let status = Child::spawn_grouped(&mut command)
+		.and_then(|mut child| child.wait())
+		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {
 		return Err(format!(
 			"{} failed counting ({status}){}; its output is in {}",
 			job.label,
 			crate::reason(&dir.join("stderr")),
-			dir.display()
+			dir.kept()
 		));
 	}
 	let path = dir.join("stdout");
@@ -1045,7 +1038,7 @@ fn counted(
 		return Err(format!(
 			"{} declared another throughput (or none) counting than timing; its output is in {}",
 			job.label,
-			dir.display()
+			dir.kept()
 		));
 	}
 	let reading = match readings.as_slice() {
@@ -1053,7 +1046,7 @@ fn counted(
 			return Err(format!(
 				"{} printed no count; its output is in {}",
 				job.label,
-				dir.display()
+				dir.kept()
 			));
 		}
 		[reading] => reading,
@@ -1061,7 +1054,7 @@ fn counted(
 			return Err(format!(
 				"{} counted more than one benchmark; its output is in {}",
 				job.label,
-				dir.display()
+				dir.kept()
 			));
 		}
 	};
@@ -2267,9 +2260,8 @@ fn number(time: f64) -> Number {
 /// A harness target's process timing one benchmark, set up once, a sample for each request.
 struct Process {
 	label: String,
-	dir: PathBuf,
-	child: std::process::Child,
-	stdin: ChildStdin,
+	dir: Work,
+	child: Child,
 	stdout: BufReader<ChildStdout>,
 	/// The target's own output, apart from its samples.
 	log: std::fs::File,
@@ -2296,7 +2288,7 @@ impl Process {
 	/// samples are detected, its output in `dir`, and waits until its benchmark is set up: a sample
 	/// of one call, which no time keeps, answers only after setup, so no kept sample's wall time
 	/// takes it in.
-	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Path) -> Result<Self, String> {
+	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Work) -> Result<Self, String> {
 		let (command, copied) = Self::command(job, cpus, preload, dir, false)?;
 		let mut process = Self::start(&job.label, command, cpus, dir)?;
 		process.copy = Some(copied);
@@ -2314,19 +2306,17 @@ impl Process {
 		head: impl FnOnce() -> Result<Self, String>,
 		reverse: bool,
 	) -> Result<[Self; 2], String> {
-		let (first, second) = if reverse { (head()?, base()) } else { (base()?, head()) };
-		match second {
-			Ok(second) if reverse => Ok([second, first]),
-			Ok(second) => Ok([first, second]),
-			Err(err) => {
-				let _ = first.finish();
-				Err(err)
-			}
+		if reverse {
+			let head = head()?;
+			Ok([base()?, head])
+		} else {
+			Ok([base()?, head()?])
 		}
 	}
 
 	fn finish_pair([base, head]: [Self; 2]) -> Result<(), String> {
-		base.finish().and(head.finish())
+		base.finish()?;
+		head.finish()
 	}
 
 	/// What starts `job`'s target timing, as [`Process::spawn`] says, asked to profile when
@@ -2378,7 +2368,7 @@ impl Process {
 		label: &str,
 		mut command: std::process::Command,
 		cpus: Option<&[usize]>,
-		dir: &Path,
+		dir: &Work,
 	) -> Result<Self, String> {
 		let label = label.to_owned();
 		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -2386,27 +2376,27 @@ impl Process {
 			std::fs::File::create(dir.join(name))
 				.map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 		};
-		let mut child = command
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(file("stderr")?)
-			.spawn()
-			.map_err(|e| format!("cannot run {label}: {e}"))?;
+		let log = file("stdout")?;
+		let mut child = Child::spawn_grouped(
+			command
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped())
+				.stderr(file("stderr")?),
+		)
+		.map_err(|e| format!("cannot run {label}: {e}"))?;
 		#[cfg(windows)]
 		if let Some(cpus) = cpus {
-			crate::windows::pin(&mut child, cpus).map_err(|err| format!("{label}: {err}"))?;
+			crate::windows::pin(&mut child.inner, cpus).map_err(|err| format!("{label}: {err}"))?;
 		}
 		#[cfg(not(windows))]
 		let _ = cpus;
-		let stdin = child.stdin.take().expect("stdin is piped");
-		let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+		let stdout = BufReader::new(child.inner.stdout.take().expect("stdout is piped"));
 		let mut process = Self {
 			label,
 			dir: dir.to_owned(),
 			child,
-			stdin,
 			stdout,
-			log: file("stdout")?,
+			log,
 			threaded: false,
 			libc: None,
 			throughput: None,
@@ -2415,12 +2405,10 @@ impl Process {
 		};
 		process.sample(1)?;
 		if process.window.is_none() {
-			let label = process.label.clone();
-			let dir = process.dir.clone();
-			let _ = process.finish();
 			return Err(format!(
-				"{label} printed no swole window record; its output is in {}",
-				dir.display()
+				"{} printed no swole window record; its output is in {}",
+				process.label,
+				dir.kept()
 			));
 		}
 		Ok(process)
@@ -2428,7 +2416,8 @@ impl Process {
 
 	/// Why the process stopped answering: how it exited, and where its output is.
 	fn failure(&mut self) -> String {
-		let status = match self.child.wait() {
+		// A broken pipe need not mean the benchmark has exited.
+		let status = match self.child.stop() {
 			Ok(status) if status.success() => "it exited without timing".to_owned(),
 			Ok(status) => status.to_string(),
 			Err(e) => format!("cannot wait for it: {e}"),
@@ -2437,45 +2426,40 @@ impl Process {
 			"{} stopped timing ({status}){}; its output is in {}",
 			self.label,
 			crate::reason(&self.dir.join("stderr")),
-			self.dir.display()
+			self.dir.kept()
 		)
 	}
 
 	/// Ends the benchmark: closes its requests, keeps the rest of its output, and fails unless it
 	/// exits cleanly.
-	fn finish(self) -> Result<(), String> {
-		let Self {
-			label,
-			dir,
-			mut child,
-			stdin,
-			mut stdout,
-			mut log,
-			copy,
-			..
-		} = self;
-		drop(stdin);
-		std::io::copy(&mut stdout, &mut log).map_err(|e| format!("cannot keep {label}'s output: {e}"))?;
-		let status = child.wait().map_err(|e| format!("cannot wait for {label}: {e}"))?;
+	fn finish(mut self) -> Result<(), String> {
+		let label = &self.label;
+		let dir = &self.dir;
+		drop(self.child.inner.stdin.take());
+		std::io::copy(&mut self.stdout, &mut self.log).map_err(|e| format!("cannot keep {label}'s output: {e}"))?;
+		let status = self.child.wait().map_err(|e| format!("cannot wait for {label}: {e}"))?;
 		if !status.success() {
 			return Err(format!(
 				"{label} failed ({status}){}; its output is in {}",
 				crate::reason(&dir.join("stderr")),
-				dir.display()
+				dir.kept()
 			));
 		}
-		drop(copy);
 		Ok(())
+	}
+}
+
+impl Drop for Process {
+	fn drop(&mut self) {
+		let _ = self.child.stop();
 	}
 }
 
 impl Side for Process {
 	fn sample(&mut self, iterations: u64) -> Result<Sample, String> {
 		let started = Instant::now();
-		if writeln!(self.stdin, "{iterations}")
-			.and_then(|()| self.stdin.flush())
-			.is_err()
-		{
+		let stdin = self.child.inner.stdin.as_mut().expect("stdin is piped while timing");
+		if writeln!(stdin, "{iterations}").and_then(|()| stdin.flush()).is_err() {
 			return Err(self.failure());
 		}
 		// Bytes, since the benchmark's own output need not be UTF-8.
@@ -2490,8 +2474,6 @@ impl Side for Process {
 				Ok(0) => return Err(self.failure()),
 				Ok(_) => {}
 				Err(e) => {
-					// It may be waiting on its next request, so stop it rather than wait.
-					let _ = self.child.kill();
 					let failure = self.failure();
 					return Err(format!("cannot read {}'s output ({e}): {failure}", self.label));
 				}
@@ -2665,7 +2647,7 @@ mod tests {
 	fn keeps_a_benchmark_output_that_is_not_utf8() {
 		// Beside the test's own executable, in the build's target directory, not a shared one.
 		let exe = std::env::current_exe().unwrap();
-		let dir = exe.with_file_name(format!("swole-bytes-{}", std::process::id()));
+		let dir = Work::new(exe.with_file_name(format!("swole-bytes-{}", std::process::id())));
 		// A path, as Cargo gives every target, which each process runs a copy of: a script, since
 		// macOS runs no copy of its own shell.
 		let script = exe.with_file_name(format!("swole-bytes-{}.sh", std::process::id()));
@@ -3492,7 +3474,7 @@ mod tests {
 	fn process_requires_a_window_and_rejects_untimed_timer_records() {
 		let exe = std::env::current_exe().unwrap();
 		let run_case = |suffix: &str, body: &str| {
-			let dir = exe.with_file_name(format!("swole-win-{}-{suffix}", std::process::id()));
+			let dir = Work::new(exe.with_file_name(format!("swole-win-{}-{suffix}", std::process::id())));
 			let script = exe.with_file_name(format!("swole-win-{}-{suffix}.sh", std::process::id()));
 			std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
 			std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

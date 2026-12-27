@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::ScratchFile;
 use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
+use crate::lifecycle::Capture as _;
 use crate::{Counter, Counts, Options, cargo, measure, metrics};
 
 #[cfg(test)]
@@ -63,7 +65,7 @@ impl Repo {
 			Ok(()) => Ok(()),
 			Err(TryLockError::WouldBlock) => {
 				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
-				lock.lock()
+				crate::lifecycle::lock(&lock)
 			}
 			Err(TryLockError::Error(e)) => Err(e),
 		}
@@ -892,7 +894,7 @@ fn snapshot(top: &Path, index: &Path) -> Result<String, String> {
 		.env("GIT_AUTHOR_EMAIL", "swole@localhost")
 		.env("GIT_COMMITTER_NAME", "swole")
 		.env("GIT_COMMITTER_EMAIL", "swole@localhost")
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run git: {e}"))?;
 	output(&["commit-tree"], out)
 }
@@ -900,6 +902,9 @@ fn snapshot(top: &Path, index: &Path) -> Result<String, String> {
 /// The working tree of the repository at `top` as a Git tree of every file Git tracks or would
 /// add, staged or not, built in the scratch index at `index`.
 fn tree(top: &Path, index: &Path) -> Result<String, String> {
+	let scratch = ScratchFile::new(index);
+	let lock = index.with_added_extension("lock");
+	let _lock = ScratchFile::new(&lock);
 	if top.join(".gitmodules").exists() {
 		dirty_submodules(&git(
 			top,
@@ -936,13 +941,14 @@ fn tree(top: &Path, index: &Path) -> Result<String, String> {
 			.args(args)
 			.current_dir(top)
 			.env("GIT_INDEX_FILE", index)
-			.output()
+			.capture()
 			.map_err(|e| format!("cannot run git: {e}"))?;
 		output(args, out)
 	};
 	staged(&["add", "--all", "--", ":/"])?;
 	let tree = staged(&["write-tree"])?;
 	std::fs::remove_file(index).map_err(|e| format!("cannot remove {}: {e}", index.display()))?;
+	scratch.disarm();
 	Ok(tree)
 }
 
@@ -1078,9 +1084,12 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 /// compares, so its build products stay warm for the next side and the next compare.
 fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 	let path = tree.to_str().ok_or("compare's worktree path is not UTF-8")?;
-	// A repository cloned again at the same path, as a restarted CI runner's is, does not know the
-	// worktree the clone before it made, and git adds none over a directory that is there.
-	if tree.join(".git").exists() && git(tree, &["rev-parse", "--git-dir"]).is_err() {
+	// A crashed add can leave a directory with no .git. A fresh clone at the same path can
+	// leave a .git pointing to a worktree registration that no longer exists.
+	if tree.is_dir() && (!tree.join(".git").exists() || git(tree, &["rev-parse", "--git-dir"]).is_err()) {
+		if crate::lifecycle::interrupted() {
+			return Err("interrupted checking compare's worktree".into());
+		}
 		std::fs::remove_dir_all(tree).map_err(|e| format!("cannot remove {}: {e}", tree.display()))?;
 	}
 	if tree.join(".git").exists() {
@@ -1112,7 +1121,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run git: {e}"))?;
 	output(args, out)
 }
@@ -1228,6 +1237,9 @@ fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 	}
 	metrics::headline("base | head | change", "---:|---:|---:", rows)
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

@@ -88,6 +88,7 @@ mod hot;
 )]
 mod inputs;
 mod inspect;
+mod lifecycle;
 #[cfg(target_os = "linux")]
 mod mapped_libc;
 #[cfg(unix)]
@@ -129,6 +130,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fingerprint::{Fingerprint, Native};
+#[cfg(unix)]
+use lifecycle::Capture as _;
 
 /// Why `sim` cannot run on this host.
 #[cfg_attr(
@@ -190,7 +193,7 @@ pub fn main() -> ExitCode {
 			}
 		};
 	}
-	match perf::drop_ambient().and_then(|()| cli(&args)) {
+	match perf::drop_ambient().and_then(|()| lifecycle::run(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(err) => {
 			eprintln!("swole: {err}");
@@ -512,11 +515,15 @@ impl Options {
 			if !filters.is_empty() {
 				return Err("use either --filter or --benchmarks, not both".to_owned());
 			}
-			let text = if path == "-" {
-				std::io::read_to_string(std::io::stdin()).map_err(|e| format!("cannot read stdin: {e}"))?
-			} else {
-				std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?
-			};
+			let text = crate::lifecycle::block(|| {
+				if path == "-" {
+					std::io::read_to_string(std::io::stdin())
+				} else {
+					std::fs::read_to_string(path)
+				}
+			})
+			.map_err(|e| format!("cannot read {path}: {e}"))?
+			.map_err(|e| format!("cannot read {path}: {e}"))?;
 			// Repeated lists intentionally use the last list, preserving the existing CLI behavior.
 			options.benchmarks = Some(Benchmarks::Exact(names(&text)));
 		}
@@ -903,7 +910,7 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
 		.arg(from)
 		.arg(to)
 		.stdin(std::process::Stdio::null())
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run cp: {e}"))?;
 	if !out.status.success() {
 		return Err(format!(
@@ -1418,9 +1425,8 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
 			// Its output goes to stderr, so stdout holds only the counts.
-			let status = shell(build, dir)
-				.stdout(std::io::stderr())
-				.status()
+			let status = lifecycle::Child::spawn(shell(build, dir).stdout(std::io::stderr()))
+				.and_then(|mut child| child.wait())
 				.map_err(|e| format!("cannot run {build}: {e}"))?;
 			if !status.success() {
 				return Err(format!("{build} failed ({status})"));
@@ -1516,7 +1522,7 @@ pub(crate) fn measure(
 		.jobs
 		.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
 	let work = work(dir)?;
-	let first = run(&jobs, &work.join("1"), parallel, counter)?;
+	let first = run(&jobs, &work.job("1"), parallel, counter)?;
 	let mut counts = Counts::none(counter);
 	counts.skipped = skipped.clone();
 	counts.foreign = foreign;
@@ -1576,7 +1582,7 @@ pub(crate) fn measure(
 		if repeated.is_empty() {
 			break;
 		}
-		let more = run(&repeated, &work.join((round + 1).to_string()), parallel, counter)?;
+		let more = run(&repeated, &work.job((round + 1).to_string()), parallel, counter)?;
 		// Each job counts again exactly what its first round did, so every median is of
 		// SAMPLES of one job's benchmark.
 		for ((job, expected), found) in again.iter().zip(&more) {
@@ -1688,7 +1694,7 @@ pub(crate) fn measure(
 			counts.text.insert(name.clone(), size);
 		}
 	}
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
+	work.remove()?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
 			let absent = wanted.absent(counts.counts.keys().chain(&skipped), options.allow_missing)?;
@@ -1804,16 +1810,40 @@ fn shell(command: &str, dir: &Path) -> Command {
 	sh
 }
 
+/// A temporary file, also removed on early return.
+struct ScratchFile<'a> {
+	path: &'a Path,
+	active: bool,
+}
+
+impl<'a> ScratchFile<'a> {
+	fn new(path: &'a Path) -> Self {
+		Self { path, active: true }
+	}
+
+	fn disarm(mut self) {
+		self.active = false;
+	}
+}
+
+impl Drop for ScratchFile<'_> {
+	fn drop(&mut self) {
+		if self.active {
+			let _ = std::fs::remove_file(self.path);
+		}
+	}
+}
+
 /// A new directory for one run's jobs in the tree at `dir`, apart from any other run's, so
 /// two runs in one tree never read each other's profiles.
-pub(crate) fn work(dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn work(dir: &Path) -> Result<Work, String> {
 	let parent = dir.join("target/swole");
 	std::fs::create_dir_all(&parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
 	let pid = std::process::id();
 	for n in 0.. {
 		let work = parent.join(format!("jobs-{pid}-{n}"));
 		match std::fs::create_dir(&work) {
-			Ok(()) => return Ok(work),
+			Ok(()) => return Ok(Work::new(work)),
 			// Left by an earlier process of the same id that failed.
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
 			Err(e) => return Err(format!("cannot create {}: {e}", work.display())),
@@ -1822,10 +1852,72 @@ pub(crate) fn work(dir: &Path) -> Result<PathBuf, String> {
 	unreachable!("some name is free")
 }
 
+/// A job's output directory. All jobs in a run share ownership of the same scratch tree.
+#[derive(Clone)]
+struct Work {
+	path: PathBuf,
+	root: std::sync::Arc<Jobs>,
+}
+
+struct Jobs {
+	path: PathBuf,
+	keep: AtomicBool,
+}
+
+impl Work {
+	fn new(path: PathBuf) -> Self {
+		Self {
+			root: std::sync::Arc::new(Jobs {
+				path: path.clone(),
+				keep: AtomicBool::new(false),
+			}),
+			path,
+		}
+	}
+
+	fn job(&self, name: impl AsRef<Path>) -> Self {
+		Self {
+			path: self.path.join(name),
+			root: self.root.clone(),
+		}
+	}
+
+	/// Only a diagnostic pointing to a job's logs promises to keep them.
+	fn kept(&self) -> std::path::Display<'_> {
+		self.root.keep.store(true, Ordering::Relaxed);
+		self.path.display()
+	}
+
+	fn remove(self) -> Result<(), String> {
+		self.root.keep.store(true, Ordering::Relaxed);
+		std::fs::remove_dir_all(&self.path).map_err(|e| format!("cannot remove {}: {e}", self.display()))
+	}
+}
+
+impl std::ops::Deref for Work {
+	type Target = Path;
+	fn deref(&self) -> &Path {
+		&self.path
+	}
+}
+
+impl AsRef<Path> for Work {
+	fn as_ref(&self) -> &Path {
+		&self.path
+	}
+}
+
+impl Drop for Jobs {
+	fn drop(&mut self) {
+		if !*self.keep.get_mut() || lifecycle::interrupted() {
+			let _ = std::fs::remove_dir_all(&self.path);
+		}
+	}
+}
+
 /// Runs each job under SwoleSim, counted by `counter`, `parallel` at once, each in a directory of
-/// its own under `work`, and gathers what each measured, in the jobs' order. Any failure fails the
-/// whole and keeps `work` for its output.
-fn run(jobs: &[&Job], work: &Path, parallel: usize, counter: &Counter) -> Result<Vec<Vec<Found>>, String> {
+/// its own under `work`, and gathers what each measured, in the jobs' order.
+fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result<Vec<Vec<Found>>, String> {
 	let total = jobs.len();
 	let queue = Mutex::new(jobs.iter().enumerate());
 	let done = AtomicUsize::new(0);
@@ -1842,7 +1934,7 @@ fn run(jobs: &[&Job], work: &Path, parallel: usize, counter: &Counter) -> Result
 							break;
 						};
 						let started = Instant::now();
-						let dir = work.join(index.to_string());
+						let dir = work.job(index.to_string());
 						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
 						// worker, so jobs of this run and of runs beside it spread as it spreads them.
 						let cpu = match sim_cpu() {

@@ -67,7 +67,6 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	let job = find(&found, Name::Part(query), &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let tree = Tree::find(&dir, &options.cargo, false)?;
-	let work = crate::work(&dir)?;
 	// Locked once the build is done, and released once the samples are read, so the run holds the
 	// host's bench lock only while it samples.
 	let (sampled, cpu) = {
@@ -80,13 +79,14 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 			group(crate::bench::INSPECTED),
 			crate::bench::INSPECT_WALL.as_secs()
 		);
+		let work = crate::work(&dir)?;
 		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
 			let sites = taken.samples.locate(taken.maps)?;
 			Profile::new(sites, taken, &tree).map_err(|why| format!("{name}: {why}"))
 		})?;
+		work.remove()?;
 		(sampled, cpu)
 	};
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let how = How {
 		by: sampling.sampler.name(),
 		pmu: &pmu.name,

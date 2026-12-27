@@ -469,17 +469,12 @@ fn run(
 ) -> Result<std::process::Output, String> {
 	let (mut worker, request) = launch(command, staged, policy, detail)?;
 	crate::perf::pin_command(&mut worker, &[cpu]);
-	let mut child = worker
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.spawn()
+	let mut child = crate::lifecycle::Child::spawn_grouped(worker.stdout(Stdio::piped()).stderr(Stdio::piped()))
 		.map_err(|e| format!("cannot start SwoleSim: {e}"))?;
-	let mut input = child.stdin.take().expect("worker's launch pipe");
+	let mut input = child.inner.stdin.take().expect("worker's launch pipe");
 	let sent = serde_json::to_writer(&mut input, &request);
 	drop(input);
-	let output = child
-		.wait_with_output()
-		.map_err(|e| format!("cannot wait for SwoleSim: {e}"))?;
+	let output = child.output().map_err(|e| format!("cannot wait for SwoleSim: {e}"))?;
 	if output.status.success() {
 		sent.map_err(|e| format!("cannot send the SwoleSim launch: {e}"))?;
 	}
@@ -646,7 +641,7 @@ fn measured_libc(images: &[Report]) -> Result<Option<String>, String> {
 
 /// Run the guest for one job, following every process it starts, and parse the single-pass
 /// result each image wrote.
-pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
+pub(crate) fn count(job: &crate::Job, dir: &crate::Work, cpu: usize, policy: &str) -> crate::Measured {
 	Ok(measure(job, dir, cpu, policy, false)?
 		.into_iter()
 		.map(|(found, ..)| found)
@@ -659,7 +654,7 @@ type Measurement = (crate::Found, crate::callgrind::Costs, crate::callgrind::Det
 /// it found, its costs, and that detail.
 pub(crate) fn measure(
 	job: &crate::Job,
-	dir: &Path,
+	dir: &crate::Work,
 	cpu: usize,
 	policy: &str,
 	detail: bool,
@@ -679,11 +674,11 @@ pub(crate) fn measure(
 		return Err(format!(
 			"{label}: SwoleSim failed ({}), its output kept in {}\n{}",
 			output.status,
-			dir.display(),
+			dir.kept(),
 			String::from_utf8_lossy(&output.stderr).trim_end()
 		));
 	}
-	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
+	let images = reports(&results).map_err(|e| format!("{label}: {e}; its output is in {}", dir.kept()))?;
 	let mut harness = crate::protocol::Simulated::parse(&output.stdout).map_err(|e| format!("{label}: {e}"))?;
 	let mut inputs = crate::inputs::Trace::default();
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
@@ -696,11 +691,17 @@ pub(crate) fn measure(
 		(Some(name), [only]) if only == name => {}
 		(Some(name), _) => {
 			return Err(format!(
-				"{label}: SwoleSim should measure {name} alone, but measured [{}]",
-				names.join(", ")
+				"{label}: SwoleSim should measure {name} alone, but measured [{}], its output is in {}",
+				names.join(", "),
+				dir.kept()
 			));
 		}
-		(None, []) => return Err(format!("{label} measured no benchmark")),
+		(None, []) => {
+			return Err(format!(
+				"{label} measured no benchmark, its output is in {}",
+				dir.kept()
+			));
+		}
 		(None, _) => {}
 	}
 	let mut measured = Vec::new();

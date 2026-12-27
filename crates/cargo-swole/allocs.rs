@@ -49,6 +49,11 @@ const REMOVED: usize = 1;
 
 static TABLE: Locked<Table> = Locked::new(Table::new());
 
+/// Releases the table lock in a child created while another parent thread held it.
+pub extern "C" fn forked() {
+	TABLE.forked();
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
 	fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;

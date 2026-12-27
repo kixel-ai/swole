@@ -77,14 +77,14 @@ pub fn measure(
 	job: &Job,
 	pass: Pass,
 	throughput: Option<crate::metrics::Throughput>,
-	dir: &Path,
+	dir: &crate::Work,
 ) -> Result<Allocs, String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
 	let staged = Launch::native(&job.command, &dir.join("exe"), None)
 		.map_err(|err| format!("cannot run {}: {err}", job.label))?;
 	let mut runs = Vec::new();
 	for run in 1..=SAMPLES {
-		let dir = dir.join(format!("heap-{run}"));
+		let dir = dir.job(format!("heap-{run}"));
 		let (counted, threaded) = match once(job, pass, &staged, throughput, &dir, name)? {
 			Record::Counted(counted, threaded) => (counted, threaded),
 			Record::Bypassed => {
@@ -121,7 +121,7 @@ fn once(
 	pass: Pass,
 	staged: &Launch,
 	throughput: Option<crate::metrics::Throughput>,
-	dir: &Path,
+	dir: &crate::Work,
 	name: &str,
 ) -> Result<Record, String> {
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -134,25 +134,26 @@ fn once(
 	if let Some(cpus) = pass.cpus {
 		perf::pin_command(&mut command, cpus);
 	}
-	let mut child = command
-		.env_clear()
-		.envs(env)
-		.stdin(Stdio::null())
-		.stdout(file("stdout")?)
-		.stderr(file("stderr")?)
-		.spawn()
-		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	let mut child = crate::lifecycle::Child::spawn_grouped(
+		command
+			.env_clear()
+			.envs(env)
+			.stdin(Stdio::null())
+			.stdout(file("stdout")?)
+			.stderr(file("stderr")?),
+	)
+	.map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	let status = child.wait().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {
 		return Err(format!(
 			"{} failed counting allocations ({status}){}; its output is in {}",
 			job.label,
 			crate::reason(&dir.join("stderr")),
-			dir.display()
+			dir.kept()
 		));
 	}
 	let stdout = crate::printed(&dir.join("stdout"))?;
-	parse(&stdout, name, throughput).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))
+	parse(&stdout, name, throughput).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.kept()))
 }
 
 /// Validate the pass as a whole. Its three heap records may arrive in any order.
@@ -296,6 +297,9 @@ pub fn series<'a>(measures: &'a [Measure], fingerprint: &str) -> Vec<(String, &'
 		.collect()
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod test;
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -370,7 +374,7 @@ mod tests {
 			cpus: None,
 		};
 		let job = crate::tests::harness_job(std::process::Command::new(&original));
-		let measured = measure(&job, pass, None, &dir.join("pass")).unwrap();
+		let measured = measure(&job, pass, None, &dir.job("pass")).unwrap();
 		assert!(matches!(measured, Allocs::Counted { measures } if measures.iter().any(|m| m.spread.is_some())));
 		assert!(!relinked.exists());
 		assert_eq!(std::fs::read_to_string(&original).unwrap(), "#!/bin/sh\nexit 3\n");

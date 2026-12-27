@@ -34,7 +34,6 @@ impl<T> Locked<T> {
 
 	/// Frees the lock in a child `fork` made, whose only thread holds nothing, though the thread
 	/// that held it in the parent may have.
-	#[cfg(test_shim)]
 	pub fn forked(&self) {
 		self.held.store(false, Release);
 	}

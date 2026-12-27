@@ -274,10 +274,60 @@ fn whole(value: f64) -> Result<Number, String> {
 
 /// Writes `text` at `path`, creating its directory.
 fn write(path: &Path, text: &str) -> Result<(), String> {
+	use std::io::Write as _;
+	let failed = |e| format!("cannot write {}: {e}", path.display());
+	let metadata = match std::fs::metadata(path) {
+		Ok(meta) if !meta.is_file() => {
+			// Streams and devices have no document to replace. Never rename over them.
+			return std::fs::write(path, text).map_err(failed);
+		}
+		Ok(meta) => Some(meta),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+		Err(e) => return Err(failed(e)),
+	};
+	// Keep symlinks intact. For a dangling link there is no existing file to truncate.
+	let target;
+	let path = if path.is_symlink() {
+		if metadata.is_none() {
+			return std::fs::write(path, text).map_err(failed);
+		}
+		target = path.canonicalize().map_err(failed)?;
+		target.as_path()
+	} else {
+		path
+	};
+
 	if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
 		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	}
-	std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+	// Exclusive creation never truncates a sibling (or follows a symlink). Only a complete
+	// document replaces the destination, in one rename on the same filesystem.
+	let pid = std::process::id();
+	for n in 0.. {
+		let tmp = path.with_file_name(format!(".swole-{pid}-{n}.tmp"));
+		if tmp == path {
+			continue;
+		}
+		let mut options = std::fs::File::options();
+		options.create_new(true).write(true);
+		#[cfg(unix)]
+		if let Some(meta) = &metadata {
+			use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+			options.mode(meta.permissions().mode() & 0o777);
+		}
+		let mut file = match options.open(&tmp) {
+			Ok(file) => file,
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+			Err(e) => return Err(failed(e)),
+		};
+		let scratch = crate::ScratchFile::new(&tmp);
+		file.write_all(text.as_bytes()).map_err(failed)?;
+		drop(file);
+		std::fs::rename(&tmp, path).map_err(failed)?;
+		scratch.disarm();
+		return Ok(());
+	}
+	unreachable!("some name is free")
 }
 
 /// Every measure of every benchmark a run took, as JSON: what `--report` writes.

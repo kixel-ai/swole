@@ -36,7 +36,23 @@ unsafe extern "C" {
 		start: extern "C" fn(*mut c_void) -> *mut c_void,
 		arg: *mut c_void,
 	) -> c_int;
+	fn pthread_atfork(
+		prepare: Option<extern "C" fn()>,
+		parent: Option<extern "C" fn()>,
+		child: Option<extern "C" fn()>,
+	) -> c_int;
 }
+
+extern "C" fn init() {
+	// SAFETY: the child callback lives as long as this process.
+	if unsafe { pthread_atfork(None, None, Some(allocs::forked)) } != 0 {
+		refuse(b"swole preload: cannot register fork handler\n\0");
+	}
+}
+
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static INIT: extern "C" fn() = init;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

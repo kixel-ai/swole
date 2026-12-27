@@ -33,3 +33,24 @@ fn standalone_note_names_only_calls_below_the_clock_threshold() {
 	);
 	assert_eq!(note.matches("swole sim").count(), 1, "{note}");
 }
+
+#[cfg(unix)]
+#[test]
+fn lifecycle_reaps_a_process_on_a_bad_sample() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let work = work(&scratch.0).unwrap();
+	let path = work.path.clone();
+	let command = crate::shell("read n; echo $$ > pid; echo 'swole sample bad'; read n", &scratch.0);
+	let err = Process::start("bad", command, None, &work).err().unwrap();
+	assert!(err.contains("no harness prints"), "{err}");
+	let pid = std::fs::read_to_string(scratch.0.join("pid"))
+		.unwrap()
+		.trim()
+		.parse()
+		.unwrap();
+	// SAFETY: wait only for the child named by the fixture. A zombie would return its PID.
+	assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+	assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+	drop(work);
+	assert!(!path.exists(), "no logs promised in the error");
+}

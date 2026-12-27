@@ -386,9 +386,10 @@ fn model() -> Result<String, String> {
 /// The CPU's model as macOS names it.
 #[cfg(target_os = "macos")]
 fn model() -> Result<String, String> {
+	use crate::lifecycle::Capture as _;
 	let out = std::process::Command::new("sysctl")
 		.args(["-n", "machdep.cpu.brand_string"])
-		.output()
+		.capture()
 		.map_err(|e| format!("cannot run sysctl: {e}"))?;
 	if !out.status.success() {
 		return Err(format!("sysctl failed ({})", out.status));
