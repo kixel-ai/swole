@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.1...cargo-swole-v0.4.0) - 2026-12-27
+
+### Added
+
+- *(cli)* ship an agent skill, printed by `swole skill` ([#513](https://github.com/kixel-ai/swole/pull/513))
+- [**breaking**] prepare per-call inputs and verify explicit self-timed benchmarks ([#464](https://github.com/kixel-ai/swole/pull/464))
+- *(cli)* give each command its own --help, take --flag=value, and hint at first mistakes ([#512](https://github.com/kixel-ai/swole/pull/512))
+- *(cli)* [**breaking**] filter benchmarks, prune Cargo builds and diagnose missing harness settings ([#463](https://github.com/kixel-ai/swole/pull/463))
+- *(sim)* [**breaking**] explain SwoleSim refusals with guest call sites and recovery hints ([#500](https://github.com/kixel-ai/swole/pull/500))
+- [**breaking**] time bare and Copy benchmarks without buffering inputs ([#487](https://github.com/kixel-ai/swole/pull/487))
+- let a benchmark borrow its output and take inline closures ([#498](https://github.com/kixel-ai/swole/pull/498))
+- *(inspect)* compare benchmarks with a prepared base directory ([#501](https://github.com/kixel-ai/swole/pull/501))
+- [**breaking**] count only the benchmark function under SwoleSim ([#467](https://github.com/kixel-ai/swole/pull/467))
+- *(cli)* [**breaking**] label sim table units and stop flagging hidden RNG features in doctor ([#497](https://github.com/kixel-ai/swole/pull/497))
+- *(cli)* [**breaking**] drop --cross from test and check and --time-warp from test ([#492](https://github.com/kixel-ai/swole/pull/492))
+- *(cli)* print JSON on stdout for sim, bench, inspect and list ([#461](https://github.com/kixel-ai/swole/pull/461))
+- *(harness)* evaluate throughput per selected case and accept fixture counts ([#469](https://github.com/kixel-ai/swole/pull/469))
+- [**breaking**] record sample peaks and typed units with swole::Counter ([#465](https://github.com/kixel-ai/swole/pull/465))
+- *(sim)* report changes, causes and attribution in comparisons ([#472](https://github.com/kixel-ai/swole/pull/472))
+- remap Cargo registry paths by default in benchmark builds ([#470](https://github.com/kixel-ai/swole/pull/470))
+- take Cargo's selector flags before -- and hint at its others ([#460](https://github.com/kixel-ai/swole/pull/460))
+- [**breaking**] disassemble inspect profiles in process and drop the objdump doctor check ([#471](https://github.com/kixel-ai/swole/pull/471))
+- re-export `swole::black_box` and publish the harness and CLI guides in rustdoc ([#474](https://github.com/kixel-ai/swole/pull/474))
+
+### Fixed
+
+- clean up interrupted benchmarks and compare scratch files ([#502](https://github.com/kixel-ai/swole/pull/502))
+- *(cli)* refuse -m after -- so swole and Cargo read one manifest ([#511](https://github.com/kixel-ai/swole/pull/511))
+- *(bench)* track workers without perf and flag short per-call windows ([#494](https://github.com/kixel-ai/swole/pull/494))
+- *(cli)* read the environment runner for dotted target triples ([#507](https://github.com/kixel-ai/swole/pull/507))
+- *(test)* preserve concurrent cache writes and clean up interrupted spawns ([#504](https://github.com/kixel-ai/swole/pull/504))
+- *(sim)* emulate nonblocking flags on inherited standard streams ([#496](https://github.com/kixel-ai/swole/pull/496))
+- *(sim)* start each --program benchmark cold and report nonblocking pipe capacity ([#503](https://github.com/kixel-ai/swole/pull/503))
+- *(compare)* share one cached worktree per Git repository ([#468](https://github.com/kixel-ai/swole/pull/468))
+- *(bench)* confirm calibration, reject inactive perf counters and handle zero ratios ([#485](https://github.com/kixel-ai/swole/pull/485))
+- refuse only target runners for active build targets ([#484](https://github.com/kixel-ai/swole/pull/484))
+- *(bench)* use fresh processes for every paired timing ratio ([#473](https://github.com/kixel-ai/swole/pull/473))
+- fix!(swolesim): validate guest memory and recover exhausted code caches ([#462](https://github.com/kixel-ai/swole/pull/462))
+- *(release)* correct registry metadata and slim tarballs ([#466](https://github.com/kixel-ai/swole/pull/466))
+- *(test)* read a test binary's output to its end however late ([#443](https://github.com/kixel-ai/swole/pull/443))
+
+### Other
+
+- show how to reproduce and trace a Rust allocation regression ([#514](https://github.com/kixel-ai/swole/pull/514))
+- *(bench)* [**breaking**] use timing windows as the sole timer declaration ([#486](https://github.com/kixel-ai/swole/pull/486))
+- split preload sources and simplify build ([#499](https://github.com/kixel-ai/swole/pull/499))
+- Fold single-caller task_cache.rs into test/ ([#493](https://github.com/kixel-ai/swole/pull/493))
+- *(quest)* plan Wave 8 outsider DX, macro, CLI, and SwoleSim error quests ([#477](https://github.com/kixel-ai/swole/pull/477))
+
 ## [0.3.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.0...cargo-swole-v0.3.1) - 2026-12-23
 
 ### Added

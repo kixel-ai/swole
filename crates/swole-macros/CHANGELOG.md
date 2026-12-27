@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.3.1...swole-macros-v0.4.0) - 2026-12-27
+
+### Added
+
+- [**breaking**] prepare per-call inputs and verify explicit self-timed benchmarks ([#464](https://github.com/kixel-ai/swole/pull/464))
+- *(cli)* [**breaking**] filter benchmarks, prune Cargo builds and diagnose missing harness settings ([#463](https://github.com/kixel-ai/swole/pull/463))
+- [**breaking**] time bare and Copy benchmarks without buffering inputs ([#487](https://github.com/kixel-ai/swole/pull/487))
+- let a benchmark borrow its output and take inline closures ([#498](https://github.com/kixel-ai/swole/pull/498))
+- [**breaking**] count only the benchmark function under SwoleSim ([#467](https://github.com/kixel-ai/swole/pull/467))
+- *(harness)* evaluate throughput per selected case and accept fixture counts ([#469](https://github.com/kixel-ai/swole/pull/469))
+- [**breaking**] record sample peaks and typed units with swole::Counter ([#465](https://github.com/kixel-ai/swole/pull/465))
+- re-export `swole::black_box` and publish the harness and CLI guides in rustdoc ([#474](https://github.com/kixel-ai/swole/pull/474))
+
+### Fixed
+
+- *(release)* correct registry metadata and slim tarballs ([#466](https://github.com/kixel-ai/swole/pull/466))
+
 ## [0.3.1](https://github.com/kixel-ai/swole/compare/swole-macros-v0.3.0...swole-macros-v0.3.1) - 2026-12-23
 
 ### Other
