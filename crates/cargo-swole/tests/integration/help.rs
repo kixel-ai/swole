@@ -29,7 +29,11 @@ fn every_subcommand_prints_its_usage() {
 					"{args:?}: {}",
 					String::from_utf8_lossy(&out.stderr)
 				);
-				assert!(stdout.starts_with("usage: swole"), "{args:?}: {stdout}");
+				let usage = match command {
+					"help" => "usage: swole <command>".to_owned(),
+					_ => format!("usage: swole {command}"),
+				};
+				assert!(stdout.starts_with(&usage), "{args:?}: {stdout}");
 				if matches!(command, "sim" | "bench" | "list" | "inspect") {
 					assert!(
 						stdout.contains("--json ") && stdout.contains("JSON object on stdout"),
@@ -38,6 +42,89 @@ fn every_subcommand_prints_its_usage() {
 				}
 			}
 		}
+	}
+}
+
+/// A subcommand's page describes its own options and no other's.
+#[test]
+fn a_page_leaves_out_what_its_command_does_not_take() {
+	let page = |command: &str| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args([command, "--help"])
+			.output()
+			.unwrap();
+		String::from_utf8(out.stdout).unwrap()
+	};
+	for (command, has, lacks) in [
+		(
+			"sim",
+			&["--program", "--build", "--jobs", "--allow-missing", "--filter"][..],
+			&["--native", "--base-dir"][..],
+		),
+		(
+			"bench",
+			&["--filter", "--benchmarks", "--report", "--out", "--all-details"],
+			&["--program", "--build", "--jobs", "--allow-missing", "--native"],
+		),
+		(
+			"inspect",
+			&["--native", "--json", "--base-dir", "takes no <base>"],
+			&["--filter", "--out", "objdump"],
+		),
+		(
+			"list",
+			&["--filter", "--json"],
+			&["--out", "--report", "--jobs", "--program"],
+		),
+		("fingerprint", &["sim|bench"], &["--"]),
+	] {
+		let text = page(command);
+		for flag in has {
+			assert!(text.contains(flag), "{command} {flag}: {text}");
+		}
+		for flag in lacks {
+			assert!(!text.contains(flag), "{command} {flag}: {text}");
+		}
+		assert!(!text.contains("Quest"), "{text}");
+		if command != "fingerprint" {
+			for selector in [
+				"-p,",
+				"--bench <",
+				"--features",
+				"--all-features",
+				"--no-default-features",
+				"--manifest-path",
+			] {
+				assert!(text.contains(selector), "{command} {selector}: {text}");
+			}
+		}
+	}
+}
+
+/// Where SwoleSim cannot run, `sim` and `inspect` say so before looking for `<base>` or a workspace,
+/// neither of which the directory has.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn a_host_without_swolesim_fails_before_a_checkout_or_build() {
+	let dir = crate::common::scratch("no-swolesim");
+	for args in [
+		&["sim"][..],
+		&["sim", "main"],
+		&["inspect", "x"],
+		&["inspect", "x", "main"],
+	] {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&*dir)
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}");
+		assert!(
+			err.starts_with(&format!("swole: swole {} needs x86_64 Linux", args[0])) && err.contains("swole bench"),
+			"{args:?}: {err}"
+		);
+		assert!(!err.contains("--native") && err.lines().count() == 1, "{args:?}: {err}");
 	}
 }
 

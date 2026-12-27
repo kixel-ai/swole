@@ -124,7 +124,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			Some(by_name(cargo::jobs(&checkout.dir, &options.build_args(&cargo, false))?))
+			Some(by_name(
+				cargo::discover(&checkout.dir, &options.build_args(&cargo, false))?.jobs(),
+			))
 		}
 		Some((checkout, None)) => {
 			eprintln!(
@@ -135,10 +137,14 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		}
 		None => None,
 	};
+	// The working tree's targets of other harnesses, when it lists no benchmark.
+	let mut foreign = Vec::new();
 	let after = match head {
 		Some(cargo) => {
 			eprintln!("swole: building the working tree");
-			by_name(cargo::jobs(Path::new("."), &options.build_args(&cargo, true))?)
+			let found = cargo::discover(Path::new("."), &options.build_args(&cargo, true))?;
+			foreign = found.foreign().to_vec();
+			by_name(found.jobs())
 		}
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so times none");
@@ -147,6 +153,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	};
 	let empty = BTreeMap::new();
 	let base_jobs = before.as_ref().unwrap_or(&empty);
+	if base_jobs.is_empty() && !foreign.is_empty() {
+		return Err(cargo::foreign("no benchmark ran", &foreign));
+	}
 	let names = select(
 		base_jobs.keys().chain(after.keys()).cloned().collect(),
 		options.benchmarks.as_ref(),
@@ -1066,7 +1075,7 @@ fn counted(
 	Ok(Some((reading.values.clone(), libc)))
 }
 
-/// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::jobs`] keeps unique. The
+/// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::discover`] keeps unique. The
 /// job keeps the name its harness answers to.
 fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 	jobs.into_iter()

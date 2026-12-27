@@ -46,6 +46,23 @@ const AFTER: &[(&str, bool)] = &[
 	("-Z", true),
 ];
 
+/// `arg` as one of `flags` and the value attached to it, as in `--out=a.json`, or alone.
+pub(crate) fn attached<'a>(flags: &[&str], arg: &'a str) -> (&'a str, Option<&'a str>) {
+	match arg.split_once('=') {
+		Some((flag, value)) if flags.contains(&flag) => (flag, Some(value)),
+		_ => (arg, None),
+	}
+}
+
+/// The value of swole's own `flag`: the one [`attached`] to it, or else the next of `rest`. An empty
+/// one fails here, rather than as a path once everything has been measured.
+pub(crate) fn value<'a>(flag: &str, attached: Option<&'a str>, rest: &mut Iter<'a, String>) -> Result<&'a str, String> {
+	attached
+		.or_else(|| rest.next().map(String::as_str))
+		.filter(|value| !value.is_empty())
+		.ok_or_else(|| format!("{flag} takes a value"))
+}
+
 pub(crate) const SHORT_MANIFEST_HINT: &str = "name the manifest with --manifest-path <path>";
 
 /// Takes `arg` into `cargo` when it is Cargo's, saying whether it was: a selector, with its value

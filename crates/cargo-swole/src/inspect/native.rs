@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, group, pick};
+use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, find, group};
 use crate::callgrind::Function;
 use crate::perf::Sampler;
 use crate::sampling::Site;
@@ -63,8 +63,8 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	let dir = Path::new(".")
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve the working tree: {e}"))?;
-	let jobs = cargo::jobs(&dir, &options.build_args(&options.cargo, true))?;
-	let job = pick(jobs, Name::Part(query), &dir)?;
+	let found = cargo::discover(&dir, &options.build_args(&options.cargo, true))?;
+	let job = find(&found, Name::Part(query), &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let tree = Tree::find(&dir, &options.cargo, false)?;
 	let work = crate::work(&dir)?;

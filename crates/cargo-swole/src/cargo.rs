@@ -1130,6 +1130,15 @@ impl Discovered {
 		})
 	}
 
+	/// The skipped targets, when no other lists a benchmark, which then are why there is none.
+	pub(crate) fn foreign(&self) -> &[String] {
+		if self.listed.iter().all(|listed| listed.names.is_empty()) {
+			&self.skipped
+		} else {
+			&[]
+		}
+	}
+
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(&self) -> Vec<Job> {
 		let mut jobs = Vec::new();
@@ -1337,10 +1346,14 @@ fn portable(name: &str) -> String {
 	}
 }
 
-/// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
-/// benchmarks each has as a job, one benchmark a process.
-pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how)?.jobs())
+/// `what`, a run's failure to find a benchmark, with how to make the `targets` it skipped swole's.
+pub(crate) fn foreign(what: &str, targets: &[String]) -> String {
+	format!(
+		"{what}: swole skipped benchmark {} {}, not written with its harness. To write one with swole, set harness = \
+		 false in its [[bench]] entry and call swole::main()",
+		if targets.len() == 1 { "target" } else { "targets" },
+		targets.join(", ")
+	)
 }
 
 /// The root of the workspace in `dir`.

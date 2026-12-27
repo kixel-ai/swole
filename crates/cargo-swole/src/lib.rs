@@ -24,7 +24,8 @@
 //! `bench` runs on Linux, macOS, and Windows.
 //!
 //! See the [README](https://github.com/kixel-ai/swole/blob/main/README.md) for a complete
-//! example and sample output, or run `swole --help` for all commands and options.
+//! example and sample output, or run `swole --help` for all commands and
+//! `swole <command> --help` for one's options.
 
 #![cfg(swole_supported)]
 
@@ -115,6 +116,7 @@ mod sites;
 mod swolesim;
 #[cfg(unix)]
 mod test;
+mod usage;
 #[cfg(windows)]
 mod windows;
 
@@ -133,72 +135,8 @@ use fingerprint::{Fingerprint, Native};
 	all(target_os = "linux", target_arch = "x86_64"),
 	expect(dead_code, reason = "named only where SwoleSim cannot run")
 )]
-const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs";
-
-const USAGE: &str = "\
-usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
-       swole bench [<base>] [options] [selectors] [-- cargo bench args...]
-       swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [selectors] [-- cargo bench args...]
-       swole inspect [--json] --native <benchmark> [selectors] [-- cargo bench args...]
-       swole list [--json] [--filter <pattern>... | --benchmarks <file|->] [selectors] [-- cargo bench args...]
-       swole test [<filter>...] [options] [-- cargo test args...]
-       swole check [options] [-- cargo test args...]
-       swole fingerprint sim|bench
-       swole doctor [--json]
-       swole --version
-
-sim counts each benchmark under SwoleSim, the same on any host that shares its
-fingerprint; bench times each by wall clock, with basic perf counters on x86_64 Linux. With
-<base>, a commit, each measures <base> too and prints each change. Comparisons share one
-worktree per Git repository under ~/.cache/swole. test runs the workspace's tests instead
-(swole test --help), and check builds and lints them without running any (swole check --help). doctor
-reports what this host lets swole measure and test, and how to grant what it lacks; a run this
-host limits prints a `hint:` line naming each limit (swole doctor --help).
-
-inspect runs one benchmark under SwoleSim (x86_64 Linux) and prints its hottest source
-lines and functions, each function's code size, and annotated disassembly. Compare with a
-commit (<base>) or a prepared folder built in place (--base-dir). <benchmark> is a name,
-or any part of one that names only one. With --native,
-it instead samples the benchmark's calls on this host, aiming for 20,000 samples within 10 s,
-with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
-function's, line's, and instruction's share, which can move with load. This takes no base.
-
-Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
-them. list builds them and prints each one's name a line, as --benchmarks reads them.
-
-selectors, Cargo's own flags (sim, bench, inspect, and list; its others go after --):
-  -p, --package <name>    only this package's benchmarks; repeat for each
-  --bench <name>          only this benchmark target's; repeat for each
-  --features <list>       build with these features, separated by commas
-  --all-features          build with every feature
-  --no-default-features   build without the default features
-  --manifest-path <path>  the Cargo.toml to build
-
-options:
-  --filter <pattern>   select names containing the pattern (sim, bench, list). Repeat to match
-                       any pattern. Each must match, across both sides when comparing.
-  --benchmarks <file|->  select exact names, one per line, from a file or stdin (-). Each must
-                       match. Use this or --filter. File prefixes like benches/foo.rs:: let
-                       swole build just the matching targets when safe.
-  --allow-missing      report missing names or patterns and count the rest, failing when none
-                       matched (sim, no <base>)
-  --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
-                       and estimated cycles for sim, time for bench, with heap allocations
-                       and recorded counts (sim: no <base>)
-  --report <file>      write every measure of every benchmark as JSON
-  --json               print one JSON object on stdout instead of text or Markdown:
-                       the complete --report (sim v3, bench v4), inspect profile (v1),
-                       or list of benchmarks and targets (v1). Keeps --report and --out
-                       files. Cannot be combined with --all-details.
-  --all-details        print every measure of every benchmark, not only those that moved in a
-                       suite of more than 10 (without a base, none moved), and every benchmark,
-                       not only sim's 50 costliest without a base
-  --jobs <n>           how many jobs run at once (default: every core; bench runs one at a
-                       time)
-  --build <command>    a shell command that builds the programs, run first (sim, with --program)
-  --program <command>  a shell command that runs a program whose benchmarks run through
-                       swole or bracket themselves with Callgrind's client requests; repeat
-                       for each (sim)";
+const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this host, \
+                        paired with <base>'s when given one";
 
 /// Runs swole's command line, as either of its binaries.
 #[doc(hidden)]
@@ -288,7 +226,7 @@ impl Mode {
 }
 
 fn cli(args: &[String]) -> Result<(), String> {
-	let (command, rest) = args.split_first().ok_or(USAGE)?;
+	let (command, rest) = args.split_first().ok_or(usage::SWOLE)?;
 	// Every subcommand answers `--help` or `-h` before `--`, which passes the rest to Cargo.
 	if rest
 		.iter()
@@ -302,10 +240,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 			#[cfg(not(unix))]
 			"test" => return Err("swole test needs Unix process groups".to_owned()),
 			"doctor" => doctor::USAGE,
-			"sim" | "bench" | "inspect" | "list" | "fingerprint" | "-h" | "--help" | "help" | "-V" | "--version" => {
-				USAGE
-			}
-			_ => return Err(USAGE.to_owned()),
+			"sim" => usage::SIM,
+			"bench" => usage::BENCH,
+			"inspect" => usage::INSPECT,
+			"list" => usage::LIST,
+			"fingerprint" => usage::FINGERPRINT,
+			"-h" | "--help" | "help" | "-V" | "--version" => usage::SWOLE,
+			_ => return Err(usage::SWOLE.to_owned()),
 		};
 		println!("{usage}");
 		return Ok(());
@@ -355,6 +296,9 @@ fn cli(args: &[String]) -> Result<(), String> {
 			let dir = windows::ordinary(&dir)?;
 			let build = options.build_args(&options.cargo, true);
 			let listing = cargo::discover(&dir, &build)?;
+			if !listing.foreign().is_empty() {
+				return Err(cargo::foreign("no benchmark to list", listing.foreign()));
+			}
 			let names = listing.names(build.benchmarks)?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
@@ -372,9 +316,9 @@ fn cli(args: &[String]) -> Result<(), String> {
 		}
 		"fingerprint" => {
 			let [mode] = rest else {
-				return Err(USAGE.to_owned());
+				return Err(usage::FINGERPRINT.to_owned());
 			};
-			let mode = Mode::parse(mode).ok_or(USAGE)?;
+			let mode = Mode::parse(mode).ok_or(usage::FINGERPRINT)?;
 			match mode {
 				Mode::Sim => {
 					let fingerprint = Fingerprint::probe()?;
@@ -398,14 +342,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Ok(())
 		}
 		"-h" | "--help" | "help" => {
-			println!("{USAGE}");
+			println!("{}", usage::SWOLE);
 			Ok(())
 		}
 		"-V" | "--version" => {
 			println!("swole {}", env!("CARGO_PKG_VERSION"));
 			Ok(())
 		}
-		_ => Err(USAGE.to_owned()),
+		_ => Err(usage::SWOLE.to_owned()),
 	}
 }
 
@@ -442,11 +386,18 @@ pub(crate) struct Options {
 	cargo: Vec<String>,
 }
 
-fn argument_value<'a>(args: &mut std::slice::Iter<'a, String>, arg: &str) -> Result<&'a String, String> {
-	args.next().ok_or_else(|| format!("{arg} takes a value\n\n{USAGE}"))
-}
-
 impl Options {
+	/// swole's own flags that take a value, each as `--flag value` or `--flag=value`.
+	const VALUED: &[&str] = &[
+		"--benchmarks",
+		"--filter",
+		"--out",
+		"--report",
+		"--jobs",
+		"--build",
+		"--program",
+	];
+
 	fn build_args<'a>(&'a self, args: &'a [String], fail_harness: bool) -> cargo::Build<'a> {
 		cargo::Build {
 			args,
@@ -517,28 +468,31 @@ impl Options {
 		let mut files = Vec::new();
 		let mut filters = BTreeSet::new();
 		let mut base = None;
-		let command = mode.map_or("list", Mode::name);
+		let (command, usage) = match mode {
+			Some(Mode::Sim) => ("sim", usage::SIM),
+			Some(Mode::Bench) => ("bench", usage::BENCH),
+			None => ("list", usage::LIST),
+		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
-			match arg.as_str() {
-				"--benchmarks" => files.push(argument_value(&mut args, arg)?),
+			let (flag, attached) = args::attached(Self::VALUED, arg);
+			let mut value = || args::value(flag, attached, &mut args);
+			match flag {
+				"--benchmarks" => files.push(value()?),
 				"--filter" => {
-					let pattern = argument_value(&mut args, arg)?;
-					if pattern.starts_with('-') {
+					let pattern = value()?;
+					if attached.is_none() && pattern.starts_with('-') {
 						return Err("--filter needs a pattern (use --filter=<pattern> for a leading dash)".to_owned());
 					}
 					filters.insert(cargo::key(pattern));
 				}
-				_ if arg.starts_with("--filter=") => {
-					filters.insert(cargo::key(&arg["--filter=".len()..]));
-				}
 				"--allow-missing" if !list => options.allow_missing = true,
-				"--out" if !list => options.out = Some(PathBuf::from(argument_value(&mut args, arg)?)),
-				"--report" if !list => options.report = Some(PathBuf::from(argument_value(&mut args, arg)?)),
+				"--out" if !list => options.out = Some(PathBuf::from(value()?)),
+				"--report" if !list => options.report = Some(PathBuf::from(value()?)),
 				"--json" => options.json = true,
 				"--all-details" if !list => options.all_details = true,
 				"--jobs" if !list => {
-					let jobs = argument_value(&mut args, arg)?;
+					let jobs = value()?;
 					options.jobs = Some(
 						jobs.parse()
 							.ok()
@@ -546,16 +500,13 @@ impl Options {
 							.ok_or(format!("--jobs {jobs} is not a count"))?,
 					);
 				}
-				"--build" if !list => options.build = Some(argument_value(&mut args, arg)?.clone()),
-				"--program" if !list => options.programs.push(argument_value(&mut args, arg)?.clone()),
+				"--build" if !list => options.build = Some(value()?.to_owned()),
+				"--program" if !list => options.programs.push(value()?.to_owned()),
 				_ if args::take(command, arg, &mut args, &mut options.cargo)? => {}
-				_ if list => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
+				_ if list => return Err(format!("unknown argument {arg}\n\n{usage}")),
 				_ if !list && base.is_none() && !arg.starts_with('-') => base = Some(arg.as_str()),
-				_ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
+				_ => return Err(format!("unknown argument {arg}\n\n{usage}")),
 			}
-		}
-		if filters.contains("") {
-			return Err("--filter needs a nonempty pattern".to_owned());
 		}
 		for path in files {
 			if !filters.is_empty() {
@@ -1076,6 +1027,8 @@ pub(crate) struct Counts {
 	/// The benchmarks the host lists and SwoleSim does not, whose args check a CPU feature SwoleSim
 	/// hides, which `sim` skips.
 	pub skipped: BTreeSet<String>,
+	/// The tree's [`cargo::Discovered::foreign`] targets, when it lists no benchmark.
+	pub foreign: Vec<String>,
 }
 
 impl Counts {
@@ -1098,6 +1051,7 @@ impl Counts {
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 			skipped: BTreeSet::new(),
+			foreign: Vec::new(),
 		}
 	}
 
@@ -1424,6 +1378,8 @@ struct Prepared {
 	jobs: Vec<Job>,
 	/// The benchmarks the host lists and SwoleSim does not.
 	skipped: BTreeSet<String>,
+	/// The targets of other harnesses, when neither lists a benchmark.
+	foreign: Vec<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs. Under `sim`, a
@@ -1439,6 +1395,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		expect(unused_mut, reason = "only SwoleSim skips a benchmark")
 	)]
 	let mut skipped = BTreeSet::new();
+	let mut foreign = Vec::new();
 	let jobs = if options.programs.is_empty() {
 		let mut build = options.build_args(&options.cargo, check_harness);
 		// Each metrics.json series hashes the variables read by *all* compiled
@@ -1453,6 +1410,9 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		}
 		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 		let _ = (&mut found, counter);
+		if skipped.is_empty() {
+			foreign = found.foreign().to_vec();
+		}
 		found.jobs()
 	} else {
 		if let Some(build) = &options.build {
@@ -1490,6 +1450,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		dir: dir.clone(),
 		jobs,
 		skipped,
+		foreign,
 	})
 }
 
@@ -1514,7 +1475,15 @@ pub(crate) fn measure(
 	strict: bool,
 	check_harness: bool,
 ) -> Result<Counts, String> {
-	let Prepared { dir, jobs, skipped } = prepare(dir, options, counter, check_harness)?;
+	let Prepared {
+		dir,
+		jobs,
+		skipped,
+		foreign,
+	} = prepare(dir, options, counter, check_harness)?;
+	if strict && !foreign.is_empty() {
+		return Err(cargo::foreign("no benchmark ran", &foreign));
+	}
 	let dir = &dir;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	// A benchmark the host lists and SwoleSim does not is skipped with a warning unless named.
@@ -1550,6 +1519,7 @@ pub(crate) fn measure(
 	let first = run(&jobs, &work.join("1"), parallel, counter)?;
 	let mut counts = Counts::none(counter);
 	counts.skipped = skipped.clone();
+	counts.foreign = foreign;
 	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
 	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
 	(counts.fingerprint, counts.host) = counter.labeled(&rustflags);
@@ -2110,7 +2080,7 @@ mod tests {
 			assert_eq!(run(&[flag]), Ok(()));
 			assert_eq!(run(&[flag, "--help"]), Ok(()));
 		}
-		assert_eq!(run(&["--versions"]), Err(USAGE.to_owned()));
+		assert_eq!(run(&["--versions"]), Err(usage::SWOLE.to_owned()));
 	}
 
 	#[cfg(windows)]

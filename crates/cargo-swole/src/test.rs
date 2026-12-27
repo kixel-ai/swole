@@ -126,8 +126,9 @@ impl Options {
 		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
-			let mut value = || args.next().ok_or(format!("{arg} takes a value\n\n{USAGE}"));
-			match arg.as_str() {
+			let (flag, attached) = crate::args::attached(&["--timeout", "--jobs", "--shuffle"], arg);
+			let mut value = || crate::args::value(flag, attached, &mut args);
+			match flag {
 				"--timeout" => options.timeout = duration(value()?)?,
 				"--jobs" => {
 					let jobs = value()?;
@@ -2529,8 +2530,14 @@ mod tests {
 		assert_eq!(options.timeout, Duration::from_secs(2));
 		assert!(!options.build.clippy && !options.build.allow_warnings);
 		assert_eq!(options.build.cargo, ["-p", "a"]);
+		let options = Options::parse(&args(&["--timeout=2s", "--jobs=3", "--shuffle=7", "foo=bar"])).unwrap();
+		assert_eq!(options.timeout, Duration::from_secs(2));
+		assert_eq!((options.jobs, options.shuffle), (Some(3), Some(7)));
+		assert_eq!(options.filters, ["foo=bar"]);
 		for refused in [
-			&["--", "--doc"][..],
+			&["--jobs="][..],
+			&["--no-cache=1"],
+			&["--", "--doc"],
 			&["--", "--no-run"],
 			&["--", "--message-format=short"],
 			&["--", "-p", "a", "--", "--nocapture"],

@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::{Checkout, Sides};
-use crate::{Job, Options, args, cargo};
+use crate::{Job, Options, args, cargo, usage};
 
 /// The most hot functions tabled, and the most of them disassembled.
 const FUNCTIONS: usize = 5;
@@ -37,12 +37,10 @@ const DIFFED: usize = 4000;
 const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
-const USAGE: &str = "\
-usage: swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [selectors] [-- cargo bench args...]
-       swole inspect [--json] --native <benchmark> [selectors] [-- cargo bench args...]
-
-selectors: -p <package>, --bench <name>, --features <list>, --all-features,
---no-default-features, --manifest-path <path>";
+/// Why `inspect` cannot simulate on this host, whose hardware `--native` cannot sample either.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const HOST: &str = "swole inspect needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this \
+                    host, paired with <base>'s when given one";
 
 /// The flag that samples the benchmark on this host's hardware rather than simulating it.
 const NATIVE: &str = "--native";
@@ -56,6 +54,11 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		native,
 		options,
 	} = arguments(args)?;
+	// Before a checkout and a build that could only end here.
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	if !native {
+		return Err(HOST.to_owned());
+	}
 	if native {
 		return native::inspect(&query, &options);
 	}
@@ -113,6 +116,12 @@ struct Arguments<'a> {
 	options: Options,
 }
 
+/// Whether `swole inspect` takes `args`.
+#[cfg(test)]
+pub(crate) fn parses(args: &[String]) -> bool {
+	arguments(args).is_ok()
+}
+
 /// Reads `swole inspect`'s arguments.
 fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	let (mut query, mut base, mut base_dir, mut native) = (None, None, None, false);
@@ -134,14 +143,14 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 			}
 		} else if args::take("inspect <benchmark>", arg, &mut args, &mut options.cargo)? {
 		} else if arg.starts_with('-') || base.is_some() {
-			return Err(format!("unknown argument {arg}\n\n{USAGE}"));
+			return Err(format!("unknown argument {arg}\n\n{}", usage::INSPECT));
 		} else if query.is_none() {
 			query = Some(arg.clone());
 		} else {
 			base = Some(arg.as_str());
 		}
 	}
-	let query = query.ok_or(USAGE)?;
+	let query = query.ok_or(usage::INSPECT)?;
 	if base_dir.is_some() && (base.is_some() || native) {
 		return Err("swole inspect cannot combine --base-dir with <base> or --native".to_owned());
 	}
@@ -165,6 +174,19 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 enum Name<'a> {
 	Part(&'a str),
 	Whole(&'a str),
+}
+
+/// [`pick`]s one of the benchmarks `found` lists in `tree`, or says which targets left it none.
+fn find(found: &cargo::Discovered, name: Name, tree: &Path) -> Result<Job, String> {
+	let (Name::Part(query) | Name::Whole(query)) = name;
+	match (name, found.foreign()) {
+		// Nobody can fix the targets of the base, whose names are whole.
+		(Name::Part(_), foreign @ [_, ..]) => Err(cargo::foreign(
+			&format!("{} has no benchmark {query}", tree.display()),
+			foreign,
+		)),
+		_ => pick(found.jobs(), name, tree),
+	}
 }
 
 /// The only job named `query`, or for a part of a name, else the only one whose name holds it.
@@ -213,7 +235,7 @@ fn relist(found: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
-	Err(crate::SIM_HOST.to_owned())
+	Err(HOST.to_owned())
 }
 
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
@@ -227,7 +249,7 @@ fn profile(job: &Job, run: &Path) -> Result<(crate::Found, Costs, crate::callgri
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn profile(_: &Job, _: &Path) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
-	Err(crate::SIM_HOST.to_owned())
+	Err(HOST.to_owned())
 }
 
 /// Profile the benchmark `query` names, retaining its executable path to check for a shared target.
@@ -248,7 +270,7 @@ fn measure(
 	if skipped.contains(whole) {
 		return Err(crate::vanished(&[whole], &crate::hidden_cpu_features()?));
 	}
-	let job = pick(found.jobs(), query, &dir)?;
+	let job = find(&found, query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;

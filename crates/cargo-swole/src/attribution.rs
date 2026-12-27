@@ -310,6 +310,7 @@ mod tests {
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			skipped: Default::default(),
+			foreign: Default::default(),
 		};
 		(counter(base), counter(head))
 	}

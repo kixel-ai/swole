@@ -44,8 +44,8 @@ requirement is no longer needed: a caret requirement lets `cargo update -p swole
 move the harness. `sim` and both forms of `inspect` run on x86_64 Linux alone.
 The runner includes SwoleSim and the disassembler.
 
-Run `swole --help` for the installed runner's full command and option list; every subcommand
-also takes `--help` or `-h`. `swole --version` or `-V` prints the runner's version.
+Run `swole --help` for the installed runner's commands, and `swole <command> --help` (or `-h`) for
+the options that command takes, with examples. `swole --version` or `-V` prints the runner's version.
 
 ```text
 swole sim [<base>] [--filter <pattern>... | --benchmarks <file|->] [--allow-missing] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
@@ -62,7 +62,9 @@ swole --version
 
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
 each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `--allow-missing`
-none's.
+none's. Off x86_64 Linux, `sim` and `inspect` fail before any checkout or build, naming `swole bench`.
+
+Every option that takes a value takes it as `--flag <value>` or `--flag=<value>`.
 
 `<selectors>` are Cargo's own flags that `sim`, `bench`, `inspect`, and `list` pass on, in any
 order with `<benchmark>` and `<base>`: `-p`/`--package <name>`, `--bench <name>`,
@@ -80,7 +82,7 @@ benchmarks.
 
 ## Selecting benchmarks
 
-`sim`, `bench`, and `list` take either repeatable `--filter <pattern>` (also `--filter=<pattern>`)
+`sim`, `bench`, and `list` take either repeatable `--filter <pattern>`
 or `--benchmarks <file>`. A filter selects **every** name containing its literal, case-sensitive
 pattern. Multiple filters select their union. The file selects exact names, one per line, ignoring
 blank lines and surrounding whitespace. Use `--benchmarks -` to read that list once from stdin.
@@ -336,7 +338,8 @@ args, a plain `main`, or one written with Criterion, adds none, and swole names 
 In a package depending on `swole`, a target with Cargo's default `harness = true` that prints
 no swole protocol fails discovery in the working tree. Add `harness = false` to its `[[bench]]`
 entry in `Cargo.toml` and call `swole::main()`. On a comparison's base, including `--base-dir`,
-swole names the target on stderr and skips it. A run left with no benchmark at all fails.
+swole names the target on stderr and skips it. A run left with no benchmark at all fails, naming
+any target it skipped in the working tree and how to write one with swole's harness.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the

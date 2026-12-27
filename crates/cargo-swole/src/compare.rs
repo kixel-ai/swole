@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
-use crate::{Counter, Counts, Options, measure, metrics};
+use crate::{Counter, Counts, Options, cargo, measure, metrics};
 
 #[cfg(test)]
 mod manifest_test;
@@ -35,7 +35,13 @@ impl Repo {
 				"--end-of-options",
 				&format!("{base}^{{commit}}"),
 			],
-		)?;
+		)
+		.map_err(|err| {
+			format!(
+				"{err}\n{base} was read as <base>, which must be a git commit. To choose benchmarks by name, pass \
+				 --filter <pattern> (or --benchmarks <file|->) to swole sim or swole bench."
+			)
+		})?;
 		let real = canonical(&top)?;
 		let tree = worktree(&real, &canonical(&common)?)?;
 		Ok(Self {
@@ -111,6 +117,10 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	neither(base, &picked, &head_picked)?;
 	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree", true)?;
 	drop(lock);
+	// The working tree's alone, since nobody can fix a base's.
+	if before.counts.is_empty() && !after.foreign.is_empty() {
+		return Err(cargo::foreign("no benchmark ran", &after.foreign));
+	}
 	if let Some(wanted) = &options.benchmarks {
 		// Even where the other side counted it, which would otherwise read as added or removed.
 		let vanished: Vec<&str> = before.skipped.union(&after.skipped).map(String::as_str).collect();
@@ -1347,6 +1357,7 @@ mod tests {
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 			skipped: BTreeSet::new(),
+			foreign: Vec::new(),
 		}
 	}
 

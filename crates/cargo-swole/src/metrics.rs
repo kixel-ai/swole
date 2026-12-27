@@ -1009,6 +1009,7 @@ mod tests {
 			env: Default::default(),
 			files: Default::default(),
 			skipped: Default::default(),
+			foreign: Default::default(),
 		}
 	}
 

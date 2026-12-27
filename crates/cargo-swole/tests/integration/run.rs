@@ -2581,6 +2581,43 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	let out = run(&["list"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success() && named(&err, "external"), "{err}");
+
+	// With only such targets, a run says which they are and how to write one with swole, even when a
+	// filter would match none. The base lacks the package, so a compare has the working tree's alone.
+	for args in [
+		&["list", "-p", "other"][..],
+		&["list", "-p", "other", "--filter=external"],
+		&["sim", "-p", "other"],
+		&["sim", "-p", "other", "--filter=external"],
+		&["sim", "HEAD", "-p", "other"],
+		&["bench", "-p", "other"],
+		&["bench", "HEAD", "-p", "other", "--filter=external"],
+		&["inspect", "external", "-p", "other"],
+	] {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}: {err}");
+		let last = err.lines().last().unwrap();
+		assert!(
+			last.contains("no benchmark")
+				&& last.contains("skipped benchmark target external,")
+				&& last.contains("harness = false")
+				&& last.contains("swole::main()"),
+			"{args:?}: {err}"
+		);
+	}
+
+	// A benchmark's name where <base> goes.
+	for args in [&["sim", "spin"][..], &["bench", "spin"], &["inspect", "spin", "spin"]] {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}: {err}");
+		assert!(
+			err.contains("spin was read as <base>, which must be a git commit")
+				&& err.contains("--filter <pattern> (or --benchmarks <file|->)"),
+			"{args:?}: {err}"
+		);
+	}
 }
 
 #[test]
