@@ -11,7 +11,7 @@ use crate::perf::Usage;
 use crate::recorded::{Aggregation, Reading};
 
 /// Raised together with the harness when a release would no longer interoperate.
-pub(crate) const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 
 pub(crate) const HARNESS_ONLY: &str = "SWOLE_BENCH";
 pub(crate) const HARNESS_TIME: &str = "SWOLE_TIME";

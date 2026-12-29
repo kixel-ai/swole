@@ -60,7 +60,7 @@ const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
 /// The version of the environment, stdout and client requests shared with swole's runner,
 /// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 
 /// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
 /// equal its own.
@@ -270,7 +270,9 @@ fn run() -> Result<(), String> {
 	}
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
+		let since = std::time::Instant::now();
 		let (throughput, sampler) = case.prepare().build(&name)?;
+		println!("spike setup {}", since.elapsed().as_nanos());
 		let mut first = String::new();
 		if let Some(__private::Throughput { unit, amount }) = throughput {
 			first.push_str(&format!("\n{THROUGHPUT}{unit} {amount} {name}"));
@@ -688,6 +690,30 @@ fn serve(
 	let mut reported_threaded = false;
 	for line in commands.lines() {
 		let line = line.map_err(|e| format!("cannot read a sample's iterations: {e}"))?;
+		if let Some(n) = line.strip_prefix("count ") {
+			let n = n.parse::<u64>().ok().filter(|&n| n > 0).ok_or("invalid batch")?;
+			let counters = open(
+				number(COUNTERS)?.ok_or("no group")?,
+				std::env::var_os(INHERIT).is_some(),
+			)?;
+			counters.disabled()?;
+			let before = Activity::now()?;
+			profiling()?;
+			time_sample(name, sampler.as_mut(), n)?;
+			__private::PROFILING.store(false, std::sync::atomic::Ordering::Relaxed);
+			let threaded = Activity::now()?.ran_since(&before);
+			drop(sampler);
+			recorded::check()?;
+			if threaded {
+				println!("\n{THREADED}{name}");
+			}
+			if !threaded || counters.every_thread() {
+				let values = counters.read()?.into_iter().map(|n| n.to_string()).collect::<Vec<_>>();
+				println!("\n{COUNTED}{} {name}", values.join(" "));
+			}
+			println!("{RAN}{name}");
+			return Ok(());
+		}
 		let iterations = line
 			.parse::<u64>()
 			.ok()

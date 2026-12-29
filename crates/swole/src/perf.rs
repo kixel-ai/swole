@@ -66,6 +66,18 @@ impl Counters {
 
 	/// Each counter's value, refusing one that did not count the whole time it was enabled, every
 	/// thread's summed when they inherit it.
+	pub fn disabled(&self) -> Result<(), String> {
+		for fd in &self.fds {
+			let mut bytes = [0u8; 24];
+			std::fs::File::from(fd.try_clone().unwrap())
+				.read_exact(&mut bytes)
+				.unwrap();
+			if bytes != [0; 24] {
+				return Err("counted during timing".into());
+			}
+		}
+		Ok(())
+	}
 	pub fn read(&self) -> Result<Vec<u64>, String> {
 		self.fds.iter().map(read).collect()
 	}
