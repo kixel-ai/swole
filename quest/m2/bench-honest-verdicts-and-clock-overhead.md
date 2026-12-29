@@ -9,7 +9,7 @@ Eliminate four ways `swole bench` currently misreports or hides uncertainty in i
 3. Withhold directional verdicts as `"verdict": "unresolved", "reason": "throughput_changed"` when both sides declare throughput and `base_throughput != head_throughput` (while keeping diagnostic ratio/bounds and normalized throughput details).
 4. Probe the host's empty `Instant::now()` clock-bracket latency (`clock_overhead_ns`) at `bench` startup, record it in the `bench` report, and withhold per-call directional verdicts (`short_per_call_window`) whenever either one clock tick ≥ 2% OR clock-read overhead ≥ 10% of either side's per-call median (and apply the same threshold to standalone `short_per_call_note`).
 
-Non-goals: adding wall-clock linear-scaling or `returned > wall` heuristics on `#[bench(self_timed)]` (multi-threaded and simulated-time `self_timed` benchmarks in `moq` legitimately return durations that do not scale linearly with wall time), changing `bench` confidence level (`ALPHA`) or the `2%` practical cutoff (`PRACTICAL`), or changing `bench`'s fresh-process launch architecture (covered by [spike-bench-launch-and-counter-pass](/quest/m2/spike-bench-launch-and-counter-pass.md)).
+Non-goals: adding wall-clock linear-scaling or `returned > wall` heuristics on `#[bench(self_timed)]` (multi-threaded and simulated-time `self_timed` benchmarks in `moq` legitimately return durations that do not scale linearly with wall time), changing `bench` confidence level (`ALPHA`) or the `2%` practical cutoff (`PRACTICAL`), or changing `bench`'s fresh-process launch architecture (covered by [bench execution spike](/docs/bench-execution-spike.md)).
 
 ## Plan
 
@@ -61,5 +61,4 @@ Implementation steps:
 ## Related
 
 - [Make sim comparison verdicts honest on one-sided spreads, scope changes, and throughput changes](/quest/m2/sim-honest-comparison-verdicts.md) - parallel `sim` comparison verdict cleanup
-- [Spike bench launch-copy elimination and merged counter pass](/quest/m2/spike-bench-launch-and-counter-pass.md) - independent `bench.rs` execution spike
 - [Try and announce swole](/quest/m2/announce-swole.md) - gated on this pre-announcement breaking change
