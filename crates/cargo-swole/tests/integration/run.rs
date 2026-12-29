@@ -1780,11 +1780,9 @@ fn main() {
 	.unwrap();
 	let report = dir.join("report.json");
 	let run = || {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let out = common::fixture()
 			.args(["sim", "--jobs", "1", "--report", report.to_str().unwrap()])
 			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("hardware-measured-target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap();
@@ -1883,7 +1881,11 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 /// Writes a workspace package `name` under `repo` with one harness benchmark target, `bench`,
 /// which needs the package's features `needs`.
 fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
-	let dir = repo.join(name);
+	member(&repo.join(name), name, bench, needs);
+}
+
+/// Keep the directory (part of the benchmark identity) independent of the package name.
+fn member(dir: &Path, name: &str, bench: &str, needs: &[&str]) {
 	std::fs::create_dir_all(dir.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	let features: String = needs.iter().map(|f| format!("{f} = []\n")).collect();
@@ -1923,8 +1925,8 @@ fn filters_cargo_targets_per_checkout() {
 		"[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
-	package(&repo, "b", "x", &[]);
+	member(&repo.join("a"), "filter-a", "x", &[]);
+	member(&repo.join("b"), "filter-b", "x", &[]);
 	let a = "a/benches/x.rs::spin";
 	let b = "b/benches/x.rs::spin";
 	let bad = "compile_error!(\"built an unrelated benchmark\");\n";
@@ -1934,13 +1936,11 @@ fn filters_cargo_targets_per_checkout() {
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	let run = |args: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		let mut command = common::fixture();
 		command
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-targets-build"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.stdin(std::fs::File::open(dir.join("names")).unwrap());
 		common::non_timing(command)
@@ -1986,14 +1986,14 @@ fn filters_cargo_targets_per_checkout() {
 	assert!(String::from_utf8_lossy(&out.stderr).contains("no benchmark matches --filter absent"));
 	// The same suffix can have a disabled target too. --bench would force
 	// Cargo to reject that target instead of discovering only the enabled one.
-	package(&repo, "b", "x", &["opt-in"]);
+	member(&repo.join("b"), "filter-b", "x", &["opt-in"]);
 	assert_eq!(ok(&["list", "--filter=benches/x.rs::"]), format!("{a}\n"));
 	assert_eq!(
-		ok(&["list", "--filter=benches/x.rs::", "--", "--features=b/opt-in"]),
+		ok(&["list", "--filter=benches/x.rs::", "--", "--features=filter-b/opt-in"]),
 		format!("{a}\n{b}\n")
 	);
 	// A suffix also matches a module of an otherwise unrelated target.
-	package(&repo, "b", "all", &[]);
+	member(&repo.join("b"), "filter-b", "all", &[]);
 	std::fs::remove_file(repo.join("b/benches/x.rs")).unwrap();
 	std::fs::create_dir(repo.join("b/benches/all")).unwrap();
 	std::fs::remove_file(repo.join("b/benches/all.rs")).unwrap();
@@ -2022,8 +2022,8 @@ fn filters_preserve_features_unified_by_other_default_members() {
 		"[workspace]\nmembers = [\"a\", \"b\", \"shared\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&dir, "a", "x", &[]);
-	package(&dir, "b", "y", &[]);
+	member(&dir.join("a"), "features-a", "x", &[]);
+	member(&dir.join("b"), "features-b", "y", &[]);
 	std::fs::create_dir_all(dir.join("shared/src")).unwrap();
 	std::fs::write(
 		dir.join("shared/Cargo.toml"),
@@ -2047,12 +2047,10 @@ fn filters_preserve_features_unified_by_other_default_members() {
 	let code = std::fs::read_to_string(&source).unwrap();
 	std::fs::write(&source, code.replace("1000u64", "shared::WORK")).unwrap();
 	let measure = |cargo: &[&str]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let out = common::fixture()
 			.args(["sim", "--filter", "a/benches/x.rs::", "--report", "report.json", "--"])
 			.args(cargo)
 			.current_dir(&dir)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-features-build"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2063,7 +2061,7 @@ fn filters_preserve_features_unified_by_other_default_members() {
 	let full = measure(&["--workspace"]);
 	assert_ne!(
 		full,
-		measure(&["-p", "a"]),
+		measure(&["-p", "features-a"]),
 		"narrowing by package must change the measured work"
 	);
 	assert_eq!(full, measure(&[]));
@@ -2079,12 +2077,10 @@ fn filters_preserve_features_unified_by_other_default_members() {
 	let name = "a/benches/x.rs::spin";
 	std::fs::write(dir.join("selected"), name).unwrap();
 	let series = |args: &[&str]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let out = common::fixture()
 			.args(["sim", "--out", "metrics.json", "--report", "report.json"])
 			.args(args)
 			.current_dir(&dir)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-features-build"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2109,7 +2105,7 @@ fn sim_rejects_counts_for_another_benchmark() {
 	use std::io::Write;
 
 	let dir = scratch("sim-mismatched-names");
-	package(&dir, "fixture", "x", &[]);
+	member(&dir.join("fixture"), "sim-mismatched-names", "x", &[]);
 	let repo = dir.join("fixture");
 	// Cargo's default target/tmp places this scratch package inside swole's workspace.
 	std::fs::OpenOptions::new()
@@ -2171,19 +2167,13 @@ fn main() {
 		(Some("benches/x.rs::spin"), "harness did not request SWOLE_BENCH_FN"),
 		(None, "recorded counts for unmeasured"),
 	] {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		let mut command = common::fixture();
 		if let Some(listed) = listed {
 			command.env("SWOLE_TEST_LIST_OTHER", listed);
 		} else {
 			command.env_remove("SWOLE_TEST_LIST_OTHER");
 		}
-		let out = command
-			.arg("sim")
-			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("sim-mismatched-names-target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap();
+		let out = command.arg("sim").current_dir(&repo).output().unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success() && err.contains(reason), "{err}");
 	}
@@ -2215,7 +2205,10 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "functions", "x", &[]);
+	let manifest = repo.join("a/Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, text + "\n[lib]\nname = \"a\"\n").unwrap();
 	std::fs::write(repo.join("a/src/lib.rs"), codec(1)).unwrap();
 	std::fs::write(
 		repo.join("a/benches/x.rs"),
@@ -2268,12 +2261,10 @@ fn main() { swole::main(); }
 	// Change the work in a file of the same size, edited as soon as it was committed.
 	std::fs::write(repo.join("a/src/lib.rs"), codec(3)).unwrap();
 	let report = repo.join("report.json");
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let out = common::fixture()
 		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", &cache)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
-		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2386,12 +2377,10 @@ fn main() { swole::main(); }
 
 	// Alone, the working tree's run names each benchmark's hottest functions and their callers,
 	// from the records the comparison kept.
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let out = common::fixture()
 		.args(["sim", "--report", report.to_str().unwrap()])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", &cache)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
-		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2473,7 +2462,7 @@ fn compares_a_selection_only_one_side_has() {
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-select-target"))
+			.env("CARGO_TARGET_DIR", cache.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
@@ -2592,7 +2581,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "empty-targets", "x", &[]);
 	let real = std::fs::read_to_string(repo.join("a/benches/x.rs")).unwrap();
 	let manifest = repo.join("a/Cargo.toml");
 	let mut toml = std::fs::read_to_string(&manifest).unwrap();
@@ -2609,12 +2598,10 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	std::fs::write(repo.join("a/benches/x.rs"), real).unwrap();
 	let run = |args: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		common::fixture()
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("empty-targets-target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap()
@@ -2653,7 +2640,10 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	let out = run(&["list"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
-	assert!(err.contains("benchmark target forgot in a has harness = true"), "{err}");
+	assert!(
+		err.contains("benchmark target forgot in empty-targets has harness = true"),
+		"{err}"
+	);
 	assert!(err.contains("harness = false") && err.contains("a/Cargo.toml"), "{err}");
 	// A crate without a swole dependency can still bring its own benchmark targets.
 	std::fs::remove_file(repo.join("a/benches/forgot.rs")).unwrap();
@@ -2726,17 +2716,12 @@ fn refuses_only_a_runner_for_the_target_it_builds() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "target-runners", "x", &[]);
 	let config = repo.join(".cargo/config.toml");
 	std::fs::create_dir_all(config.parent().unwrap()).unwrap();
 	let run = |args: &[&str], runner: Option<&str>| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		command
-			.args(args)
-			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("target-runners-target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.env_remove("GITHUB_STEP_SUMMARY");
+		let mut command = common::fixture();
+		command.args(args).current_dir(&repo).env_remove("GITHUB_STEP_SUMMARY");
 		if let Some(variable) = runner {
 			command.env(variable, "/nonexistent/runner");
 		}
@@ -2811,7 +2796,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "sim-hides", "x", &[]);
 	// The base's `gated` lists everywhere.
 	let source = |gate: &str| {
 		format!(
@@ -2844,12 +2829,10 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	)
 	.unwrap();
 	let run = |args: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		common::fixture()
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("sim-hides-target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap()
@@ -3180,7 +3163,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("env-target"))
+			.env("CARGO_TARGET_DIR", cache.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
 		for name in [
@@ -3505,7 +3488,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "listing", "x", &[]);
 	// Neither the setup nor the call can run, so a listing that ran either would fail.
 	std::fs::write(
 		repo.join("a/benches/x.rs"),
@@ -3517,17 +3500,19 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	.unwrap();
 	// Cargo's selectors read the same before `--` and after it.
 	for args in [
-		&["list", "--", "-p", "a"][..],
-		&["list", "-p", "a", "--bench=x", "--manifest-path", "Cargo.toml"],
-		&["list", "--package", "a", "--no-default-features", "--", "--bench", "x"],
+		&["list", "--", "-p", "listing"][..],
+		&["list", "-p", "listing", "--bench=x", "--manifest-path", "Cargo.toml"],
+		&[
+			"list",
+			"--package",
+			"listing",
+			"--no-default-features",
+			"--",
+			"--bench",
+			"x",
+		],
 	] {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(args)
-			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap();
+		let out = common::fixture().args(args).current_dir(&repo).output().unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(out.status.success(), "{args:?}: {err}");
 		assert_eq!(
@@ -3553,11 +3538,9 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	)
 	.unwrap();
 	let list = |target: &str| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(["list", "-p", "a", "--json", "--", target])
+		common::fixture()
+			.args(["list", "-p", "listing", "--json", "--", target])
 			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
 	};
@@ -3581,11 +3564,9 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	assert!(!empty.status.success() && empty.stdout.is_empty());
 	assert!(String::from_utf8_lossy(&empty.stderr).contains("no benchmark to list"));
 	// A job lists the same way, so its failure is the measured run's, not the listing's.
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["sim", "--", "-p", "a"])
+	let out = common::fixture()
+		.args(["sim", "--", "-p", "listing"])
 		.current_dir(&repo)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
-		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap();
@@ -3664,13 +3645,10 @@ fn main() { swole::main(); }
 	.unwrap();
 
 	let run_swole = |args: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		command
+		common::fixture()
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
 	};
@@ -3726,9 +3704,8 @@ fn main() { swole::main(); }
 	}
 }
 
-/// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
-/// profile asks for no debuginfo.
-fn checkout(dir: &Path) {
+/// A single package under `a` whose bench profile requests no debuginfo for `x`.
+fn checkout(dir: &Path, name: &str) {
 	std::fs::copy(
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
 		dir.join("Cargo.lock"),
@@ -3739,7 +3716,7 @@ fn checkout(dir: &Path) {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n\n[profile.bench]\ndebug = false\nstrip = true\n",
 	)
 	.unwrap();
-	package(dir, "a", "x", &[]);
+	member(&dir.join("a"), name, "x", &[]);
 }
 
 /// swole in the checkout `dir` with `args`, offline.
@@ -3760,7 +3737,7 @@ fn self_timed_checks_every_call_and_compares_exactly() {
 	let dir = scratch("self-timed");
 	let repo = dir.join("repo");
 	std::fs::create_dir(&repo).unwrap();
-	checkout(&repo);
+	checkout(&repo, "self-timed");
 	let source = repo.join("a/benches/x.rs");
 	let base = include_str!("run/self_timed.rs.in");
 	std::fs::write(&source, base).unwrap();
@@ -3772,7 +3749,7 @@ fn self_timed_checks_every_call_and_compares_exactly() {
 	let list = dir.join("names");
 	let run = |name: &str, args: &[&str]| {
 		std::fs::write(&list, format!("a/benches/x.rs::{name}\n")).unwrap();
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		let mut command = common::fixture();
 		command
 			.args(args)
 			.arg("--benchmarks")
@@ -3780,8 +3757,6 @@ fn self_timed_checks_every_call_and_compares_exactly() {
 			.arg("--report")
 			.arg(&report)
 			.current_dir(&repo)
-			.env("CARGO_NET_OFFLINE", "true")
-			.env("CARGO_TARGET_DIR", dir.join("target"))
 			.env("XDG_CACHE_HOME", dir.join("cache"));
 		common::non_timing(command)
 	};
@@ -3856,7 +3831,7 @@ fn executable(dir: &Path) -> PathBuf {
 #[test]
 fn sim_counts_the_same_whatever_the_target_directory_path() {
 	let dir = scratch("sim-target-dirs");
-	checkout(&dir);
+	checkout(&dir, "a");
 	let manifest = dir.join("a/Cargo.toml");
 	let source = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(manifest, source + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
@@ -4078,7 +4053,7 @@ pub fn spin() -> usize {
 		.unwrap();
 		let repo = base.join("repo");
 		std::fs::create_dir(&repo).unwrap();
-		checkout(&repo);
+		checkout(&repo, "a");
 		let manifest = repo.join("a/Cargo.toml");
 		let package = std::fs::read_to_string(&manifest).unwrap();
 		std::fs::write(
@@ -4150,7 +4125,7 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	let mut heads = Vec::new();
 	let mut fingerprints = Vec::new();
 	for dir in [&first, &second] {
-		checkout(dir);
+		checkout(dir, "a");
 		std::fs::write(
 			dir.join("a/benches/x.rs"),
 			r#"
@@ -4317,7 +4292,7 @@ fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
-	checkout(&dir);
+	checkout(&dir, "a");
 	std::fs::write(
 		dir.join("a/benches/x.rs"),
 		r#"

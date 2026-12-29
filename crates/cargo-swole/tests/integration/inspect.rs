@@ -40,6 +40,15 @@ fn target(branch: bool) -> String {
 }
 
 fn swole(dir: &Path) -> Command {
+	let mut command = common::fixture();
+	command
+		.current_dir(dir.join("repo"))
+		.env("XDG_CACHE_HOME", dir.join("cache"));
+	command
+}
+
+/// Test explicit target paths and checkout behavior with unmodified Cargo settings.
+fn isolated(dir: &Path) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
 	command
@@ -59,25 +68,23 @@ fn without_objdump(dir: &Path) -> impl Fn() -> Command + '_ {
 	for tool in ["cargo", "rustc", "git", "cp"] {
 		common::script(
 			&bin.join(tool),
-			&format!("#!/bin/sh\nPATH=\"$BUILD_PATH\" exec {tool} \"$@\"\n"),
+			&format!("#!/bin/sh\nPATH=\"$CARGO_TARGET_DIR/bin:$FIXTURE_PATH\" exec {tool} \"$@\"\n"),
 		);
 	}
 	move || {
 		let mut command = swole(dir);
-		command
-			.env("BUILD_PATH", std::env::var_os("PATH").unwrap())
-			.env("PATH", &bin);
+		command.env("PATH", &bin);
 		command
 	}
 }
 
-fn workspace(repo: &Path) {
+fn workspace(repo: &Path, package: &str) {
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::write(
 		repo.join("Cargo.toml"),
 		format!(
-			"[package]\nname = \"loops\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
+			"[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
 			 [dev-dependencies]\nswole = {{ path = {:?} }}\n\n[[bench]]\nname = \"loops\"\nharness = false\n",
 			harness.to_str().unwrap()
 		),
@@ -116,7 +123,7 @@ fn commit_base(repo: &Path) {
 fn linked_worktrees_share_one_compare_checkout_and_target() {
 	let dir = scratch("compare-shared");
 	let repo = dir.join("repo");
-	workspace(&repo.join("rs"));
+	workspace(&repo.join("rs"), "loops");
 	std::fs::write(repo.join("rs/benches/loops.rs"), target(false)).unwrap();
 	std::fs::create_dir(repo.join("other")).unwrap();
 	std::fs::write(repo.join("other/input"), "data").unwrap();
@@ -129,7 +136,7 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 	git(&first, &["sparse-checkout", "set", "--cone", "rs"]);
 
 	let compare = |caller: &Path, args: &[&str], cargo: &[&str]| {
-		let mut command = swole(&dir);
+		let mut command = isolated(&dir);
 		command
 			.current_dir(caller.join("rs"))
 			.env_remove("CARGO_TARGET_DIR")
@@ -187,7 +194,7 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 	// A compare started inside its own cache would force-checkout over the caller's changes.
 	let source = tree.join("rs/benches/loops.rs");
 	std::fs::write(&source, "unsaved").unwrap();
-	let mut command = swole(&dir);
+	let mut command = isolated(&dir);
 	command.current_dir(tree).args(["bench", "HEAD"]);
 	let out = common::non_timing(command);
 	let err = String::from_utf8_lossy(&out.stderr);
@@ -204,7 +211,7 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 		&["worktree", "move", tree.to_str().unwrap(), moved.to_str().unwrap()],
 	);
 	std::os::unix::fs::symlink(&moved, tree).unwrap();
-	let mut command = swole(&dir);
+	let mut command = isolated(&dir);
 	command.current_dir(&moved).args(["bench", "HEAD"]);
 	let out = common::non_timing(command);
 	let err = String::from_utf8_lossy(&out.stderr);
@@ -227,7 +234,7 @@ fn linked_worktree_refuses_a_compare_cache_in_either_checkout() {
 	let caller = dir.join("caller");
 	git(&repo, &["worktree", "add", "--detach", caller.to_str().unwrap()]);
 	for checkout in [&caller, &repo] {
-		let out = swole(&dir)
+		let out = isolated(&dir)
 			.current_dir(&caller)
 			.env("XDG_CACHE_HOME", checkout.join("cache"))
 			.args(["sim", "HEAD"])
@@ -242,7 +249,7 @@ fn linked_worktree_refuses_a_compare_cache_in_either_checkout() {
 fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 	let dir = scratch("inspect");
 	let repo = dir.join("repo");
-	workspace(&repo);
+	workspace(&repo, dir.name());
 	std::fs::write(repo.join("benches/loops.rs"), target(false)).unwrap();
 	commit_base(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
@@ -392,8 +399,8 @@ fn profiles_a_prepared_base_in_place() {
 	let dir = scratch("inspect-prepared");
 	let repo = dir.join("repo");
 	let base = dir.join("prepared tree");
-	workspace(&repo.join("rs"));
-	workspace(&base.join("rs"));
+	workspace(&repo.join("rs"), "loops");
+	workspace(&base.join("rs"), "loops");
 	let manifest = repo.join("rs/Cargo.toml");
 	let mut head = std::fs::read_to_string(&manifest).unwrap();
 	head.push_str("\n[features]\nnew = []\n");
@@ -408,7 +415,7 @@ fn profiles_a_prepared_base_in_place() {
 	.unwrap();
 	std::fs::write(base.join("fetched.in"), "1024u32").unwrap();
 	let run = || {
-		let mut cmd = swole(&dir);
+		let mut cmd = isolated(&dir);
 		cmd.args(["inspect", "sum", "-p", "loops", "--bench", "loops", "--features", "new"]);
 		cmd
 	};
@@ -499,7 +506,7 @@ fn rejects_invalid_prepared_bases_before_building() {
 			"cannot combine --base-dir with <base> or --native",
 		),
 	] {
-		let out = swole(&dir).args(["inspect", "sum"]).args(args).output().unwrap();
+		let out = isolated(&dir).args(["inspect", "sum"]).args(args).output().unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}: {err}");
 		assert!(err.contains(expected) && !err.contains("building"), "{args:?}: {err}");
@@ -510,7 +517,7 @@ fn rejects_invalid_prepared_bases_before_building() {
 fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 	let dir = scratch("inspect-swolesim");
 	let repo = dir.join("repo");
-	workspace(&repo);
+	workspace(&repo, dir.name());
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
 	commit_base(&repo);
 	let inspect = || {
@@ -558,7 +565,7 @@ fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 fn fails_on_a_read_of_the_host_inside_the_measured_call() {
 	let dir = scratch("inspect-inputs");
 	let repo = dir.join("repo");
-	workspace(&repo);
+	workspace(&repo, dir.name());
 	let source = include_str!("inspect/trace.rs.in");
 	let target = repo.join("benches/loops.rs");
 	std::fs::write(&target, source).unwrap();
@@ -583,7 +590,7 @@ fn fails_on_a_read_of_the_host_inside_the_measured_call() {
 fn inspects_just_the_call_with_a_borrowed_step() {
 	let dir = scratch("inspect-each");
 	let repo = dir.join("repo");
-	workspace(&repo);
+	workspace(&repo, dir.name());
 	std::fs::write(repo.join("benches/loops.rs"), include_str!("inspect/each.rs.in")).unwrap();
 	commit_base(&repo);
 	for args in [
@@ -654,7 +661,7 @@ const CHASE: &str = "use swole::bench;\n\
 fn samples_a_stall_on_the_instruction_that_stalls() {
 	let dir = scratch("inspect-native");
 	let repo = dir.join("repo");
-	workspace(&repo);
+	workspace(&repo, dir.name());
 	// IBS weighs each sample by its op's latency, which a DRAM miss shows best; PEBS lands a
 	// divide's samples on it.
 	let ibs = Path::new("/sys/bus/event_source/devices/ibs_op").exists();

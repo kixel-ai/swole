@@ -198,8 +198,17 @@ fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
 /// `command`, which runs swole, running `swole test` in `dir` with `args`, as [`installed`] does.
 fn isolated(mut command: Command, dir: &Path, args: &[&str]) -> Command {
 	common::clean_cargo_env(&mut command);
+	command.arg("test");
+	// Libtest already runs fixtures in parallel. Keep two workers for concurrent batches,
+	// unless this test chooses its own count. Options after `--` belong to Cargo.
+	if !args
+		.iter()
+		.take_while(|arg| **arg != "--")
+		.any(|arg| *arg == "--jobs" || arg.starts_with("--jobs="))
+	{
+		command.args(["--jobs", "2"]);
+	}
 	command
-		.arg("test")
 		.args(args)
 		.current_dir(dir)
 		.env("MBX_SCHED_DISABLE", "1")
@@ -789,13 +798,9 @@ mod order {
 ))]
 fn check_randomness_and_clock(dir: &Path) {
 	let run = |args: &[&str]| {
-		let mut command = installed(
-			Path::new(env!("CARGO_BIN_EXE_swole")),
-			dir,
-			&["--no-clippy", "--no-sandbox"],
-		);
-		command.args(args);
-		command
+		let mut flags = vec!["--no-clippy", "--no-sandbox"];
+		flags.extend(args);
+		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, &flags)
 	};
 	let sample = || {
 		let path = dir.join("sample");

@@ -450,14 +450,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
 	String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn paired_repo(dir: &Path, source: &str) -> std::path::PathBuf {
+fn paired_repo(dir: &common::Scratch, source: &str) -> std::path::PathBuf {
+	let package = dir.name();
 	let repo = dir.join("repo");
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::write(
 		repo.join("Cargo.toml"),
 		format!(
-			"[package]\nname = \"paired\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
+			"[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
 			 [dev-dependencies]\nswole = {{ path = {:?} }}\n\n[[bench]]\nname = \"spin\"\nharness = false\n",
 			harness.to_str().unwrap()
 		),
@@ -525,14 +526,11 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 	);
 	std::fs::write(repo.join("launches"), [0; 8]).unwrap();
 	std::fs::write(repo.join("slower"), []).unwrap();
-	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-	common::clean_cargo_env(&mut command);
+	let mut command = common::fixture();
 	command
 		.args(["bench", "HEAD", "--report", "report.json"])
 		.current_dir(&repo)
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true");
+		.env("XDG_CACHE_HOME", dir.join("cache"));
 	let out = common::non_timing(command);
 	succeeded(&out);
 	let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
@@ -585,14 +583,11 @@ fn heavy_setup_pairs_reach_a_second_checkpoint() {
 	"#,
 	);
 	std::fs::write(repo.join("launches"), []).unwrap();
-	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-	common::clean_cargo_env(&mut command);
+	let mut command = common::fixture();
 	command
 		.args(["bench", "HEAD", "--json"])
 		.current_dir(&repo)
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true");
+		.env("XDG_CACHE_HOME", dir.join("cache"));
 	let out = common::non_timing(command);
 	succeeded(&out);
 	let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -994,15 +989,12 @@ fn times_a_selection_only_one_side_has() {
 	std::fs::write(&manifest, a).unwrap();
 	std::fs::write(repo.join("a/benches/w.rs"), spins(1000, "other")).unwrap();
 	let time = |cargo: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		common::clean_cargo_env(&mut command);
+		let mut command = common::fixture();
 		command
 			.args(["bench", "HEAD", "--"])
 			.args(cargo)
 			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true");
+			.env("XDG_CACHE_HOME", dir.join("cache"));
 		common::non_timing(command)
 	};
 
@@ -1139,16 +1131,12 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 
 	// Standalone run records windows and call reasons with no Drop stderr warning.
 	let run = |args: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		common::clean_cargo_env(&mut command);
-		let out = command
+		let out = common::fixture()
 			.arg("bench")
 			.args(args)
 			.args(["--report", "report.json"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap();
 		succeeded(&out);

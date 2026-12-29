@@ -28,6 +28,43 @@ pub fn tmpdir() -> PathBuf {
 	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
 }
 
+/// Swole in a generated benchmark workspace. Each fixture needs distinct package names.
+/// Cargo unlocks the target after building, while swole still uses the executables. The shared
+/// target lives beside `target/tmp`, so passing tests do not leave fixture artifacts in scratch.
+#[cfg(unix)]
+pub fn fixture() -> Command {
+	static BIN: OnceLock<PathBuf> = OnceLock::new();
+	let target = tmpdir()
+		.parent()
+		.expect("CARGO_TARGET_TMPDIR has a target parent")
+		.join("fixture-target");
+	let bin = BIN.get_or_init(|| {
+		let bin = target.join("bin");
+		std::fs::create_dir_all(&bin).unwrap();
+		// Cargo fingerprints even dependencies with the workspace's absolute path remap.
+		// Apply it to workspace members alone. The dependencies all live outside the
+		// fixture, so their rustc flags (including the registry remap) can stay identical.
+		script(&bin.join("cargo"), include_str!("fixture-cargo.sh"));
+		script(
+			&bin.join("member"),
+			"#!/bin/sh\nset -efu\nIFS=$(printf '\\037')\nexec \"$@\" $FIXTURE_REMAP\n",
+		);
+		bin
+	});
+	let path = std::env::var_os("PATH").unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	clean_cargo_env(&mut command);
+	command
+		.env(
+			"PATH",
+			std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path))).unwrap(),
+		)
+		.env("FIXTURE_PATH", path)
+		.env("CARGO_TARGET_DIR", &target)
+		.env("CARGO_NET_OFFLINE", "true");
+	command
+}
+
 /// Removes Cargo rustflags supplied by the host and gives Cargo a home without host config files.
 /// Scratch workspaces still provide any project-local config they are testing.
 pub fn clean_cargo_env(command: &mut Command) {
@@ -75,6 +112,14 @@ pub fn scratch(name: &str) -> Scratch {
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
 	Scratch(dir)
+}
+
+#[cfg(unix)]
+impl Scratch {
+	/// Scratch names are unique across tests, so they also make safe package names.
+	pub fn name(&self) -> &str {
+		self.0.file_name().unwrap().to_str().unwrap()
+	}
 }
 
 impl Deref for Scratch {

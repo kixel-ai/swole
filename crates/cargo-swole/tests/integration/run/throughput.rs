@@ -7,7 +7,7 @@ use super::{checkout, executable, scratch, swole};
 #[test]
 fn throughput_is_local_to_the_selected_case() {
 	let dir = scratch("throughput");
-	checkout(&dir);
+	checkout(&dir, "a");
 	std::fs::write(dir.join("a/first"), "abcd").unwrap();
 	std::fs::write(dir.join("a/second"), "other").unwrap();
 	std::fs::write(

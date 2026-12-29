@@ -42,16 +42,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: kixel-ai/quest/.github/actions/setup-nix@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
-      # Dependencies are a small part of the build, but the tests' fixtures build in target
-      # directories of their own under it. Only main saves, so a manual run on another branch
-      # reads the cache and can't write what later runs build on.
+      # Cache workspace builds, leaving out integration fixtures and scratch repos in target/tmp.
+      # Only main saves, so a manual run on another branch cannot change later builds.
       - id: cargo
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: &cargo-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target
+            target/debug
+            target/release
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
       - run: nix develop .#ci --command just test-doc
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
