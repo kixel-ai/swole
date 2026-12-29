@@ -113,51 +113,21 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let preload = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
 		.then(crate::preload::threads)
 		.transpose()?;
-	// Held until the base is timed, so no other compare checks out another commit under it.
-	let checkout = base.map(|base| Checkout::new(base, options)).transpose()?;
-	// Each side builds only the packages and targets of the Cargo args its revision has.
-	let (before, head) = match &checkout {
-		Some(checkout) => {
-			let sides = checkout.select(options)?;
-			(Some((checkout, sides.base)), sides.head)
-		}
-		None => (None, Some(options.cargo.clone())),
-	};
-	let before = match before {
-		Some((checkout, Some(cargo))) => {
-			eprintln!(
-				"swole: building {} ({}) in {}",
-				checkout.base,
-				checkout.short(),
-				checkout.dir.display()
-			);
-			Some(by_name(
-				cargo::discover(&checkout.dir, &options.build_args(&cargo, false))?.jobs(),
-			))
-		}
-		Some((checkout, None)) => {
-			eprintln!(
-				"swole: {} has nothing the cargo args select, so times none",
-				checkout.base
-			);
-			Some(BTreeMap::new())
-		}
-		None => None,
-	};
-	// The working tree's targets of other harnesses, when it lists no benchmark.
-	let mut foreign = Vec::new();
-	let after = match head {
-		Some(cargo) => {
-			eprintln!("swole: building the working tree");
-			let found = cargo::discover(Path::new("."), &options.build_args(&cargo, true))?;
-			foreign = found.foreign().to_vec();
-			by_name(found.jobs())
-		}
-		None => {
-			eprintln!("swole: the working tree has nothing the cargo args select, so times none");
-			BTreeMap::new()
-		}
-	};
+    assert!(base.is_none());
+    let name = std::env::var("CASE").unwrap();
+    let snapshot = |side: &str| {
+        let mut command = std::process::Command::new(std::fs::canonicalize(std::env::var(side).unwrap()).unwrap());
+        protocol::scrub(&mut command);
+        command.env(protocol::HARNESS_PROTOCOL, std::env::var("VERSION").unwrap())
+               .env(protocol::HARNESS_ONLY, &name);
+        BTreeMap::from([(name.clone(),Job {
+            label:name.clone(), expect:Some(name.clone()), command, build:Default::default(),
+            owned:Default::default(), scratch:Default::default(),rustflags:Default::default()
+        })])
+    };
+    let before = Some(snapshot("BASE"));
+    let after = snapshot("HEAD_EXE");
+    let foreign: Vec<String> = Vec::new();
 	let empty = BTreeMap::new();
 	let base_jobs = before.as_ref().unwrap_or(&empty);
 	if base_jobs.is_empty() && !foreign.is_empty() {
@@ -223,7 +193,17 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		);
 	}
 	let work = work(Path::new("."))?;
-	let spawn = |job: &Job, cpus: Option<&[usize]>, dir: &Work| Process::spawn(job, cpus, preload.as_deref(), dir);
+	let mode = std::env::var("MODE").unwrap();
+    let spawn = |job: &Job, cpus: Option<&[usize]>, dir: &Work| {
+        let add = match mode.as_str() {
+            "fold" => true,
+            "fd" => dir.components().any(|p| p.as_os_str()=="head"),
+            _ => false
+        };
+        let events = add.then(|| perf.unwrap().events.as_slice());
+        SPIKE_EVENTS.with(|e| *e.borrow_mut() = events.map(|e| e.to_vec()));
+        Process::spawn(job,cpus,preload.as_deref(),dir)
+    };
 	let mut coin = Coin::seeded();
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
@@ -281,6 +261,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let mut saw_worker = [false; 2];
 		let libcs_before = libcs.len();
 		let (timed, declared) = loop {
+            let mut folded:[Option<Vec<u64>>;2]=[None,None];
 			let dir = work.job(if widen {
 				format!("{index}-spread")
 			} else {
@@ -344,10 +325,25 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 							alike(&name, declarations, pair.each_ref().map(Process::declaration))?;
 							let [base, head] = &mut pair;
 							let samples = sample_pair(base, head, iterations, &mut coin)?;
+                            if index==1 && mode=="fold" && spreading.is_none() {
+                                let mark=Instant::now();
+                                for (i,p) in pair.iter_mut().enumerate() {
+                                    writeln!(p.child.inner.stdin.as_mut().unwrap(),"count {iterations}").unwrap();
+                                    let mut out=Vec::new();
+                                    std::io::Read::read_to_end(&mut p.stdout,&mut out).unwrap();
+                                    let result=perf::readings(&out,perf.unwrap().events.len(),&mut BTreeMap::new())?;
+                                    let [r]=result.as_slice() else {return Err(p.failure())};
+                                    assert_eq!(r.name,name);
+                                    if r.threaded { assert!(r.values.is_empty());p.threaded=true; eprintln!("late thread rejected"); }
+                                    else { folded[i]=Some(r.values.clone()); }
+                                }
+                                log_ns("fold",mark);
+                            }
 							finish(pair)?;
 							Ok((samples, started.elapsed()))
 						})?;
-						let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
+						eprintln!("pairs {} batch {iterations}",pairs.len());
+                        let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
 						// A zero sample cuts sampling short, before the usage estimates have enough samples.
 						let timed = Times::pairs(windows, iterations, &nanos, clock_resolution_ns)
 							.map_err(|err| format!("{name}: {err}"))?;
@@ -416,7 +412,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					threaded.insert(name.clone());
 					saw_worker[i] = true;
 				}
-				let mut measures = match perf {
+				let mark=Instant::now();
+                let mut measures = match perf {
+                    Some(perf) if folded[i].is_some() && !timed_threaded[i] => {
+                        perf::measures(&perf.events,folded[i].as_ref().unwrap(),time.iterations)
+                    }
 					Some(perf) => {
 						let (counted, count_libc) = count(
 							job,
@@ -440,7 +440,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					}
 					None => Vec::new(),
 				};
-				if let Some(heap) = &heap
+				log_ns("counters",mark);
+                let mark=Instant::now();
+                if let Some(heap) = &heap
 					&& let crate::heap::Allocs::Counted { measures: allocs } = crate::heap::measure(
 						job,
 						crate::heap::Pass {
@@ -452,7 +454,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					)? {
 					measures.extend(allocs);
 				}
-				if let Some(used) = &used[i] {
+				log_ns("heap",mark);
+                if let Some(used) = &used[i] {
 					let left_out = perf::Usage::left_out(used);
 					if !left_out.is_empty() {
 						eprintln!(
@@ -481,7 +484,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				}
 			}
 			if !widen && spreading.is_none() && reservation.is_some() && threaded.contains(&name) {
-				widen = true;
+				eprintln!("widen"); widen = true;
 				threaded.remove(&name);
 				every.remove(&name);
 				for side in &mut details {
@@ -543,7 +546,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			timed.summary(),
 			started.elapsed().as_secs_f64()
 		);
-		times.insert(name, timed);
+		log_ns("total", started); times.insert(name, timed);
 	}
 	let native = match crate::fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -557,7 +560,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	recorded::compare(&details[0], &details[1])?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
-	let paired = checkout.is_some();
+	let paired = true;
 	let [base_details, head_details] = &details;
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
 	let findings = if paired {
@@ -591,7 +594,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		);
 		print!("{}", crate::diagnose::table(&findings, options.all_details));
 	}
-	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
+	let sha = Some("snapshot");
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
 		eprintln!("swole: wrote {}", out.display());
@@ -1296,10 +1299,15 @@ fn sample_pair(
 		}
 	};
 	debug_assert!(iterations.is_power_of_two());
-	for power in 0..=iterations.ilog2() {
-		take(1 << power)?;
-	}
-	take(iterations)
+	let mark=Instant::now();
+    for power in 0..=iterations.ilog2() {
+        take(1 << power)?;
+    }
+    log_ns("warm",mark);
+    let mark=Instant::now();
+    let samples=take(iterations);
+    log_ns("kept",mark);
+    samples
 }
 
 type Declaration = (TimingWindow, Option<metrics::Throughput>);
@@ -2306,7 +2314,11 @@ impl Process {
 	/// takes it in.
 	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Work) -> Result<Self, String> {
 		let (command, copied) = Self::command(job, cpus, preload, dir, false)?;
-		let mut process = Self::start(&job.label, command, cpus, dir)?;
+		let mark=Instant::now();
+        let mut process = Self::start(&job.label, command, cpus, dir)?;
+        log_ns("startup",mark);
+        let setup=std::fs::read_to_string(dir.join("stdout")).unwrap();
+        if let Some(line)=setup.lines().find(|l|l.starts_with("spike setup ")) { eprintln!("{line}"); }
 		process.copy = Some(copied);
 		Ok(process)
 	}
@@ -2344,8 +2356,15 @@ impl Process {
 		dir: &Path,
 		profile: bool,
 	) -> Result<(std::process::Command, Launch), String> {
-		let copied = Launch::native(&job.command, dir, Some(&job.owned))?;
-		let mut command = copied.command(&job.command);
+		let mark=Instant::now();
+        let (mut command,copied) = if std::env::var("IMAGE").unwrap()=="direct" {
+            (job.command(),Launch::at(Path::new("unused"),Some(dir))?)
+        } else {
+            let copied=Launch::native(&job.command,dir,Some(&job.owned))?;
+            (copied.command(&job.command),copied)
+        };
+        log_ns("stage",mark);
+        SPIKE_EVENTS.with(|e| if let Some(events)=&*e.borrow() {perf::launch(&mut command,cpus.unwrap(),events,false)});
 
 		if let Some(cpus) = cpus {
 			perf::pin_command(&mut command, cpus);
@@ -2371,7 +2390,8 @@ impl Process {
 			let args: Vec<&std::ffi::OsStr> = std::iter::once(command.get_program())
 				.chain(command.get_args())
 				.collect();
-			crate::pad(&mut env, &args, LAUNCH).map_err(|err| format!("{}: {err}", job.label))?;
+			let mark=Instant::now(); crate::pad(&mut env, &args, LAUNCH).map_err(|err| format!("{}: {err}", job.label))?;
+            log_ns("pad",mark);
 			env
 		};
 		command.env_clear().envs(env);
@@ -3927,3 +3947,6 @@ mod tests {
 		assert!(added_row.change.is_none());
 	}
 }
+
+thread_local! {static SPIKE_EVENTS: std::cell::RefCell<Option<Vec<perf::Event>>> = const { std::cell::RefCell::new(None) };}
+fn log_ns(phase:&str,mark:Instant){ eprintln!("spike {phase} {}",mark.elapsed().as_nanos()); }

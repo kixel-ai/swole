@@ -265,3 +265,14 @@ mod inner {
 fn main() {
 	swole::main();
 }
+
+/// Fourth invocation in a measured process is the terminal count. The startup
+/// probe, one-call warmup and kept sample each execute once before it.
+#[bench]
+fn spike_late() -> u64 {
+    static CALL: AtomicU64 = AtomicU64::new(0);
+    if CALL.fetch_add(1, Ordering::Relaxed)==3 {
+        std::thread::spawn(|| black_box(spin(1000))).join().unwrap();
+    }
+    spin(8_000_000)
+}

@@ -703,7 +703,11 @@ impl Launch {
 	fn native(command: &Command, dir: &Path, owned: Option<&BTreeMap<PathBuf, String>>) -> Result<Self, String> {
 		let program = executable(command)?;
 		let mut launch = Self::at(&program, Some(dir))?;
-		copy(&program, &launch.path)?;
+		if owned.is_some() && std::env::var("IMAGE").as_deref()==Ok("strip") {
+            copy(&program.with_extension("stripped"), &launch.path)?;
+        } else {
+            copy(&program, &launch.path)?;
+        }
 		if let Some(owned) = owned
 			&& let Some((_, Some(paths))) = command.get_envs().find(|(key, _)| *key == LIBRARY_PATH)
 		{
