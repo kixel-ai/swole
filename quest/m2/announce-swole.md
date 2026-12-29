@@ -20,6 +20,8 @@ Decided 2026-12-25 (maintainer, `/quest-plan`, delegated reconciliation): ✅ ad
 
 Decided 2026-12-26 (PR #482 review, W8-P6): ✅ gate announcement on the two pre-announcement breaking cleanup quests ([drop-unused-test-cross-and-time-warp](https://github.com/kixel-ai/swole/pull/492) and [collapse-harness-protocol-and-timer-window](https://github.com/kixel-ai/swole/pull/486)) so `--cross`/`--time-warp` removal, the timed `PROTOCOL` cleanup, and bench report schema v5 (`"timers"` removal) ship before announcing, while keeping the two internal cleanups (`split-preload-sources-and-simplify-build` and `collapse-test-cache-and-build-inputs`) unblocked (rejected: announcing before removing redundant `"timers"` JSON and unused test modes).
 
+Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-announcement breaking anti-misuse quests ([sim-reject-constant-folded](/quest/m2/sim-reject-constant-folded.md), [bench-compile-time-guards](/quest/m2/bench-compile-time-guards.md), [peak-type-and-counter-consistency](/quest/m2/peak-type-and-counter-consistency.md), [bench-honest-verdicts-and-clock-overhead](/quest/m2/bench-honest-verdicts-and-clock-overhead.md), and [sim-honest-comparison-verdicts](/quest/m2/sim-honest-comparison-verdicts.md)), following the 2026-12-24 and 2026-12-26 policy so `Counter::max` removal (`swole::Peak`), compile-time `Future`/dual-throughput guards, constant-folded rejection, and report schema v4/v6 ship before announcing (rejected: leaving announcement unblocked before breaking public API/CLI/schema changes; gating only on harness API changes while breaking report schemas post-announcement).
+
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
 in moq (`kuic`, `kuic-sock`, `kio`, `moq-uring`, `moq-relay`), rind (`rustls.rs`),
@@ -39,6 +41,14 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
+
+## Required
+
+- [Fail closed on constant-folded benchmark bodies in SwoleSim](/quest/m2/sim-reject-constant-folded.md) - pre-announcement breaking `sim` rejection
+- [Catch unpolled futures, dual throughput, and invalid counts at compile time](/quest/m2/bench-compile-time-guards.md) - pre-announcement breaking `#[bench]` compile-time guards
+- [Split swole::Peak from Counter and enforce suite-wide counter consistency](/quest/m2/peak-type-and-counter-consistency.md) - pre-announcement breaking `Counter::max` → `Peak` split and suite consistency check
+- [Make bench verdicts honest and guard per-call clock overhead](/quest/m2/bench-honest-verdicts-and-clock-overhead.md) - pre-announcement `bench` report `schema_version` 6 bump
+- [Make sim comparison verdicts honest on one-sided spreads, scope changes, and throughput changes](/quest/m2/sim-honest-comparison-verdicts.md) - pre-announcement `sim` report `schema_version` 4 bump
 
 ## Waiting
 
