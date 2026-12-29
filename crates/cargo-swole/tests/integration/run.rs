@@ -613,7 +613,7 @@ fn sim_json_matches_the_report_and_keeps_build_output_on_stderr() {
 	assert!(out.status.success() && err.contains("building-fixture"), "{err}");
 	assert_eq!(out.stdout, std::fs::read(dir.join("reports/sim.json")).unwrap());
 	let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	assert_eq!(report["mode"], "sim");
 	let metrics: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metrics.json")).unwrap()).unwrap();
 	let fingerprint = report["fingerprint"].as_str().unwrap();
@@ -1470,7 +1470,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// A benchmark that declares what each call processes reports its instructions per byte or item,
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	// A benchmark that times itself is labeled so, since its count spans what its clock leaves out.
 	let entry = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")].clone();
 	assert_eq!(entry("timed")["self_timed"], true, "{report:#}");
@@ -2254,6 +2254,12 @@ fn sampled() -> Vec<Box<u64>> { work(true) }
 #[swole::bench]
 fn mixed() -> Vec<Box<u64>> { work(a::ROUNDS > 1) }
 
+#[swole::bench(bytes = if a::ROUNDS == 1 { 64 } else { 256 })]
+fn resized() -> Vec<Box<u64>> { work(false) }
+
+#[swole::bench]
+fn scoped() -> Vec<Box<u64>> { work(false) }
+
 fn main() { swole::main(); }
 "#,
 	)
@@ -2262,6 +2268,15 @@ fn main() { swole::main(); }
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	// Change the work in a file of the same size, edited as soon as it was committed.
 	std::fs::write(repo.join("a/src/lib.rs"), codec(3)).unwrap();
+	let path = repo.join("a/benches/x.rs");
+	let head = std::fs::read_to_string(&path).unwrap().replace(
+		"#[swole::bench]\nfn scoped() -> Vec<Box<u64>> { work(false) }",
+		"#[swole::bench(self_timed)]\nfn scoped(runs: swole::Iterations) -> std::time::Duration {
+			for _ in runs { black_box(work(false)); }
+			std::time::Duration::from_nanos(1)
+		}",
+	);
+	std::fs::write(path, head).unwrap();
 	let report = repo.join("report.json");
 	let out = common::fixture()
 		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
@@ -2315,8 +2330,48 @@ fn main() { swole::main(); }
 	);
 
 	let compared: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
-	assert_eq!(compared["schema_version"], 3);
+	assert_eq!(compared["schema_version"], 4);
 	let row = |name: &str| &compared["benchmarks"][format!("a/benches/x.rs::{name}")];
+	for (name, reason) in [("resized", "throughput_changed"), ("scoped", "scope_changed")] {
+		let entry = row(name);
+		let label = format!("a/benches/x.rs::{name}");
+		assert!(!shifted.contains(&label), "{shifted}");
+		let mut rows = stdout.lines().filter(|line| line.starts_with(&format!("| {label} |")));
+		assert!(
+			rows.next()
+				.unwrap()
+				.contains(&format!(", {}", reason.replace('_', " ")))
+		);
+		assert!(rows.any(|line| line.contains("| instructions |") && line.ends_with("| unresolved |")));
+		assert!(entry["alloc_sites"]["head"].is_array());
+		for field in ["cause", "moved_functions", "moved_sites", "self_timed"] {
+			assert!(entry.get(field).is_none(), "{name} {field}");
+		}
+		for measure in [
+			"instructions",
+			"estimated cycles",
+			"rounds",
+			"alloc_count",
+			"alloc_churn",
+		] {
+			assert_eq!(entry["change"][measure]["verdict"], "unresolved", "{name} {measure}");
+			assert_eq!(entry["change"][measure]["reason"], reason);
+		}
+	}
+	assert!(stdout.contains("scoped (head is self-timed)"));
+	assert!(!stdout.contains("each count spans the whole call"));
+	assert_eq!(
+		row("scoped")["scope_changed"],
+		serde_json::json!({"base_self_timed":false,"head_self_timed":true})
+	);
+	assert!(row("resized").get("scope_changed").is_none());
+	assert_eq!(row("resized")["change"]["rounds/byte"]["ratio"], 0.75);
+	assert!(row("resized")["change"]["instructions/byte"].get("verdict").is_none());
+	assert!(
+		stdout
+			.lines()
+			.any(|line| line.contains("::resized | instructions/byte |") && line.ends_with("% |"))
+	);
 	let codec = row("codec");
 	let decode = &codec["moved_functions"][0];
 	assert_eq!(decode["measure"], "instructions");
@@ -2344,20 +2399,21 @@ fn main() { swole::main(); }
 			assert_eq!(change.get("sampled").and_then(|v| v.as_bool()), sampled.then_some(true));
 			assert_eq!(
 				change.get("verdict").and_then(|v| v.as_str()),
-				(name == "sampled").then_some(verdict)
+				sampled.then_some(verdict)
 			);
 		}
-		if name == "mixed" {
-			assert!(row.get("cause").is_none(), "{}", row["cause"]);
-		} else {
-			assert_eq!(row["cause"]["kind"], "memory-bound", "{}", row["cause"]);
-			let summary = row["cause"]["summary"].as_str().unwrap();
-			assert!(
-				stdout
-					.lines()
-					.any(|line| line.starts_with(&format!("| a/benches/x.rs::{name} |")) && line.contains(summary))
-			);
+		if sampled {
+			let churn = &row["change"]["alloc_churn"];
+			assert_eq!(churn["verdict"], "unresolved");
+			assert_eq!(churn["reason"], "no_spread");
 		}
+		assert_eq!(row["cause"]["kind"], "memory-bound", "{}", row["cause"]);
+		let summary = row["cause"]["summary"].as_str().unwrap();
+		assert!(
+			stdout
+				.lines()
+				.any(|line| line.starts_with(&format!("| a/benches/x.rs::{name} |")) && line.contains(summary))
+		);
 		let function = &row["moved_functions"][0];
 		assert_eq!(function["measure"], "instructions");
 		assert_eq!(function["name"], "x::work");
@@ -2388,7 +2444,7 @@ fn main() { swole::main(); }
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let stdout = String::from_utf8(out.stdout).unwrap();
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	for row in report["benchmarks"].as_object().unwrap().values() {
 		assert!(row["functions"].is_array() && row["findings"].is_array());
 		for field in ["change", "cause", "moved_functions", "moved_sites", "first_run"] {
@@ -2862,7 +2918,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	let report: serde_json::Value =
 		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	assert_eq!(report["skipped_by_sim"], serde_json::json!([gated]));
 	assert!(
 		report["hidden_cpu_features"]

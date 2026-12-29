@@ -55,6 +55,59 @@ fn lifecycle_cleans_the_scratch_index_on_git_add_failure() {
 }
 
 #[test]
+fn ranks_only_comparable_shifts_as_moves() {
+	use metrics::Throughput::{Bytes, Items};
+	let mut base = tests::counts(
+		"f",
+		&[
+			("inside", 100),
+			("outside", 1_000_000),
+			("scope", 1),
+			("work", 1),
+			("declared", 100),
+		],
+	);
+	let mut head = tests::counts(
+		"f",
+		&[
+			("inside", 110),
+			("outside", 10_000_000),
+			("scope", 100),
+			("work", 100),
+			("declared", 101),
+		],
+	);
+	head.spread.insert("inside".into(), (100, 120));
+	head.spread.insert("outside".into(), (9_900_000, 10_100_000));
+	base.self_timed.insert("scope".into());
+	base.throughput.insert("work".into(), Bytes(64));
+	head.throughput.insert("work".into(), Items(64));
+	head.throughput.insert("declared".into(), Items(64));
+	for (before, after) in [(&base, &head), (&head, &base)] {
+		let (text, order) = table(before, after);
+		assert_eq!(
+			order,
+			[
+				("outside", true),
+				("declared", true),
+				("scope", true),
+				("work", true),
+				("inside", false)
+			]
+			.map(|(name, moved)| (name.to_owned(), moved))
+		);
+		assert!(
+			text.contains("(within spread)") && text.contains("(beyond spread)"),
+			"{text}"
+		);
+		assert!(
+			text.contains("unresolved, scope changed") && text.contains("unresolved, throughput changed"),
+			"{text}"
+		);
+	}
+}
+
+#[test]
 fn sweep_removes_orphaned_worktrees_but_keeps_locked_and_active_ones() {
 	let scratch = crate::cargo::Scratch::create().unwrap();
 	let active = scratch.0.join("repo-aaaaaaaaaaaa");

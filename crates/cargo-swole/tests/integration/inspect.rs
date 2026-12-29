@@ -381,7 +381,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 	);
 	assert_eq!(compared.stdout, std::fs::read(&report).unwrap());
 	let report: serde_json::Value = serde_json::from_slice(&compared.stdout).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	assert_eq!(report["base"], git(&repo, &["rev-parse", "HEAD"]));
 	let text = &report["benchmarks"]["benches/loops.rs::sum"]["text_bytes"];
 	let (base, head) = (text["base"].as_u64().unwrap(), text["head"].as_u64().unwrap());

@@ -261,15 +261,13 @@ struct Detail {
 	measure: String,
 }
 
-/// Only a regression in instructions or estimated cycles gets a cause. One sampled side
-/// alongside an exact one has no verdict, even if the exact value lies outside the spread.
+/// Only a regression in instructions or estimated cycles gets a cause. An exact side is the
+/// degenerate spread `[value, value]` when it is compared with a sampled side.
 pub fn sim_cause(base: &[Measure], head: &[Measure]) -> Option<Cause> {
 	let sides = Sides { base, head };
-	let regressed = ["instructions", crate::callgrind::ESTIMATED].iter().any(|name| {
-		sides
-			.get(name)
-			.is_some_and(|m| m.base.sampled == m.head.sampled && m.head.least > m.base.most)
-	});
+	let regressed = ["instructions", crate::callgrind::ESTIMATED]
+		.iter()
+		.any(|name| sides.get(name).is_some_and(|m| m.head.least > m.base.most));
 	regressed.then(|| diagnose(sides, None)).flatten()
 }
 

@@ -587,7 +587,13 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let pick = metrics::Pick::new(order, options.all_details, paired);
 		print!(
 			"{}",
-			metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
+			metrics::details(
+				crate::Mode::Bench,
+				paired.then_some(base_details),
+				head_details,
+				&changes,
+				&pick
+			)
 		);
 		print!("{}", crate::diagnose::table(&findings, options.all_details));
 	}

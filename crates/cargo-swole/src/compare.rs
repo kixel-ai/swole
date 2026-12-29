@@ -185,22 +185,59 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
 		let mut caveats = Counts::none(&counter);
 		caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
-		caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
+		let mut changed = Vec::new();
+		for name in before.self_timed.union(&after.self_timed) {
+			if metrics::SimCompareGuard::new(&before, &after, name).scope_changed {
+				let side = if before.self_timed.contains(name) {
+					"base"
+				} else {
+					"head"
+				};
+				changed.push(format!("{name} ({side} is self-timed)"));
+			} else {
+				caveats.self_timed.insert(name.clone());
+			}
+		}
 		print!("{}", crate::caveats(&caveats));
-		// The functions behind each change follow the details, of the same benchmarks in their order.
+		if !changed.is_empty() {
+			println!(
+				"\nScope changed for {}. Only the self-timed side counts the whole call including setup and teardown.",
+				changed.join(", ")
+			);
+		}
+
 		let pick = metrics::Pick::new(order, options.all_details, true);
 		let (base_shown, head_shown) = (before.shown(), after.shown());
+		let mut paired = BTreeMap::new();
+		let mut attribution_names = Vec::new();
+		for name in pick.names() {
+			let guard = metrics::SimCompareGuard::new(&before, &after, name);
+			if guard.comparable() {
+				attribution_names.push(name.clone());
+				continue;
+			}
+			// Details only applies an override to a measure present on both sides.
+			let rows = head_shown[name]
+				.iter()
+				.filter(|m| guard.reason(&m.name).is_some())
+				.map(|m| {
+					(
+						m.name.clone(),
+						metrics::Paired {
+							change: "unresolved".to_owned(),
+							held: false,
+						},
+					)
+				})
+				.collect();
+			paired.insert(name.clone(), rows);
+		}
 		print!(
 			"{}",
-			metrics::details(
-				Some(&base_shown),
-				&head_shown,
-				&std::collections::BTreeMap::new(),
-				&pick,
-			)
+			metrics::details(crate::Mode::Sim, Some(&base_shown), &head_shown, &paired, &pick)
 		);
-		print!("{}", crate::attribution::table(&before, &after, pick.names()));
-		print!("{}", crate::attribution::sites(&before, &after, pick.names()));
+		print!("{}", crate::attribution::table(&before, &after, &attribution_names));
+		print!("{}", crate::attribution::sites(&before, &after, &attribution_names));
 	}
 	options.write_report(|| metrics::report(&after, Some(&before), &counter, Some(&sha)))
 }
@@ -1314,6 +1351,7 @@ fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 	for name in names {
 		let (rank, impact, change, cause) = match (before.counts.get(name), after.counts.get(name)) {
 			(Some(&b), Some(&a)) => {
+				let guard = metrics::SimCompareGuard::new(before, after, name);
 				let (b_side, a_side) = (side(before, b, name), side(after, a, name));
 				// Sim's estimated cycles are a headline too, which a change of misses alone moves.
 				let cycles = |side: &BTreeMap<String, Vec<crate::Measure>>| {
@@ -1323,17 +1361,20 @@ fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 						.map(|m| (m.value, m.spread))
 				};
 				let headlines = std::iter::once((b_side, a_side)).chain(cycles(&base).zip(cycles(&head)));
-				// Two sampled counts move only past their spreads; one sampled beside an exact one
-				// has no verdict, so it moved without regressing.
+				// A sampled count moves only past its spread, including beside one exact count.
 				// A moved benchmark sorts by the headlines that moved, a held one by every one.
 				let mut moved = false;
 				let (mut moved_impact, mut held_impact) = (0.0f64, 0.0f64);
 				// The estimated cycles' change, whenever they moved, beside the instructions', since either
 				// can be what regressed.
-				let mut change = metrics::change(b_side, a_side);
+				let mut change = if guard.comparable() {
+					metrics::change(b_side, a_side)
+				} else {
+					"unresolved".to_owned()
+				};
 				for (index, ((b, b_spread), (a, a_spread))) in headlines.enumerate() {
-					let shifted = a != b && a_spread.zip(b_spread).is_none_or(|(a, b)| !metrics::overlap(b, a));
-					if index > 0 && shifted {
+					let shifted = !metrics::overlaps((b, b_spread), (a, a_spread));
+					if index > 0 && shifted && guard.comparable() {
 						change += &format!(", cycles {}", metrics::change((b, b_spread), (a, a_spread)));
 					}
 					moved |= shifted;
@@ -1349,17 +1390,20 @@ fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 				if before.label(name) != after.label(name) {
 					change += ", environment changed";
 				}
-				let cause = crate::diagnose::sim_cause(&base[name], &head[name]).map(|cause| cause.summary);
-				(
-					if moved {
-						metrics::Rank::Moved
-					} else {
-						metrics::Rank::Held
-					},
-					impact,
-					change,
-					cause,
-				)
+				if guard.scope_changed {
+					change += ", scope changed";
+				}
+				if guard.throughput_changed.is_some() {
+					change += ", throughput changed";
+				}
+				if !guard.comparable() {
+					(metrics::Rank::OneSide, 0.0, change, None)
+				} else if moved {
+					let cause = crate::diagnose::sim_cause(&base[name], &head[name]).map(|cause| cause.summary);
+					(metrics::Rank::Moved, impact, change, cause)
+				} else {
+					(metrics::Rank::Held, impact, change, None)
+				}
 			}
 			(None, Some(_)) => (metrics::Rank::OneSide, 0.0, "added".to_owned(), None),
 			(Some(_), None) => (metrics::Rank::OneSide, 0.0, "removed".to_owned(), None),
@@ -1489,7 +1533,7 @@ mod tests {
 		assert!(err.contains("outside the repository"), "{err}");
 	}
 
-	fn counts(fingerprint: &str, names: &[(&str, u64)]) -> Counts {
+	pub(super) fn counts(fingerprint: &str, names: &[(&str, u64)]) -> Counts {
 		Counts {
 			fingerprint: fingerprint.to_owned(),
 			environment: fingerprint.to_owned(),
@@ -1521,7 +1565,7 @@ mod tests {
 		assert_eq!(
 			table,
 			"| benchmark | base | head | change |\n|---|---:|---:|---:|\n\
-			 | a | 200 | ~150 (140 to 160) | ~-25.00% |\n| small | 100 | 101 | +1.00% |\n\
+			 | a | 200 | ~150 (140 to 160) | -25.00% (beyond spread) |\n| small | 100 | 101 | +1.00% |\n\
 			 | gone | 5 | - | removed |\n| new | - | 7 | added |\n| held | 9 | 9 | +0.00% |\n"
 		);
 		assert_eq!(

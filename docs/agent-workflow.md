@@ -30,3 +30,10 @@
   and a dependent op shares the stall of the load before it.
 - **`bench <base>` only when time is the point.** Wall clock moves with the host; `bench` pairs
   base and head samples to cancel that, and labels what it cannot.
+
+For `sim <base>`, an exact count beside a sampled count is compared as the interval `[value, value]`.
+Reports use schema version 4. Sampled allocation churn has no interval, so its change is
+`{"verdict":"unresolved","reason":"no_spread"}`. A benchmark whose `self_timed` scope differs
+between sides is unresolved with `reason: "scope_changed"`, and one whose declared throughput
+differs is unresolved with `reason: "throughput_changed"` for raw per-call measures. Same-unit
+per-byte and per-item measures remain comparable across throughput amounts.

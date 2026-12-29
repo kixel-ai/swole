@@ -60,5 +60,4 @@ Implementation steps:
 
 ## Related
 
-- [Make sim comparison verdicts honest on one-sided spreads, scope changes, and throughput changes](/quest/m2/sim-honest-comparison-verdicts.md) - parallel `sim` comparison verdict cleanup
 - [Try and announce swole](/quest/m2/announce-swole.md) - gated on this pre-announcement breaking change

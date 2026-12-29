@@ -1321,7 +1321,7 @@ fn standalone(mut counts: Counts, all: bool) -> String {
 		all,
 		false,
 	);
-	out += &metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick);
+	out += &metrics::details(crate::Mode::Sim, None, &counts.shown(), &BTreeMap::new(), &pick);
 	out += &hot::table(&counts, all);
 	out += &diagnose::table(&counts.findings(), all);
 	out

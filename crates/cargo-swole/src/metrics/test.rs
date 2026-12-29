@@ -64,7 +64,7 @@ fn changes_pair_only_like_measures_and_omit_undefined_ratios() {
 		Measure::new("new", 2.0, "count"),
 	];
 	assert_eq!(
-		changes(&base, &head),
+		changes(&base, &head, Default::default()),
 		json!({
 			"misses": {"delta": 5, "unit": "events"},
 			"held": {"delta": 0, "unit": "events"},
@@ -74,11 +74,14 @@ fn changes_pair_only_like_measures_and_omit_undefined_ratios() {
 	let net = |n: i64| [Measure::new("retained_bytes", n as f64, "bytes")];
 	let high = WHOLE_LIMIT as i64 - 1;
 	let low = 1 - high;
-	assert_eq!(changes(&net(high), &net(low))["retained_bytes"]["delta"], low - high);
+	assert_eq!(
+		changes(&net(high), &net(low), Default::default())["retained_bytes"]["delta"],
+		low - high
+	);
 }
 
 #[test]
-fn compares_spreads_before_rounding_and_only_when_both_exist() {
+fn compares_spreads_before_rounding_in_either_direction() {
 	let sampled = |value, lower, upper| Measure {
 		spread: Some((lower, upper)),
 		..Measure::new("rate", value, "MPKI")
@@ -87,16 +90,24 @@ fn compares_spreads_before_rounding_and_only_when_both_exist() {
 	for (lower, verdict) in [(1.00001, "within_spread"), (1.00002, "beyond_spread")] {
 		let head = [sampled(1.5, lower, 2.0)];
 		assert_eq!(
-			changes(&base, &head)["rate"],
+			changes(&base, &head, Default::default())["rate"],
 			json!({
 				"sampled": true, "verdict": verdict, "delta": 0.5, "ratio": 1.5, "unit": "MPKI",
 			})
 		);
 	}
-	let exact = [Measure::new("rate", 2.0, "MPKI")];
-	for change in [changes(&base, &exact), changes(&exact, &base)] {
-		assert_eq!(change["rate"]["sampled"], true);
-		assert!(change["rate"].get("verdict").is_none());
+	for value in [0.0, 0.5, 1.00001, 1.00002, 2.0] {
+		let exact = [Measure::new("rate", value, "MPKI")];
+		let inside = (0.0..=1.00001).contains(&value);
+		for (a, b) in [(&exact, &base), (&base, &exact)] {
+			let change = changes(a, b, Default::default());
+			assert_eq!(change["rate"]["sampled"], true);
+			assert_eq!(
+				change["rate"]["verdict"],
+				if inside { "within_spread" } else { "beyond_spread" }
+			);
+			assert_eq!(held(Mode::Sim, &a[0], &b[0]), inside);
+		}
 	}
 }
 
@@ -156,6 +167,7 @@ fn attributes_the_first_run_separately_from_the_medians() {
 		row["change"]["alloc_churn"],
 		json!({
 			"delta": -3, "ratio": 0.4, "unit": "bytes/peak byte", "sampled": true,
+			"verdict": "unresolved", "reason": "no_spread",
 		})
 	);
 	assert_eq!(
@@ -183,4 +195,68 @@ fn attributes_the_first_run_separately_from_the_medians() {
 	);
 	let Report(doc) = report(&base, Some(&head), &counter, Some("abc"));
 	assert!(doc["benchmarks"]["a"].get("cause").is_none());
+}
+
+#[test]
+fn scope_takes_priority_over_resizing_and_only_changes_for_paired_benchmarks() {
+	let counter = Counter {
+		probe: Box::new(crate::Fingerprint::fixture()),
+		fingerprint: String::new(),
+		host: String::new(),
+	};
+	let mut base = Counts::none(&counter);
+	let mut head = Counts::none(&counter);
+	for (side, amount, single) in [(&mut base, 1, "gone"), (&mut head, 2, "new")] {
+		side.self_timed.insert(single.into());
+		side.counts.insert(single.into(), 1);
+		for name in ["both", "scope"] {
+			side.counts.insert(name.into(), 100);
+			side.throughput.insert(name.into(), Throughput::Items(amount));
+		}
+		side.self_timed.insert("both".into());
+	}
+	base.self_timed.insert("scope".into());
+	head.spread.insert("scope".into(), (90, 110));
+	let Report(doc) = report(&head, Some(&base), &counter, Some("abc"));
+	let rows = &doc["benchmarks"];
+	for name in ["gone", "new", "both"] {
+		assert_eq!(rows[name]["self_timed"], true);
+		assert!(rows[name].get("scope_changed").is_none());
+	}
+	assert_eq!(rows["both"]["change"]["instructions/item"]["ratio"], 0.5);
+	assert!(rows["both"]["change"]["instructions/item"].get("verdict").is_none());
+	assert_eq!(
+		rows["scope"]["scope_changed"],
+		json!({"base_self_timed":true,"head_self_timed":false})
+	);
+	assert!(rows["scope"].get("self_timed").is_none());
+	for name in ["instructions", "instructions/item"] {
+		let change = &rows["scope"]["change"][name];
+		assert_eq!(change["reason"], "scope_changed");
+		assert_eq!(change["verdict"], "unresolved");
+		assert_eq!(change["sampled"], true);
+	}
+}
+
+#[test]
+fn a_single_native_counter_reading_is_not_an_exact_point() {
+	let side = |value, spread| {
+		BTreeMap::from([(
+			"a".into(),
+			vec![Measure {
+				spread,
+				..Measure::new("cycles:u", value, "events")
+			}],
+		)])
+	};
+	let base = side(100.0, None);
+	let pick = Pick::new(vec![("a".into(), true)], false, true);
+	for (least, within) in [(99.0, true), (101.0, false)] {
+		let head = side(103.0, Some((least, 105.0)));
+		let table = |mode| details(mode, Some(&base), &head, &BTreeMap::new(), &pick);
+		assert!(table(Mode::Bench).contains("| ~+3.00% |"));
+		let sim = table(Mode::Sim);
+		assert_eq!(sim.contains("| cycles:u |"), !within);
+		assert_eq!(sim.contains("+3.00% (beyond spread)"), !within);
+	}
 }

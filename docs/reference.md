@@ -894,10 +894,18 @@ changes first, then the benchmarks one side has, then those that held, with the 
 cause](#diagnostics) beside each regression; then one of every other measure that moved: for
 `sim`, each [simulated event](#simulated-cycles) and the estimated cycles, whose change moves a
 benchmark as its instructions' does, the headline's change naming it (`+0.00%, cycles +4.26%`)
-whenever it moved. A
-sampled (`~`) value compares by its spread, never as one exact count: between two sampled values,
-the change says whether their spreads overlap (`within spread`) or not (`beyond spread`), and with
-one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
+whenever it moved. If either count is sampled (`~`), an exact count `v` occupies the interval
+`[v, v]`. Overlap at even one endpoint means `within spread`. Only disjoint intervals move
+the benchmark (`beyond spread`).
+
+Changing `self_timed` marks the headline `unresolved, scope changed`. A note identifies
+which side counts the whole self-timed call. Changing the amount or unit of work declared
+on both sides marks it `unresolved, throughput changed`. These rows sort with added and
+removed benchmarks. Their shared detail rows are unresolved, except that a change of
+amount alone still permits comparisons per byte or per item. Adding or removing a throughput
+declaration keeps the raw counts comparable.
+
+For comparable benchmarks `sim` then names, for each measure of each
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the profiles SwoleSim already writes
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
@@ -1121,8 +1129,8 @@ decides. One beside which another thread ran, even one that never allocates, or 
 did, even one it started and joined, is sampled: SwoleSim's hooks and the
 interposer count every thread's allocations and cannot tell whose each was, so the count, or the
 pass, runs five times and each measure is the median of the five, with their least and most, marked `~` in
-the tables. A compare's change of a sampled measure says whether it is within the spread of the
-two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
+the tables. In `sim`, an exact count compares against the [sampled range](#compare).
+In `bench`, a single reading beside a sampled range gives only a `~` change without a verdict.
 A change of `retained_bytes` or `setup_bytes` is its signed difference in bytes, never a
 percentage, which from a base at or below zero would read backwards. No throughput divides
 `setup_bytes`, since the call processes none of what setup holds.
@@ -1545,7 +1553,7 @@ side's measures by name, each a `value` and a `unit` (in `bench`, a call's share
 sample peak for maxima), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, `"self_timed": true` for a benchmark that times itself (whose
+another thread ran beside it, `"self_timed": true` for a benchmark that times itself on every measured side (whose
 `sim` count spans the whole call, setup and teardown its own clock leaves out among
 it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`. In a `bench` report,
@@ -1594,11 +1602,21 @@ Added and removed benchmarks have only their measured side.
   `delta` (head minus base), `unit`, and `ratio` (head divided by base, omitted for a zero base).
   A percentage's delta is in percentage points. For signed heap measures, use the delta to
   tell which way the count moved. Changes use the values before display rounding.
-- A change with either side sampled has `"sampled": true`. Only two spreads give a `verdict`,
-  `"within_spread"` if they overlap or touch and `"beyond_spread"` if they are disjoint.
+- A change with either side sampled has `"sampled": true`. For comparable measures, an exact
+  value `v` counts as `[v, v]`. The verdict is `"within_spread"` if the intervals overlap or
+  touch and `"beyond_spread"` if they are disjoint. Two comparable exact values omit the verdict.
   For example, `"instructions": {"delta": 20, "unit": "instructions", "ratio": 1.2,
   "sampled": true, "verdict": "within_spread"}` means the medians rose from 100 to 120
-  but the samples overlap. The allocation churn ratio has no spread of its own.
+  but the samples overlap.
+- With `"verdict": "unresolved"`, the delta and ratio are diagnostic only. Check `reason` in order.
+  - `scope_changed` applies to every shared measure if only one side uses `self_timed`.
+    The benchmark has a `scope_changed` object with `base_self_timed` and `head_self_timed`
+    booleans. It reports `"self_timed": true` only when every present side times itself.
+  - `throughput_changed` applies when both sides declare different work per call, except
+    for normalized `/byte` or `/item` measures with the same unit.
+  - `no_spread` applies to sampled `alloc_churn`, a ratio of medians without its own interval.
+- Scope and throughput changes omit `cause`, `moved_functions` and `moved_sites`. Each side's
+  raw `alloc_sites` remains available.
 - `cause` appears when [diagnostics](#diagnostics) explain a regression in instructions or
   estimated cycles. Its `kind` names the first cause (`memory-bound`, `branch-mispredicts`,
   or `frontend-bound`), its `summary` matches the headline, and its `details` array gives
@@ -1607,7 +1625,7 @@ Added and removed benchmarks have only their measured side.
   first per measure. Each has its `measure`, raw function `name` and `object`, and self costs
   `base`, `head`, and `delta`. `moved_sites` lists the top [allocation sites](#sites) by
   `function` and `calling`, with the same three counts in allocations. A mover absent on
-  one side counts as zero there. Each array is present when both sides have that profile
+  one side counts as zero there. Each array is present when comparable sides both have that profile
   and empty when its totals held. With `"first_run": true` on the benchmark, the movers
   come from the first run on each side and may differ from the change of the medians.
 
@@ -1615,7 +1633,7 @@ Added and removed benchmarks have only their measured side.
 
 | document | `schema_version` |
 | --- | ---: |
-| `sim` report (`--report` / `--json`) | 3 |
+| `sim` report (`--report` / `--json`) | 4 |
 | `bench` report (`--report` / `--json`) | 5 |
 | `doctor --json` and report `capabilities` | 4 |
 | `list --json` | 1 |

@@ -191,9 +191,12 @@ swole sim main --json | jq '.benchmarks | map_values(.change.instructions)'
 swole bench main --json | jq '.benchmarks | map_values(.change)'
 ```
 
-- **No `~`**: an exact `sim` count. Any difference is real, however small.
-- **`~`**: sampled, because other threads ran. Compare the intervals (`lower` to `upper`), never `value` alone.
-  Overlapping ones (`within spread`) show no change.
+- **Exact counts** carry no `~`. Any difference between comparable exact `sim` counts is real.
+- **Sampled counts** carry `~`. Compare intervals (`lower` to `upper`), treating an exact value `v` as `[v, v]`.
+  Even touching intervals count as `within spread`. Only disjoint intervals count as `beyond spread`.
+- **`sim` reports** use `schema_version: 4`. For an `unresolved` change, read `change.<measure>.reason` before
+  interpreting its delta. Match `self_timed` on both sides for `scope_changed`. For `throughput_changed`, compare
+  per byte or per item if only the amount changed. Sampled `alloc_churn` has no interval (`no_spread`).
 - **`cycles` moved but instructions did not**: cache or branch behavior changed. Read the likely cause.
 - **`bench` verdicts**: `faster` and `slower` mean the whole 95% interval is more than 2% from no change. `unchanged`
   with an interval that crosses either 2% cutoff is inconclusive, not proof of no change.

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{Map, Number, Value, json};
 
-use crate::{Counter, Counts, Measure};
+use crate::{Counter, Counts, Measure, Mode};
 
 /// The most uncompressed bytes of `metrics.json` Kixel Quest can read from one run attempt
 /// (8 MiB shared across a run attempt's `metrics.json` and `junit.xml` files; uploaded zip
@@ -20,9 +20,9 @@ const MEASURE_LIMIT: usize = 64;
 pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 
 /// The version of `sim`'s `--report` JSON, which changes only when a field changes meaning or
-/// goes; a new field keeps it. 3 renamed `skipped_by_valgrind` to `skipped_by_sim` and counts
-/// under SwoleSim.
-const SCHEMA_VERSION: u64 = 3;
+/// goes. Version 4 compares exact counts with spreads and distinguishes changes in scope
+/// and declared work per call.
+const SCHEMA_VERSION: u64 = 4;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles (2), drop
 /// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3), and add
 /// top-level `clock_resolution_ns`, per-row `windows` with call reasons, and
@@ -35,6 +35,44 @@ pub(crate) const BENCH_SCHEMA_VERSION: u64 = 5;
 pub enum Throughput {
 	Bytes(u64),
 	Items(u64),
+}
+
+/// Which counts still compare when the scope or the work per call changed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SimCompareGuard {
+	pub scope_changed: bool,
+	pub throughput_changed: Option<(Throughput, Throughput)>,
+}
+
+impl SimCompareGuard {
+	pub fn new(base: &Counts, head: &Counts, name: &str) -> Self {
+		// An added or removed benchmark has only one scope.
+		if !base.counts.contains_key(name) || !head.counts.contains_key(name) {
+			return Self::default();
+		}
+		Self {
+			scope_changed: base.self_timed.contains(name) != head.self_timed.contains(name),
+			throughput_changed: match (base.throughput.get(name), head.throughput.get(name)) {
+				(Some(&b), Some(&h)) if b != h => Some((b, h)),
+				_ => None,
+			},
+		}
+	}
+
+	pub fn comparable(self) -> bool {
+		!self.scope_changed && self.throughput_changed.is_none()
+	}
+
+	/// A different scope invalidates even normalized measures. A different amount of
+	/// work still compares per byte or item when the unit stayed the same.
+	pub fn reason(self, measure: &str) -> Option<&'static str> {
+		if self.scope_changed {
+			return Some("scope_changed");
+		}
+		let (base, head) = self.throughput_changed?;
+		let normalized = head.scale(base).is_some() && (measure.ends_with("/byte") || measure.ends_with("/item"));
+		(!normalized).then_some("throughput_changed")
+	}
 }
 
 impl Throughput {
@@ -450,12 +488,26 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(measures) = &after {
 			entry.insert("head".to_owned(), side(measures));
 		}
+		let guard = base.map_or(SimCompareGuard::default(), |base| {
+			SimCompareGuard::new(base, counts, name)
+		});
 		if let (Some(base), Some(before), Some(after)) = (base, before, after) {
-			entry.insert("change".to_owned(), changes(&before, &after));
-			if let Some(cause) = crate::diagnose::sim_cause(&before, &after) {
-				entry.insert("cause".to_owned(), json!(cause));
+			entry.insert("change".to_owned(), changes(&before, &after, guard));
+			if guard.scope_changed {
+				entry.insert(
+					"scope_changed".to_owned(),
+					json!({
+						"base_self_timed": base.self_timed.contains(name),
+						"head_self_timed": counts.self_timed.contains(name),
+					}),
+				);
 			}
-			crate::attribution::report(&mut entry, base, counts, name);
+			if guard.comparable() {
+				if let Some(cause) = crate::diagnose::sim_cause(&before, &after) {
+					entry.insert("cause".to_owned(), json!(cause));
+				}
+				crate::attribution::report(&mut entry, base, counts, name);
+			}
 		} else if base.is_none()
 			&& let Some(hot) = crate::hot::report(counts, name)
 		{
@@ -467,6 +519,7 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 				sites.insert(side.to_owned(), crate::sites::report(found));
 			}
 		}
+		// Per-side profiles are measurements. Only the movers depend on comparability.
 		if !sites.is_empty() {
 			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
 		}
@@ -477,8 +530,9 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		// A job repeats as a whole, even for a serial benchmark beside a threaded one.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
 		entry.insert("threaded".to_owned(), threaded.into());
-		// Its count spans setup and teardown its own clock leaves out.
-		if counts.self_timed.contains(name) || base.is_some_and(|base| base.self_timed.contains(name)) {
+		if !guard.scope_changed
+			&& (counts.self_timed.contains(name) || base.is_some_and(|base| base.self_timed.contains(name)))
+		{
 			entry.insert("self_timed".to_owned(), true.into());
 		}
 		benchmarks.insert(name.clone(), entry);
@@ -497,9 +551,9 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 
 /// Compare like measures before rounding either side for display. A ratio compares the
 /// reported medians, while a verdict compares the full spreads, including their endpoints.
-fn changes(base: &[Measure], head: &[Measure]) -> Value {
+fn changes(base: &[Measure], head: &[Measure], guard: SimCompareGuard) -> Value {
 	let mut changes = Map::new();
-	let mut add = |b: &Measure, h: &Measure, sampled: bool| {
+	let mut add = |b: &Measure, h: &Measure, b_sampled: bool, h_sampled: bool| {
 		// Two signed heap counts can each be exact but differ by more than an f64 can
 		// represent as an integer.
 		let delta = if [b.value, h.value]
@@ -515,11 +569,18 @@ fn changes(base: &[Measure], head: &[Measure]) -> Value {
 		if ratio.is_finite() {
 			change["ratio"] = ratio.into();
 		}
-		if sampled || b.spread.is_some() || h.spread.is_some() {
+		let sampled = b_sampled || h_sampled;
+		if sampled {
 			change["sampled"] = true.into();
 		}
-		if let (Some(b), Some(h)) = (b.spread, h.spread) {
-			change["verdict"] = if overlap(b, h) {
+		if let Some(reason) = guard
+			.reason(&h.name)
+			.or_else(|| (sampled && b.spread.is_none() && h.spread.is_none()).then_some("no_spread"))
+		{
+			change["verdict"] = "unresolved".into();
+			change["reason"] = reason.into();
+		} else if sampled {
+			change["verdict"] = if overlaps((b.value, b.spread), (h.value, h.spread)) {
 				"within_spread"
 			} else {
 				"beyond_spread"
@@ -530,11 +591,11 @@ fn changes(base: &[Measure], head: &[Measure]) -> Value {
 	};
 	for h in head {
 		if let Some(b) = base.iter().find(|b| b.name == h.name && b.unit == h.unit) {
-			add(b, h, false);
+			add(b, h, b.spread.is_some(), h.spread.is_some());
 		}
 	}
 	if let (Some((b, bs)), Some((h, hs))) = (crate::heap::churn(base), crate::heap::churn(head)) {
-		add(&b, &h, bs || hs);
+		add(&b, &h, bs, hs);
 	}
 	Value::Object(changes)
 }
@@ -671,65 +732,62 @@ pub const SAMPLED: &str = "~";
 
 /// A change from `base` to `head`, each a value and the least and most of its samples when
 /// sampled, as a table shows it: from an exact base of zero, the absolute change, and from a
-/// sampled base whose spread holds zero, that and the least and most its spreads allow. A sampled value moves within its
-/// samples' spread, so the change between two says whether their spreads overlap; with one side's
-/// spread alone, it gives no verdict and is marked sampled.
-pub fn change(
-	(base, base_spread): (f64, Option<(f64, f64)>),
-	(head, head_spread): (f64, Option<(f64, f64)>),
-) -> String {
-	// A base that may be zero has no percentage change, only an absolute one.
-	let maybe_zero = base == 0.0 || base_spread.is_some_and(|(least, most)| least <= 0.0 && 0.0 <= most);
-	if !maybe_zero {
-		return verdict(
-			format!("{:+.2}%", (head - base) / base * 100.0),
-			base_spread,
-			head_spread,
-		);
-	}
-	difference((base, base_spread), (head, head_spread))
+/// sampled base whose spread holds zero, that and the least and most its spreads allow.
+pub fn change(base: Reading, head: Reading) -> String {
+	verdict(Mode::Sim, relative(base, head), base, head)
 }
 
-/// A change from `base` to `head` as their difference, as a table shows a change from zero, or of
-/// a measure that may be negative, whose percentage would read backwards: with a spread on either
-/// side, the least and most its spreads allow.
-fn difference(
-	(base, base_spread): (f64, Option<(f64, f64)>),
-	(head, head_spread): (f64, Option<(f64, f64)>),
-) -> String {
-	let change = if base_spread.is_some() || head_spread.is_some() {
-		let (base_least, base_most) = base_spread.unwrap_or((base, base));
-		let (head_least, head_most) = head_spread.unwrap_or((head, head));
-		format!(
-			"{} ({} to {})",
-			signed(head - base),
+fn relative(base: Reading, head: Reading) -> String {
+	if base.0 == 0.0 || base.1.is_some_and(|(least, most)| least <= 0.0 && 0.0 <= most) {
+		return difference(base, head);
+	}
+	format!("{:+.2}%", (head.0 - base.0) / base.0 * 100.0)
+}
+
+/// A measure's value and optional sample range.
+type Reading = (f64, Option<(f64, f64)>);
+
+/// An exact value occupies just one point, including at either endpoint of a sampled range.
+fn range((value, spread): Reading) -> (f64, f64) {
+	spread.unwrap_or((value, value))
+}
+
+pub fn overlaps(base: Reading, head: Reading) -> bool {
+	overlap(range(base), range(head))
+}
+
+/// The signed difference for a zero base or a measure that may be negative.
+fn difference(base: Reading, head: Reading) -> String {
+	let mut change = signed(head.0 - base.0);
+	if base.1.is_some() || head.1.is_some() {
+		let (base_least, base_most) = range(base);
+		let (head_least, head_most) = range(head);
+		change += &format!(
+			" ({} to {})",
 			signed(head_least - base_most),
 			signed(head_most - base_least)
-		)
+		);
+	}
+	change
+}
+
+/// A single native reading can still move, so only sim can compare it against a spread.
+fn has_verdict(mode: Mode, base: Reading, head: Reading) -> bool {
+	match mode {
+		Mode::Sim => base.1.is_some() || head.1.is_some(),
+		Mode::Bench => base.1.is_some() && head.1.is_some(),
+	}
+}
+
+fn verdict(mode: Mode, change: String, base: Reading, head: Reading) -> String {
+	if base.1.is_none() && head.1.is_none() {
+		change
+	} else if !has_verdict(mode, base, head) {
+		format!("{SAMPLED}{change}")
+	} else if overlaps(base, head) {
+		format!("{SAMPLED}{change} (within spread)")
 	} else {
-		signed(head - base)
-	};
-	verdict(change, base_spread, head_spread)
-}
-
-/// A change from `base` to `head` in percentage points, as a table shows a percentage's.
-fn points((base, base_spread): (f64, Option<(f64, f64)>), (head, head_spread): (f64, Option<(f64, f64)>)) -> String {
-	verdict(format!("{:+.2} pp", head - base), base_spread, head_spread)
-}
-
-/// `change` between two sides with the spreads given, marked sampled, and between two sampled
-/// sides, whether their spreads overlap.
-fn verdict(change: String, base_spread: Option<(f64, f64)>, head_spread: Option<(f64, f64)>) -> String {
-	match (base_spread, head_spread) {
-		(None, None) => change,
-		(Some(base), Some(head)) => {
-			if overlap(base, head) {
-				format!("{SAMPLED}{change} (within spread)")
-			} else {
-				format!("{change} (beyond spread)")
-			}
-		}
-		_ => format!("{SAMPLED}{change}"),
+		format!("{change} (beyond spread)")
 	}
 }
 
@@ -738,11 +796,10 @@ pub fn overlap((base_least, base_most): (f64, f64), (head_least, head_most): (f6
 	head_least <= base_most && base_least <= head_most
 }
 
-/// Whether a measure held from `base` to `head`, its unit `unit`: two sampled values within their
-/// spreads, or any other pair whose change a table shows as none.
-fn held(base: &Measure, head: &Measure) -> bool {
-	if let (Some(base), Some(head)) = (base.spread, head.spread) {
-		return overlap(base, head);
+/// A sampled change holds within the spread. An exact one holds when it displays as zero.
+fn held(mode: Mode, base: &Measure, head: &Measure) -> bool {
+	if has_verdict(mode, (base.value, base.spread), (head.value, head.spread)) {
+		return overlaps((base.value, base.spread), (head.value, head.spread));
 	}
 	let delta = (head.value - base.value).abs();
 	match head.unit {
@@ -894,8 +951,7 @@ impl Pick {
 	}
 }
 
-/// A measure's change from a paired timing, rather than from its sides' medians, and whether it
-/// held.
+/// A paired timing or an unresolved comparison overriding a change of medians.
 pub struct Paired {
 	pub change: String,
 	pub held: bool,
@@ -918,6 +974,7 @@ impl Paired {
 /// differs by side, as a rate in bytes on one and items on the other, takes a row a side. Unless
 /// `pick` takes every row, one that held is left out, and a note says what else is.
 pub fn details(
+	mode: Mode,
 	before: Option<&BTreeMap<String, Vec<Measure>>>,
 	after: &BTreeMap<String, Vec<Measure>>,
 	paired: &BTreeMap<String, BTreeMap<String, Paired>>,
@@ -945,7 +1002,7 @@ pub fn details(
 					let (found_base, found_head) = (find(base, measure, unit), find(head, measure, unit));
 					let change = match (found_base, found_head) {
 						(Some(b), Some(a)) => {
-							let held = paired.map_or_else(|| held(b, a), |paired| paired.held);
+							let held = paired.map_or_else(|| held(mode, b, a), |paired| paired.held);
 							if !pick.every_row && held {
 								held_rows += 1;
 								continue;
@@ -953,11 +1010,17 @@ pub fn details(
 							match paired {
 								// A paired measure's change is the one its pairing gives.
 								Some(paired) => paired.change.clone(),
-								None if unit == "%" => points((b.value, b.spread), (a.value, a.spread)),
-								None if crate::heap::signed(measure) => {
-									difference((b.value, b.spread), (a.value, a.spread))
+								None => {
+									let (base, head) = ((b.value, b.spread), (a.value, a.spread));
+									let text = if unit == "%" {
+										format!("{:+.2} pp", a.value - b.value)
+									} else if crate::heap::signed(measure) {
+										difference(base, head)
+									} else {
+										relative(base, head)
+									};
+									verdict(mode, text, base, head)
 								}
-								None => change((b.value, b.spread), (a.value, a.spread)),
 							}
 						}
 						(None, Some(_)) => "added".to_owned(),
@@ -1182,6 +1245,7 @@ mod tests {
 		};
 		assert_eq!(
 			details(
+				Mode::Sim,
 				Some(&base),
 				&head,
 				&BTreeMap::new(),
@@ -1194,6 +1258,7 @@ mod tests {
 		);
 		// Every row of every one with --all-details.
 		let all = details(
+			Mode::Sim,
 			Some(&base),
 			&head,
 			&BTreeMap::new(),
@@ -1207,7 +1272,13 @@ mod tests {
 		moved.insert("b01".to_owned(), side(100.0, 41.0));
 		let order = few.keys().map(|name| (name.clone(), false)).collect();
 		assert_eq!(
-			details(Some(&few), &moved, &BTreeMap::new(), &Pick::new(order, false, true)),
+			details(
+				Mode::Sim,
+				Some(&few),
+				&moved,
+				&BTreeMap::new(),
+				&Pick::new(order, false, true)
+			),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
 			 | b01 | kernel time share | 40.00% | 41.00% | +1.00 pp |\n\
 			 \n8 measures that held are left out: --all-details prints them, and --report writes them.\n"
@@ -1215,7 +1286,13 @@ mod tests {
 		// Without a base, a large suite prints no details, and says so.
 		let order = names.iter().map(|name| (name.clone(), false)).collect();
 		assert_eq!(
-			details(None, &head, &BTreeMap::new(), &Pick::new(order, false, false)),
+			details(
+				Mode::Sim,
+				None,
+				&head,
+				&BTreeMap::new(),
+				&Pick::new(order, false, false)
+			),
 			"\nThe other measures of 12 benchmarks are left out: --all-details prints them, and --report writes them.\n"
 		);
 	}
@@ -1251,7 +1328,7 @@ mod tests {
 		let mut counts = counts(&[("a", 10)]);
 		counts.details.get_mut("a").unwrap()[1].spread = Some((27.0, 33.0));
 		assert_eq!(
-			details(None, &counts.details, &BTreeMap::new(), &every(&["a"])),
+			details(Mode::Sim, None, &counts.details, &BTreeMap::new(), &every(&["a"])),
 			"\n| benchmark | measure | value |\n|---|---|---:|\n| a | instructions | 10 |\n\
 			 | a | estimated cycles | ~30 (27 to 33) |\n| a | data reads | 1 |\n"
 		);
@@ -1277,12 +1354,15 @@ mod tests {
 		let base = BTreeMap::from([("a".to_owned(), side(100.0)), ("gone".to_owned(), side(1.0))]);
 		let head = BTreeMap::from([("a".to_owned(), side(150.0))]);
 		assert_eq!(
-			details(Some(&base), &head, &BTreeMap::new(), &every(&["a", "gone"])),
+			details(Mode::Sim, Some(&base), &head, &BTreeMap::new(), &every(&["a", "gone"])),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
 			 | a | cycles:u | 100 | 150 | +50.00% |\n| a | user time | 1.500 ns | 1.500 ns | +0.00% |\n\
 			 | gone | cycles:u | 1 | - | removed |\n| gone | user time | 1.500 ns | - | removed |\n"
 		);
-		assert_eq!(details(None, &BTreeMap::new(), &BTreeMap::new(), &every(&[])), "");
+		assert_eq!(
+			details(Mode::Sim, None, &BTreeMap::new(), &BTreeMap::new(), &every(&[])),
+			""
+		);
 		// A rate in bytes on one side and items on the other takes a row each, with no change; a
 		// paired rate's change is the one its pairing gives.
 		let rate = |unit| vec![Measure::new("throughput", 10.0, unit)];
@@ -1290,6 +1370,7 @@ mod tests {
 		let head = BTreeMap::from([("a".to_owned(), rate("bytes/s")), ("b".to_owned(), rate("bytes/s"))]);
 		assert_eq!(
 			details(
+				Mode::Sim,
 				Some(&base),
 				&head,
 				&BTreeMap::from([(
@@ -1303,15 +1384,14 @@ mod tests {
 			 | b | throughput | 10.00 B/s | 10.00 B/s | +25.00% |\n"
 		);
 
-		// A sampled measure's change compares against both sides' spreads, and with one side's
-		// alone, has no verdict.
+		// An exact side compares as a single point in the other side's spread.
 		let sampled = |value: f64, spread: Option<(f64, f64)>| {
 			let mut measure = Measure::new("alloc_count", value, "allocations");
 			measure.spread = spread;
 			BTreeMap::from([("a".to_owned(), vec![measure])])
 		};
 		let change = |base, head| {
-			details(Some(&base), &head, &BTreeMap::new(), &every(&["a"]))
+			details(Mode::Sim, Some(&base), &head, &BTreeMap::new(), &every(&["a"]))
 				.lines()
 				.last()
 				.unwrap()
@@ -1326,7 +1406,9 @@ mod tests {
 			change(sampled(10.0, Some((8.0, 12.0))), sampled(20.0, Some((19.0, 21.0))))
 				.ends_with("| +100.00% (beyond spread) |")
 		);
-		assert!(change(sampled(10.0, None), sampled(20.0, Some((19.0, 21.0)))).ends_with("| ~+100.00% |"));
+		assert!(
+			change(sampled(10.0, None), sampled(20.0, Some((19.0, 21.0)))).ends_with("| +100.00% (beyond spread) |")
+		);
 		assert!(change(sampled(10.0, None), sampled(20.0, None)).ends_with("| +100.00% |"));
 
 		// Retained bytes, which may be negative, change by their signed difference in bytes,
@@ -1357,7 +1439,7 @@ mod tests {
 		// One that held is left out, but any byte it moved is not.
 		let moved = |base, head| {
 			let pick = Pick::new(vec![("a".to_owned(), true)], false, false);
-			details(Some(&base), &head, &BTreeMap::new(), &pick).contains("retained_bytes")
+			details(Mode::Sim, Some(&base), &head, &BTreeMap::new(), &pick).contains("retained_bytes")
 		};
 		assert!(moved(retained(1e6, None), retained(1e6 + 1.0, None)));
 		assert!(!moved(retained(-1e6, None), retained(-1e6, None)));
@@ -1421,7 +1503,7 @@ mod tests {
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
 		let counter = sim();
 		let Report(report) = report(&counts, None, &counter, None);
-		assert_eq!(report["schema_version"], 3);
+		assert_eq!(report["schema_version"], 4);
 		assert_eq!(
 			report["benchmarks"]["a"]["head"]["instructions/byte"],
 			json!({ "value": 100, "unit": "instructions/byte" })
@@ -1484,7 +1566,10 @@ mod tests {
 		let mut sampled = counts(&[("a", 10), ("b", 200)]);
 		sampled.spread.insert("b".to_owned(), (190, 210));
 		assert_eq!(change((100.0, None), (150.0, None)), "+50.00%");
-		assert_eq!(change((100.0, Some((90.0, 110.0))), (150.0, None)), "~+50.00%");
+		assert_eq!(
+			change((100.0, Some((90.0, 110.0))), (150.0, None)),
+			"+50.00% (beyond spread)"
+		);
 		assert_eq!(
 			change((100.0, Some((90.0, 110.0))), (105.0, Some((95.0, 115.0)))),
 			"~+5.00% (within spread)"
@@ -1493,7 +1578,10 @@ mod tests {
 			change((100.0, Some((90.0, 110.0))), (150.0, Some((140.0, 160.0)))),
 			"+50.00% (beyond spread)"
 		);
-		assert_eq!(change((0.0, Some((0.0, 1.0))), (2.0, None)), "~+2 (+1 to +2)");
+		assert_eq!(
+			change((0.0, Some((0.0, 1.0))), (2.0, None)),
+			"+2 (+1 to +2) (beyond spread)"
+		);
 		assert_eq!(
 			change((0.0, Some((0.0, 1.0))), (2.0, Some((2.0, 3.0)))),
 			"+2 (+1 to +3) (beyond spread)"
