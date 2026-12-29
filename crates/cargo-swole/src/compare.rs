@@ -58,7 +58,7 @@ impl Repo {
 	}
 
 	/// Locks the shared worktree so another compare or time of this repository waits.
-	fn lock(&self) -> Result<std::fs::File, String> {
+	fn lock(&self) -> Result<crate::lifecycle::LockedFile, String> {
 		use std::fs::TryLockError;
 
 		let path = self.tree.with_added_extension("lock");
@@ -88,7 +88,7 @@ impl Repo {
 			// named lock protects a checkout another run may already have recreated.
 			if still_named(&lock).map_err(|e| format!("cannot stat {}: {e}", path.display()))? {
 				let _ = lock.set_modified(SystemTime::now());
-				return Ok(lock);
+				return Ok(crate::lifecycle::LockedFile::new(lock));
 			}
 		}
 	}
@@ -255,7 +255,7 @@ pub struct Checkout {
 	/// directory there.
 	pub options: Options,
 	/// Held until dropped, so no other compare or time checks out another commit under this one.
-	_lock: std::fs::File,
+	_lock: crate::lifecycle::LockedFile,
 }
 
 impl Checkout {
@@ -1109,7 +1109,11 @@ fn sweep_worktrees(cache: &Path, active: &Path) {
 	else {
 		return;
 	};
-	if stamp.try_lock().is_err() || (!first && !stamp_expired(&stamp, COMPARE_SWEEP_EVERY)) {
+	if stamp.try_lock().is_err() {
+		return;
+	}
+	let stamp = crate::lifecycle::LockedFile::new(stamp);
+	if !first && !stamp_expired(&stamp, COMPARE_SWEEP_EVERY) {
 		return;
 	}
 	let Ok(entries) = fs::read_dir(cache) else { return };
@@ -1128,6 +1132,7 @@ fn sweep_worktrees(cache: &Path, active: &Path) {
 		if lock.try_lock().is_err() {
 			continue;
 		}
+		let lock = crate::lifecycle::LockedFile::new(lock);
 		// The lock records each use, even when Git checks out the same commit again.
 		if disposable(&path, expired(&lock, COMPARE_STALE)).unwrap_or(false) {
 			// Removing the marker first makes a partial eviction self-healing. checkout() sees a

@@ -39,6 +39,7 @@ fn manifest_lock_is_released_while_sweep_runs() {
 		// Probe first so a regression fails immediately instead of hanging the second writer.
 		let lock = std::fs::File::open(store.dir.join("manifests.lock")).unwrap();
 		lock.try_lock().unwrap();
+		let lock = crate::lifecycle::LockedFile::new(lock);
 		drop(lock);
 		let other = Store::bounded(store.dir.clone(), 0, FRESH);
 		other.update_manifest("task", |current| {

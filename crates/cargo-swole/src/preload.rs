@@ -95,6 +95,7 @@ fn write_at(cache: &Path, name: &str, library: &[u8]) -> Result<PathBuf, String>
 		}
 		return Err(format!("cannot lock the {name} preload"));
 	}
+	let _lock = crate::lifecycle::LockedFile::new(lock);
 	if fs::read(&path).is_ok_and(|bytes| bytes == library) {
 		if let Ok(file) = File::options().write(true).open(&path)
 			&& file

@@ -157,6 +157,40 @@ pub fn lock(file: &std::fs::File) -> io::Result<()> {
 	file.lock()
 }
 
+/// A file whose flock is released before its descriptor closes.
+///
+/// On Linux a forked child inherits the open file description. Explicitly unlocking in `Drop`
+/// prevents that inherited descriptor from extending the lock's lifetime until the child execs.
+pub(crate) struct LockedFile(std::fs::File);
+
+impl LockedFile {
+	pub(crate) fn new(file: std::fs::File) -> Self {
+		Self(file)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn lock(file: std::fs::File) -> io::Result<Self> {
+		crate::lifecycle::lock(&file)?;
+		Ok(Self(file))
+	}
+}
+
+impl std::ops::Deref for LockedFile {
+	type Target = std::fs::File;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl Drop for LockedFile {
+	fn drop(&mut self) {
+		if let Err(error) = self.0.unlock() {
+			eprintln!("swole: cannot release file lock, which closing it releases instead: {error}");
+		}
+	}
+}
+
 pub fn interrupted() -> bool {
 	#[cfg(unix)]
 	return signals::interrupted();

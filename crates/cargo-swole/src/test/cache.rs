@@ -714,6 +714,7 @@ impl Store {
 		if lock.lock().is_err() {
 			return;
 		}
+		let lock = crate::lifecycle::LockedFile::new(lock);
 		let manifest = merge(self.manifest(identity));
 		let bytes = serde_json::to_vec(&manifest).expect("a manifest serializes");
 		let len = Self::write_raw(&self.dir.join("manifests").join(identity), &bytes);
@@ -796,6 +797,7 @@ impl Store {
 		if stamp.try_lock().is_err() {
 			return;
 		}
+		let stamp = crate::lifecycle::LockedFile::new(stamp);
 		let due = stamp
 			.metadata()
 			.and_then(|meta| meta.modified())

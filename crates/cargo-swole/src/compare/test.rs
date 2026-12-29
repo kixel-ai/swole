@@ -125,8 +125,7 @@ fn sweep_removes_orphaned_worktrees_but_keeps_locked_and_active_ones() {
 	fs::write(scratch.0.join("registration/commondir"), "../gone").unwrap();
 	fs::write(missing.join(".git"), "gitdir: ../registration").unwrap();
 	let lock_path = locked.with_added_extension("lock");
-	let lock = File::create(&lock_path).unwrap();
-	lock.lock().unwrap();
+	let lock = crate::lifecycle::LockedFile::lock(File::create(&lock_path).unwrap()).unwrap();
 	sweep_worktrees(&scratch.0, &active);
 	for removed in [partial, orphan, missing] {
 		assert!(!removed.exists());
@@ -136,6 +135,60 @@ fn sweep_removes_orphaned_worktrees_but_keeps_locked_and_active_ones() {
 	drop(lock);
 	sweep_worktrees(&scratch.0, &active);
 	assert!(locked.exists(), "the sweep stamp throttles the next scan");
+}
+
+#[test]
+#[cfg(unix)]
+fn dropping_a_worktree_lock_releases_it_while_a_child_holds_the_descriptor() {
+	use std::io::{Read, Write};
+	use std::os::fd::AsRawFd;
+
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let repo = Repo {
+		top: scratch.0.clone(),
+		real: scratch.0.clone(),
+		tree: scratch.0.join("tree"),
+		prefix: String::new(),
+		sha: String::new(),
+	};
+	let held = repo.lock().unwrap();
+	let path = repo.tree.with_added_extension("lock");
+	let (mut ready_reader, ready_writer) = std::io::pipe().unwrap();
+	let (release_reader, mut release_writer) = std::io::pipe().unwrap();
+	let (ready_read, ready_write) = (ready_reader.as_raw_fd(), ready_writer.as_raw_fd());
+	let (release_read, release_write) = (release_reader.as_raw_fd(), release_writer.as_raw_fd());
+	// SAFETY: the child only calls async-signal-safe functions before _exit.
+	let pid = unsafe { libc::fork() };
+	if pid == 0 {
+		// Keep the inherited lock descriptor open until the parent has tried a fresh open.
+		let mut byte = 0u8;
+		// SAFETY: both pipe ends are open and the buffers hold one byte.
+		unsafe {
+			libc::close(ready_read);
+			libc::close(release_write);
+			let ready = libc::write(ready_write, (&raw const byte).cast(), 1);
+			let n = libc::read(release_read, (&raw mut byte).cast(), 1);
+			libc::close(ready_write);
+			libc::close(release_read);
+			libc::_exit(i32::from(ready != 1 || n != 1));
+		}
+	}
+	assert!(pid > 0, "fork failed: {}", std::io::Error::last_os_error());
+	drop(ready_writer);
+	drop(release_reader);
+	ready_reader.read_exact(&mut [0]).unwrap();
+	drop(held);
+	let file = File::open(path).unwrap();
+	let result = file.try_lock();
+	release_writer.write_all(&[1]).unwrap();
+	let mut status = 0;
+	// SAFETY: only this test waits for its child, with space for its exit status.
+	while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+		assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted);
+	}
+	assert_eq!(status, 0);
+	result.unwrap();
+	file.unlock().unwrap();
 }
 
 #[test]

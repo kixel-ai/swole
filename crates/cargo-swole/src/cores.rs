@@ -26,7 +26,7 @@ pub struct Reservation {
 	/// The governor `cpu` times under, read and never changed, or `none` without cpufreq.
 	governor: String,
 	#[expect(dead_code, reason = "held for its lock, which closing it releases")]
-	lock: Lock,
+	lock: crate::lifecycle::LockedFile,
 }
 
 impl Reservation {
@@ -76,7 +76,7 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 	};
 	// Once the run knows it can time, so one that cannot fails without waiting for another to
 	// finish, and before the governor, which may change while it waits.
-	let lock = Lock::wait(Path::new(LOCK))?;
+	let lock = wait(Path::new(LOCK))?;
 	let governor = std::fs::read_to_string(sys.join(format!("cpu{cpu}/cpufreq/scaling_governor")))
 		.map_or_else(|_| "none".to_owned(), |governor| governor.trim().to_owned());
 	Ok(Some(Reservation {
@@ -104,44 +104,29 @@ fn performance() -> Result<Vec<usize>, String> {
 	Ok(if cores.is_empty() { allowed } else { cores })
 }
 
-/// An exclusive `flock` on a file, which the kernel releases when its open file description closes.
-struct Lock(File);
-
-impl Drop for Lock {
-	/// Unlocks before the close, since a child forked meanwhile shares the open file description
-	/// until it `exec`s, which would hold the lock past the close until then.
-	fn drop(&mut self) {
-		if let Err(e) = self.0.unlock() {
-			eprintln!("swole: cannot release the bench lock, which closing it releases instead: {e}");
+/// Takes the lock at `path`, saying so and waiting while another run holds it.
+fn wait(path: &Path) -> Result<crate::lifecycle::LockedFile, String> {
+	let file = open(path)?;
+	let locked = |result: std::io::Result<()>| result.map_err(|e| format!("cannot lock {}: {e}", path.display()));
+	match file.try_lock() {
+		Ok(()) => {}
+		Err(TryLockError::WouldBlock) => {
+			eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
+			locked(crate::lifecycle::lock(&file))?;
 		}
+		Err(TryLockError::Error(e)) => locked(Err(e))?,
 	}
+	Ok(crate::lifecycle::LockedFile::new(file))
 }
 
-impl Lock {
-	/// Takes the lock at `path`, saying so and waiting while another run holds it.
-	fn wait(path: &Path) -> Result<Self, String> {
-		let file = open(path)?;
-		let locked = |result: std::io::Result<()>| result.map_err(|e| format!("cannot lock {}: {e}", path.display()));
-		match file.try_lock() {
-			Ok(()) => {}
-			Err(TryLockError::WouldBlock) => {
-				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
-				locked(crate::lifecycle::lock(&file))?;
-			}
-			Err(TryLockError::Error(e)) => locked(Err(e))?,
-		}
-		Ok(Self(file))
-	}
-
-	/// Takes the lock at `path` unless another holds it.
-	#[cfg(test)]
-	fn try_take(path: &Path) -> Result<Option<Self>, String> {
-		let file = open(path)?;
-		match file.try_lock() {
-			Ok(()) => Ok(Some(Self(file))),
-			Err(TryLockError::WouldBlock) => Ok(None),
-			Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
-		}
+/// Takes the lock at `path` unless another holds it.
+#[cfg(test)]
+fn try_take(path: &Path) -> Result<Option<crate::lifecycle::LockedFile>, String> {
+	let file = open(path)?;
+	match file.try_lock() {
+		Ok(()) => Ok(Some(crate::lifecycle::LockedFile::new(file))),
+		Err(TryLockError::WouldBlock) => Ok(None),
+		Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
 	}
 }
 
