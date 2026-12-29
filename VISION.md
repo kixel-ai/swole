@@ -2,20 +2,21 @@
 
 **Kill Criterion, Divan, Gungraun, and CodSpeed with one local, zero-config Rust benchmark tool built for coding agents.**
 
-Criterion and Divan drown agents in wall-clock noise. Gungraun inherits Valgrind's slowness and two-pass heap overhead. CodSpeed locks deterministic CI behind a hosted service. `swole` replaces all of them—plus flamegraph glue—from one plain `#[bench]` function, with zero config or accounts.
+Criterion and Divan drown agents in wall-clock noise. Gungraun inherits Valgrind's slowness and two-pass heap overhead. CodSpeed locks deterministic CI behind a hosted service. `swole` replaces all of them—plus flamegraph glue—from one plain `#[bench]` function, locally or in any CI, with zero config or accounts.
 
 ## North Star
 
-A coding agent opens any Rust repo, runs `swole`, sees **whether** an edit moved performance and where cycles or allocations went (`sim`), reads the assembly diff (`inspect`) or hardware samples (`inspect --native`), edits the code, and proves the win on real hardware (`bench`)—from one `#[bench]` function, without reading a manual.
+A coding agent opens any Rust repo on any major dev/CI architecture, runs `swole`, gets fast deterministic counts and realistic cycle/allocation attribution (`sim`), reads the assembly diff (`inspect`) or hardware samples (`inspect --native`), edits the code, and proves the win on real hardware (`bench`)—from one `#[bench]` function, without reading a manual.
 
-- **Hard for agents to fool themselves.** Fair comparisons, pinned inputs, loud failures, and explicit uncertainty (`~`, inconclusive) beat charts that hide drift.
+- **Impossible for agents to fool themselves.** Fair comparisons, pinned inputs, loud fail-closed refusals, and explicit uncertainty (`~`, `inconclusive`, `unresolved`) beat charts that hide drift.
 
 ## Bold Bets
 
-- **Own the simulator (`SwoleSim`).** A same-ISA Rust binary translator beats wrapping Valgrind: 10–29× faster than Callgrind + heap passes on measured benchmark processes ([sim-backends](docs/sim-backends.md)), no Valgrind or GPL dependency, single-pass instruction/cycle/heap attribution, and total control over determinism. Fast simulation deletes layers of fragile result caching.
+- **Own the simulator (`SwoleSim`)—all the way.** A same-ISA Rust binary translator beats wrapping Valgrind by 10–29× ([sim-backends](docs/sim-backends.md)) with single-pass instruction/cycle/heap attribution and total control over determinism. Push it to full modern ISA coverage (including AVX-512), aarch64 Linux and Apple Silicon macOS, near-native edit turnaround (zygote forking, canonical-path mount namespaces for warm-base compares), and deterministic microarchitectural cycle modeling beyond KCachegrind's flat 1-cycle-per-instruction proxy.
+- **Prove soundness mechanically.** A simulator or statistical verdict that lies deterministically is worse than wall-clock noise. Treat differential execution oracles (SwoleSim vs. native architectural state and PMU counts), fuzzing on translator/loader/syscall paths, Monte Carlo proofs of `bench` verdicts, and multi-platform CI gates as core product—never optional hardening.
 - **Agents first, humans second.** CLI flags, `--json`, refusal hints, `doctor`, and `skill` target autonomous loops. Only README and marketing target humans—visual, minimal prose.
 - **Zero config, forever.** No `swole.toml`, baseline databases, or per-bench knobs. Infer behavior from the crate, git, and host; treat any needed knob as a UX bug.
-- **Delete aggressively.** Cut features not pulling weight on real Rust codebases—even large ones—before complexity ossifies.
+- **Delete and rewrite ruthlessly.** Ship the cleanest long-term architecture as fast as possible. Delete legacy shims, split monoliths, and rewrite weak foundations rather than bolting onto them.
 
 ## Anti-Goals
 
@@ -23,7 +24,7 @@ Reject plans that pull `swole` toward:
 
 - **Hosted services, accounts, or dashboards.** Run locally or in any CI; emit plain text and JSON.
 - **Build systems, polyglot lint runners, or `hyperfine` clones.** `swole test` and `swole check` stay as shipped; do not replace Cargo/build caches, orchestrate polyglot linters, or time unbracketed shell commands and foreign runtimes (beyond bracketed `sim --program`).
-- **General-purpose OS/kernel emulation.** `SwoleSim` runs Rust benchmarks fast and deterministically, not all of Linux or scripting runtimes. Leave AVX-512, multi-core scaling, and real hardware latency to `bench` and `inspect --native`.
-- **Privileged OS heroics.** No `tracefs`/off-CPU tracing, uncore/RAPL leases, `isolcpus`/cpufreq mutation, Windows ETW brokers/DLL injection, macOS `kpc`, layout shufflers, or inline untimed blocks.
-- **Extra modes, stateful caches, or clever guesses.** No third "quick" mode, persistent `sim` or noise-floor caches, Big-O fitting, `bisect` wrapper (use `git bisect run`), or git-diff benchmark guessing.
-- **Speculative hardening and vanity work.** Prove value on real Rust codebases, not synthetic evals, extra doc formats, or hype checklists.
+- **General-purpose Linux or foreign-runtime emulation.** `SwoleSim` runs Rust benchmarks fast and deterministically, not scripting runtimes or arbitrary OS subsystems; leave multi-core scaling and real hardware I/O to `bench` and `inspect --native`.
+- **Privileged OS heroics.** No `tracefs`/off-CPU tracing, uncore/RAPL leases, `isolcpus`/cpufreq mutation, Windows ETW brokers/DLL injection, macOS `kpc` privileged helper, layout shufflers, or inline untimed blocks (unprivileged Linux namespaces and standard Linux `perf_event_open` counters are fair game when sound).
+- **Extra modes or fragile heuristics.** Keep two measurement modes (`sim` and `bench`) plus `inspect`; no stateful result/noise-floor caches or benchmark-selection guessing.
+- **Vanity evals and hype docs.** Prove value on real Rust codebases and mechanized soundness tests, not synthetic marketing benchmarks or extra doc formats.
