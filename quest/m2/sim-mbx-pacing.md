@@ -27,5 +27,4 @@ Implementation plan:
 
 ## Related
 
-- [Spike SwoleSim zygote fork-server and trace simulator fast path](/quest/m2/spike-swolesim-zygote-and-fast-sim.md) - complementary per-binary translation/RSS reduction
 - [Try and announce swole](/quest/m2/announce-swole.md) - stays unblocked
