@@ -21,10 +21,11 @@ swole has an allocation interposer (not on Windows or aarch64 Linux).
 
 Benchmarks are plain `#[bench]` functions written with [its harness](../crates/swole/README.md).
 
-Three crates:
+Four crates:
 
 - [`swole`](../crates/swole/README.md), the harness a benchmark target puts in its `[dev-dependencies]`;
 - `swole-macros`, its `#[bench]` attribute;
+- `swolesim`, the published internal simulator companion used by the runner;
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash

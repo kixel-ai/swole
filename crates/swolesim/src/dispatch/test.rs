@@ -1,5 +1,5 @@
 use super::*;
-use crate::swolesim::sim::{D1MR, IR};
+use crate::sim::{D1MR, IR};
 
 fn dbt(code: &mut [u8]) -> Dbt {
 	// Exercise signal delivery and return on 8 KiB stacks even on hosts without AMX.
@@ -7,7 +7,7 @@ fn dbt(code: &mut [u8]) -> Dbt {
 	leaves[0] = [0x600e7, 11008, 11008, 0];
 	leaves[18] = [8192, 2816, 0, 0]; // XTILEDATA size and offset
 	let mut cpu = Cpuid::default();
-	cpu.0.insert(0xd, crate::swolesim::Leaf::Indexed(leaves));
+	cpu.0.insert(0xd, crate::Leaf::Indexed(leaves));
 	Dbt::new(
 		cpu,
 		process::Launch::new(None, None, String::new(), false),
@@ -163,7 +163,7 @@ fn draining_for_attribution_does_not_extend_a_turn() {
 
 #[test]
 fn allocation_resuming_in_another_window_is_live_but_not_charged() {
-	use crate::swolesim::heap::Fn;
+	use crate::heap::Fn;
 	for measuring in [false, true] {
 		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 		let mut d = dbt(&mut code);
@@ -612,7 +612,7 @@ fn writing_code_beside_a_hook_fails() {
 	let at = page.as_ptr() as u64;
 	let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
 	d.mem.insert(at, at + mem::PAGE, rwx, None);
-	d.heap.hooks.insert(at + 16, crate::swolesim::heap::Fn::Malloc);
+	d.heap.hooks.insert(at + 16, crate::heap::Fn::Malloc);
 	d.mem.code_pages.insert(at);
 	d.output(at + 64, 8);
 }
@@ -755,7 +755,7 @@ fn mremap_of_a_covered_subrange_stays_fail_loud() {
 
 #[test]
 fn reallocarray_updates_live_allocation_tracking() {
-	use crate::swolesim::heap::Fn;
+	use crate::heap::Fn;
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();

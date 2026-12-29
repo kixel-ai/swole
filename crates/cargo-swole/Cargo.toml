@@ -55,6 +55,8 @@ rustc-demangle = "0.1.28"
 semver = "1.0.28"
 serde.workspace = true
 serde_json = "1.0.157"
+# Pinned exactly: SwoleSim is cargo-swole's internal companion and its API has no semver lock-in.
+swolesim = { path = "../swolesim", version = "=0.4.0" }
 toml = "1.2.3"
 
 [dev-dependencies]
@@ -63,7 +65,7 @@ swole = { path = "../swole" }
 
 # SwoleSim translates x86_64 code and inspect disassembles it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "encoder", "gas", "instr_info", "std"] }
+iced-x86.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 # The io_uring the reactor tests drive, natively and under SwoleSim, as moq-uring does.
@@ -79,7 +81,7 @@ blake3 = "1.8.9"
 libc = { workspace = true }
 mbx-cache-protocol = "0.5.23"
 memchr = "2.8.4"
-memmap2 = "0.9.12"
+memmap2.workspace = true
 # Plain HTTP only: the cache is reached through mbx-cache's loopback forwarder, and TLS would add a
 # native-code build to every consumer's install.
 ureq = { version = "3.6.0", default-features = false }

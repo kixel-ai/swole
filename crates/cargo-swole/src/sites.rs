@@ -5,6 +5,7 @@
 //! the code that called them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use swolesim::adapter::{crates, standard};
 
 /// glibc's allocating functions, each as its symbols name it, whose calls count as the
 /// allocation interposer counts them: one each, but for a call one of them makes to another, as
@@ -30,10 +31,6 @@ pub const ENTRIES: [&str; 18] = [
 	"__libc_pvalloc",
 ];
 
-/// How many callers SwoleSim names each allocating call by: deeper than any chain of library
-/// helpers between a benchmark's code and the allocator.
-pub const CALLERS: usize = 40;
-
 /// A function on an allocating call's stack.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Frame {
@@ -46,14 +43,6 @@ pub struct Frame {
 }
 
 impl Frame {
-	/// Whether a frame belongs to guest code rather than library or harness plumbing.
-	pub fn guest(name: &str, object: &str) -> bool {
-		!name.starts_with("0x")
-			&& !Self::new(name, object).system
-			&& !standard(&crates(name))
-			&& !name.trim_start_matches('<').starts_with("swole::__private::")
-	}
-
 	/// The function `name` in the object SwoleSim calls `object`, its file name.
 	pub fn new(name: &str, object: &str) -> Self {
 		let system = libc(object)
@@ -145,87 +134,6 @@ fn site(stack: &[Frame], own: &BTreeSet<String>) -> Site {
 fn shim(name: &str) -> bool {
 	let name = name.strip_prefix("__rustc::").unwrap_or(name);
 	matches!(name, "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc")
-}
-
-/// The crates of Rust's standard library a benchmark's code calls into.
-const STANDARD: [&str; 5] = ["core", "alloc", "std", "hashbrown", "__rustc"];
-
-/// The types a path may name without a crate, which the language defines.
-const PRIMITIVES: [&str; 18] = [
-	"bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
-	"f32", "f64", "_",
-];
-
-/// Whether a function of `crates`, from [`crates`], is Rust's standard library's: a path in one
-/// of its crates, or a method of a type the standard library or the language defines through a
-/// trait the standard library does, but not a trait of another crate's a standard type implements.
-fn standard(crates: &[&str]) -> bool {
-	!crates.is_empty() && crates.iter().all(|name| STANDARD.contains(name))
-}
-
-/// The crates the function `name`, as SwoleSim demangles it, belongs to: its path's first, or for
-/// a method `<Type as Trait>::method`, the type's and the trait's, a type the language defines
-/// counting as `core`'s; none for a function of no crate, as C's.
-fn crates(name: &str) -> Vec<&str> {
-	if ["__rust_", "__rdl_", "__rg_"]
-		.iter()
-		.any(|prefix| name.starts_with(prefix))
-	{
-		return vec!["__rustc"];
-	}
-	let mut path = name;
-	loop {
-		let trimmed = path
-			.trim_start_matches(['&', '*'])
-			.trim_start_matches("mut ")
-			.trim_start_matches("const ")
-			.trim_start_matches("dyn ");
-		if trimmed == path {
-			break;
-		}
-		path = trimmed;
-	}
-	if path.starts_with(['[', '(']) {
-		return vec!["core"];
-	}
-	if let Some(qualified) = path.strip_prefix('<') {
-		// `<Type as Trait>::method` or `<Type>::method`, each part of which may nest `<...>`.
-		let mut depth = 0;
-		let mut end = None;
-		let mut split = None;
-		for (i, c) in qualified.char_indices() {
-			match c {
-				'<' => depth += 1,
-				'>' if depth == 0 => {
-					end = Some(i);
-					break;
-				}
-				'>' => depth -= 1,
-				' ' if depth == 0 && split.is_none() && qualified[i..].starts_with(" as ") => split = Some(i),
-				_ => {}
-			}
-		}
-		let Some(end) = end else {
-			return Vec::new();
-		};
-		return match split {
-			Some(split) => [
-				crates(&qualified[..split]),
-				crates(&qualified[split + " as ".len()..end]),
-			]
-			.concat(),
-			None => crates(&qualified[..end]),
-		};
-	}
-	let first = path.split(['<', ':']).next().unwrap_or(path);
-	let rest = &path[first.len()..];
-	if rest.starts_with("::") {
-		vec![first]
-	} else if (rest.is_empty() || rest.starts_with('<')) && PRIMITIVES.contains(&first) {
-		vec!["core"]
-	} else {
-		Vec::new()
-	}
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::super::trace::{Event, Kind, Rw};
 use super::*;
-use crate::swolesim::jit::Flow;
+use crate::jit::Flow;
 
 /// One block of one instruction recording `kind`, run once with `entries` after its BLOCK one.
 fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {

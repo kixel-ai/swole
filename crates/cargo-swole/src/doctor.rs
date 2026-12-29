@@ -371,12 +371,12 @@ const LINUX: bool = cfg!(target_os = "linux");
 
 /// The host's CPU features SwoleSim's guest CPUID hides, where SwoleSim runs.
 fn sim_cpu_features() -> Check {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	return hidden(&crate::fingerprint::hidden_cpu_features(
 		&crate::fingerprint::cpu(),
 		&crate::swolesim::cpu(),
 	));
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 	Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Unsupported, crate::SIM_HOST)
 }
 

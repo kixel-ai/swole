@@ -73,7 +73,7 @@ pub struct Fingerprint {
 impl Fingerprint {
 	/// Probes this environment: the CPU SwoleSim presents, beside the host's, and swole's own
 	/// libc, which [`Self::with_libc`] replaces with the benchmarks' once they report it.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	pub fn probe() -> Result<Self, String> {
 		let libc = libc()?.ok_or("cannot identify the worker's libc")?;
 		let libc = libc
@@ -97,7 +97,7 @@ impl Fingerprint {
 		})
 	}
 
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 	pub fn probe() -> Result<Self, String> {
 		Err(crate::SIM_HOST.to_owned())
 	}
@@ -635,7 +635,7 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	fn function_counts_start_a_new_series() {
 		let mut previous = Fingerprint::fixture();
 		previous.backend = "SwoleSim v4";

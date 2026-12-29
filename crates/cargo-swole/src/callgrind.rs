@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::sites::Stacks;
+pub(crate) use swolesim::adapter::object;
 
 /// The estimated cycles' weights: a cycle an instruction, then a first-level miss's trip to
 /// the last level, a last-level miss's to memory, and a mispredicted branch's flushed pipeline.
@@ -155,16 +156,6 @@ pub struct Call {
 /// function already running further up the stack, which Callgrind names by its recursion level,
 /// `name'2`, is left out, since the outer call's inclusive cost already counts it.
 pub type Callers = BTreeMap<Function, BTreeMap<Function, Call>>;
-
-/// What `path`'s object is called across builds: its file name without a trailing `-` and 16
-/// hex digits.
-pub(crate) fn object(path: &str) -> String {
-	let file = path.rsplit('/').next().unwrap_or(path);
-	match file.rsplit_once('-') {
-		Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => stem.to_owned(),
-		_ => file.to_owned(),
-	}
-}
 
 #[cfg(test)]
 mod tests {

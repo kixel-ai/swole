@@ -1,7 +1,7 @@
 name: Release
 
 # release-plz opens a release PR from `main` (a version bump and changelogs), and publishes
-# swole-macros, swole, and cargo-swole to crates.io once that PR lands (release_always = false in
+# swole-macros, swole, swolesim, and cargo-swole to crates.io once that PR lands (release_always = false in
 # .release-plz.toml), so an ordinary merge never publishes. The merge queue lands the release PR like
 # any other, and `just release` also tries every commit a replaced run skipped.
 #
@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A published workspace version has all three crates tagged. Reading the tags here lets ordinary
+  # A published workspace version has all four crates tagged. Reading the tags here lets ordinary
   # pushes update release-plz without rebuilding binaries that were already built for that version.
   tag_gate:
     name: Check release tags
@@ -70,7 +70,7 @@ jobs:
           fi
 
           missing=()
-          for crate in swole swole-macros cargo-swole; do
+          for crate in swole swole-macros swolesim cargo-swole; do
             tag="${crate}-v${version}"
             if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
               missing+=("$tag")

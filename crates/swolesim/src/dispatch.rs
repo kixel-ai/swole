@@ -16,6 +16,10 @@ use super::observe::{self, Observations};
 use super::process::Pipe;
 use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
+
+const CALLERS: usize = 40;
+
+use super::frame;
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
 use super::{Cpuid, Dump, Report, ReturnKind, Scope, process, reactor, signal};
@@ -50,7 +54,8 @@ softirq 0 0 0 0 0 0 0 0 0 0 0
 
 /// `/proc/meminfo` as a fresh x86_64 16 GiB host with no swap would show it, all of it free, with
 /// every field a current kernel writes so a parser that wants one finds it: what
-/// [`crate::fingerprint::MEMORY`] names. `CommitLimit` is half of it, as no swap and Linux's
+/// cargo-swole's fingerprint describes this as 16 GiB total and available with no swap.
+/// `CommitLimit` is half of it, as no swap and Linux's
 /// default `overcommit_ratio` make it.
 const PROC_MEMINFO: &[u8] = b"MemTotal:       16777216 kB
 MemFree:        16777216 kB
@@ -360,7 +365,7 @@ impl Dbt {
 		let mut callers = stack
 			.into_iter()
 			.map(|id| self.syms.name(id))
-			.filter(|(object, name)| crate::sites::Frame::guest(name, object))
+			.filter(|(object, name)| frame::guest(name, object))
 			.map(|(_, name)| name.as_str())
 			.skip_while(|&name| Some(name) == current.as_deref())
 			.take(3);
@@ -1278,8 +1283,8 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 					}
 				};
 				// One caller more for realloc, as Callgrind names its callers.
-				let callers = crate::sites::CALLERS
-					+ usize::from(matches!(f, super::heap::Fn::Realloc | super::heap::Fn::ReallocArray));
+				let callers =
+					CALLERS + usize::from(matches!(f, super::heap::Fn::Realloc | super::heap::Fn::ReallocArray));
 				std::iter::once(entry)
 					.chain(d.sim.stack().into_iter().take(callers))
 					.collect()

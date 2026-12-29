@@ -10,7 +10,9 @@ repository = "https://github.com/kixel-ai/swole"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "encoder", "gas", "instr_info", "std"] }
 libc = "0.2.191"
+memmap2 = "0.9.12"
 serde = { version = "1.0.230", features = ["derive"] }
 
 [workspace.lints.clippy]

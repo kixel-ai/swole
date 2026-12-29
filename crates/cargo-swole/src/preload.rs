@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::fingerprint::Fnv;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 const HEAP_THREADS: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/heap-threads.so")));
 #[cfg(target_os = "macos")]
 const HEAP_THREADS: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/heap-threads.dylib")));
@@ -38,9 +38,9 @@ pub fn test() -> Result<PathBuf, String> {
 
 /// Writes the library that counts threads alone into swole's cache.
 pub fn threads() -> Result<PathBuf, String> {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	return write("threads", include_bytes!(concat!(env!("OUT_DIR"), "/threads.so")));
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 	Err("swole's preload is built for x86_64 Linux alone, where it counts".to_owned())
 }
 

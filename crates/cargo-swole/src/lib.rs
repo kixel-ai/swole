@@ -113,7 +113,7 @@ mod sampling;
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
 )]
 mod sites;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod swolesim;
 #[cfg(unix)]
 mod test;
@@ -135,7 +135,7 @@ use lifecycle::Capture as _;
 
 /// Why `sim` cannot run on this host.
 #[cfg_attr(
-	all(target_os = "linux", target_arch = "x86_64"),
+	all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
 	expect(dead_code, reason = "named only where SwoleSim cannot run")
 )]
 const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this host, \
@@ -144,7 +144,7 @@ const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs: swole
 /// Runs swole's command line, as either of its binaries.
 #[doc(hidden)]
 pub fn main() -> ExitCode {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::GRANTED)) {
 		let helper = match perf::helper() {
 			Ok(helper) => helper,
@@ -160,7 +160,7 @@ pub fn main() -> ExitCode {
 		eprintln!("swole: cannot exec SwoleSim worker: {err}");
 		return ExitCode::FAILURE;
 	}
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
 		return match swolesim::worker() {
 			Ok(()) => ExitCode::SUCCESS,
@@ -276,7 +276,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		return Ok(());
 	}
 	if let Some(mode) = Mode::parse(command) {
-		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+		#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 		match mode {
 			Mode::Sim => return Err(SIM_HOST.into()),
 			Mode::Bench => {}
@@ -1426,7 +1426,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let dir = &dir;
 	#[cfg_attr(
-		not(all(target_os = "linux", target_arch = "x86_64")),
+		not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
 		expect(unused_mut, reason = "only SwoleSim skips a benchmark")
 	)]
 	let mut skipped = BTreeSet::new();
@@ -1439,11 +1439,11 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 			build.benchmarks = None;
 		}
 		let mut found = cargo::discover(dir, &build)?;
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 		{
 			skipped = crate::swolesim::relist(&mut found, &counter.probe.cpu)?;
 		}
-		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+		#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 		let _ = (&mut found, counter);
 		if skipped.is_empty() {
 			foreign = found.foreign().to_vec();
@@ -1973,10 +1973,10 @@ fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result
 								break;
 							}
 						};
-						#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+						#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 						let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu);
 						// `sim`'s setup refuses such a host first.
-						#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+						#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 						let result: Measured = {
 							let _ = (&dir, cpu, counter);
 							Err(SIM_HOST.to_owned())

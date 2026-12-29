@@ -1,7 +1,7 @@
 //! A reactor change interrupts the same host wait that watches the guest's pipes.
 
 use super::{Blocked, Dbt, File, INPUT, INVALID, Kind, OUTPUT, Outcome, State, check, poll_args, signal};
-use crate::swolesim::dispatch::deadline;
+use crate::dispatch::deadline;
 
 pub struct Poll {
 	pub next: u64,

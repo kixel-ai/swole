@@ -210,7 +210,7 @@ fn every_planned_event_fits_a_block() {
 /// translations must still describe the same trace after the storage is reused.
 #[test]
 fn exhaustion_keeps_buffered_events_and_repeats_the_count() {
-	use crate::swolesim::{Cpuid, Dbt, process::Launch, sim::Costs};
+	use crate::{Cpuid, Dbt, process::Launch, sim::Costs};
 	let guest = [0x8bu8, 7, 0x0f, 5, 0x8b, 6, 0x0f, 5];
 	let rip = guest.as_ptr() as u64;
 	let run = |exhaust: bool| {

@@ -91,6 +91,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swole",
+ "swolesim",
  "tokio",
  "toml",
  "ureq",
@@ -603,6 +604,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "swolesim"
+version = "0.4.0"
+dependencies = [
+ "addr2line",
+ "blake3",
+ "iced-x86",
+ "libc",
+ "memmap2",
+ "object 0.41.1",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

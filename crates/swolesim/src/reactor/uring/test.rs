@@ -1,5 +1,5 @@
 use super::*;
-use crate::swolesim::{Cpuid, process::Launch, state};
+use crate::{Cpuid, process::Launch, state};
 
 #[test]
 fn invalid_sqe_is_dropped_once_and_the_next_slot_runs() {

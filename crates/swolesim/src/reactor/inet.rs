@@ -8,7 +8,7 @@ use std::rc::{Rc, Weak};
 use super::{AGAIN, Buffer, Dbt, File, INPUT, INVALID, Kind, OUTPUT, RDHUP, Stream, Transfer, changed, check};
 
 mod udp;
-use crate::swolesim::LOOPBACK;
+use crate::LOOPBACK;
 use udp::Datagrams;
 
 type Options = BTreeMap<(i32, i32), i32>;

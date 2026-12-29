@@ -32,28 +32,52 @@ fn open(path: &str, resolved: &Path, stamp: Stamp) -> Entry {
 fn trace_of(entries: impl IntoIterator<Item = Entry>) -> Trace {
 	let mut trace = Trace::default();
 	for entry in entries {
-		trace.file(entry);
+		trace.files.insert(entry);
 	}
 	trace
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn preserves_the_series_and_report_across_the_worker_boundary() {
-	let mut trace = trace_of([
-		link("/a b", "c/d -> e"),
-		Entry {
-			flags: 0x100,
-			detail: Detail::Mode(4),
-			..entry("faccessat", 13, "/a flags=0x1")
-		},
-		Entry {
-			detail: Detail::Mask(2047),
-			..entry("statx", 2, "/dev/sysgenid")
-		},
-	]);
-	trace.variable("RUST_LOG", None);
-	trace.variable("RUST_LOG", Some("0000000000000005".into()));
-	let trace: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
+	let raw = swolesim::adapter::Trace {
+		env: BTreeMap::from([(
+			"RUST_LOG".to_owned(),
+			BTreeSet::from([None, Some("0000000000000005".to_owned())]),
+		)]),
+		first: BTreeMap::from([("RUST_LOG".to_owned(), BTreeSet::from([None]))]),
+		files: [
+			swolesim::adapter::Entry {
+				call: "readlink".into(),
+				errno: 0,
+				path: "/a b".into(),
+				flags: 0,
+				detail: swolesim::adapter::Detail::Target("c/d -> e".into()),
+				loader: false,
+			},
+			swolesim::adapter::Entry {
+				call: "faccessat".into(),
+				errno: 13,
+				path: "/a flags=0x1".into(),
+				flags: 0x100,
+				detail: swolesim::adapter::Detail::Mode(4),
+				loader: false,
+			},
+			swolesim::adapter::Entry {
+				call: "statx".into(),
+				errno: 2,
+				path: "/dev/sysgenid".into(),
+				flags: 0,
+				detail: swolesim::adapter::Detail::Mask(2047),
+				loader: false,
+			},
+		]
+		.into_iter()
+		.collect(),
+		..Default::default()
+	};
+	let raw: swolesim::adapter::Trace = serde_json::from_slice(&serde_json::to_vec(&raw).unwrap()).unwrap();
+	let trace = crate::inputs::from_swolesim(raw);
 	assert_eq!(
 		trace.files(Path::new("/checkout")),
 		[
@@ -89,51 +113,6 @@ fn digests_a_file_with_a_pinned_hash() {
 	assert_eq!(
 		digest,
 		"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
-	);
-}
-
-#[test]
-fn leaves_out_the_harness_and_the_process_itself() {
-	let mut trace = trace_of([
-		entry("getdents64", 0, "/proc/self/task"),
-		Entry {
-			flags: 524288,
-			..entry("open", 0, "/work/fixtures/a b.bin")
-		},
-		link("/work/link", "/work/target"),
-		entry("getdents64", 0, "/work"),
-	]);
-	for name in ["SWOLE_BENCH", "CARGO_MANIFEST_DIR", "LD_PRELOAD", "OUT_DIR"] {
-		trace.variable(name, Some("0000000000000001".into()));
-	}
-	trace.variable("OPENSSL_ia32cap", Some("00000000000000ff".into()));
-	trace.variable("RUST_MIN_STACK", None);
-	trace.variable("RUST_LOG", None);
-	trace.variable("RUST_LOG", Some("0000000000000005".into()));
-	assert_eq!(
-		trace.env,
-		BTreeMap::from([
-			(
-				"OPENSSL_ia32cap".to_owned(),
-				BTreeSet::from([Some("00000000000000ff".to_owned())])
-			),
-			(
-				"RUST_LOG".to_owned(),
-				BTreeSet::from([None, Some("0000000000000005".to_owned())])
-			),
-			("RUST_MIN_STACK".to_owned(), BTreeSet::from([None])),
-		])
-	);
-	// RUST_LOG was first read unset, then set.
-	assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
-	assert!(!trace.first.contains_key("LD_PRELOAD"));
-	assert_eq!(
-		trace.files(Path::new("/work")),
-		[
-			"getdents64 0 .",
-			"open 0 fixtures/a b.bin flags=0x80000",
-			"readlink 0 link -> target",
-		]
 	);
 }
 
@@ -467,8 +446,13 @@ fn normalizes_only_the_launch_library_path() {
 		series: traced_hash(b"${swole-launch}/.lib/0:/opt/sdk/lib"),
 	};
 	let mut linked = Trace::default();
-	linked.variable("LD_LIBRARY_PATH", Some(read.traced.clone()));
-	linked.variable("LD_LIBRARY_PATH", Some("0000000000000001".into()));
+	linked.env.insert(
+		"LD_LIBRARY_PATH".into(),
+		BTreeSet::from([Some(read.traced.clone()), Some("0000000000000001".into())]),
+	);
+	linked
+		.first
+		.insert("LD_LIBRARY_PATH".into(), BTreeSet::from([Some(read.traced.clone())]));
 	linked.linked_library_path(Some(&read));
 	let values = BTreeSet::from([Some(read.series.clone()), Some("0000000000000001".to_owned())]);
 	assert_eq!(linked.env["LD_LIBRARY_PATH"], values);

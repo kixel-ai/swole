@@ -39,7 +39,7 @@ const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
 /// Why `inspect` cannot simulate on this host, whose hardware `--native` cannot sample either.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 const HOST: &str = "swole inspect needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this \
                     host, paired with <base>'s when given one";
 
@@ -56,7 +56,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		options,
 	} = arguments(args)?;
 	// Before a checkout and a build that could only end here.
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 	if !native {
 		return Err(HOST.to_owned());
 	}
@@ -229,18 +229,18 @@ struct Side {
 
 /// Lists the harness targets `found` again under SwoleSim, as `sim` does, returning the benchmarks
 /// only the host lists.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn relist(found: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 	crate::swolesim::relist(found, &crate::swolesim::cpu())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 	Err(HOST.to_owned())
 }
 
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
 	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
 		.try_into()
@@ -248,7 +248,7 @@ fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::
 		.map_err(|_| "expected one benchmark for inspect".to_owned())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 fn profile(_: &Job, _: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
 	Err(HOST.to_owned())
 }

@@ -66,6 +66,10 @@ pub(crate) enum Stamp {
 	Unknown,
 }
 
+pub(crate) use swolesim::adapter::traced_hash;
+#[cfg(unix)]
+pub(crate) use swolesim::adapter::{hash_contents, stamp};
+
 struct Opened<'a> {
 	requested: &'a Path,
 	resolved: &'a Path,
@@ -74,22 +78,6 @@ struct Opened<'a> {
 
 /// Each external file's digest a run has verified, by resolved path and open-time identity.
 pub type Digests = BTreeMap<(PathBuf, String), String>;
-
-/// A file's open-time identity, as SwoleSim writes it; only Linux produces these.
-#[cfg(unix)]
-pub(crate) fn stamp(meta: &std::fs::Metadata) -> String {
-	use std::os::unix::fs::MetadataExt;
-	format!(
-		"{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}",
-		meta.dev(),
-		meta.ino(),
-		meta.size(),
-		meta.mtime(),
-		meta.mtime_nsec(),
-		meta.ctime(),
-		meta.ctime_nsec()
-	)
-}
 
 impl Opened<'_> {
 	fn hashes(&self, roots: &Roots) -> bool {
@@ -202,25 +190,6 @@ impl Opened<'_> {
 	}
 }
 
-/// Streams a file's BLAKE3 digest, as a host line names it, from a descriptor whose identity the
-/// caller verified: a specified hash, so no `rustc` release moves a series.
-#[cfg(unix)]
-pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String> {
-	Ok(blake3::Hasher::new()
-		.update_reader(file)?
-		.finalize()
-		.to_hex()
-		.to_string())
-}
-
-/// How SwoleSim hashes a variable's value in a trace: 64-bit FNV-1a, as 16 hex digits.
-pub(crate) fn traced_hash(value: &[u8]) -> String {
-	let hash = value.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-		(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-	});
-	format!("{hash:016x}")
-}
-
 /// A read of the loader's search path a `sim` launch set: its hash as traced, and as a series
 /// holds it, with the launch's own directory left out.
 #[derive(Clone, Debug)]
@@ -257,26 +226,24 @@ fn scripted(name: &str) -> bool {
 		.contains(&name)
 }
 
-impl Entry {
-	/// The report prints flags and modes, while the series follows only the result.
-	fn label(&self, root: Option<&Path>) -> String {
-		let relative = |path: &Path| match root.and_then(|root| path.strip_prefix(root).ok()) {
-			Some(rest) if rest.as_os_str().is_empty() => ".".to_owned(),
-			Some(rest) => rest.display().to_string(),
-			None => path.display().to_string(),
-		};
-		let mut label = format!("{} {} {}", self.call, self.errno, relative(Path::new(&self.path)));
-		match &self.detail {
-			Detail::Target(target) => label += &format!(" -> {}", relative(Path::new(target))),
-			Detail::Mode(mode) => label += &format!(" mode={mode}"),
-			Detail::Mask(mask) => label += &format!(" mask={mask}"),
-			Detail::None | Detail::Open { .. } => {}
-		}
-		if self.flags != 0 || matches!(self.detail, Detail::Mode(_) | Detail::Mask(_)) {
-			label += &format!(" flags={:#x}", self.flags);
-		}
-		label
+/// The report prints flags and modes, while the series follows only the result.
+fn entry_label(entry: &Entry, root: Option<&Path>) -> String {
+	let relative = |path: &Path| match root.and_then(|root| path.strip_prefix(root).ok()) {
+		Some(rest) if rest.as_os_str().is_empty() => ".".to_owned(),
+		Some(rest) => rest.display().to_string(),
+		None => path.display().to_string(),
+	};
+	let mut label = format!("{} {} {}", entry.call, entry.errno, relative(Path::new(&entry.path)));
+	match &entry.detail {
+		Detail::Target(target) => label += &format!(" -> {}", relative(Path::new(target))),
+		Detail::Mode(mode) => label += &format!(" mode={mode}"),
+		Detail::Mask(mask) => label += &format!(" mask={mask}"),
+		Detail::None | Detail::Open { .. } => {}
 	}
+	if entry.flags != 0 || matches!(entry.detail, Detail::Mode(_) | Detail::Mask(_)) {
+		label += &format!(" flags={:#x}", entry.flags);
+	}
+	label
 }
 
 /// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
@@ -417,24 +384,6 @@ fn path_text(path: &Path) -> String {
 }
 
 impl Trace {
-	/// Records each variable's first read before deduplicating subsequent lookups.
-	pub(crate) fn variable(&mut self, name: &str, value: Option<String>) {
-		if !launched(name) {
-			self.first
-				.entry(name.to_owned())
-				.or_insert_with(|| BTreeSet::from([value.clone()]));
-			self.env.entry(name.to_owned()).or_default().insert(value);
-		}
-	}
-
-	/// Reads of the process itself, such as the harness counting threads, are not host inputs.
-	pub(crate) fn file(&mut self, entry: Entry) {
-		let path = entry.path.to_string_lossy();
-		if !path.starts_with("/proc/self/") && !path.starts_with("/proc/thread-self/") {
-			self.files.insert(entry);
-		}
-	}
-
 	/// Labels a read of the loader's search path a `sim` launch set, which names links in a
 	/// directory of the launch's own, by `read`'s series hash, so each run's directory never
 	/// splits a series while the entries the caller gave still do. A read of any other value
@@ -559,7 +508,7 @@ impl Trace {
 		self.files
 			.iter()
 			.filter(|entry| !entry.loader)
-			.map(|entry| (entry.label(None), entry.label(Some(root))))
+			.map(|entry| (entry_label(entry, None), entry_label(entry, Some(root))))
 			.collect::<BTreeMap<_, _>>()
 			.into_values()
 			.collect()
@@ -1033,3 +982,42 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool, String> {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+pub(crate) fn from_swolesim(raw: swolesim::adapter::Trace) -> Trace {
+	let files = raw
+		.files
+		.into_iter()
+		.map(|entry| Entry {
+			call: entry.call,
+			errno: entry.errno,
+			path: entry.path,
+			flags: entry.flags,
+			detail: match entry.detail {
+				swolesim::adapter::Detail::None => Detail::None,
+				swolesim::adapter::Detail::Target(target) => Detail::Target(target),
+				swolesim::adapter::Detail::Mode(mode) => Detail::Mode(mode),
+				swolesim::adapter::Detail::Mask(mask) => Detail::Mask(mask),
+				swolesim::adapter::Detail::Open { resolved, stamp } => Detail::Open {
+					resolved,
+					stamp: match stamp {
+						swolesim::adapter::Stamp::Regular(stamp) => Stamp::Regular(stamp),
+						swolesim::adapter::Stamp::Path => Stamp::Path,
+						swolesim::adapter::Stamp::Unlinked => Stamp::Unlinked,
+						swolesim::adapter::Stamp::Unknown => Stamp::Unknown,
+					},
+				},
+			},
+			loader: entry.loader,
+		})
+		.collect();
+	Trace {
+		env: raw.env,
+		first: raw.first,
+		files,
+		libraries: raw.libraries,
+		metadata: raw.metadata,
+		environment_arrays: Default::default(),
+		layout: Default::default(),
+	}
+}

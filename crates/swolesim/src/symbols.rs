@@ -122,14 +122,14 @@ impl Symbolizer {
 	pub fn place(&mut self, mem: &Mem, addr: u64) -> Place {
 		let (object, name, entry, skip) = match self.object(mem, addr) {
 			None => ("???".to_owned(), format!("{addr:#x}"), false, false),
-			Some((path, None)) => (crate::callgrind::object(path), format!("{addr:#x}"), false, false),
+			Some((path, None)) => (crate::frame::object(path), format!("{addr:#x}"), false, false),
 			Some((path, Some(vaddr))) => {
 				let syms = self.objects[path].as_ref();
 				let skip = syms.is_some_and(|s| s.plt.iter().any(|&(start, end)| (start..end).contains(&vaddr)));
 				let (name, entry) = syms
 					.and_then(|s| s.function(vaddr))
 					.unwrap_or_else(|| (format!("{vaddr:#x}"), false));
-				(crate::callgrind::object(path), name, entry, skip)
+				(crate::frame::object(path), name, entry, skip)
 			}
 		};
 		let next = self.functions.len() as u32;
