@@ -16,7 +16,6 @@ fn block(kinds: &[Kind]) -> (Vec<Event>, Vec<BlockInfo>) {
 		reps: 0,
 		pcs: vec![0x1000],
 		flow: crate::swolesim::jit::Flow::Other,
-		empty_return: false,
 		lines: Vec::new(),
 		last: 0x1000,
 		reads: 0,

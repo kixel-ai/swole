@@ -203,12 +203,14 @@ The harness's call instruction, argument handling, result handling and client re
 outside that window. `DUMP_STATS_AT` gives the completed count its name. SwoleSim v5 starts
 a new [fingerprint](#fingerprints) series for this boundary.
 
-`sim` and `inspect` without `--native` fail naming a harness benchmark whose compiled body just returns, even
-with a standard frame-pointer prologue and epilogue. An unused computation can optimize
-away to that empty body. Return its result or pass it to `std::hint::black_box`. Pass
-constant inputs through `black_box` too. The check cannot detect partial optimization or
-a computation folded to a constant. Native `bench` keeps its timing windows and can time
-the overhead of an empty call. Its calibration guard fails only if even `MAX_ITERATIONS`
+`sim` and `inspect` without `--native` name the benchmark and fail if its compiled body
+is empty or a single block that just returns a constant. SwoleSim recognizes immediate
+values, zeroed registers, RIP-relative addresses and loads from read-only mappings,
+even with a standard stack frame. It accepts argument-dependent returns, writable
+loads and stores. The check cannot detect partial optimization or follow control flow.
+Return the result, and pass constant inputs and unused intermediate results through
+`swole::black_box`. Native `bench` keeps its timing windows and can time the overhead
+of an empty call. Its calibration guard fails only if even `MAX_ITERATIONS`
 calls cannot fill a sample.
 
 External `--program` benchmarks, including Rust and C programs, can bracket their work with Callgrind's client

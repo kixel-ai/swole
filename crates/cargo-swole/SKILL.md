@@ -121,8 +121,8 @@ A benchmark is a synchronous, non-generic function with at most one input:
 
 - Dropping a by-value input inside the function counts. Take it by `&mut` through `each`, or return it, to leave its
   drop out.
-- `black_box` constant inputs and unused intermediate results. `sim` fails on a body that compiles to nothing, but
-  cannot detect one folded to a constant.
+- `black_box` constant inputs and unused intermediate results. `sim` rejects bodies that compile to nothing or fold to
+  returning a constant. Partial optimization inside real work still requires `black_box`.
 - Read files and environment variables in `setup`: a `sim` call that reads them fails.
 - For async code, build the runtime in `setup` and call `runtime.block_on(..)` in the benchmark. Use
   `tokio::runtime::Builder::new_current_thread()`: other threads make `sim` counts sampled instead of exact.

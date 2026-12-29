@@ -2133,7 +2133,9 @@ fn sim_rejects_counts_for_another_benchmark() {
 mod callgrind;
 
 #[swole::bench]
-fn spin() -> u64 { std::hint::black_box(42) }
+fn spin() -> u64 {
+	(0..std::hint::black_box(42u64)).sum()
+}
 
 fn main() {
 	if let Ok(listed) = std::env::var("SWOLE_TEST_LIST_OTHER") {
@@ -4552,6 +4554,85 @@ fn doctor_reports_each_check_and_changes_nothing() {
 }
 
 #[test]
+fn swolesim_rejects_constant_returns_but_keeps_tiny_work() {
+	let repo = scratch("constant-return");
+	reader(&repo);
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[swole::bench]
+fn folded_sum() -> u64 { (0..1000u64).sum() }
+
+#[swole::bench]
+fn folded_trim() -> &'static str { " a ".trim() }
+
+#[swole::bench]
+fn folded_sqrt() -> f64 { (1.0f64 + 2.0).sqrt() }
+
+fn input() -> u64 { 42 }
+
+#[swole::bench(setup = input)]
+fn folded_zero(_: &u64) -> usize { 0 }
+
+#[swole::bench]
+fn opaque_sum() -> u64 { (0..swole::black_box(1000u64)).sum() }
+
+#[swole::bench(setup = input)]
+fn encode(n: u64) -> [u8; 8] { n.to_le_bytes() }
+
+#[swole::bench(setup = input)]
+fn clear(out: &mut u64) { *out = 0; }
+
+static VALUE: AtomicU64 = AtomicU64::new(0);
+
+#[swole::bench]
+fn atomic_read() -> u64 { VALUE.load(Ordering::Relaxed) }
+
+fn main() {
+	// Keep a real writer so LLVM cannot replace the load with an immediate.
+	VALUE.store(swole::black_box(42), Ordering::Relaxed);
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	for name in [
+		"folded_sum",
+		"folded_trim",
+		"folded_sqrt",
+		"folded_zero",
+		"opaque_sum",
+		"encode",
+		"clear",
+		"atomic_read",
+	] {
+		let label = format!("a/benches/e.rs::{name}");
+		for args in [&["sim", "--filter", &label][..], &["inspect", &label][..]] {
+			let output = Command::new(env!("CARGO_BIN_EXE_swole"))
+				.current_dir(&*repo)
+				.env("CARGO_NET_OFFLINE", "true")
+				.args(args)
+				.args(["--bench", "e"])
+				.output()
+				.unwrap();
+			let err = String::from_utf8_lossy(&output.stderr);
+			if name.starts_with("folded_") {
+				assert!(!output.status.success(), "{args:?}: unexpectedly succeeded");
+				assert!(
+					err.contains(&format!("{label:?}: body folded to returning a constant"))
+						&& err.contains("swole::black_box"),
+					"{args:?}: {err}"
+				);
+			} else {
+				assert!(output.status.success(), "{args:?}: {err}");
+			}
+		}
+	}
+}
+
+#[test]
 fn swolesim_repeats_and_measures_heap_in_one_pass() {
 	let repo = scratch("swolesim");
 	reader(&repo);
@@ -4591,16 +4672,16 @@ extern "C" fn recursive(_: u64) -> u64 {
 	);
 }
 
-#[swole::bench]
+#[swole::bench(args = [42])]
 #[unsafe(naked)]
-extern "C" fn leaf() -> u32 {
-	// SAFETY: returns 42 in eax.
-	std::arch::naked_asm!("mov eax, 42", "ret");
+extern "C" fn leaf(_: u32) -> u32 {
+	// SAFETY: SysV passes the input in edi and returns it in eax.
+	std::arch::naked_asm!("mov eax, edi", "ret");
 }
 
-#[swole::bench]
+#[swole::bench(args = [42])]
 #[unsafe(naked)]
-extern "C" fn tail() -> u32 {
+extern "C" fn tail(_: u32) -> u32 {
 	// SAFETY: leaf has the same ABI and returns to our caller.
 	std::arch::naked_asm!("jmp {leaf}", leaf = sym leaf);
 }
@@ -5203,9 +5284,9 @@ fn main() { swole::main(); }
 	// Batch independent passing benchmarks into one `swole sim` run, then repeat the
 	// exactness checks in one second run, instead of spawning Cargo and probe once per benchmark.
 	let passing = [
-		"leaf",
+		"leaf[42]",
 		"recursive[4]",
-		"tail",
+		"tail[42]",
 		"dropped",
 		"short_loop_branches",
 		"absolute_sleep",
@@ -5231,9 +5312,9 @@ fn main() { swole::main(); }
 	let first = ok(&passing, true, "abc", false, "first");
 	let repeat = ok(
 		&[
-			"leaf",
+			"leaf[42]",
 			"recursive[4]",
-			"tail",
+			"tail[42]",
 			"dropped",
 			"setup_writes",
 			"patched_code",
@@ -5246,14 +5327,14 @@ fn main() { swole::main(); }
 
 	// The entry call, its indirect branch, and the harness on both sides contribute nothing.
 	// The recursive body's base case executes four instructions, each outer frame eight.
-	for (name, instructions) in [("leaf", 2), ("recursive[4]", 4 + 4 * 8), ("tail", 3)] {
+	for (name, instructions) in [("leaf[42]", 2), ("recursive[4]", 4 + 4 * 8), ("tail[42]", 3)] {
 		let entry = row(&first, name);
 		assert_eq!(entry["head"], row(&repeat, name)["head"]);
 		assert_eq!(entry["functions"], row(&repeat, name)["functions"]);
 		assert_eq!(entry["head"]["instructions"]["value"], instructions, "{entry}");
 		assert_eq!(entry["head"]["indirect branches"]["value"], 0, "{entry}");
 		let functions = entry["functions"].as_array().unwrap();
-		if name == "tail" {
+		if name == "tail[42]" {
 			assert_eq!(functions.len(), 2);
 			let leaf = functions.iter().find(|f| f["function"] == "e::leaf").unwrap();
 			assert_eq!(leaf["callers"][0]["function"], "e::tail");
@@ -5264,7 +5345,7 @@ fn main() { swole::main(); }
 			assert_eq!(functions[0]["callers"], serde_json::json!([]));
 		}
 	}
-	let leaf = &row(&first, "leaf")["head"];
+	let leaf = &row(&first, "leaf[42]")["head"];
 	assert_eq!(leaf["data reads"]["value"], 1); // ret
 	assert_eq!(leaf["data writes"]["value"], 0);
 	assert_eq!(leaf["D1 read misses"]["value"], 1);

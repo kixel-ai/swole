@@ -224,14 +224,14 @@ impl Sim {
 
 	/// The outer ret has no next counted block to close tail calls. Only the initiating
 	/// thread's call chain tells whether the function did any work.
-	pub fn returned(&mut self, rsp: u64, infos: &[BlockInfo]) -> bool {
-		let empty = self.shadow.prev.is_some_and(|b| {
+	pub fn returned(&mut self, rsp: u64, infos: &[BlockInfo]) -> Option<u32> {
+		let block = self.shadow.prev.filter(|&b| {
 			let last = &infos[b as usize];
-			last.empty_return && self.shadow.total.0[IR] == u64::from(last.instrs)
+			last.flow == Flow::Return && last.reps == 0 && self.shadow.total.0[IR] == u64::from(last.instrs)
 		});
 		self.jump(rsp);
 		debug_assert!(self.shadow.frames.is_empty());
-		empty
+		block
 	}
 
 	fn push(&mut self, rsp: u64, caller: Option<u32>, callee: u32) {

@@ -106,8 +106,6 @@ pub struct BlockInfo {
 	/// Each instruction's address.
 	pub pcs: Vec<u64>,
 	pub flow: Flow,
-	/// A return with at most the compiler's frame setup and teardown.
-	pub empty_return: bool,
 	/// The instruction-cache lines each instruction touches first, in order.
 	pub lines: Vec<(u16, u64)>,
 	pub last: u64,
@@ -120,33 +118,6 @@ pub struct BlockInfo {
 	/// Its events after the BLOCK one, which is `first_event`.
 	pub events: u32,
 	pub first_event: u32,
-}
-
-/// Also recognize a leaf compiled with branch protection or forced frame pointers.
-fn empty_return(block: &[Instruction]) -> bool {
-	let Some((last, body)) = block.split_last() else {
-		return false;
-	};
-	if last.mnemonic() != Mnemonic::Ret {
-		return false;
-	}
-	let body = match body {
-		[first, rest @ ..] if first.mnemonic() == Mnemonic::Endbr64 => rest,
-		_ => body,
-	};
-	match body {
-		[] => true,
-		[push, mov, pop] => {
-			push.mnemonic() == Mnemonic::Push
-				&& push.op0_register() == Register::RBP
-				&& mov.mnemonic() == Mnemonic::Mov
-				&& mov.op0_register() == Register::RBP
-				&& mov.op1_register() == Register::RSP
-				&& pop.mnemonic() == Mnemonic::Pop
-				&& pop.op0_register() == Register::RBP
-		}
-		_ => false,
-	}
 }
 
 struct Cache {
@@ -773,7 +744,6 @@ impl Jit {
 			reps: 0,
 			pcs: instrs.iter().map(Instruction::ip).collect(),
 			flow,
-			empty_return: empty_return(&instrs),
 			lines,
 			last,
 			reads: 0,

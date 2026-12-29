@@ -18,6 +18,7 @@ macro_rules! setup_only {
     };
 }
 
+mod body;
 mod dispatch;
 mod heap;
 mod jit;
@@ -40,6 +41,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use body::ReturnKind;
 use dispatch::Dbt;
 use serde::{Deserialize, Serialize};
 
@@ -372,9 +374,7 @@ type Instr = (u64, String, u64, [u64; 13]);
 enum Scope {
 	#[default]
 	Callgrind,
-	Function {
-		empty: bool,
-	},
+	Function(ReturnKind),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -763,9 +763,15 @@ pub(crate) fn measure(
 						dump.name
 					));
 				}
-				Scope::Function { empty: true } => {
+				Scope::Function(ReturnKind::Empty) => {
 					return Err(format!(
 						"{label}: SwoleSim measured no work for {:?}: body is empty or optimized away",
+						dump.name
+					));
+				}
+				Scope::Function(ReturnKind::Constant) => {
+					return Err(format!(
+						"{label}: SwoleSim measured no work for {:?}: body folded to returning a constant (pass constant inputs through swole::black_box)",
 						dump.name
 					));
 				}

@@ -136,9 +136,9 @@ An `impl Trait` result of a function that borrows its input
 must own its data, and edition 2024 needs `+ use<>` on it to say so. The harness drops the
 result after measurement and before the next call, so returning a guard releases it in time
 for the next call. Use `swole::black_box` inside the function for intermediate results that
-would otherwise go unused. If the compiled body just returns, `sim` fails with the
-benchmark's name. Pass constant inputs through `black_box` too, as the check cannot detect a
-computation folded to a constant.
+would otherwise go unused. If the compiler leaves an empty body or a single block that
+just returns a constant, `sim` fails with the benchmark's name. Pass constant inputs
+through `black_box` too, since the check cannot detect partial optimization.
 
 For `sim`, [read files and environment variables](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#what-a-benchmark-reads)
 in setup. Reading them in the measured call fails the run.

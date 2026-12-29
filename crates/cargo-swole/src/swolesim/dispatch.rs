@@ -18,7 +18,7 @@ use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
-use super::{Cpuid, Dump, Report, Scope, process, reactor, signal};
+use super::{Cpuid, Dump, Report, ReturnKind, Scope, process, reactor, signal};
 use crate::inputs::Detail;
 
 struct VirtualFile {
@@ -152,7 +152,7 @@ fn own_maps(name: &[u8], pid: u64) -> bool {
 enum Benchmark {
 	Armed { tid: u64, entry: u64 },
 	Counting { tid: u64, ret: u64, rsp: u64 },
-	Returned { empty: bool },
+	Returned(ReturnKind),
 }
 
 pub struct Dbt {
@@ -702,9 +702,12 @@ impl Dbt {
 					return true;
 				}
 				self.drain(s);
-				let empty = self.sim.returned(sp, &self.jit.infos);
+				let kind = self.sim.returned(sp, &self.jit.infos).map_or(ReturnKind::Work, |b| {
+					let block = &self.jit.infos[b as usize];
+					ReturnKind::classify(&self.mem, block.addr, block.instrs)
+				});
 				self.stop();
-				self.benchmark = Some(Benchmark::Returned { empty });
+				self.benchmark = Some(Benchmark::Returned(kind));
 			}
 			_ => {}
 		}
@@ -714,7 +717,7 @@ impl Dbt {
 	fn dump(&mut self, s: &mut State, name: &str) {
 		let scope = match self.benchmark.take() {
 			None => Scope::Callgrind,
-			Some(Benchmark::Returned { empty }) => Scope::Function { empty },
+			Some(Benchmark::Returned(kind)) => Scope::Function(kind),
 			Some(_) => panic!("SWOLE_BENCH_FN for {name:?} did not complete a call"),
 		};
 		self.drain(s);
