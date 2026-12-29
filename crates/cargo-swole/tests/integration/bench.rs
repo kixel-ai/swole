@@ -224,7 +224,7 @@ fn times_each_harness_benchmark() {
 		"{findings:?}"
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
-	assert_eq!(report["schema_version"], 5);
+	assert_eq!(report["schema_version"], 6);
 	assert!(report["clock_resolution_ns"].as_f64().unwrap() > 0.0, "{report}");
 	assert_eq!(
 		row("alone")["windows"],
@@ -536,7 +536,7 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 	let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 	let aa = &report["benchmarks"]["benches/spin.rs::aa"];
 	let change = &aa["change"];
-	assert_eq!(change["verdict"], "unchanged", "{aa}");
+	assert_eq!(change["verdict"], "inconclusive", "{aa}");
 	assert!(
 		change["lower"].as_f64().unwrap() < 1.0 && change["upper"].as_f64().unwrap() > 1.0,
 		"{aa}"
@@ -654,7 +654,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	assert_eq!(report["schema_version"], 5);
+	assert_eq!(report["schema_version"], 6);
 	for (name, base, head) in [("wall_to_own", "sample", "own"), ("own_to_wall", "own", "sample")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
 		assert!(
@@ -669,10 +669,12 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			reported["windows"],
 			serde_json::json!({"base":{"window":base}, "head":{"window":head}})
 		);
-		assert!(
-			reported.get("change").is_none() && reported.get("functions").is_none(),
+		assert_eq!(
+			reported["change"],
+			serde_json::json!({"verdict":"unresolved", "reason":"timer_changed"}),
 			"{reported}"
 		);
+		assert!(reported.get("functions").is_none(), "{reported}");
 		for (side, timer) in [("base", base), ("head", head)] {
 			let measures = &reported[side];
 			assert!(measures["time"]["value"].as_f64().unwrap() > 0.0, "{measures}");
@@ -804,13 +806,13 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	.unwrap();
 	let (head_metrics, head_report, head_out) = run(&["--json", selected[0], selected[1]]);
 	assert_eq!(head_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
-	assert_eq!(head_report["schema_version"], 5);
+	assert_eq!(head_report["schema_version"], 6);
 	assert_eq!(head_report["mode"], "bench");
 	assert!(head_report.get("base").is_none());
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (_, json_report, json_out) = run(&["HEAD", "--json", selected[0], selected[1]]);
 	assert_eq!(json_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
-	assert_eq!(json_report["schema_version"], 5);
+	assert_eq!(json_report["schema_version"], 6);
 	assert_eq!(json_report["base"], base);
 	assert_eq!(json_report["benchmarks"][&work]["change"]["unit"], "head/base");
 	let mut no_file = Command::new(env!("CARGO_BIN_EXE_swole"));
@@ -838,7 +840,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	}
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 5);
+	assert_eq!(report["schema_version"], 6);
 	assert_eq!(report["base"], base);
 	let paired_stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
@@ -869,7 +871,10 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		changed["windows"],
 		serde_json::json!({"base":{"window":"sample"}, "head":{"window":"own"}})
 	);
-	assert!(changed.get("change").is_none(), "{changed}");
+	assert_eq!(
+		changed["change"],
+		serde_json::json!({"verdict":"unresolved", "reason":"timer_changed"})
+	);
 
 	let series = |sample: &Value, name: &str| {
 		sample["metrics"][name]
@@ -1097,6 +1102,8 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 
 	let base_src = format!(
 		"{common}\
+		 #[bench(bytes = 1024)] fn resized() -> u64 {{ spin(50_000) }}\n\
+		 #[bench(bytes = 1024)] fn units() -> u64 {{ spin(50_000) }}\n\
 		 #[bench(bytes = 1024)] fn sample_to_drop() -> u64 {{ spin(50_000) }}\n\
 		 #[bench(setup = make_u64)] fn sample_to_hook(v: &mut u64) -> u64 {{ *v + spin(50_000) }}\n\
 		 #[bench(setup = make_u64, before = touch)] fn long_call(v: &mut u64) -> u64 {{ *v + spin(20_000) }}\n\
@@ -1104,6 +1111,8 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	);
 	let head_src = format!(
 		"{common}\
+		 #[bench(bytes = 4096)] fn resized() -> u64 {{ spin(50_000) }}\n\
+		 #[bench(items = 1024)] fn units() -> u64 {{ spin(50_000) }}\n\
 		 #[bench(bytes = 1024)] fn sample_to_drop() -> Dropped {{ Dropped(spin(50_000)) }}\n\
 		 #[bench(setup = make_u64, after = touch)] fn sample_to_hook(v: &mut u64) -> u64 {{ *v + spin(50_000) }}\n\
 		 #[bench(setup = make_u64, before = touch)] fn long_call(v: &mut u64) -> u64 {{ *v + spin(160_000) }}\n\
@@ -1145,7 +1154,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	};
 
 	let (alone_report, alone_out) = run(&[]);
-	assert_eq!(alone_report["schema_version"], 5);
+	assert_eq!(alone_report["schema_version"], 6);
 	let alone_stderr = String::from_utf8_lossy(&alone_out.stderr);
 	assert!(!alone_stderr.to_lowercase().contains("warning"), "{alone_stderr}");
 	let bench = |name: &str| format!("benches/win.rs::{name}");
@@ -1167,22 +1176,20 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	);
 
 	let alone_stdout = String::from_utf8_lossy(&alone_out.stdout);
-	let short_ns = alone_report["benchmarks"][bench("short_call")]["head"]["time"]["value"]
-		.as_f64()
-		.unwrap();
-	if short_ns < alone_report["clock_resolution_ns"].as_f64().unwrap() / 0.02 {
-		assert!(
-			alone_stdout
-				.lines()
-				.any(|line| line.contains("short_call (call [output_drop])") && line.contains("swole sim")),
-			"{alone_stdout}"
-		);
-	}
+	assert!(alone_report["clock_overhead_ns"].as_f64().unwrap() >= 0.0);
+	assert!(
+		alone_stdout
+			.lines()
+			.any(|line| line.contains("short_call (call [output_drop])")
+				&& line.contains("clock-read overhead")
+				&& line.contains("swole sim")),
+		"{alone_stdout}"
+	);
 
 	// Paired run against base.
 	std::fs::write(repo.join("benches/win.rs"), &head_src).unwrap();
-	let (report, out) = run(&["HEAD"]);
-	assert_eq!(report["schema_version"], 5);
+	let (report, out) = run(&["HEAD", "--all-details"]);
+	assert_eq!(report["schema_version"], 6);
 	let tick_ns = report["clock_resolution_ns"].as_f64().unwrap();
 	assert!(tick_ns > 0.0, "{report}");
 	let stdout = String::from_utf8(out.stdout).unwrap();
@@ -1229,16 +1236,45 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 	);
 	assert_eq!(long["change"]["verdict"], "slower", "{long}");
 
-	// Short matched call/call triggers short_per_call_window when below tick_ns / 0.02
-	// (guaranteed on macOS Apple Silicon's 41.67 ns tick, where the threshold is 2.083 µs).
 	let short = &report["benchmarks"][bench("short_call")];
-	let base_ns = short["base"]["time"]["value"].as_f64().unwrap();
-	let head_ns = short["head"]["time"]["value"].as_f64().unwrap();
-	if cfg!(all(target_os = "macos", target_arch = "aarch64")) || base_ns.min(head_ns) < tick_ns / 0.02 {
-		assert_eq!(short["change"]["verdict"], "unresolved", "{short}");
-		assert_eq!(short["change"]["reason"], "short_per_call_window", "{short}");
-		assert!(short["change"].get("clock_resolution_ns").is_none(), "{short}");
-		assert!(stdout.contains("Unresolved (per-call timing window below"), "{stdout}");
+	let overhead = report["clock_overhead_ns"].as_f64().unwrap();
+	let shorter = short["base"]["time"]["value"]
+		.as_f64()
+		.unwrap()
+		.min(short["head"]["time"]["value"].as_f64().unwrap());
+	assert!(
+		tick_ns >= shorter * 0.02 || overhead >= shorter * 0.10,
+		"{short} {tick_ns} {overhead}"
+	);
+	assert_eq!(short["change"]["verdict"], "unresolved", "{short}");
+	assert_eq!(short["change"]["reason"], "short_per_call_window", "{short}");
+	assert!(short["change"].get("clock_resolution_ns").is_none(), "{short}");
+	assert!(
+		stdout.contains("Unresolved (per-call timing window at or below"),
+		"{stdout}"
+	);
+
+	for name in ["resized", "units"] {
+		let row = &report["benchmarks"][bench(name)];
+		let change = &row["change"];
+		assert_eq!(change["verdict"], "unresolved", "{row}");
+		assert_eq!(change["reason"], "throughput_changed", "{row}");
+		assert_eq!(change["unit"], "head/base");
+		for field in ["value", "lower", "upper"] {
+			assert!(change[field].as_f64().unwrap() > 0.0, "{row}");
+		}
+		let rates: Vec<_> = stdout
+			.lines()
+			.filter(|line| line.starts_with(&format!("| {} | throughput |", bench(name))))
+			.collect();
+		if name == "resized" {
+			assert_eq!(rates.len(), 1, "{rates:?}");
+			assert!(rates[0].ends_with("% |"), "{rates:?}");
+		} else {
+			assert_eq!(rates.len(), 2, "{rates:?}");
+			assert!(rates.iter().any(|line| line.contains("items/s | added |")), "{rates:?}");
+			assert!(rates.iter().any(|line| line.ends_with("| removed |")), "{rates:?}");
+		}
 	}
 }
 

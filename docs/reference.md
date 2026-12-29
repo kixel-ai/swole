@@ -656,28 +656,37 @@ The base's worktree stays locked until the last benchmark is timed.
 
 ### Verdicts
 
-Each paired change has a verdict, `unchanged`, `slower`, `faster`, or `unresolved`. Normally it is
-read from its reported 95% interval, the one the pairs stop on: `slower` where the interval's lower
-bound is past 1.02, head over base, `faster` where its upper bound is under 0.98, and `unchanged`
-otherwise, whether the interval sits within 2% of no change or is too wide to tell. Variation
-between processes can widen the interval across the cutoff. The table then says
-`(inconclusive)` and the report gives no directional verdict.
+For comparable pairs, the table and JSON use the same 95% interval of head over base.
+A lower bound above 1.02 means `slower`, an upper bound below 0.98 means `faster`, and an
+interval entirely inside [0.98, 1.02] means `unchanged`. Every other interval is
+`inconclusive` because it includes both a practical change and a change within ±2%.
 
-A paired comparison withholds a directional verdict and marks the change `unresolved` in two cases:
+When the two sides cannot be compared fairly, the verdict is `unresolved`. The first
+applicable reason wins.
 
-- **Mixed timing windows**: one side timed per-`sample` (one clock bracket around `iterations`
+- **Timer changed** (`timer_changed`). One side uses wall time and the other returns its
+  own duration. The two independent timings have no paired ratio or interval.
+- **Mixed timing windows** (`mixed_window`). One side timed per-`sample` (one clock bracket around `iterations`
   calls) and the other timed per-`call` (one clock bracket per individual call). Per-call timing
   applies when the benchmark returns a value that needs dropping, uses `each`, `before` or `after`,
   takes a setup result by value, or takes an argument that needs cloning. The extra clock reads
   prevent a directional verdict even well above clock resolution.
-- **Short per-call window near clock resolution**: both sides timed per-`call` and either side's
-  per-call median duration is below `clock_resolution_ns / 0.02` (where a single monotonic clock
-  tick exceeds the 2% verdict threshold, about 2.08 µs on Apple Silicon's 41.67 ns Mach tick).
-  Matched `sample`/`sample` pairs target 1 ms per bracket during calibration and are unaffected, as
-  are matched `call`/`call` pairs above the threshold and self-timed (`own`) benchmarks.
+- **Short per-call window** (`short_per_call_window`). Both sides time each call and
+  one clock tick reaches 2% or the measured clock-read overhead reaches 10% of either
+  side's median. The limit is inclusive at
+  `max(clock_resolution_ns / 0.02, clock_overhead_ns / 0.10)`. Whole-sample and
+  self-timed measurements are exempt from this check.
+- **Throughput changed** (`throughput_changed`). Both sides declare work per call and
+  the amount or unit differs. Adding or removing just the declaration leaves the time
+  comparison intact. For the same unit, the wall-clock `throughput` detail compares
+  the ratio of work per call divided by the paired time ratio. Different units have
+  separate added and removed rows. Mixed or short windows leave the paired rate
+  unresolved too.
 
-Standalone `bench` lists each per-call benchmark below the same threshold under the table,
-with its timing window and a suggestion to use `swole sim` for sub-microsecond work.
+At startup, `bench` measures `clock_overhead_ns` as the median of 1,000 empty
+`Instant::now()`/elapsed brackets after ten warm-up reads. This can be zero on a coarse
+clock. No overhead is subtracted from the timings. Standalone runs warn at the same
+per-call limit and suggest `swole sim` for sub-microsecond work.
 
 `bench` probes the host monotonic clock's tick resolution without confusing read latency for
 quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Windows, and
@@ -1435,9 +1444,10 @@ swole bench main --json | jq '.benchmarks | map_values(.change.verdict)'
 swole inspect --json encode main | jq '.functions[] | {function, delta}'
 ```
 
-`sim` (schema version 3) and `bench` (5) print their complete [report](#report-json), including in
-comparisons. `--report <file>` alone keeps Markdown on stdout. With both flags the file and stdout
-receive identical bytes. `--out <file>` still writes separate metrics wherever supported.
+`sim` and `bench` print their complete [report](#report-json), including in comparisons.
+See [schema versions](#schema-versions) for each mode. `--report <file>` alone keeps Markdown on stdout.
+With both flags the file and stdout receive identical bytes. `--out <file>` still writes separate
+metrics wherever supported.
 `--all-details` controls Markdown only and fails with `--json`. [Doctor](#doctor) uses its own schema.
 
 ### List JSON
@@ -1562,22 +1572,23 @@ another thread ran beside it, `"self_timed": true` for a benchmark that times it
 `sim` count spans the whole call, setup and teardown its own clock leaves out among
 it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`. In a `bench` report,
-the top-level `clock_resolution_ns` records the host monotonic clock's probed tick resolution in
-nanoseconds, and each side's `time` is the duration it measured. The benchmark's `windows` object records each measured
+the top-level `clock_resolution_ns` and `clock_overhead_ns` give the host clock's tick and median
+empty bracket in nanoseconds. Each side's `time` is the duration it measured. The benchmark's `windows` object records each measured
 side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
 `setup`, `before`, `after`, `input_drop`, `output_drop`, `input_clone`, and `each`, or `{"window":"own"}`) on every
 standalone and paired row. Both `sample` and `call` use the wall clock. Only `own` uses the
-duration returned by the benchmark. Use `change` for the timing comparison and its raw 95% interval,
-which are available when both sides use the same kind of timer, and its `verdict` for whether
-it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,
-`change` keeps its diagnostic `value`, `lower`, `upper`, and `unit`, and adds `"reason"`
-(`"mixed_window"` or `"short_per_call_window"`). A benchmark
+duration returned by the benchmark. Only benchmarks present on both sides have a
+`change` object. Its `verdict` follows [Verdicts](#verdicts). A timer switch gives exactly
+`{"verdict":"unresolved","reason":"timer_changed"}`. Every other comparison includes
+`value`, `lower`, `upper` and `unit` for the paired ratio and its 95% interval. Those fields
+are diagnostic when the verdict is `unresolved` with `reason` set to `mixed_window`,
+`short_per_call_window` or `throughput_changed`. A benchmark
 that declares its [throughput](../crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":5,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"base":"<the base's full commit ID>",
+{"schema_version":6,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"clock_overhead_ns":18,"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1639,7 +1650,7 @@ Added and removed benchmarks have only their measured side.
 | document | `schema_version` |
 | --- | ---: |
 | `sim` report (`--report` / `--json`) | 4 |
-| `bench` report (`--report` / `--json`) | 5 |
+| `bench` report (`--report` / `--json`) | 6 |
 | `doctor --json` and report `capabilities` | 4 |
 | `list --json` | 1 |
 | `inspect --json` (`sim` and `native`) | 1 |

@@ -135,13 +135,14 @@ jobs:
       - name: Report benchmark changes
         run: |
           changes=$(jq -r '
-            if .schema_version != 5 or .mode != "bench" or (.benchmarks | length) == 0 then
-              error("expected a nonempty swole bench report (schema 5)")
+            if .schema_version != 6 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 6)")
             else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change
-            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
-                or ($change.verdict | IN("unchanged", "slower", "faster", "unresolved") | not)
+            | if ($change.verdict == "unresolved" and $change.reason == "timer_changed") then .
+              elif $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
+                or ($change.verdict | IN("unchanged", "inconclusive", "slower", "faster", "unresolved") | not)
                 or ($change.verdict == "unresolved" and ($change.reason | type != "string")) then
                 error("invalid change for \(.key)")
               else . end
@@ -152,5 +153,6 @@ jobs:
             tee -a "$GITHUB_STEP_SUMMARY"
           jq -r '"| benchmark | change | interval | verdict |", "|---|---:|---:|---|",
             (.benchmarks | to_entries[] | .value.change as $c
-              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict)\(if $c.verdict == "unresolved" then " (\($c.reason))" else "" end) |")' \
+              | (if $c.value == null then "-" else "\($c.lower) to \($c.upper)" end) as $interval
+              | "| \(.key) | \($c.value // "-") | \($interval) | \($c.verdict // "-")\(if $c.verdict == "unresolved" then " (\($c.reason))" else "" end) |")' \
             "$RUNNER_TEMP/bench.json" | tee -a "$GITHUB_STEP_SUMMARY"

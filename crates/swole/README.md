@@ -163,7 +163,8 @@ For example, returning a `Vec<u8>` requires per-call timing. Returning a `usize`
 one clock interval for the sample if nothing else requires per-call timing. Keep the same
 window on both sides of a comparison. Paired `bench` reports
 [`unresolved`](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#verdicts)
-when the windows differ or when a per-call time is too short for the host clock's resolution.
+when the timers or windows differ, when the two sides declare different amounts or units of
+work, or when a call is too short for the host clock's resolution or read overhead.
 
 ### Timing your own loop
 

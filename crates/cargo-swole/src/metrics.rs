@@ -27,11 +27,12 @@ const SCHEMA_VERSION: u64 = 4;
 /// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3), and add
 /// top-level `clock_resolution_ns`, per-row `windows` with call reasons, and
 /// `"verdict": "unresolved"` with structured `reason` on `change` (4). Version 5 drops `timers`
-/// because `windows` already identifies self-timed benchmarks.
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 5;
+/// because `windows` already identifies self-timed benchmarks. Version 6 separates inconclusive
+/// intervals from unchanged ones, reports timer and throughput changes, and probes clock overhead.
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 6;
 
 /// What each call of a benchmark processes, as its `#[bench(bytes = ..)]` or `items` declares.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Throughput {
 	Bytes(u64),
 	Items(u64),
@@ -406,6 +407,11 @@ impl Report {
 	/// Records the host monotonic clock's tick resolution in nanoseconds.
 	pub fn clock_resolution_ns(&mut self, ns: f64) {
 		self.0["clock_resolution_ns"] = number(ns);
+	}
+
+	/// Records the median duration of an empty clock bracket in nanoseconds.
+	pub fn clock_overhead_ns(&mut self, ns: f64) {
+		self.0["clock_overhead_ns"] = number(ns);
 	}
 
 	/// Records what the host let the run do, as `swole doctor --json` prints it, or why that is unknown.

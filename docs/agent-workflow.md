@@ -31,6 +31,16 @@
 - **`bench <base>` only when time is the point.** Wall clock moves with the host; `bench` pairs
   base and head samples to cancel that, and labels what it cannot.
 
+## Reading bench comparisons
+
+In `bench` reports with `schema_version` 6, only `unchanged` puts the entire 95% interval
+within ±2%. Treat `inconclusive` as an open question. For `unresolved`, read `change.reason`
+before using any ratio. A `timer_changed` row has no ratio. Match the windows for
+`mixed_window` and the work per call for `throughput_changed`, or compare like-unit rates.
+For `short_per_call_window`, a tick (`clock_resolution_ns`) reaches 2% or the empty
+clock bracket (`clock_overhead_ns`) reaches 10% of either per-call median. Increase the
+work per call or use `sim`. Standalone runs warn at the same limit.
+
 For `sim <base>`, an exact count beside a sampled count is compared as the interval `[value, value]`.
 Reports use schema version 4. Sampled allocation churn has no interval, so its change is
 `{"verdict":"unresolved","reason":"no_spread"}`. A benchmark whose `self_timed` scope differs

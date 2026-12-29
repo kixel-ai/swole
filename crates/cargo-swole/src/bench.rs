@@ -92,7 +92,10 @@ pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe()?;
-	let clock_resolution_ns = clock_resolution_ns()?;
+	let clock = Clock {
+		resolution_ns: clock_resolution_ns()?,
+		overhead_ns: clock_overhead_ns(),
+	};
 	if cfg!(target_os = "linux") {
 		eprint!("{}", crate::indent(&native.host.describe()));
 	}
@@ -338,7 +341,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						let iterations = calibrate(&mut [base, head])?;
 						finish(initial)?;
 						let windows = (base_window, head_window);
-						let pairs = paired(iterations, windows, clock_resolution_ns, |index| {
+						let pairs = paired(iterations, windows, declared, clock, |index| {
 							let started = Instant::now();
 							let mut pair = spawn_pair(cpus.as_deref(), index, coin.flip())?;
 							alike(&name, declarations, pair.each_ref().map(Process::declaration))?;
@@ -349,7 +352,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						})?;
 						let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
 						// A zero sample cuts sampling short, before the usage estimates have enough samples.
-						let timed = Times::pairs(windows, iterations, &nanos, clock_resolution_ns)
+						let timed = Times::pairs(windows, iterations, &nanos, declared, clock)
 							.map_err(|err| format!("{name}: {err}"))?;
 						let before = recorded::samples(pairs.iter().map(|(b, _)| b.recorded.as_slice()))
 							.map_err(|err| format!("{name} (base): {err}"))?;
@@ -493,34 +496,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			}
 			break (timed, declared);
 		};
-		// A paired rate changes as the work each call does over the paired time ratio, which the
-		// time's own change is, rather than as its sides' medians do. When the time verdict itself
-		// is unresolved, mark the paired throughput change `unresolved` so `metrics::details` does
-		// not fall back to an unlabelled side-median shift.
-		if let (
-			Times::Both {
-				ratio,
-				base: time,
-				verdict,
-				..
-			},
-			[Some(base), Some(head)],
-		) = (&timed, declared)
-			&& !time.window.is_own()
-			&& let Some(scale) = head.scale(base)
-		{
-			let paired = if matches!(verdict, Verdict::Unresolved(_)) {
-				metrics::Paired {
-					change: "unresolved".to_owned(),
-					held: false,
-				}
-			} else {
-				metrics::Paired::rate(scale / ratio.value - 1.0)
-			};
+		if let Some(rate) = timed.paired_rate(declared) {
 			changes
 				.entry(name.clone())
 				.or_default()
-				.insert("throughput".to_owned(), paired);
+				.insert("throughput".to_owned(), rate);
 		}
 		if threaded.contains(&name) {
 			// Linux says so where it spreads CPUs for it, which Windows does not.
@@ -571,9 +551,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		let (rendered, order) = table(&times, paired, &details, environment_changed);
 		print!("{rendered}");
 		if paired {
-			print!("{}", unresolved_note(&times, clock_resolution_ns));
+			print!("{}", unresolved_note(&times, clock));
 		} else {
-			print!("{}", short_per_call_note(&times, clock_resolution_ns));
+			print!("{}", short_per_call_note(&times, clock));
 		}
 		if !every.is_empty() {
 			let names: Vec<&str> = every.iter().map(String::as_str).collect();
@@ -607,7 +587,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			#[cfg(unix)]
 			executables: &executables,
 			findings: &findings,
-			clock_resolution_ns,
+			clock,
 		};
 		let mut report = report(
 			&times,
@@ -1180,40 +1160,30 @@ fn settled(logs: &[f64], judged: bool) -> bool {
 	let interval = Estimate::median(logs.to_vec(), ALPHA);
 	if judged {
 		let ratio = interval.map(f64::exp);
-		return Verdict::of(ratio) != Verdict::Unchanged || ratio.within_practical();
+		return Verdict::of(ratio) != Verdict::Inconclusive;
 	}
 	(interval.upper - interval.lower) / 2.0 <= TIGHT
 }
 
-/// Whether paired samples have settled: stops at the first checkpoint after the floor when the
-/// pair is already unresolved (mixed windows or a per-call window near clock resolution), so it
-/// never spends the full [`CAP`] chasing a directional verdict it will withhold.
+/// Stop at the first checkpoint after the floor if the comparison is already unresolved.
+/// Only per-call windows need the side medians to decide.
 fn paired_settled(
 	pairs: &[(Sample, Sample)],
 	logs: &[f64],
 	iterations: u64,
-	(base_window, head_window): (TimingWindow, TimingWindow),
-	clock_resolution_ns: f64,
+	windows: (TimingWindow, TimingWindow),
+	declared: [Option<metrics::Throughput>; 2],
+	clock: Clock,
 ) -> bool {
-	if matches!(
-		(base_window, head_window),
-		(TimingWindow::Sample, TimingWindow::Call(_)) | (TimingWindow::Call(_), TimingWindow::Sample)
-	) {
-		return true;
-	}
-	if matches!(
-		(base_window, head_window),
-		(TimingWindow::Call(_), TimingWindow::Call(_))
-	) {
+	Verdict::unresolved_reason(windows, declared, clock, || {
 		let base = pairs.iter().map(|(b, _)| b.nanos as f64 / iterations as f64).collect();
 		let head = pairs.iter().map(|(_, h)| h.nanos as f64 / iterations as f64).collect();
-		let base_med = Estimate::median(base, ALPHA).value;
-		let head_med = Estimate::median(head, ALPHA).value;
-		if Verdict::unresolved_reason(base_window, head_window, base_med, head_med, clock_resolution_ns).is_some() {
-			return true;
-		}
-	}
-	settled(logs, true)
+		Estimate::median(base, ALPHA)
+			.value
+			.min(Estimate::median(head, ALPHA).value)
+	})
+	.is_some()
+		|| settled(logs, true)
 }
 
 /// Samples `side` alone until its time is known well enough.
@@ -1260,7 +1230,8 @@ fn time_one(side: &mut Process) -> Result<Single, String> {
 fn paired(
 	iterations: u64,
 	windows: (TimingWindow, TimingWindow),
-	clock_resolution_ns: f64,
+	declared: [Option<metrics::Throughput>; 2],
+	clock: Clock,
 	mut fresh: impl FnMut(usize) -> Result<((Sample, Sample), Duration), String>,
 ) -> Result<Vec<(Sample, Sample)>, String> {
 	let mut index = 0;
@@ -1274,7 +1245,7 @@ fn paired(
 					.sum::<Duration>()
 					< SLOW
 		},
-		|pairs, logs, _| paired_settled(pairs, logs, iterations, windows, clock_resolution_ns),
+		|pairs, logs, _| paired_settled(pairs, logs, iterations, windows, declared, clock),
 		|| {
 			index += 1;
 			let ((b, h), wall) = fresh(index)?;
@@ -1415,6 +1386,40 @@ impl Which {
 			Which::Head => "head",
 		}
 	}
+}
+
+/// The host clock probes shared by sampling, verdicts and reporting.
+#[derive(Clone, Copy)]
+struct Clock {
+	resolution_ns: f64,
+	overhead_ns: f64,
+}
+
+impl Clock {
+	/// At the boundary a tick already costs 2% or an empty bracket 10% of a call.
+	fn per_call_threshold_ns(self) -> f64 {
+		(self.resolution_ns / PRACTICAL).max(self.overhead_ns / 0.10)
+	}
+
+	fn limit(self) -> String {
+		format!(
+			"{} (one {} clock tick reaches 2% or {} clock-read overhead reaches 10% of a call)",
+			duration(self.per_call_threshold_ns()),
+			duration(self.resolution_ns),
+			duration(self.overhead_ns)
+		)
+	}
+}
+
+/// Median empty clock bracket, including zero readings on coarse clocks. Warm the clock
+/// pages first. The probe sets a guard only, never a correction to the measured times.
+fn clock_overhead_ns() -> f64 {
+	let reads = (0..1010).map(|_| {
+		let start = Instant::now();
+		std::hint::black_box(());
+		start.elapsed().as_nanos() as f64
+	});
+	Estimate::median(reads.skip(10).collect(), ALPHA).value
 }
 
 /// Probes the host monotonic clock's tick resolution in nanoseconds without confusing clock-read
@@ -1758,8 +1763,15 @@ pub(crate) enum UnresolvedReason {
 	/// One side timed per-sample and the other timed per-call.
 	MixedWindow,
 	/// Both sides timed per-call with at least one side's per-call duration under
-	/// `clock_resolution_ns / PRACTICAL`.
+	/// the combined clock tick/read-overhead threshold.
 	ShortPerCallWindow,
+	/// Both sides declared work, but its amount or unit changed.
+	ThroughputChanged {
+		base: metrics::Throughput,
+		head: metrics::Throughput,
+	},
+	/// The two sides use different timer modes.
+	TimerChanged,
 }
 
 impl UnresolvedReason {
@@ -1767,15 +1779,17 @@ impl UnresolvedReason {
 		match self {
 			Self::MixedWindow => "mixed_window",
 			Self::ShortPerCallWindow => "short_per_call_window",
+			Self::ThroughputChanged { .. } => "throughput_changed",
+			Self::TimerChanged => "timer_changed",
 		}
 	}
 }
 
-/// What a paired time says: whether the head is slower or faster than the base, unchanged, or
-/// unresolved because the timing windows cannot support a directional verdict.
+/// What the interval says, or why the comparison cannot support a verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
 	Unchanged,
+	Inconclusive,
 	Faster,
 	Slower,
 	Unresolved(UnresolvedReason),
@@ -1789,39 +1803,45 @@ impl Verdict {
 			Self::Slower
 		} else if ratio.upper < 1.0 - PRACTICAL {
 			Self::Faster
-		} else {
+		} else if ratio.within_practical() {
 			Self::Unchanged
+		} else {
+			Self::Inconclusive
 		}
 	}
 
-	/// Whether `base` and `head`'s timing windows prevent a directional verdict, and why.
+	/// Timing issues take precedence because they also invalidate a normalized rate change.
 	fn unresolved_reason(
-		base_window: TimingWindow,
-		head_window: TimingWindow,
-		base_nanos: f64,
-		head_nanos: f64,
-		clock_resolution_ns: f64,
+		windows: (TimingWindow, TimingWindow),
+		declared: [Option<metrics::Throughput>; 2],
+		clock: Clock,
+		shorter_ns: impl FnOnce() -> f64,
 	) -> Option<UnresolvedReason> {
-		match (base_window, head_window) {
+		match windows {
 			(TimingWindow::Sample, TimingWindow::Call(_)) | (TimingWindow::Call(_), TimingWindow::Sample) => {
-				Some(UnresolvedReason::MixedWindow)
+				return Some(UnresolvedReason::MixedWindow);
 			}
-			(TimingWindow::Call(_), TimingWindow::Call(_)) => {
-				let threshold_ns = clock_resolution_ns / PRACTICAL;
-				if base_nanos < threshold_ns || head_nanos < threshold_ns {
-					Some(UnresolvedReason::ShortPerCallWindow)
-				} else {
-					None
-				}
+			(TimingWindow::Call(_), TimingWindow::Call(_)) if shorter_ns() <= clock.per_call_threshold_ns() => {
+				return Some(UnresolvedReason::ShortPerCallWindow);
 			}
+			_ => {}
+		}
+		match declared {
+			[Some(base), Some(head)] if base != head => Some(UnresolvedReason::ThroughputChanged { base, head }),
 			_ => None,
 		}
 	}
 
-	/// The full verdict for a paired comparison, withholding directional verdicts when the timing
-	/// windows are mixed or per-call near the host clock's tick resolution.
-	fn judge(base: Time, head: Time, ratio: Estimate, clock_resolution_ns: f64) -> Self {
-		match Self::unresolved_reason(base.window, head.window, base.nanos, head.nanos, clock_resolution_ns) {
+	fn judge(
+		base: Time,
+		head: Time,
+		ratio: Estimate,
+		declared: [Option<metrics::Throughput>; 2],
+		clock: Clock,
+	) -> Self {
+		match Self::unresolved_reason((base.window, head.window), declared, clock, || {
+			base.nanos.min(head.nanos)
+		}) {
 			Some(reason) => Self::Unresolved(reason),
 			None => Self::of(ratio),
 		}
@@ -1830,6 +1850,7 @@ impl Verdict {
 	fn name(self) -> &'static str {
 		match self {
 			Self::Unchanged => "unchanged",
+			Self::Inconclusive => "inconclusive",
 			Self::Faster => "faster",
 			Self::Slower => "slower",
 			Self::Unresolved(_) => "unresolved",
@@ -1860,7 +1881,8 @@ impl Times {
 		(base_window, head_window): (TimingWindow, TimingWindow),
 		iterations: u64,
 		pairs: &[(u64, u64)],
-		clock_resolution_ns: f64,
+		declared: [Option<metrics::Throughput>; 2],
+		clock: Clock,
 	) -> Result<Self, String> {
 		let base = each(iterations, pairs.iter().map(|&(base, _)| base))?;
 		let head = each(iterations, pairs.iter().map(|&(_, head)| head))?;
@@ -1869,12 +1891,42 @@ impl Times {
 		let base = Time::median(base_window, iterations, base);
 		let head = Time::median(head_window, iterations, head);
 		let ratio = Estimate::median(ratios, ALPHA).map(f64::exp);
-		let verdict = Verdict::judge(base, head, ratio, clock_resolution_ns);
+		let verdict = Verdict::judge(base, head, ratio, declared, clock);
 		Ok(Self::Both {
 			base,
 			head,
 			ratio,
 			verdict,
+		})
+	}
+
+	/// Normalize work by the paired time ratio even when the amount changed. If the
+	/// windows invalidate the ratio, suppress the side-median comparison in the details.
+	fn paired_rate(&self, declared: [Option<metrics::Throughput>; 2]) -> Option<metrics::Paired> {
+		let Self::Both {
+			base: time,
+			ratio,
+			verdict,
+			..
+		} = self
+		else {
+			return None;
+		};
+		let [Some(base), Some(head)] = declared else {
+			return None;
+		};
+		if time.window.is_own() {
+			return None;
+		}
+		let scale = head.scale(base)?;
+		Some(match verdict {
+			Verdict::Unresolved(UnresolvedReason::MixedWindow | UnresolvedReason::ShortPerCallWindow) => {
+				metrics::Paired {
+					change: "unresolved".to_owned(),
+					held: false,
+				}
+			}
+			_ => metrics::Paired::rate(scale / ratio.value - 1.0),
 		})
 	}
 
@@ -1906,17 +1958,18 @@ impl Times {
 	/// A line on what it took, for the progress log.
 	fn summary(&self) -> String {
 		match self {
-			Self::Both {
-				ratio,
-				verdict: Verdict::Unresolved(UnresolvedReason::MixedWindow),
-				..
-			} => format!("{} (unresolved: mixed timing window)", change(*ratio)),
-			Self::Both {
-				ratio,
-				verdict: Verdict::Unresolved(UnresolvedReason::ShortPerCallWindow),
-				..
-			} => format!("{} (unresolved: per-call window near clock resolution)", change(*ratio)),
-			Self::Both { ratio, .. } => change(*ratio),
+			Self::Both { ratio, verdict, .. } => {
+				let Verdict::Unresolved(reason) = verdict else {
+					return change(*ratio);
+				};
+				let why = match reason {
+					UnresolvedReason::MixedWindow => "mixed timing window",
+					UnresolvedReason::ShortPerCallWindow => "per-call window near clock resolution or overhead",
+					UnresolvedReason::ThroughputChanged { .. } => "throughput changed",
+					UnresolvedReason::TimerChanged => "timer changed",
+				};
+				format!("{} (unresolved: {why})", change(*ratio))
+			}
 			Self::Unlike { base, head } => {
 				format!("{} → {} (timer changed)", duration(base.nanos), duration(head.nanos))
 			}
@@ -2013,8 +2066,11 @@ pub(crate) fn table(
 					let moved = times.flagged();
 					let note = match verdict {
 						Verdict::Faster | Verdict::Slower => "",
-						Verdict::Unchanged if ratio.within_practical() => " (unchanged)",
-						Verdict::Unchanged => " (inconclusive)",
+						Verdict::Unchanged => " (unchanged)",
+						Verdict::Inconclusive => " (inconclusive)",
+						Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. }) => {
+							" (unresolved: throughput changed)"
+						}
 						Verdict::Unresolved(_) => " (unresolved)",
 					};
 					metrics::Row {
@@ -2053,7 +2109,8 @@ pub(crate) fn table(
 
 /// Explains why any paired rows in `times` were marked `unresolved`, printed below the headline
 /// table.
-fn unresolved_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) -> String {
+fn unresolved_note(times: &BTreeMap<String, Times>, clock: Clock) -> String {
+	let mut out = String::new();
 	let mut mixed = Vec::new();
 	let mut short = Vec::new();
 	for (name, timed) in times {
@@ -2075,10 +2132,32 @@ fn unresolved_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) ->
 				};
 				short.push(format!("{name} ({windows})"));
 			}
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged {
+				base: before,
+				head: after,
+			}) => {
+				let guidance = if base.window.is_own() {
+					"Self-timed calls have no wall-clock rate."
+				} else if after.scale(*before).is_some() {
+					"See the normalized `throughput` row with `--all-details`."
+				} else {
+					"See separate bytes/s and items/s rows with `--all-details`."
+				};
+				let work = |value| match value {
+					metrics::Throughput::Bytes(n) => format!("{n} bytes"),
+					metrics::Throughput::Items(n) => format!("{n} items"),
+				};
+				writeln!(
+					out,
+					"\nUnresolved (throughput changed) for {name} from {} to {} per call. {guidance}",
+					work(*before),
+					work(*after)
+				)
+				.expect("a String takes every write");
+			}
 			_ => {}
 		}
 	}
-	let mut out = String::new();
 	if !mixed.is_empty() {
 		writeln!(
 			out,
@@ -2091,10 +2170,8 @@ fn unresolved_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) ->
 	if !short.is_empty() {
 		writeln!(
 			out,
-			"\nUnresolved (per-call timing window below the 2% clock-resolution threshold of {} for this host's {} \
-			 clock tick, so no directional verdict is emitted): {}.",
-			duration(clock_resolution_ns / PRACTICAL),
-			duration(clock_resolution_ns),
+			"\nUnresolved (per-call timing window at or below {}): {}.",
+			clock.limit(),
 			short.join(", ")
 		)
 		.expect("a String takes every write");
@@ -2102,14 +2179,14 @@ fn unresolved_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) ->
 	out
 }
 
-/// A standalone run has no verdict, but one clock tick can still exceed 2% of a call.
-fn short_per_call_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64) -> String {
-	let threshold = clock_resolution_ns / PRACTICAL;
+/// Standalone runs warn at the same limit as paired comparisons.
+fn short_per_call_note(times: &BTreeMap<String, Times>, clock: Clock) -> String {
+	let threshold = clock.per_call_threshold_ns();
 	let mut short = Vec::new();
 	for (name, timed) in times {
 		if let Times::Head(time) = timed
 			&& matches!(time.window, TimingWindow::Call(_))
-			&& time.nanos < threshold
+			&& time.nanos <= threshold
 		{
 			short.push(format!("{name} ({})", time.window));
 		}
@@ -2118,7 +2195,8 @@ fn short_per_call_note(times: &BTreeMap<String, Times>, clock_resolution_ns: f64
 		return String::new();
 	}
 	format!(
-		"\nOne clock tick exceeds 2% of the per-call median for {}. Use `swole sim` for sub-microsecond work.\n",
+		"\nPer-call median at or below {} for {}. Use `swole sim` for sub-microsecond work.\n",
+		clock.limit(),
 		short.join(", "),
 	)
 }
@@ -2233,6 +2311,14 @@ fn report(
 				change["reason"] = reason.name().into();
 			}
 			entry.insert("change".to_owned(), change);
+		} else if matches!(timed, Times::Unlike { .. }) {
+			entry.insert(
+				"change".to_owned(),
+				serde_json::json!({
+					"verdict": "unresolved",
+					"reason": UnresolvedReason::TimerChanged.name(),
+				}),
+			);
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
@@ -2242,7 +2328,8 @@ fn report(
 		host: base_description.as_deref().map(|description| (base_host, description)),
 	});
 	let mut report = metrics::Report::new(Mode::Bench, (head_host, &head_native.describe()), base, benchmarks);
-	report.clock_resolution_ns(profiles.clock_resolution_ns);
+	report.clock_resolution_ns(profiles.clock.resolution_ns);
+	report.clock_overhead_ns(profiles.clock.overhead_ns);
 	report
 }
 
@@ -2251,8 +2338,7 @@ struct BenchProfiles<'a> {
 	executables: &'a BTreeMap<String, [String; 2]>,
 	// Each benchmark's findings, of a standalone run alone.
 	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
-	// The host monotonic clock's tick resolution in nanoseconds.
-	clock_resolution_ns: f64,
+	clock: Clock,
 }
 
 /// What a standalone run flags of each timed benchmark, the likeliest first: from its `details`.
@@ -2584,6 +2670,13 @@ mod test;
 mod tests {
 	use super::*;
 
+	fn clock(resolution_ns: f64) -> Clock {
+		Clock {
+			resolution_ns,
+			overhead_ns: 15.0,
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn equalizes_owned_library_paths_for_paired_launches() {
@@ -2770,7 +2863,7 @@ mod tests {
 		clock_resolution_ns: f64,
 	) -> Result<(u64, Vec<(Sample, Sample)>), String> {
 		let iterations = calibrate(&mut [base, head])?;
-		let pairs = paired(iterations, windows, clock_resolution_ns, |_| {
+		let pairs = paired(iterations, windows, [None; 2], clock(clock_resolution_ns), |_| {
 			let (b, h) = sample_pair(base, head, iterations, coin)?;
 			let wall = b.wall + h.wall;
 			Ok(((b, h), wall))
@@ -2956,7 +3049,7 @@ mod tests {
 			recorded: Vec::new(),
 		};
 		let windows = (TimingWindow::Sample, TimingWindow::Sample);
-		let pairs = paired(1, windows, 1.0, |index| {
+		let pairs = paired(1, windows, [None; 2], clock(1.0), |index| {
 			let base = sample(if index == 1 { 1_150_000 } else { 1_000_000 });
 			Ok(((base, sample(1_050_000)), Duration::from_millis(120)))
 		})
@@ -2964,7 +3057,7 @@ mod tests {
 		// The ten-pair interval spans the full range. Twenty pairs still fit under the cap.
 		assert_eq!(pairs.len(), 20);
 		let nanos: Vec<_> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
-		let times = Times::pairs(windows, 1, &nanos, 1.0).unwrap();
+		let times = Times::pairs(windows, 1, &nanos, [None; 2], clock(1.0)).unwrap();
 		assert!(matches!(
 			times,
 			Times::Both {
@@ -3192,7 +3285,7 @@ mod tests {
 			)
 			.unwrap();
 			let interval = Estimate::median(logs, ALPHA).map(f64::exp);
-			found += (Verdict::of(interval) != Verdict::Unchanged) as usize;
+			found += matches!(Verdict::of(interval), Verdict::Faster | Verdict::Slower) as usize;
 		}
 		assert!(found <= 50, "{found} of 1000 runs found a change that was not there");
 	}
@@ -3222,12 +3315,11 @@ mod tests {
 		};
 		assert_eq!(verdict(1.021, 1.05), Verdict::Slower);
 		assert_eq!(verdict(0.95, 0.979), Verdict::Faster);
-		// Past no change, but not past 2%, on either side.
-		assert_eq!(verdict(1.01, 1.05), Verdict::Unchanged);
-		assert_eq!(verdict(0.95, 0.99), Verdict::Unchanged);
-		assert_eq!(verdict(1.02, 1.05), Verdict::Unchanged);
-		// A wide interval is no change, however far its median moved.
-		assert_eq!(verdict(0.9, 1.3), Verdict::Unchanged);
+		assert_eq!(verdict(0.98, 1.02), Verdict::Unchanged);
+		assert_eq!(verdict(1.01, 1.05), Verdict::Inconclusive);
+		assert_eq!(verdict(0.95, 0.99), Verdict::Inconclusive);
+		assert_eq!(verdict(1.02, 1.05), Verdict::Inconclusive);
+		assert_eq!(verdict(0.9, 1.3), Verdict::Inconclusive);
 	}
 
 	#[test]
@@ -3248,7 +3340,14 @@ mod tests {
 	fn a_pair_compares_in_ratios_of_its_own_samples() {
 		// The base drifts from 100 to 200 ns; the head is 10% slower than the base beside it.
 		let pairs: Vec<(u64, u64)> = (0..10).map(|i| (100 + 10 * i, (110 + 11 * i))).collect();
-		let times = Times::pairs((TimingWindow::Sample, TimingWindow::Sample), 1, &pairs, 1.0).unwrap();
+		let times = Times::pairs(
+			(TimingWindow::Sample, TimingWindow::Sample),
+			1,
+			&pairs,
+			[None; 2],
+			clock(1.0),
+		)
+		.unwrap();
 		let Times::Both { ratio, verdict, .. } = times else {
 			panic!("{times:?}")
 		};
@@ -3257,9 +3356,15 @@ mod tests {
 			assert!((value - 1.1).abs() < 1e-9, "{ratio:?}");
 		}
 		assert!(
-			Times::pairs((TimingWindow::Sample, TimingWindow::Sample), 1, &[(0, 1)], 1.0,)
-				.unwrap_err()
-				.contains("took no time")
+			Times::pairs(
+				(TimingWindow::Sample, TimingWindow::Sample),
+				1,
+				&[(0, 1)],
+				[None; 2],
+				clock(1.0)
+			)
+			.unwrap_err()
+			.contains("took no time")
 		);
 	}
 
@@ -3613,7 +3718,7 @@ mod tests {
 
 		// Mixed sample/call is unresolved even well above clock resolution with a large shift.
 		let mixed_pairs: Vec<(u64, u64)> = vec![(100_000, 150_000); 20];
-		let mixed = Times::pairs((TimingWindow::Sample, drop_out), 1, &mixed_pairs, 1.0).unwrap();
+		let mixed = Times::pairs((TimingWindow::Sample, drop_out), 1, &mixed_pairs, [None; 2], clock(1.0)).unwrap();
 		assert!(!mixed.flagged());
 		let Times::Both { verdict, ratio, .. } = mixed else {
 			panic!("{mixed:?}");
@@ -3622,7 +3727,7 @@ mod tests {
 		assert!((ratio.value - 1.5).abs() < 1e-9);
 
 		// Reversed mixed call/sample is also unresolved.
-		let mixed_rev = Times::pairs((before, TimingWindow::Sample), 1, &mixed_pairs, 1.0).unwrap();
+		let mixed_rev = Times::pairs((before, TimingWindow::Sample), 1, &mixed_pairs, [None; 2], clock(1.0)).unwrap();
 		assert!(!mixed_rev.flagged());
 		assert!(matches!(
 			mixed_rev,
@@ -3634,7 +3739,14 @@ mod tests {
 
 		// Short per-call pair below tick_ns / PRACTICAL is unresolved.
 		let short_pairs: Vec<(u64, u64)> = vec![(100_000, 135_000); 20]; // 100 ns vs 135 ns per call
-		let short = Times::pairs((before, before_after), 1000, &short_pairs, APPLE_TICK_NS).unwrap();
+		let short = Times::pairs(
+			(before, before_after),
+			1000,
+			&short_pairs,
+			[None; 2],
+			clock(APPLE_TICK_NS),
+		)
+		.unwrap();
 		assert!(!short.flagged());
 		assert_eq!(
 			short,
@@ -3660,7 +3772,14 @@ mod tests {
 
 		// Even if only one side is below the threshold, the pair is unresolved.
 		let one_short_pairs: Vec<(u64, u64)> = vec![(1_500_000, 3_000_000); 20]; // 1.5 µs vs 3.0 µs
-		let one_short = Times::pairs((before, before), 1000, &one_short_pairs, APPLE_TICK_NS).unwrap();
+		let one_short = Times::pairs(
+			(before, before),
+			1000,
+			&one_short_pairs,
+			[None; 2],
+			clock(APPLE_TICK_NS),
+		)
+		.unwrap();
 		assert!(!one_short.flagged());
 		assert!(matches!(
 			one_short,
@@ -3672,7 +3791,14 @@ mod tests {
 
 		// Comfortably long matched call/call compares normally.
 		let long_call_pairs: Vec<(u64, u64)> = vec![(5_000_000, 6_000_000); 20]; // 5 µs vs 6 µs
-		let long_call = Times::pairs((before, before), 1000, &long_call_pairs, APPLE_TICK_NS).unwrap();
+		let long_call = Times::pairs(
+			(before, before),
+			1000,
+			&long_call_pairs,
+			[None; 2],
+			clock(APPLE_TICK_NS),
+		)
+		.unwrap();
 		assert!(long_call.flagged());
 		assert!(matches!(
 			long_call,
@@ -3687,7 +3813,8 @@ mod tests {
 			(TimingWindow::Sample, TimingWindow::Sample),
 			1000,
 			&short_pairs,
-			APPLE_TICK_NS,
+			[None; 2],
+			clock(APPLE_TICK_NS),
 		)
 		.unwrap();
 		assert!(short_sample.flagged());
@@ -3704,7 +3831,8 @@ mod tests {
 			(TimingWindow::Own, TimingWindow::Own),
 			1000,
 			&short_pairs,
-			APPLE_TICK_NS,
+			[None; 2],
+			clock(APPLE_TICK_NS),
 		)
 		.unwrap();
 		assert!(short_own.flagged());
@@ -3766,7 +3894,7 @@ mod tests {
 	}
 
 	#[test]
-	fn tables_notes_and_reports_v5_with_json_round_trip() {
+	fn tables_notes_and_reports_v6_with_json_round_trip() {
 		const APPLE_TICK_NS: f64 = 125.0 / 3.0;
 		let drop_out = TimingWindow::Call(CallReasons::from_list(&[CallReason::OutputDrop]).unwrap());
 		let before = TimingWindow::Call(CallReasons::from_list(&[CallReason::Before]).unwrap());
@@ -3836,7 +3964,7 @@ mod tests {
 			]
 		);
 
-		let note = unresolved_note(&times, APPLE_TICK_NS);
+		let note = unresolved_note(&times, clock(APPLE_TICK_NS));
 		assert!(
 			note.contains("mixed timing window") && note.contains("mixed (base: sample, head: call [output_drop])"),
 			"{note}"
@@ -3851,10 +3979,10 @@ mod tests {
 		assert!(
 			times["short_call"]
 				.summary()
-				.contains("(unresolved: per-call window near clock resolution)")
+				.contains("(unresolved: per-call window near clock resolution or overhead)")
 		);
 
-		// Report v5 serialization and strict typed JSON round-trip (paired + standalone).
+		// Report v6 serialization and strict typed JSON round-trip (paired + standalone).
 		let native = Native::probe().unwrap();
 		let host = native.label();
 		let sha = "a".repeat(40);
@@ -3867,31 +3995,32 @@ mod tests {
 				#[cfg(unix)]
 				executables: &BTreeMap::new(),
 				findings: &BTreeMap::new(),
-				clock_resolution_ns: APPLE_TICK_NS,
+				clock: clock(APPLE_TICK_NS),
 			},
 			[(&host, &native), (&host, &native)],
 			Some(&sha),
 		);
-		let dir = std::env::temp_dir().join(format!("swole-report-v5-{}", std::process::id()));
+		let dir = std::env::temp_dir().join(format!("swole-report-v6-{}", std::process::id()));
 		let path = dir.join("paired.json");
 		paired_report.write(Some(&path), false).unwrap();
 		let text = std::fs::read_to_string(&path).unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
 
 		#[derive(serde::Deserialize)]
-		struct ReportV5 {
+		struct ReportV6 {
 			schema_version: u64,
 			clock_resolution_ns: f64,
-			benchmarks: BTreeMap<String, BenchRowV5>,
+			clock_overhead_ns: f64,
+			benchmarks: BTreeMap<String, BenchRowV6>,
 		}
 		#[derive(serde::Deserialize)]
-		struct BenchRowV5 {
+		struct BenchRowV6 {
 			windows: BTreeMap<String, TimingWindow>,
-			change: Option<ChangeV5>,
+			change: Option<ChangeV6>,
 		}
 		#[derive(serde::Deserialize)]
 		#[serde(deny_unknown_fields)]
-		struct ChangeV5 {
+		struct ChangeV6 {
 			value: f64,
 			lower: f64,
 			upper: f64,
@@ -3900,10 +4029,11 @@ mod tests {
 			reason: Option<String>,
 		}
 
-		let parsed: ReportV5 = serde_json::from_str(&text).unwrap();
-		assert_eq!(parsed.schema_version, 5);
+		let parsed: ReportV6 = serde_json::from_str(&text).unwrap();
+		assert_eq!(parsed.schema_version, 6);
 		assert!((parsed.clock_resolution_ns - 41.667).abs() < 1e-3);
 
+		assert_eq!(parsed.clock_overhead_ns, 15.0);
 		let mixed_row = &parsed.benchmarks["mixed"];
 		assert_eq!(mixed_row.windows["base"], TimingWindow::Sample);
 		assert_eq!(mixed_row.windows["head"], drop_out);

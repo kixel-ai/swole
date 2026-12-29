@@ -198,11 +198,12 @@ swole bench main --json | jq '.benchmarks | map_values(.change)'
   interpreting its delta. Match `self_timed` on both sides for `scope_changed`. For `throughput_changed`, compare
   per byte or per item if only the amount changed. Sampled `alloc_churn` has no interval (`no_spread`).
 - **`cycles` moved but instructions did not**: cache or branch behavior changed. Read the likely cause.
-- **`bench` verdicts**: `faster` and `slower` mean the whole 95% interval is more than 2% from no change. `unchanged`
-  with an interval that crosses either 2% cutoff is inconclusive, not proof of no change.
-- **`unresolved`**: `bench` could not judge, and `change.reason` says why. `mixed_window` means the two sides were
-  timed differently, so give both the same signature and attributes. `short_per_call_window` means a call is too short
-  for this clock, so use `sim` or do more work per call.
+- **`bench` verdicts** (report schema_version 6). `faster` and `slower` put the whole 95% interval beyond ±2%.
+  `unchanged` keeps the whole interval within ±2%. An interval crossing either cutoff is `inconclusive`.
+- **`unresolved`**. Read `change.reason`. Match the timer for `timer_changed` (no ratio or bounds) or the timing
+  window for `mixed_window`. For `throughput_changed`, match the work per call or compare rates in the same unit.
+  With `short_per_call_window`, one tick (`clock_resolution_ns`) reaches 2% or clock overhead (`clock_overhead_ns`)
+  reaches 10% of either per-call median. Do more work per call or use `sim`.
 
 Report failures as failures: swole stops rather than print a number it cannot trust.
 
