@@ -1,0 +1,13 @@
+[package]
+name = "path-probe"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dev-dependencies]
+swole = { git = "https://github.com/kixel-ai/swole", rev = "4feb2a142ec23641204afff869b2ab6cfa38be01" }
+[[bench]]
+name = "paths"
+harness = false
+[[bench]]
+name = "derived"
+harness = false
