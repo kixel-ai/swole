@@ -53,8 +53,7 @@ jobs:
             ~/.cargo/registry/cache
             target
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: nix develop --command just test
-      - run: nix develop --command just doc
+      - run: nix develop .#ci --command just test-doc
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

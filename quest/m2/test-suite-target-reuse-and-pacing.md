@@ -4,7 +4,7 @@
 
 `cargo-swole`'s integration test suite reuses shared target directories for identical `swole` fixture builds instead of compiling `swole`/`swole-macros`/`syn`/`quote`/`proc-macro2` in release mode ~25+ separate times, stops leaking 12 persistent target directories into `target/tmp/`, and caps inner `swole test --jobs` in `tests/integration/test.rs` to eliminate `N × N` CPU/RAM oversubscription during `just test` and CI.
 
-Non-goals: weakening test coverage or skipping SwoleSim repeatability checks; changing production `swole` behavior; or changing `/dev/shm/swole-bench.lock` behavior (tracked in [Unblock swole-bench lock serialization](/quest/m2/bench-lock-and-test-isolation.md)).
+Non-goals: weakening test coverage or skipping SwoleSim repeatability checks; changing production `swole` behavior; or changing `/dev/shm/swole-bench.lock` behavior.
 
 ## Plan
 
@@ -25,6 +25,4 @@ Implementation plan:
 
 ## Related
 
-- [Unblock swole-bench lock serialization](/quest/m2/bench-lock-and-test-isolation.md) - removes the remaining Linux integration test wall-clock bottleneck
-- [Parallelize lint, slim macOS CI Nix setup, and gate binaries workflow](/quest/m2/ci-and-workflow-speedup.md) - complementary build-profile and CI speedup
 - [Try and announce swole](/quest/m2/announce-swole.md) - stays unblocked

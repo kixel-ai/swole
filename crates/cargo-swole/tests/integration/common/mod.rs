@@ -120,3 +120,34 @@ pub fn script(path: &Path, text: &str) {
 	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
 	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
 }
+
+#[cfg(target_os = "linux")]
+mod bench_lock;
+
+/// Only for tests that make no assertions about wall-clock differences. Mixed tests still
+/// run their list, sim and inspect commands as usual.
+#[cfg(unix)]
+pub fn non_timing(mut command: Command) -> std::process::Output {
+	#[cfg(target_os = "linux")]
+	if command.get_args().next().is_some_and(|arg| arg == "bench") {
+		return bench_lock::output(command);
+	}
+	command.output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+/// The CPUs this process may run on.
+pub fn allowed() -> Vec<usize> {
+	unsafe extern "C" {
+		fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+	}
+	let mut mask = [0u64; 64];
+	// SAFETY: the mask is as large as it says.
+	assert_eq!(
+		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
+		0
+	);
+	(0..mask.len() * 64)
+		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
+		.collect()
+}

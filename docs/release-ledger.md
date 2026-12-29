@@ -1,5 +1,9 @@
 # Release ledger spike
 
+*Historical spike record (2026-12-04, from when `sim` ran under Valgrind Callgrind with a local
+result cache; SwoleSim has since replaced Valgrind and removed that cache). Verdict: drop the
+standalone release-ledger subcommand.*
+
 ## Range and setup
 
 The window is the final 20 first-parent PR landings from

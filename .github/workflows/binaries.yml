@@ -6,6 +6,12 @@ name: Binaries
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "README.md"
+      - ".github/workflows/binaries.yml"
     tags: ["v*", "*-v*"]
   schedule:
     - cron: "23 7 * * *"

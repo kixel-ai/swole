@@ -4,7 +4,7 @@
 
 `swole sim` and its SwoleSim `relist` pass coordinate worker execution with `mbx reserve --cpus 1` whenever `mbx`'s scheduler is enabled (`scheduler.enabled = true`) and `MBX_SCHED_DISABLE` is unset (while `swole test` continues requiring both `scheduler.enabled = true` and `scheduler.tests = true`), and `cargo::discover` bounds its native target-listing thread pool to `available_parallelism()`, preventing multi-agent CPU thrashing and RSS spikes on shared hosts.
 
-Non-goals: adding new CLI flags or config knobs; changing `--jobs` semantics, `sim` counts, or fingerprints; integrating `swole bench` with `mbx` (handled separately in [Unblock swole-bench lock serialization](/quest/m2/bench-lock-and-test-isolation.md)); or changing behavior on hosts where `mbx` is not installed.
+Non-goals: adding new CLI flags or config knobs; changing `--jobs` semantics, `sim` counts, or fingerprints; integrating `swole bench` with `mbx`; or changing behavior on hosts where `mbx` is not installed.
 
 ## Plan
 

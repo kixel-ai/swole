@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::common::{self, callgrind};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
-use common::{THREADED, scratch};
+use common::{THREADED, allowed, scratch};
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
@@ -1876,16 +1876,16 @@ fn filters_cargo_targets_per_checkout() {
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	let run = |args: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", common::tmpdir().join("filter-targets-build"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
-			.stdin(std::fs::File::open(dir.join("names")).unwrap())
-			.output()
-			.unwrap()
+			.stdin(std::fs::File::open(dir.join("names")).unwrap());
+		common::non_timing(command)
 	};
 	let ok = |args: &[&str]| {
 		let out = run(args);
@@ -3714,7 +3714,8 @@ fn self_timed_checks_every_call_and_compares_exactly() {
 	let list = dir.join("names");
 	let run = |name: &str, args: &[&str]| {
 		std::fs::write(&list, format!("a/benches/x.rs::{name}\n")).unwrap();
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
 			.args(args)
 			.arg("--benchmarks")
 			.arg(&list)
@@ -3723,9 +3724,8 @@ fn self_timed_checks_every_call_and_compares_exactly() {
 			.current_dir(&repo)
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.output()
-			.unwrap()
+			.env("XDG_CACHE_HOME", dir.join("cache"));
+		common::non_timing(command)
 	};
 	for mode in ["sim", "bench"] {
 		let zero = if mode == "sim" {
@@ -4248,22 +4248,6 @@ fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
 		}
 	}
 	command
-}
-
-/// The CPUs this process may run on.
-fn allowed() -> Vec<usize> {
-	unsafe extern "C" {
-		fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
-	}
-	let mut mask = [0u64; 64];
-	// SAFETY: the mask is as large as it says.
-	assert_eq!(
-		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
-		0
-	);
-	(0..mask.len() * 64)
-		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
-		.collect()
 }
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
@@ -5731,7 +5715,14 @@ fn swolesim_reactor() {
 	let manifest = repo.join("a/Cargo.toml");
 	let mut contents = std::fs::read_to_string(&manifest).unwrap();
 	contents.push_str(
-		"\n[dev-dependencies.tokio]\nversion = \"1\"\nfeatures = [\"full\"]\n[dev-dependencies.libc]\nversion = \"0.2\"\n",
+		r#"
+[dev-dependencies.tokio]
+version = "1"
+features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"]
+
+[dev-dependencies.libc]
+version = "0.2"
+"#,
 	);
 	std::fs::write(manifest, contents).unwrap();
 	std::fs::write(repo.join("a/benches/reactor.rs"), include_str!("run/reactor.rs")).unwrap();

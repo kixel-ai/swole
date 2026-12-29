@@ -9,7 +9,7 @@ Install the [runner](https://github.com/kixel-ai/swole/blob/main/README.md) and 
 harness to the crate you want to benchmark.
 
 ```bash
-cargo install --locked cargo-swole
+cargo binstall cargo-swole   # or: cargo install --locked cargo-swole
 cargo add --dev swole
 ```
 
@@ -153,7 +153,7 @@ and marks it `~`. Use a multithreaded runtime when concurrency is part of the wo
 ## Timing windows
 
 By default, `swole bench` times a whole sample of calls together
-(`Window::Sample`). It times each call separately (`Window::Call`) when you use `each`, `before`
+(a `sample` window). It times each call separately (a `call` window) when you use `each`, `before`
 or `after`, take a `setup` result by value, pass a non-`Copy` argument without `setup`, or
 return a value that needs dropping. That keeps setup, steps, cloning, and destruction of
 the returned value outside the timer. Dropping an input inside your function still counts.
