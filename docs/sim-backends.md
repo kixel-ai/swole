@@ -409,11 +409,13 @@ others expect.
 
 ## SwoleSim zygote and trace-walk spike (2026-12-28)
 
-**Verdict: no-go for a zygote on the current runner, and no-go for the tested `Sim::enter` fast path.**
-The measurements identify a possible startup target, but the safe implementation would require a new
-worker lifecycle and a protocol barrier. The trace shortcut preserved the report and all 13 events,
-then lost to noise on the fixture suite. No production code or protocol change from this spike is
-retained.
+**Verdict: the zygote prototype is promising, but this spike does not justify shipping it yet.**
+A pre-case fork can reuse translated code and produced matching metric rows in the controlled driver. It cut
+wall time by 2.3x on the 20-case fixture and 3.1x on 42 SHA-256 cases, while the 28-case `moq-json`
+codec and 21-case TLS suites saw smaller wins. The implementation still needs a defined worker
+lifecycle and protocol barrier, and an immutable translated-cache design that preserves exact behavior
+for self-modifying, multithreaded, `fork`, and `execve` workloads. The `Sim::enter` shortcut remains a
+no-go because its measured fixture result was neutral.
 
 ### Measurement setup
 
@@ -432,33 +434,56 @@ column is cumulative for that worker. The phase probe was throwaway and is not p
 
 The values are medians, with the full ranges below. `moq-json` phase walls ranged from 21.1 to
 44.2 ms at the barrier and 34.1 to 358.6 ms at completion. `rind` ranged from 20.5 to 45.6 ms at
-the barrier and 33.7 to 1,191.6 ms at completion. The large `rind` tail came from the cryptographic
-rows' setup and measured work, so a pre-case fork cannot remove it. The `moq-json` rows translated
-about 1,400 to 1,900 blocks after the barrier before counting. The `rind` TLS rows translated about
-6,700 to 12,000 blocks after the barrier. This rules out a pure pre-case fork as a 2x end-to-end
-change on these suites.
+the barrier and 33.7 to 1,191.6 ms at completion. The large `rind` tail came from cryptographic
+setup and measured work, so a pre-case fork cannot remove it. The `moq-json` rows translated about
+1,400 to 1,900 blocks after the barrier before counting. The `rind` TLS rows translated about 6,700
+to 12,000 blocks after the barrier. A pure pre-case fork therefore cannot provide a 2x result on
+every suite.
 
 The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
 For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, and the
 threaded self-timed rows were excluded. SHA-256 and TLS-record rows remained real benchmark bodies.
 This is recorded so the result is not mistaken for a clean downstream CI run.
 
+### Zygote prototype
+
+The prototype stopped a worker at the `SWOLE_BENCH` lookup, forked children, reset the guest PID,
+trace, heap, and report state, and copied the translated code cache into each child's private mapping.
+The parent stayed at the barrier while children ran cases in serial or in parallel. The driver
+compared the current v5 worker with the prototype six times in alternating order after the builds
+were warm.
+
+| workload | rows | v5 median wall | prototype median wall | prototype parent / peak child RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `swole` fixture | 20 | 0.78 s | 0.35 s | 21,476 / 20,256 KiB |
+| `moq-json/codec` | 28 | 2.27 s | 1.61 s | 22,120 / 37,280 KiB |
+| `rind` SHA-256 | 42 | 1.49 s | 0.49 s | 21,752 / 22,612 KiB |
+| `rind` TLS records | 21 | 8.53 s | 7.40 s | 22,180 / 180,184 KiB |
+
+The raw SwoleSim dump digests matched for every case in fixture, codec, `kio` channel, SHA-256,
+TLS-record, and long-table runs. The controlled driver also matched the v5 metric rows, including
+all 13 events, heap totals, allocation sites, functions, and callers. Reverse-order and every-other-case
+subsets matched, as did the threaded fixture and channel probes. The shared fingerprint stayed
+`f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d603316b7ac5a` in the prototype runs.
+
+One early standalone fixture comparison changed the report `env` hash because the prototype rewrote
+the selector slot without preserving its observed value. The controlled evidence therefore treats the
+selector slot as harness metadata that must be preserved by a production implementation. The raw dump
+and metric-row matches do not establish that an arbitrary environment rewrite is safe.
+
 ### Zygote design review
 
-A worker could stop at the `SWOLE_BENCH` lookup, fork children, and reset the guest PID, clock, RNG,
-trace buffer, observer, heap generation, and report path in each child. The current translator makes
-the central optimization unsafe to add as a small wrapper. Its writable and executable code views
-share a memfd, direct exits are patched as blocks link, and guest writable-code mappings can force a
-flush. After a guest fork, the existing implementation deliberately remaps a fresh cache and clears
-its indirect branch tables. Sharing translated bytes would require a frozen immutable cache plus a
-private link table, or a complete copy before any child can run. Both paths add state that the
-current worker does not model, and both need a proof that self-modifying, multithreaded, `fork`, and
-`execve` workloads keep the exact count.
+The current translator's writable and executable code views share a memfd, direct exits are patched
+as blocks link, and guest writable-code mappings can force a flush. After a guest `fork`, the existing
+implementation deliberately remaps a fresh cache and clears its indirect branch tables. Sharing
+translated bytes needs a frozen immutable cache plus a private link table, or a complete copy before
+any child can run. Both paths add state that the current worker does not model, and both need a proof
+that self-modifying, multithreaded, `fork`, and `execve` workloads keep the exact count.
 
 The current protocol has no request for a pre-case barrier or child selection. A protocol v4 design
 would need to make that state explicit, define which setup allocations and observations are copied,
-and preserve `--program` behavior. Since the post-barrier translation remains large and the measured
-upper bound is below the target on both suites, this spike does not justify that wire change.
+and preserve `--program` behavior. The prototype demonstrates that this is worth a follow-up, but it
+does not make that wire change part of this spike.
 
 ### Trace-walk fast path
 
@@ -475,14 +500,14 @@ pair, including all 13 events, heap totals, allocation sites, function costs, an
 
 The long table row was also bit-exact in three alternating pairs, but its wall range was wider than
 its median difference. The fixture's five-pair result has no speedup, and the table's three-pair
-result needs more controlled trials before it can support a perf claim. The shortcut is therefore
-not shipped. The measured limiter in the long row is the cache simulator's `sim_ns` work, which is
-orders of magnitude larger than shadow-stack entry bookkeeping, so a future trace optimization
-must target cache lookup or trace decoding with a measured win.
+result does not support a performance claim. The shortcut is therefore not shipped. The measured
+limiter in the long row is the cache simulator's `sim_ns` work, which is orders of magnitude larger
+than shadow-stack entry bookkeeping, so a future trace optimization must target cache lookup or trace
+decoding with a measured win.
 
 ### Reproduction notes
 
-The exact downstream source revisions, phase driver, and local fast-path patch were kept under
-`.tmp` during the run and intentionally are not committed. The durable evidence above is enough to
-close the spike without changing `SwoleSim v5`, `SWOLE_PROTOCOL`, the `#[bench]` API, or the result
-fingerprint.
+The exact downstream source revisions, phase driver, and local fast-path patch are kept at the
+[`spike/swolesim-zygote` tag](https://github.com/kixel-ai/swole/tree/spike/swolesim-zygote/docs/sim-backends/zygote).
+The tag contains throwaway scripts and patches only. No production code, protocol change, or
+`#[bench]` API change is retained in this branch.
