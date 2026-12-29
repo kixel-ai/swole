@@ -1,0 +1,26 @@
+--- a/rind-bench/benches/rustls.rs
++++ b/rind-bench/benches/rustls.rs
+@@ -509,7 +509,7 @@
+     /// at one iteration and can stop there for a slow handshake, so even one
+     /// iteration has to exercise the whole pool.
+     fn run(&self, iterations: Iterations) -> Duration {
+-        let requested = iterations.get();
++        let requested = iterations.remaining();
+         let workers = self.work.len() as u64;
+         let per_worker = requested.div_ceil(workers);
+         let start = Instant::now();
+@@ -540,14 +540,12 @@
+ /// the handshakes all threads completed, so its ratio to the single-thread
+ /// row is how throughput scales. The weekly instruction count leaves these
+ /// rows out: what each thread runs while the others wait is the scheduler's.
+-#[bench(args = Threaded::each(HandshakeKind::Full), setup = Pool::new)]
+ fn rustls_full_handshake_threads(pool: &mut Pool, iterations: Iterations) -> Duration {
+     pool.run(iterations)
+ }
+ 
+ /// Resumed TLS 1.3 handshakes, as `rustls_full_handshake_threads` runs full
+ /// ones.
+-#[bench(args = Threaded::each(HandshakeKind::Resumed), setup = Pool::new)]
+ fn rustls_resumed_handshake_threads(pool: &mut Pool, iterations: Iterations) -> Duration {
+     pool.run(iterations)
+ }

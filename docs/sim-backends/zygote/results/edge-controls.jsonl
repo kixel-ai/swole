@@ -1,0 +1,20 @@
+{"test": "jit", "binary": "v5", "fork": 0, "changed": {"benches/edge.rs::jit_code": []}, "rows": 1, "api": "fcc8658e11f80f2603de669976e74e72c63d1c54c38ad20349ae0aa6593fd0d0"}
+{"test": "jit", "binary": "ref", "fork": 0, "changed": {"benches/edge.rs::jit_code": []}, "rows": 1, "api": "fcc8658e11f80f2603de669976e74e72c63d1c54c38ad20349ae0aa6593fd0d0"}
+{"test": "jit", "binary": "v5", "fork": 1, "changed": {"benches/edge.rs::jit_code": []}, "rows": 1, "api": "fcc8658e11f80f2603de669976e74e72c63d1c54c38ad20349ae0aa6593fd0d0"}
+{"test": "jit", "binary": "ref", "fork": 1, "changed": {"benches/edge.rs::jit_code": []}, "rows": 1, "api": "fcc8658e11f80f2603de669976e74e72c63d1c54c38ad20349ae0aa6593fd0d0"}
+{"test": "fork", "binary": "v5", "fork": 0, "changed": {"benches/edge.rs::after_fork": []}, "rows": 1, "api": "83e36e55ac49ba43a815cca401292558262b8ca055b388dbb7f40d25470d986e"}
+{"test": "fork", "binary": "ref", "fork": 0, "changed": {"benches/edge.rs::after_fork": []}, "rows": 1, "api": "83e36e55ac49ba43a815cca401292558262b8ca055b388dbb7f40d25470d986e"}
+{"test": "fork", "binary": "v5", "fork": 1, "changed": {"benches/edge.rs::after_fork": []}, "rows": 1, "api": "83e36e55ac49ba43a815cca401292558262b8ca055b388dbb7f40d25470d986e"}
+{"test": "fork", "binary": "ref", "fork": 1, "changed": {"benches/edge.rs::after_fork": []}, "rows": 1, "api": "83e36e55ac49ba43a815cca401292558262b8ca055b388dbb7f40d25470d986e"}
+{"test": "exec", "binary": "v5", "fork": 0, "changed": {"benches/edge.rs::after_exec": []}, "rows": 1, "api": "fb0650d4a8d8a252b97e3256598e543d8bcc74b58dd2cf40043c018e5c857ffd"}
+{"test": "exec", "binary": "ref", "fork": 0, "changed": {"benches/edge.rs::after_exec": []}, "rows": 1, "api": "fb0650d4a8d8a252b97e3256598e543d8bcc74b58dd2cf40043c018e5c857ffd"}
+{"test": "exec", "binary": "v5", "fork": 1, "changed": {"benches/edge.rs::after_exec": []}, "rows": 1, "api": "0135553862fda8cb8f9597790bdb7c236cf49abb514f5213f068e3524454edc4"}
+{"test": "exec", "binary": "ref", "fork": 1, "changed": {"benches/edge.rs::after_exec": []}, "rows": 1, "api": "0135553862fda8cb8f9597790bdb7c236cf49abb514f5213f068e3524454edc4"}
+{"test": "together", "binary": "v5", "fork": 0, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "ae3a8b19bfd02f7c50472d7daf3e7a4507d0d68b86557c01e028cd8d1d53de3c"}
+{"test": "together", "binary": "ref", "fork": 0, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "ae3a8b19bfd02f7c50472d7daf3e7a4507d0d68b86557c01e028cd8d1d53de3c"}
+{"test": "together", "binary": "v5", "fork": 1, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "89cde0a27ec58eedbdae238ea317d608bd8adc2ca7d125e2268543e4cea9492c"}
+{"test": "together", "binary": "ref", "fork": 1, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "89cde0a27ec58eedbdae238ea317d608bd8adc2ca7d125e2268543e4cea9492c"}
+{"test": "program", "binary": "v5", "fork": 0, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "11a36d373a84e0ee0edf19c2317746101add32b2efbc8bd0a707a354e4d0c2f7"}
+{"test": "program", "binary": "ref", "fork": 0, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "11a36d373a84e0ee0edf19c2317746101add32b2efbc8bd0a707a354e4d0c2f7"}
+{"test": "program", "binary": "v5", "fork": 1, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "e99a8159ce480af3cf65b2261e9c6d43b343fe6adf9a44d9f9c31896e7287ea9"}
+{"test": "program", "binary": "ref", "fork": 1, "changed": {"benches/edge.rs::after_exec": [], "benches/edge.rs::after_fork": [], "benches/edge.rs::jit_code": []}, "rows": 3, "api": "e99a8159ce480af3cf65b2261e9c6d43b343fe6adf9a44d9f9c31896e7287ea9"}

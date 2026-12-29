@@ -1,0 +1,31 @@
+--- a/crates/cargo-swole/src/protocol.rs
++++ b/crates/cargo-swole/src/protocol.rs
+@@ -11,7 +11,7 @@
+ use crate::recorded::{Aggregation, Reading};
+ 
+ /// Raised together with the harness when a release would no longer interoperate.
+-pub(crate) const PROTOCOL: u32 = 3;
++pub(crate) const PROTOCOL: u32 = 4;
+ 
+ pub(crate) const HARNESS_ONLY: &str = "SWOLE_BENCH";
+ pub(crate) const HARNESS_TIME: &str = "SWOLE_TIME";
+--- a/crates/swole/src/lib.rs
++++ b/crates/swole/src/lib.rs
+@@ -60,7 +60,7 @@
+ 
+ /// The version of the environment, stdout and client requests shared with swole's runner,
+ /// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
+-const PROTOCOL: u32 = 3;
++const PROTOCOL: u32 = 4;
+ 
+ /// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
+ /// equal its own.
+@@ -204,6 +204,8 @@
+ 	}
+ 	// A runner drives a run with `SWOLE_LIST` or `SWOLE_BENCH`, which every release of it sets;
+ 	// `cargo bench` sets neither, and runs the harness alone.
++	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++	valgrind::request(0x5357_0006, 0);
+ 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
+ 		same_protocol(std::env::var_os(PROTOCOL_VAR))?;
+ 	}

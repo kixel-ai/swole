@@ -1,0 +1,18 @@
+--- a/crates/cargo-swole/src/swolesim/sim.rs
++++ b/crates/cargo-swole/src/swolesim/sim.rs
+@@ -460,7 +460,14 @@
+ 		let (sim, b) = (&mut *self.sim, block as usize);
+ 		let info = &self.infos[b];
+ 		self.b = b;
+-		sim.enter(block, self.infos);
++		let place = sim.places[b];
++		if !place.skip && !place.entry
++			&& sim.shadow.prev.is_some_and(|old| self.infos[old as usize].flow == Flow::Other)
++		{
++			sim.shadow.prev = Some(block);
++		} else {
++			sim.enter(block, self.infos);
++		}
+ 		sim.runs[b] += 1;
+ 		let t = &mut sim.shadow.total.0;
+ 		t[IR] += u64::from(info.instrs - info.reps);

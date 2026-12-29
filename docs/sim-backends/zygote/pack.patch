@@ -1,0 +1,75 @@
+--- a/crates/cargo-swole/src/swolesim/sim.rs
++++ b/crates/cargo-swole/src/swolesim/sim.rs
+@@ -157,6 +157,7 @@
+ 	ll: Cache,
+ 	/// Per block: its executions.
+ 	pub runs: Vec<u64>,
++	packed: Vec<u128>,
+ 	/// Per block: what its executions counted beyond their static description, and its misses.
+ 	costs: Vec<Costs>,
+ 	cond: Vec<u8>,
+@@ -188,6 +189,7 @@
+ 			d1: Cache::new(L1.0.into(), L1.1 as usize),
+ 			ll: Cache::new(LL.0.into(), LL.1 as usize),
+ 			runs: Vec::new(),
++			packed: Vec::new(),
+ 			costs: Vec::new(),
+ 			cond: vec![1; 1 << 14],
+ 			history: 0,
+@@ -366,7 +368,17 @@
+ 			self.runs.resize(infos.len(), 0);
+ 		}
+ 		self.events += trace.len() as u64;
+-		trace::walk(trace, events, infos, &mut Walk { sim: self, infos, b: 0 });
++		// One block per entry at most. 48 instructions and at most 64 entries
++		// per block fit each 25-bit lane for a whole 131072-entry drain.
++		assert!(trace.len() <= super::state::TRACE_ENTRIES as usize);
++		for i in &infos[self.packed.len()..] {
++			let counts = [i.instrs - i.reps, i.reads, i.writes, i.conds, i.indirects];
++			assert!(counts.iter().all(|&n| n <= 64));
++			self.packed.push(counts.into_iter().rev().fold(0u128, |x, y| (x << 25) | u128::from(y)));
++		}
++		let mut walk = Walk { sim: self, infos, b: 0, pending: 0 };
++		trace::walk(trace, events, infos, &mut walk);
++		walk.flush();
+ 	}
+ 
+ 	/// One iteration per instruction, and one for a REP that runs none; each accesses its
+@@ -452,22 +464,31 @@
+ 	sim: &'a mut Sim,
+ 	infos: &'a [BlockInfo],
+ 	b: usize,
++	pending: u128,
++}
++
++impl Walk<'_> {
++	fn flush(&mut self) {
++		for at in [IR, DR, DW, BC, BI] {
++			self.sim.shadow.total.0[at] += (self.pending & ((1 << 25) - 1)) as u64;
++			self.pending >>= 25;
++		}
++	}
+ }
+ 
+ impl trace::Visit for Walk<'_> {
+ 	#[inline(always)]
+ 	fn block(&mut self, block: u32) {
++		let place = self.sim.places[block as usize];
++		if !place.skip && (place.entry || self.sim.shadow.prev.is_some_and(|p| self.infos[p as usize].flow != Flow::Other)) {
++			self.flush();
++		}
+ 		let (sim, b) = (&mut *self.sim, block as usize);
+ 		let info = &self.infos[b];
+ 		self.b = b;
+ 		sim.enter(block, self.infos);
+ 		sim.runs[b] += 1;
+-		let t = &mut sim.shadow.total.0;
+-		t[IR] += u64::from(info.instrs - info.reps);
+-		t[DR] += u64::from(info.reads);
+-		t[DW] += u64::from(info.writes);
+-		t[BC] += u64::from(info.conds);
+-		t[BI] += u64::from(info.indirects);
++		self.pending += sim.packed[b];
+ 		// The front end fetches the whole block before it executes.
+ 		for (n, &(_, line)) in info.lines.iter().enumerate() {
+ 			if sim.i1.miss(line) {

@@ -1,0 +1,21 @@
+--- a/crates/cargo-swole/src/swolesim/sim.rs
++++ b/crates/cargo-swole/src/swolesim/sim.rs
+@@ -38,13 +38,17 @@
+ 		if tags[0] == line {
+ 			return false;
+ 		}
++		if tags.len() > 1 && tags[1] == line {
++			tags.swap(0, 1);
++			return false;
++		}
+ 		self.slow(set, line)
+ 	}
+ 
+ 	#[inline(never)]
+ 	fn slow(&mut self, set: usize, line: u64) -> bool {
+ 		let tags = &mut self.tags[set..set + self.assoc];
+-		for i in 1..tags.len() {
++		for i in 2..tags.len() {
+ 			if tags[i] == line {
+ 				tags.copy_within(0..i, 1);
+ 				tags[0] = line;

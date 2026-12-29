@@ -1,0 +1,10 @@
+[workspace]
+[package]
+name = "edge"
+version = "0.1.0"
+edition = "2024"
+[dev-dependencies]
+swole = { path = "../../crates/swole" }
+[[bench]]
+name = "edge"
+harness = false
