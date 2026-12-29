@@ -15,7 +15,7 @@ per-function attribution:
   processes `sim` runs, and both count at addresses the host kernel picks.
 - **SwoleSim zygote and trace walk (2026-12-28): no-go for production in this spike.** The zygote
   prototype helped on serial multi-case runs, but threaded repeatability, selector bookkeeping, and
-  normal `--jobs 4` gains need more proof.
+  scaling beyond the measured `--jobs 4` need more proof. The default job count was not measured.
 
 ## SwoleSim (2026-12-06)
 
@@ -421,8 +421,10 @@ future SwoleSim extraction, while this branch ships no production rewrite or pro
 
 ### Measurement setup
 
-The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux, with each command
-pinned to CPUs 4 through 11 by `quest gate`. `moq` at `014fee96eb678bdff2597b5924327f89083c2123` and
+The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux. Serial commands
+were pinned to CPU 4 for fixture, codec, SHA-256, and TLS, or CPU 8 for the long table. Four-job
+commands used CPUs 4–7, except the v4 and trace variants on CPUs 8–11. `moq` at
+`014fee96eb678bdff2597b5924327f89083c2123` and
 `rind` at `27bc3d0ce5063344cece2753670a0ae78a2d794e` were archived and built against this checkout's
 `swole` harness. The runner's regular fixed launch layout and guest CPUID policy stayed enabled. The
 worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrier`), the harness's
@@ -437,18 +439,21 @@ worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrie
 | `rind` TLS handshakes, 3 | 23.2 ms, 3,337 | 1,112.1 ms, 24,495 | 1,138.5 ms, 26,735 | 1,191.4 ms, 33,010 | 1,194.8 ms, 33,458 |
 
 These are medians across five phase runs. The three TLS handshake rows spend about 3.3 s per worker
-run before the `setup` stamp, while the 18 record rows spend about 1.0 s from `setup` to `start`.
-Handshake setup therefore dominates the TLS worker cost before the setup request, while record-row
-translation is the only phase where sharing setup translations across cases is a plausible direction.
-The measured call adds about 4 ms for records and 41 ms for handshakes at the median. The `barrier` to
+run before the `setup` stamp, and translate about 21,200 blocks in that interval. The 18 record rows
+spend about 1.0 s from `setup` to `start` and translate about 9,400 blocks after the barrier. Handshake
+setup therefore includes substantial retranslation and execution, but this probe did not separate
+those costs. Record-row translation is also a plausible sharing direction, not the only one. The
+measured call adds about 4 ms for records and 41 ms for handshakes at the median. The `barrier` to
 `start` translation ranges were 1,294–1,717 blocks for codec, 661–756 for SHA-256, 7,419–10,685 for
 TLS records, and 23,050–23,849 for TLS handshakes in the phase files. This spike did not prototype
 translation sharing.
 
 The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
-For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, and the
-threaded self-timed rows were excluded. SHA-256 and TLS-record rows remained real benchmark bodies.
-This is recorded so the result is not mistaken for a clean downstream CI run.
+For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, the threaded
+self-timed rows were excluded, and the driver's TLS selector omitted every `aws-lc-rs` row. It kept
+the 18 `rustls_records` rows for `graviola`, `rind`, and `ring`, plus three x25519 handshake groups.
+SHA-256 remained a real benchmark body. This is recorded so the result is not mistaken for a clean
+downstream CI run or complete TLS provider coverage.
 
 ### Zygote prototype
 
@@ -467,18 +472,18 @@ was timed once in the verify pass at 0.78 s for fixture, 2.27 s for codec, 1.52 
 | `swole` fixture | 20 | 0.781 s (0.768–0.822) | 0.345 s (0.338–0.360) | 0.289 s (0.265–0.328) | 0.178 s (0.175–0.370) |
 | `moq-json/codec` | 28 | 2.272 s (2.158–2.310) | 1.610 s (1.570–1.657) | 1.000 s (0.965–1.261) | 0.845 s (0.765–0.887) |
 | `rind` SHA-256 | 42 | 1.488 s (1.411–1.574) | 0.487 s (0.457–0.605) | 1.018 s (0.820–1.639) | 0.519 s (0.474–0.600) |
-| `rind` TLS records | 21 | 8.526 s (7.259–11.869) | 7.398 s (6.803–11.039) | 3.460 s (3.434–3.565) | 3.307 s (3.278–3.417) |
+| `rind` TLS records and handshakes | 21 | 8.526 s (7.259–11.869) | 7.398 s (6.803–11.039) | 3.460 s (3.434–3.565) | 3.307 s (3.278–3.417) |
 
-Peak RSS in the same samples was 25,122 / 21,476 / 20,256 KiB for fixture, 44,216 / 22,120 /
+Peak RSS from the phase runs and zygote samples was 26,700 / 21,476 / 20,256 KiB for fixture, 44,216 / 22,120 /
 37,280 KiB for codec, 28,624 / 21,752 / 22,612 KiB for SHA-256, and 185,812 / 22,180 /
 180,184 KiB for TLS, listed as fork-off / fork-on parent / fork-on child. The child copy does not
 add a large peak over the fork-off worker on these cases. TLS remains memory-heavy because its setup
 allocates the cryptographic state in every child.
 
-The raw SwoleSim dump digests matched every one of 118 single-threaded cases in fixture, codec,
-SHA-256, and TLS, plus the long table. The controlled metric rows matched all 13 events, heap totals,
+The raw SwoleSim dump digests matched every one of 118 single-threaded cases in fixture, codec, `kio`
+channel, SHA-256, and TLS, plus the long table. The controlled metric rows matched all 13 events, heap totals,
 allocation sites, functions, and callers. Reverse-order and every-other-case subsets matched, and
-the fingerprint stayed `f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d603316b7ac5a`.
+the SHA-256 digest of the reported fingerprint stayed `f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d603316b7ac5a`.
 
 Threaded rows are deliberately excluded from that exactness claim. A baseline fixture `handed` metric
 row changed across baseline runs, and `kio`'s `channel_create_parallel` differed between the first
@@ -495,12 +500,14 @@ assuming that every environment rewrite is ignored.
 The private cache copy is a workable prototype design. It copies both used translator arenas into a
 fresh memfd mapping before a child runs, so later links and flushes remain private. The remaining
 blockers are lifecycle proof and unsupported workloads. The prototype exercised a self-modifying JIT,
-a guest `fork`, and a guest `execve` setup body with matching metric rows. The edge controls matched
-v5, while `--program` was exercised only on the non-zygote path. The zygote path did not prove a
-multithreaded child that creates more threads after the barrier.
+a guest `fork`, and a guest `execve` setup body with matching metric rows. The `spawned[10000]` and
+`spawned[100000]` fixture rows also matched after creating a thread in the measured call. The edge
+controls matched v5, while `--program` was exercised only on the non-zygote path. Scheduler-dependent
+threaded rows such as `kio`'s `channel_create_parallel` remain unproven.
 
 The current protocol has no request for a pre-case barrier or child selection. The v4 experiment
-added that request and matched v3 fixture dumps. Six alternating fixture samples measured the v4
+added that request and matched v3 fixture dumps. Its public metric-row digest differed from v3 for
+all 20 fixture cases, while the raw dumps matched. Six alternating fixture samples measured the v4
 build fork off at 1.051 s (0.904–1.421) and the same build forking at its explicit v4 request at
 0.622 s (0.364–1.059), with large cold-start spread. Those samples compare fork off and fork on
 within v4. They do not time the v4 barrier against SwoleSim-side interception. Interception remains
@@ -521,8 +528,9 @@ events.
 | MRU-2 lookup (`mru`) | 8.168 s (8.030–8.296) | 1.271 s | 150,708 KiB |
 
 The long-row wall ranges overlap and the `Sim::enter` result is not stable enough to ship. The
-fixture's five alternating pairs were byte-identical and showed no speedup. MRU-2 gave a small 1.4%
-wall-median and 4% `sim_ns` reduction, while deferred totals were neutral. The gain is too small for a
+fixture output matched across the recorded variants, but paired fixture timing samples were not
+archived. MRU-2 gave a small 1.4% wall-median and 4% `sim_ns` reduction, while deferred totals were
+neutral. The gain is too small for a
 trace-walk production change from this spike.
 
 ### Reproduction notes
