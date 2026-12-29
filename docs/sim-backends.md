@@ -1,7 +1,7 @@
 # `sim` backends
 
 `sim` counted under stock Valgrind Callgrind until SwoleSim, the production successor of the
-first spike below, replaced it. Two measured spikes asked whether something else could count
+first spike below, replaced it. Three measured spikes asked whether something else could count
 faster while keeping exact repeatability, the cache and branch simulation, and
 per-function attribution:
 
@@ -13,6 +13,9 @@ per-function attribution:
   [production risks](#production-risks).
 - **QEMU TCG and DynamoRIO (2026-11-29): no-go.** Neither reaches 3 times Callgrind's speed on the
   processes `sim` runs, and both count at addresses the host kernel picks.
+- **SwoleSim zygote and trace walk (2026-12-28): no-go for production in this spike.** The zygote
+  prototype helped on serial multi-case runs, but threaded repeatability, selector bookkeeping, and
+  scaling beyond the measured `--jobs 4` need more proof. The default job count was not measured.
 
 ## SwoleSim (2026-12-06)
 
@@ -406,3 +409,134 @@ The prototype plugins and the scripts that drove these runs are kept out of the 
 [`spike/fast-sim` tag](https://github.com/kixel-ai/swole/tree/spike/fast-sim/docs/sim-backends).
 `setup.sh` there pins the nixpkgs revision measured, builds the plugins, and lays out what the
 others expect.
+
+## SwoleSim zygote and trace-walk spike (2026-12-28)
+
+**Verdict: no-go for production in this spike.** A pre-case fork prototype reused translated code and
+cut serial wall time by 2.3x on the 20-case fixture and 3.1x on 42 SHA-256 cases. At four jobs the
+same medians were 1.6x and 2.0x. Codec and TLS improved less, threaded rows moved with their normal
+scheduler variation, and the prototype did not prove arbitrary selector environments. The trace-walk
+shortcuts gave no supported end-to-end win. The measurements justify keeping the idea available for a
+future SwoleSim extraction, while this branch ships no production rewrite or protocol change.
+
+### Measurement setup
+
+The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux. Serial fixture,
+codec, SHA-256, and TLS commands used CPU 4. Serial v4, barrier, trace-variant, and long-table runs
+used CPU 8. Only the four-job v4 runs used CPUs 8–11, while the regular four-job comparisons used
+CPUs 4–7. `moq` at
+`014fee96eb678bdff2597b5924327f89083c2123` and
+`rind` at `27bc3d0ce5063344cece2753670a0ae78a2d794e` were archived and built against this checkout's
+`swole` harness. The runner's regular fixed launch layout and guest CPUID policy stayed enabled. The
+worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrier`), the harness's
+`SWOLE_SETUP` request (`setup`), the first counted block (`start`), the end of the measured call
+(`stop`), and report completion (`done`). Translated-block counts are cumulative for that worker.
+
+| suite and rows | barrier wall, blocks | setup wall, blocks | start wall, blocks | stop wall, blocks | done wall, blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `moq-json/codec`, 28 | 37.4 ms, 3,396 | 46.9 ms, 4,792 | 57.4 ms, 4,947 | 61.8 ms, 5,240 | 65.4 ms, 5,668 |
+| `rind` SHA-256, 42 | 22.6 ms, 3,379 | 24.4 ms, 3,939 | 25.0 ms, 4,070 | 26.6 ms, 4,112 | 28.0 ms, 4,558 |
+| `rind` TLS records, 18 | 22.6 ms, 3,337 | 25.4 ms, 4,110 | 83.6 ms, 12,731 | 87.9 ms, 13,212 | 90.3 ms, 13,780 |
+| `rind` TLS handshakes, 3 | 23.2 ms, 3,337 | 1,112.1 ms, 24,495 | 1,138.5 ms, 26,735 | 1,191.4 ms, 33,010 | 1,194.8 ms, 33,458 |
+
+These are medians across five phase runs. The three TLS handshake rows spend about 3.3 s per worker
+run before the `setup` stamp, and translate about 21,200 blocks in that interval. The 18 record rows
+spend about 1.0 s from `setup` to `start` and translate about 9,400 blocks after the barrier. Handshake
+setup therefore includes substantial retranslation and execution, but this probe did not separate
+those costs. Record-row translation is also a plausible sharing direction, not the only one. The
+measured call adds about 4 ms for records and 41 ms for handshakes at the median. The `barrier` to
+`start` translation ranges were 1,294–1,717 blocks for codec, 661–756 for SHA-256, 7,419–10,685 for
+TLS records, and 23,050–23,849 for TLS handshakes in the phase files. This spike did not prototype
+translation sharing.
+
+The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
+For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, the threaded
+self-timed rows were excluded, and the driver's TLS selector omitted every `aws-lc-rs` row. It kept
+the 18 `rustls_records` rows for `graviola`, `rind`, and `ring`, plus three x25519 handshake groups.
+SHA-256 remained a real benchmark body. This is recorded so the result is not mistaken for a clean
+downstream CI run or complete TLS provider coverage.
+
+### Zygote prototype
+
+The prototype stopped a worker at the `SWOLE_BENCH` lookup, forked children, reset the trace buffer,
+host thread id, code-cache mapping, and report path, then copied the used translated cache into each
+child's private mapping. Guest PID, clock, RNG, and heap state were inherited from the barrier. The
+parent stayed at the barrier while children ran cases in serial or in parallel. The driver compared
+the prototype with forking off and on six times in alternating order after the builds were warm.
+
+The `fork off` rows below are the prototype binary with interception disabled. The shipped v5 control
+was timed once in the verify pass at 0.78 s for fixture, 2.27 s for codec, 1.52 s for SHA-256,
+7.77 s for TLS, and 8.20 s for the long table row.
+
+| workload | rows | fork off, `--jobs 1` | fork on, `--jobs 1` | fork off, `--jobs 4` | fork on, `--jobs 4` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `swole` fixture | 20 | 0.781 s (0.768–0.822) | 0.345 s (0.338–0.360) | 0.289 s (0.265–0.328) | 0.178 s (0.175–0.370) |
+| `moq-json/codec` | 28 | 2.272 s (2.158–2.310) | 1.610 s (1.570–1.657) | 1.000 s (0.965–1.261) | 0.845 s (0.765–0.887) |
+| `rind` SHA-256 | 42 | 1.488 s (1.411–1.574) | 0.487 s (0.457–0.605) | 1.018 s (0.820–1.639) | 0.519 s (0.474–0.600) |
+| `rind` TLS records and handshakes | 21 | 8.526 s (7.259–11.869) | 7.398 s (6.803–11.039) | 3.460 s (3.434–3.565) | 3.307 s (3.278–3.417) |
+
+Peak RSS from the phase runs and zygote samples was 26,700 / 21,476 / 20,256 KiB for fixture, 44,216 / 22,120 /
+37,280 KiB for codec, 28,624 / 21,752 / 22,612 KiB for SHA-256, and 185,812 / 22,180 /
+180,184 KiB for TLS, listed as fork-off / fork-on parent / fork-on child. The child copy does not
+add a large peak over the fork-off worker on these cases. TLS remains memory-heavy because its setup
+allocates the cryptographic state in every child.
+
+The raw SwoleSim dump digests matched every one of 118 single-threaded cases in fixture, codec, `kio`
+channel, SHA-256, and TLS, plus the long table. The controlled metric rows matched all 13 events, heap totals,
+allocation sites, functions, and callers. Reverse-order and every-other-case subsets matched, and
+the SHA-256 digest of the reported fingerprint stayed `f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d603316b7ac5a`.
+
+Threaded rows are deliberately excluded from that exactness claim. A baseline fixture `handed` metric
+row changed across baseline runs, and `kio`'s `channel_create_parallel` differed between the first
+baseline and fork comparison, 5,202,886 versus 5,202,847 instructions. Baseline repeats moved from
+5,202,882 to 5,202,841, while the two fork repeats were 5,202,811 and 5,202,829. The few samples
+do not tell whether that lower fork range is a fork effect. All counts are labeled as scheduler-dependent
+by the harness and do not prove a zygote mismatch or a zygote match.
+One early standalone fixture comparison also changed the report `env` hash after the prototype
+rewrote the selector slot. A production implementation must preserve selector bookkeeping instead of
+assuming that every environment rewrite is ignored.
+
+### Zygote design review
+
+The private cache copy is a workable prototype design. It copies both used translator arenas into a
+fresh memfd mapping before a child runs, so later links and flushes remain private. The remaining
+blockers are lifecycle proof and unsupported workloads. The prototype exercised a self-modifying JIT,
+a guest `fork`, and a guest `execve` setup body with matching metric rows. The `spawned[10000]` and
+`spawned[100000]` fixture rows also matched after creating a thread in the measured call. The edge
+controls matched v5, while `--program` was exercised only on the non-zygote path. Scheduler-dependent
+threaded rows such as `kio`'s `channel_create_parallel` remain unproven.
+
+The current protocol has no request for a pre-case barrier or child selection. The v4 experiment
+added that request and matched v3 fixture dumps. Its public metric-row digest differed from v3 for
+all 20 fixture cases, while the raw dumps matched. Six alternating fixture samples measured the v4
+build fork off at 1.051 s (0.904–1.421) and the same build forking at its explicit v4 request at
+0.622 s (0.364–1.059), with large cold-start spread. Those samples compare fork off and fork on
+within v4. They do not time the v4 barrier against SwoleSim-side interception. Interception remains
+the preferred follow-up shape because it avoids a wire change, not because this spike established a
+direct speed comparison. This spike makes no wire change.
+
+### Trace-walk fast path
+
+Three local variants were compared with the unmodified runner on the long
+`moq-json` table case, six alternating rounds each. All variants preserved the report and all 13
+events.
+
+| variant | wall median and range | counted-call `sim_ns` median | peak RSS |
+| --- | ---: | ---: | ---: |
+| baseline | 8.286 s (8.088–10.087) | 1.329 s | 150,676 KiB |
+| skip `Sim::enter` | 8.105 s (8.036–11.722) | 1.196 s | 150,724 KiB |
+| deferred totals (`pack`) | 8.277 s (8.155–8.498) | 1.323 s | 150,480 KiB |
+| MRU-2 lookup (`mru`) | 8.168 s (8.030–8.296) | 1.271 s | 150,708 KiB |
+
+The long-row wall ranges overlap and the `Sim::enter` result is not stable enough to ship. The
+fixture output matched across the recorded variants, but paired fixture timing samples were not
+archived. MRU-2 gave a small 1.4% wall-median and 4% `sim_ns` reduction, while deferred totals were
+neutral. The gain is too small for a
+trace-walk production change from this spike.
+
+### Reproduction notes
+
+The complete throwaway source patch, compatibility patch, driver, edge-case controls, and JSONL
+samples are kept at the [`spike/swolesim-zygote` tag](https://github.com/kixel-ai/swole/tree/spike/swolesim-zygote/docs/sim-backends/zygote).
+The tag's `README.md`, `setup.sh`, and `measure.sh` describe the pinned downstream commits and
+commands. No production code, protocol change, or `#[bench]` API change is retained in this branch.

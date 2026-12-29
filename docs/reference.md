@@ -1811,7 +1811,8 @@ or io_uring support records one `swole check` finds; a `swole test --ignored` re
 
 Historical spikes and measurements that settled major design choices:
 
-- [sim-backends.md](sim-backends.md): SwoleSim vs. Valgrind Callgrind, QEMU TCG, and DynamoRIO.
+- [sim-backends.md](sim-backends.md): SwoleSim vs. Valgrind Callgrind, QEMU TCG, and DynamoRIO, plus
+  the zygote fork-server and trace-walk spike.
 - [native-inspect.md](native-inspect.md): Intel PEBS and AMD IBS op sampling and latency weighting for `swole inspect --native` (with fixture [amd-ibs-boundary.rs](amd-ibs-boundary.rs)).
 - [release-ledger.md](release-ledger.md): evaluation of release-range attribution and why a standalone ledger command was dropped.
 - [bench-execution-spike.md](bench-execution-spike.md): measured launch and counter experiments for native `bench`.
