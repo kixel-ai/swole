@@ -1264,16 +1264,33 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 			rustflags,
 		});
 	}
-	// Every target lists its benchmarks at once, each only evaluating their args.
+	// Every target lists its benchmarks at once, each only evaluating their args. Keep the
+	// native listing pool bounded because large workspaces and parallel agents share the host.
+	let workers = std::thread::available_parallelism()
+		.map_or(1, usize::from)
+		.min(targets.len());
+	let next = std::sync::atomic::AtomicUsize::new(0);
 	let listed = std::thread::scope(|scope| {
-		let handles: Vec<_> = targets
-			.iter()
-			.map(|(target, launch)| scope.spawn(|| list(target, launch)))
+		let handles: Vec<_> = (0..workers)
+			.map(|_| {
+				scope.spawn(|| {
+					let mut listed = Vec::new();
+					loop {
+						let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+						let Some((target, launch)) = targets.get(i) else {
+							break listed;
+						};
+						listed.push((i, list(target, launch)));
+					}
+				})
+			})
 			.collect();
-		handles
+		let mut listed: Vec<_> = handles
 			.into_iter()
-			.map(|h| h.join().expect("a listing thread panicked"))
-			.collect::<Vec<_>>()
+			.flat_map(|h| h.join().expect("a listing thread panicked"))
+			.collect();
+		listed.sort_by_key(|(i, _)| *i);
+		listed.into_iter().map(|(_, listed)| listed).collect::<Vec<_>>()
 	});
 	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();

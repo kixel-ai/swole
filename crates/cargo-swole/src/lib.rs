@@ -145,6 +145,22 @@ const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs: swole
 #[doc(hidden)]
 pub fn main() -> ExitCode {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::GRANTED)) {
+		let helper = match perf::helper() {
+			Ok(helper) => helper,
+			Err(err) => {
+				eprintln!("swole: {err}");
+				return ExitCode::FAILURE;
+			}
+		};
+		let mut worker = Command::new(helper);
+		worker.arg(swolesim::WORKER).env_clear();
+		use std::os::unix::process::CommandExt as _;
+		let err = worker.exec();
+		eprintln!("swole: cannot exec SwoleSim worker: {err}");
+		return ExitCode::FAILURE;
+	}
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
 		return match swolesim::worker() {
 			Ok(()) => ExitCode::SUCCESS,

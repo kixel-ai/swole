@@ -148,3 +148,16 @@ fn every_hidden_feature_is_named() {
 		}
 	}
 }
+
+#[test]
+fn mbx_worker_reserves_one_cpu() {
+	let command = worker_command(Path::new("/bin/swole"), Some(Path::new("/bin/mbx")));
+	let args: Vec<_> = command
+		.get_args()
+		.map(|arg| arg.to_string_lossy().into_owned())
+		.collect();
+	assert_eq!(
+		args,
+		vec!["reserve", "--cpus", "1", "--", "/bin/swole", GRANTED, WORKER]
+	);
+}

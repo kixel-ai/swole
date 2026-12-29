@@ -791,18 +791,7 @@ fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], work: impl Fn(&T) -> R +
 /// mbx's path, when its scheduler paces test binaries and this process is not already inside a
 /// reservation of its, as `mbx reserve` marks what it runs with `MBX_SCHED_DISABLE`.
 fn mbx() -> Option<PathBuf> {
-	if std::env::var_os("MBX_SCHED_DISABLE").is_some() {
-		return None;
-	}
-	let mbx = crate::which("mbx")?;
-	let on = |key: &str| {
-		Command::new(&mbx)
-			.args(["settings", "get", key])
-			.stderr(Stdio::null())
-			.output()
-			.is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
-	};
-	(on("scheduler.enabled") && on("scheduler.tests")).then_some(mbx)
+	crate::mbx::tests()
 }
 
 /// A test binary a Cargo message reports built.
