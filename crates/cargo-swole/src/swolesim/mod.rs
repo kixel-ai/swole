@@ -44,6 +44,7 @@ use dispatch::Dbt;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
+pub(crate) const GRANTED: &str = "__swolesim-granted";
 pub(crate) const BACKEND: &str = "SwoleSim v5";
 pub(crate) const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP and per-lane gather v2";
@@ -394,6 +395,24 @@ struct Dump {
 	detail: Vec<(Name, Vec<Instr>)>,
 }
 
+fn worker_command(helper: &Path, mbx: Option<&Path>) -> Command {
+	let mut worker = if let Some(mbx) = mbx {
+		let mut command = Command::new(mbx);
+		command
+			.args(["reserve", "--cpus", "1", "--"])
+			.args([helper.as_os_str(), GRANTED.as_ref()]);
+		command
+	} else {
+		Command::new(helper)
+	};
+	worker.arg(WORKER);
+	if mbx.is_none() {
+		worker.env_clear();
+	}
+	worker.stdin(Stdio::piped());
+	worker
+}
+
 /// The worker's command and the launch it reads: the runner's own `staged` launch with the
 /// directory its images report to, or none when only listing.
 fn launch(
@@ -402,8 +421,8 @@ fn launch(
 	cpu: &str,
 	detail: bool,
 ) -> Result<(Command, Request), String> {
-	let mut worker = Command::new(crate::perf::helper()?);
-	worker.arg(WORKER).env_clear().stdin(Stdio::piped());
+	let helper = crate::perf::helper()?;
+	let mut worker = worker_command(&helper, crate::mbx::scheduler().as_deref());
 	if let Some(cwd) = command.get_current_dir() {
 		worker.current_dir(cwd);
 	}
@@ -468,7 +487,9 @@ fn run(
 	detail: bool,
 ) -> Result<std::process::Output, String> {
 	let (mut worker, request) = launch(command, staged, policy, detail)?;
-	crate::perf::pin_command(&mut worker, &[cpu]);
+	if crate::mbx::scheduler().is_none() {
+		crate::perf::pin_command(&mut worker, &[cpu]);
+	}
 	let mut child = crate::lifecycle::Child::spawn_grouped(worker.stdout(Stdio::piped()).stderr(Stdio::piped()))
 		.map_err(|e| format!("cannot start SwoleSim: {e}"))?;
 	let mut input = child.inner.stdin.take().expect("worker's launch pipe");
@@ -501,6 +522,8 @@ pub(crate) fn worker() -> Result<(), String> {
 		));
 	}
 	install_panic_hook();
+	let cpu = crate::sim_cpu()?;
+	crate::perf::pin(&[cpu]).map_err(|e| format!("cannot pin SwoleSim worker: {e}"))?;
 	// The runner's launch comes on stdin, an `execve`'s in the descriptor it names.
 	let packet = match std::env::args_os().nth(2) {
 		Some(fd) => process::passed(&fd)?,

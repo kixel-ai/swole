@@ -1709,7 +1709,9 @@ libtest also shuffles the tests within a batch, while stable libtest runs them b
 
 Where mbx's scheduler paces tests (its `scheduler.enabled` and `scheduler.tests` settings are
 both `true`), each batch first waits on `mbx reserve --cpus 1` for a core of its, so tests share
-the host's cores with every other build and test mbx schedules.
+the host's cores with every other build and test mbx schedules. `sim`, `inspect`, and their
+SwoleSim relisting and profile passes use the same reservation whenever `scheduler.enabled` is `true`, regardless of
+`scheduler.tests`. `MBX_SCHED_DISABLE` disables both forms while inside an existing reservation.
 
 ### Dispatch
 

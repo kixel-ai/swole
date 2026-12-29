@@ -11,6 +11,37 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// The mbx executable whose scheduler is enabled, unless this process already runs inside a
+/// reservation.
+fn scheduler_with(disabled: bool, mbx: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+	if disabled {
+		return None;
+	}
+	let mbx = mbx?;
+	setting(Some(&mbx), "scheduler.enabled")
+		.is_some_and(|value| value == "true")
+		.then_some(mbx)
+}
+
+pub(crate) fn scheduler() -> Option<std::path::PathBuf> {
+	static SCHEDULER: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+	SCHEDULER
+		.get_or_init(|| scheduler_with(std::env::var_os("MBX_SCHED_DISABLE").is_some(), crate::which("mbx")))
+		.clone()
+}
+
+/// The mbx executable when its scheduler also paces test batches.
+fn tests_with(mbx: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+	let mbx = mbx?;
+	setting(Some(&mbx), "scheduler.tests")
+		.is_some_and(|value| value == "true")
+		.then_some(mbx)
+}
+
+pub(crate) fn tests() -> Option<std::path::PathBuf> {
+	tests_with(scheduler())
+}
+
 pub use mbx_cache_protocol::{ActionResult, Digest, TaskActionManifest};
 
 /// How long a connection may take: a peer that is offline never answers, and the cache is only
@@ -405,5 +436,43 @@ impl Remote {
 			}
 		}
 		Err(self.fail(&format!("kept changing a manifest under {MERGES} merges")))
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	fn mbx_script(name: &str, enabled: bool, tests: bool) -> std::path::PathBuf {
+		let path = std::env::temp_dir().join(format!("swole-mbx-{}-{name}", std::process::id()));
+		crate::script(
+			&path,
+			&format!(
+				"#!/bin/sh\ncase \"$3\" in scheduler.enabled) echo {enabled};; scheduler.tests) echo {tests};; esac\n"
+			),
+		);
+		path
+	}
+
+	#[test]
+	fn scheduler_uses_enabled_without_requiring_tests() {
+		let mbx = mbx_script("enabled", true, false);
+		assert_eq!(scheduler_with(false, Some(mbx.clone())), Some(mbx.clone()));
+		assert_eq!(tests_with(Some(mbx.clone())), None);
+		let _ = std::fs::remove_file(mbx);
+	}
+
+	#[test]
+	fn scheduler_disable_bypasses_enabled_setting() {
+		let mbx = mbx_script("disabled", true, true);
+		assert_eq!(scheduler_with(true, Some(mbx.clone())), None);
+		let _ = std::fs::remove_file(mbx);
+	}
+
+	#[test]
+	fn scheduler_tests_requires_enabled_scheduler() {
+		let mbx = mbx_script("tests", false, true);
+		assert_eq!(scheduler_with(false, Some(mbx.clone())), None);
+		let _ = std::fs::remove_file(mbx);
 	}
 }

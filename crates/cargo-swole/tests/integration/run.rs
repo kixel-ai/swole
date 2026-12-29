@@ -877,6 +877,64 @@ fn harness(args: &[&str]) -> Output {
 	target("fixture", args).output().unwrap()
 }
 
+#[test]
+fn sim_wraps_swolesim_workers_with_mbx_reserve() {
+	let dir = scratch("sim-mbx-stub");
+	let bin = dir.join("bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	let mbx = bin.join("mbx");
+	let log = dir.join("mbx.log");
+	common::script(
+		&mbx,
+		r#"#!/bin/sh
+printf '%s\n' "$*" >> "$SWOLE_MBX_LOG"
+if [ "$1" = settings ]; then
+  case "$3" in scheduler.enabled) echo true;; scheduler.tests) echo false;; esac
+  exit 0
+fi
+[ "$1" = reserve ] || exit 91
+shift 4
+export MBX_SCHED_DISABLE=1
+exec "$@"
+"#,
+	);
+	let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+	let paced_report = dir.join("paced.json");
+	let out = target(
+		"fixture",
+		&["sim", "--filter", "alone", "--report", paced_report.to_str().unwrap()],
+	)
+	.env("PATH", &path)
+	.env("SWOLE_MBX_LOG", &log)
+	.env_remove("MBX_SCHED_DISABLE")
+	.env_remove("RUSTC_WRAPPER")
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let log = std::fs::read_to_string(log).unwrap();
+	assert!(
+		log.lines().any(|line| line.starts_with("reserve --cpus 1 -- ")),
+		"{log}"
+	);
+	let bypass_report = dir.join("bypass.json");
+	let out = target(
+		"fixture",
+		&["sim", "--filter", "alone", "--report", bypass_report.to_str().unwrap()],
+	)
+	.env("MBX_SCHED_DISABLE", "1")
+	.env_remove("RUSTC_WRAPPER")
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let paced: serde_json::Value = serde_json::from_slice(&std::fs::read(paced_report).unwrap()).unwrap();
+	let bypass: serde_json::Value = serde_json::from_slice(&std::fs::read(bypass_report).unwrap()).unwrap();
+	assert_eq!(paced["fingerprint"], bypass["fingerprint"]);
+	assert_eq!(
+		paced["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"]["instructions"],
+		bypass["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"]["instructions"]
+	);
+}
+
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
 fn target(bench: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
