@@ -436,10 +436,10 @@ worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrie
 | `rind` TLS records, 21 | 22.8 ms, 3,337 | 25.7 ms, 4,110 | 84.9 ms, 12,800 | 89.1 ms, 13,235 | 91.5 ms, 13,803 |
 
 These are medians across five phase runs. TLS spends most of its time in setup and warmup between
-`setup` and `start`. The measured call adds about 4 ms at the median. The post-barrier translation
-before `start` was about 1,300 to 1,700 blocks for codec, 700 blocks for SHA-256, and 7,400 to
-11,500 blocks for TLS in the first phase pass. Sharing setup translations across cases is the more
-promising TLS direction, and this spike did not prototype it.
+`setup` and `start`. The measured call adds about 4 ms at the median. The `barrier` to `start`
+translation ranges were 1,294–1,717 blocks for codec, 661–756 for SHA-256, and 7,419–11,495 for
+TLS in the phase files. Sharing setup translations across cases is the more promising TLS direction,
+and this spike did not prototype it.
 
 The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
 For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, and the
@@ -476,10 +476,11 @@ SHA-256, and TLS, plus the long table. The controlled metric rows matched all 13
 allocation sites, functions, and callers. Reverse-order and every-other-case subsets matched, and
 the fingerprint stayed `f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d603316b7ac5a`.
 
-Threaded rows are deliberately excluded from that exactness claim. A baseline fixture `handed` row
-changed across baseline runs, and `kio`'s `channel_create_parallel` moved from 5,202,882 to 5,202,841
-instructions across two baseline runs. The forked runs moved in the same range. Those counts are
-labeled as scheduler-dependent by the harness and do not prove a zygote mismatch or a zygote match.
+Threaded rows are deliberately excluded from that exactness claim. A baseline fixture `handed` metric
+row changed across baseline runs, and `kio`'s `channel_create_parallel` differed between the first
+baseline and fork comparison, 5,202,886 versus 5,202,847 instructions. Baseline repeats moved from
+5,202,882 to 5,202,841, and fork repeats moved in the same range. Those counts are labeled as
+scheduler-dependent by the harness and do not prove a zygote mismatch or a zygote match.
 One early standalone fixture comparison also changed the report `env` hash after the prototype
 rewrote the selector slot. A production implementation must preserve selector bookkeeping instead of
 assuming that every environment rewrite is ignored.
@@ -489,9 +490,9 @@ assuming that every environment rewrite is ignored.
 The private cache copy is a workable prototype design. It copies both used translator arenas into a
 fresh memfd mapping before a child runs, so later links and flushes remain private. The remaining
 blockers are lifecycle proof and unsupported workloads. The prototype exercised a self-modifying JIT,
-a guest `fork`, and a guest `execve` setup body with matching metric rows. It did not run the zygote
-path through `--program`, and it did not prove a multithreaded child that creates more threads after
-the barrier.
+a guest `fork`, and a guest `execve` setup body with matching metric rows. The edge controls matched
+v5, while `--program` was exercised only on the non-zygote path. The zygote path did not prove a
+multithreaded child that creates more threads after the barrier.
 
 The current protocol has no request for a pre-case barrier or child selection. The v4 experiment
 added that request and matched v3 fixture dumps. Six alternating fixture samples measured v4 at
