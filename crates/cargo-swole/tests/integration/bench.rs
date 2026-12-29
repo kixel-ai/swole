@@ -527,14 +527,13 @@ fn distinguishes_process_layout_from_a_repeatable_change() {
 	std::fs::write(repo.join("slower"), []).unwrap();
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
-	let out = command
+	command
 		.args(["bench", "HEAD", "--report", "report.json"])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", dir.join("cache"))
 		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
+		.env("CARGO_NET_OFFLINE", "true");
+	let out = common::non_timing(command);
 	succeeded(&out);
 	let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 	let aa = &report["benchmarks"]["benches/spin.rs::aa"];
@@ -588,14 +587,13 @@ fn heavy_setup_pairs_reach_a_second_checkpoint() {
 	std::fs::write(repo.join("launches"), []).unwrap();
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
-	let out = command
+	command
 		.args(["bench", "HEAD", "--json"])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", dir.join("cache"))
 		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
+		.env("CARGO_NET_OFFLINE", "true");
+	let out = common::non_timing(command);
 	succeeded(&out);
 	let report: Value = serde_json::from_slice(&out.stdout).unwrap();
 	let change = &report["benchmarks"]["benches/spin.rs::heavy"]["change"];
@@ -1004,9 +1002,8 @@ fn times_a_selection_only_one_side_has() {
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap()
+			.env("CARGO_NET_OFFLINE", "true");
+		common::non_timing(command)
 	};
 
 	let out = time(&["-p", "a", "--package=b", "--bench", "x", "--bench=y"]);

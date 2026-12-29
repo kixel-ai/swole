@@ -129,16 +129,16 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 	git(&first, &["sparse-checkout", "set", "--cone", "rs"]);
 
 	let compare = |caller: &Path, args: &[&str], cargo: &[&str]| {
-		let out = swole(&dir)
+		let mut command = swole(&dir);
+		command
 			.current_dir(caller.join("rs"))
 			.env_remove("CARGO_TARGET_DIR")
 			.env_remove("CARGO_BUILD_TARGET_DIR")
 			.args(args)
 			.args(["HEAD", "--", "--manifest-path"])
 			.arg(caller.join("rs/Cargo.toml"))
-			.args(cargo)
-			.output()
-			.unwrap();
+			.args(cargo);
+		let out = common::non_timing(command);
 		assert!(
 			out.status.success(),
 			"{args:?}: {}",
@@ -187,7 +187,9 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 	// A compare started inside its own cache would force-checkout over the caller's changes.
 	let source = tree.join("rs/benches/loops.rs");
 	std::fs::write(&source, "unsaved").unwrap();
-	let out = swole(&dir).current_dir(tree).args(["bench", "HEAD"]).output().unwrap();
+	let mut command = swole(&dir);
+	command.current_dir(tree).args(["bench", "HEAD"]);
+	let out = common::non_timing(command);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		!out.status.success() && err.contains("inside the cached worktree"),
@@ -202,11 +204,9 @@ fn linked_worktrees_share_one_compare_checkout_and_target() {
 		&["worktree", "move", tree.to_str().unwrap(), moved.to_str().unwrap()],
 	);
 	std::os::unix::fs::symlink(&moved, tree).unwrap();
-	let out = swole(&dir)
-		.current_dir(&moved)
-		.args(["bench", "HEAD"])
-		.output()
-		.unwrap();
+	let mut command = swole(&dir);
+	command.current_dir(&moved).args(["bench", "HEAD"]);
+	let out = common::non_timing(command);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		!out.status.success() && err.contains("inside the cached worktree"),
