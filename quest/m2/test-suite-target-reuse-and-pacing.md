@@ -26,5 +26,4 @@ Implementation plan:
 ## Related
 
 - [Unblock swole-bench lock serialization](/quest/m2/bench-lock-and-test-isolation.md) - removes the remaining Linux integration test wall-clock bottleneck
-- [Parallelize lint, slim macOS CI Nix setup, and gate binaries workflow](/quest/m2/ci-and-workflow-speedup.md) - complementary build-profile and CI speedup
 - [Try and announce swole](/quest/m2/announce-swole.md) - stays unblocked
