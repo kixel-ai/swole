@@ -397,6 +397,8 @@ pub(crate) struct Store {
 	throttle: Mutex<Throttle>,
 	roots: Roots,
 	remote: OnceLock<Result<Option<Remote>, String>>,
+	#[cfg(test)]
+	on_sweep: Option<fn(&Store)>,
 }
 
 impl Store {
@@ -429,6 +431,8 @@ impl Store {
 			throttle: Mutex::default(),
 			roots,
 			remote,
+			#[cfg(test)]
+			on_sweep: None,
 		})
 	}
 
@@ -712,7 +716,12 @@ impl Store {
 		}
 		let manifest = merge(self.manifest(identity));
 		let bytes = serde_json::to_vec(&manifest).expect("a manifest serializes");
-		self.write(&self.dir.join("manifests").join(identity), &bytes);
+		let len = Self::write_raw(&self.dir.join("manifests").join(identity), &bytes);
+		// A sweep can read every manifest and result. Let other writers proceed before it starts.
+		drop(lock);
+		if let Some(len) = len {
+			self.after_write(len);
+		}
 	}
 
 	fn path(&self, sub: &str, digest: &Digest) -> PathBuf {
@@ -722,6 +731,14 @@ impl Store {
 	/// Writes `bytes` to `path` whole. The local cache is an optimization: a failed write loses
 	/// an entry, which costs a later run a miss.
 	fn write(&self, path: &Path, bytes: &[u8]) {
+		if let Some(len) = Self::write_raw(path, bytes) {
+			self.after_write(len);
+		}
+	}
+
+	/// Atomically writes `bytes` without doing any cache maintenance. Callers holding a lock can
+	/// release it before [`Self::after_write`] walks the store.
+	fn write_raw(path: &Path, bytes: &[u8]) -> Option<u64> {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
 		let tmp = path.with_extension(format!(
 			"tmp-{}-{}",
@@ -731,10 +748,9 @@ impl Store {
 		let written = std::fs::File::create(&tmp).and_then(|mut file| file.write_all(bytes));
 		if written.and_then(|()| std::fs::rename(&tmp, path)).is_err() {
 			let _ = std::fs::remove_file(&tmp);
-			return;
+			return None;
 		}
-		let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-		self.after_write(len);
+		Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 	}
 
 	/// Reads `path`, refreshing its time when a hit finds it stale, so a sweep keeps it.
@@ -798,6 +814,10 @@ impl Store {
 	/// Over the cap, evicts the least recently used manifests and results until the store holds
 	/// three quarters of it, and unlinks every blob none of the rest names. Fresh files stay.
 	fn sweep(&self) {
+		#[cfg(test)]
+		if let Some(check) = self.on_sweep {
+			check(self);
+		}
 		let list = |sub: &str| -> Vec<Found> {
 			let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else {
 				return Vec::new();

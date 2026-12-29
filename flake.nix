@@ -64,6 +64,11 @@
                 doCheck = false;
                 meta.mainProgram = "swole";
               };
+          ci-toolchain = pkgs.rust-bin.fromRustupToolchain {
+            inherit ((lib.importTOML ./rust-toolchain.toml).toolchain) channel;
+            profile = "minimal";
+            components = [ "clippy" ];
+          };
         in
         {
           # Every host times; only x86_64 Linux's counts, which the fingerprint reads CPUID for.
@@ -82,6 +87,12 @@
             yq-go
             tombi
           ];
+          devShells.ci = pkgs.mkShell {
+            packages = [
+              ci-toolchain
+              pkgs.just
+            ];
+          };
         };
     };
 }

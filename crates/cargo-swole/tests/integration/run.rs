@@ -5731,7 +5731,14 @@ fn swolesim_reactor() {
 	let manifest = repo.join("a/Cargo.toml");
 	let mut contents = std::fs::read_to_string(&manifest).unwrap();
 	contents.push_str(
-		"\n[dev-dependencies.tokio]\nversion = \"1\"\nfeatures = [\"full\"]\n[dev-dependencies.libc]\nversion = \"0.2\"\n",
+		r#"
+[dev-dependencies.tokio]
+version = "1"
+features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"]
+
+[dev-dependencies.libc]
+version = "0.2"
+"#,
 	);
 	std::fs::write(manifest, contents).unwrap();
 	std::fs::write(repo.join("a/benches/reactor.rs"), include_str!("run/reactor.rs")).unwrap();

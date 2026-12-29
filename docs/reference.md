@@ -19,40 +19,18 @@ Each mode also counts each harness benchmark's [heap allocations](#allocations),
 privilege: `sim` in the same SwoleSim pass as its counts, and `bench` in a pass of its own, where
 swole has an allocation interposer (not on Windows or aarch64 Linux).
 
-Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md).
-
-Use `#[bench(setup = make, each = prepare)]` to give each call a fresh input that can
-borrow from a setup built once. The harness passes the setup to `prepare` by mutable or
-shared reference, then measures the benchmark. With a borrowed input it drops the output
-and then the input after measurement, before preparing the next call. By value, the
-benchmark owns the input and any drop inside the benchmark counts. This per-call window
-applies to `sim`, the clock and hardware counters in `bench`, and both forms of `inspect`.
-A sample's process usage still covers all its steps. `each` requires `setup` and excludes
-`before`, `after` and `self_timed`.
-
-Use `#[bench(self_timed)]` for a benchmark that takes `swole::Iterations` last and returns
-the total `std::time::Duration` it timed. It may declare `args`, `setup`, `bytes` or `items`.
-The harness rejects incomplete iteration consumption on every call, including warm-up.
-`sim` rejects a zero duration in the counted call. `bench` rejects it in every sample it
-keeps, allowing calibration to grow a batch past one tick of the host clock.
-Reading `remaining()` or splitting the work with `split(workers)`
-consumes no indices. Workers must consume and drop their shares before the call returns.
-`sim` requests one iteration and counts the whole call, as do the allocation pass and
-the hardware counters over their respective calls. The report's `self_timed: true` and
-the note under the table describe this wider scope. A single-threaded `sim` count and
-its comparison remain exact. Only other threads running alongside it make it sampled.
-`inspect --native` refuses self-timed benchmarks because it cannot see their clock boundaries.
+Benchmarks are plain `#[bench]` functions written with [its harness](../crates/swole/README.md).
 
 Three crates:
 
-- [`swole`](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md), the harness a benchmark target puts in its `[dev-dependencies]`;
+- [`swole`](../crates/swole/README.md), the harness a benchmark target puts in its `[dev-dependencies]`;
 - `swole-macros`, its `#[bench]` attribute;
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
 # On x86_64 or aarch64 Linux with glibc, macOS, or x86_64 Windows with MSVC:
 cargo install --locked cargo-swole
-# Or install an attested prebuilt binary, from releases after 0.3.0:
+# Or install an attested prebuilt binary:
 cargo binstall cargo-swole
 # Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
 nix run github:kixel-ai/swole -- sim --out metrics.json
@@ -70,8 +48,8 @@ Run `swole --help` for the installed runner's commands, and `swole <command> --h
 the options that command takes, with examples. `swole --version` or `-V` prints the runner's version.
 
 ```text
-swole sim [<base>] [--filter <pattern>... | --benchmarks <file|->] [--allow-missing] [--out metrics.json] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
-swole bench [<base>] [<selectors>] [--filter <pattern>... | --benchmarks <file|->] [--out metrics.json] [--report <file>] [--json | --all-details] [-- <cargo bench args>]
+swole sim [<base>] [--filter <pattern>... | --benchmarks <file|->] [--allow-missing] [--out <file>] [--report <file>] [--json | --all-details] [--jobs <n>] [[--build <command>] --program <command>... | [<selectors>] [-- <cargo bench args>]]
+swole bench [<base>] [<selectors>] [--filter <pattern>... | --benchmarks <file|->] [--out <file>] [--report <file>] [--json | --all-details] [-- <cargo bench args>]
 swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]
 swole inspect [--json] --native <benchmark> [<selectors>] [-- <cargo bench args>]
 swole list [--json] [--filter <pattern>... | --benchmarks <file|->] [<selectors>] [-- <cargo bench args>]   # one name per line, none run
@@ -105,6 +83,17 @@ benchmarks.
 it, byte for byte, and takes no arguments.
 
 `cargo swole <command>` is the same as `swole <command>`.
+
+## Contents
+
+- **CLI & selection:** [Selecting benchmarks](#selecting-benchmarks)
+- **Simulated counts (`swole sim`):** [What it counts](#what-it-counts) · [Simulated cycles](#simulated-cycles) · [Randomness and the clock](#randomness-and-the-clock) · [Paths and the environment](#paths-and-the-environment) · [What a benchmark reads](#what-a-benchmark-reads) · [CPU features SwoleSim hides](#cpu-features-swolesim-hides)
+- **Native timing (`swole bench`) & host setup:** [Bench](#bench) · [Capabilities](#capabilities) ([Doctor](#doctor), [Privileges](#privileges))
+- **Comparisons & profiling:** [Compare](#compare) · [Inspect](#inspect)
+- **Shared measures & harness:** [Fingerprints](#fingerprints) · [Allocations](#allocations) · [Harness modes](#harness-modes) · [Throughput](#throughput) · [Recorded counts](#recorded-counts) · [Diagnostics](#diagnostics)
+- **Protocol & outputs:** [Wire protocol](#wire-protocol) · [Output](#output) ([List JSON](#list-json), [Inspect JSON](#inspect-json), [Markdown and metrics](#markdown-and-metrics), [Report JSON](#report-json))
+- **Workspace testing (`swole test` & `swole check`):** [Test](#test) ([Check](#check))
+- **Design records:** [Design records](#design-records)
 
 ## Selecting benchmarks
 
@@ -140,188 +129,11 @@ the full run. The [environment hash](#what-a-benchmark-reads) includes variables
 every compiled unit. A narrower build can therefore change the `env` and `build_variables`
 reported by `sim --report` and the environment note in a comparison.
 
-## Test
-
-`swole test` runs a Cargo workspace's stock libtest tests with no config file: it builds them in
-one Cargo build linted by Clippy, then runs each test binary's tests in parallel batches, one
-test at a time in each, so each test is bounded and a crash or hang names its test. It needs
-Unix process groups, so it runs on Linux and macOS and fails on Windows; [`swole check`](#check)
-builds the same way, without running anything, on all three. Each argument that is not an
-option is a filter, selecting the tests whose names contain one. Arguments after `--` go to
-Cargo, such as `-p moq-net` or `--target aarch64-linux-android`, never to the test binaries:
-swole refuses a second `--`, `--doc`, `--message-format`, and `--no-run`, which `swole check`
-is for.
-
-| option | default | what it does |
-|---|---|---|
-| `--timeout <dur>` | `60s` | how long each test, and each binary's start-up, may run, as `500ms`, `60s`, or `5m` |
-| `--jobs <n>` | every core | how many batches run at once |
-| `--no-fail-fast` | off | keep starting batches after a failure |
-| `--no-clippy` | off | build without `clippy-driver`'s lints |
-| `--allow-warnings` | off | let a build that warns run its tests |
-| `--no-sandbox` | off | use the host network, filesystem, and environment on native Linux |
-| `--real-time` | off | use the host clock and randomness, allowing sleeps and elapsed waits |
-| `--shuffle <seed>` | off | shuffle batch membership and dispatch order |
-| `--ignored` | off | run only the libtest tests marked `#[ignore]`, such as those needing hardware; a binary whose harness is not libtest's still runs whole |
-| `--no-cache` | off | neither replay nor record passing batches |
-
-`--timeout` bounds each test of a libtest binary, and each test of a libtest harness a test
-runs on the same stdout; a binary whose harness is not libtest's (`harness = false`) runs whole,
-as one test, under one bound. Listing a binary's tests gets at least 30 s, so a short
-`--timeout` does not fail a slow runner before any test runs. Nothing retries a failure into a
-pass, so a flaky test fails the run.
-
-### Build
-
-By default, `swole test` compiles tests, examples and benchmarks in one Cargo build and lints
-them with Clippy (`clippy-driver` as Cargo's workspace wrapper), so no separate `cargo clippy`
-compiles the workspace again. It observes Cargo's `required-features` and preserves library and
-binary `test = false` settings. When selected packages opt out of tests but still opt into
-benchmarks, benchmarks sharing a name are compiled only if every selected package defining that
-name has its required features enabled, including features on selected dependencies under their
-manifest aliases. The pre-build cache validates the workspace's target plan before replaying
-package records from that plan. Explicit target selectors after `--` replace the defaults.
-Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
-only if it declares `test = true`.
-
-The default build denies warnings. It sets
-`profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
-`profile.dev.build-override.debug` to false. On macOS, building for macOS, it also sets `profile.dev.split-debuginfo`
-and `profile.test.split-debuginfo` to `packed`: the default `unpacked` leaves the line tables in
-object files the binary names by path, which a build cache such as mbx remaps and does not
-restore, so backtraces lose their lines. The test profile inherits that build override
-unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
-files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
-defaults, including `profile.dev.debug` and `profile.dev.split-debuginfo` inherited by the test profile. Release and custom
-profiles keep their configured settings.
-
-### Batches
-
-Each binary lists its tests, then splits them into a batch for each of `--jobs`, or one a test
-when it has fewer; a binary whose passes the [test cache](#test-cache) keys always splits into
-32, so hosts of any core count key the same batches. Each batch takes every nth test, so a
-module of slow tests spreads across batches rather than filling one, and the batches take turns
-across binaries, so each binary starts early. A batch is one process running its tests by
-exact name with `--test-threads=1`; when a test crashes the process or runs past `--timeout`,
-that test fails and a new process runs the rest of the batch.
-
-A test that fails after other tests in its process reruns alone. It still fails, and says
-whether it passes alone, so a test before it left state that broke it, or fails alone too. A
-failing test whose output a later crash or hang lost takes its output from that run alone. A
-process that crashed or hung after each of its tests passed fails the batch, naming them.
-
-Once a binary exits, swole kills what is left of its process group and reads the rest of its
-output, however long a loaded host takes. A process that left the group, such as a daemon a test
-started, and still holds the binary's stdout or stderr open a second later fails the batch, or the
-listing, as output cut short: give such a process its own stdout and stderr.
-
-Each failure prints as its batch finishes, as `FAIL [<time>] <test>: <why>` with what the test
-printed, and the run ends with a line counting the tests that passed, failed, and were ignored.
-Libtest's own `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_TEST_SHUFFLE`, and
-`RUST_TEST_SHUFFLE_SEED` are removed from each batch's environment, since each would change what
-libtest prints. `--shuffle <seed>` reshuffles batch membership and dispatch order; nightly
-libtest also shuffles the tests within a batch, while stable libtest runs them by name.
-
-Where mbx's scheduler paces tests (its `scheduler.enabled` and `scheduler.tests` settings are
-both `true`), each batch first waits on `mbx reserve --cpus 1` for a core of its, so tests share
-the host's cores with every other build and test mbx schedules.
-
-### Dispatch
-
-By default, `swole test` starts batches from newly compiled or relinked binaries before
-batches from untouched binaries. Within each group the most recently written binaries go
-first. `--shuffle <seed>` randomizes dispatch order.
-
-After a failed batch, swole stops starting new batches and reports how many it skipped.
-Dispatched batches finish, including resuming after a crash or timeout, and their passing
-results can still populate the test cache. Use `--no-fail-fast` to run every batch.
-
-### Sandbox and clock
-
-A native Linux batch, one built for the host and run with no configured runner, runs in a
-sandbox unless `--no-sandbox`: new user, mount, network, and IPC namespaces, so it has a
-loopback of its own; a fresh writable `TMPDIR`; Cargo's test environment with every other
-variable removed but `RUST_BACKTRACE` and `RUST_LOG`; and private read-only mounts plus
-Landlock, which leave `TMPDIR` the only place it writes. `swole doctor`'s `test_sandbox` and `test_io_uring` checks
-say whether this host allows it, and how to grant it.
-
-Unless `--real-time`, a dynamically linked GNU x86_64 or aarch64 Linux test, or a native macOS
-test, and each program it launches that inherits the preload's variables and can load it (on
-macOS, one SIP does not strip `DYLD_INSERT_LIBRARIES` from), loads swole's test preload, which gives it a deterministic virtual clock and random
-source. A process that sleeps, arms a timer (on Linux), or waits on a timed wait until the
-timeout expires, including a library's background wait, aborts, so its test fails naming the
-call: a test paced by the host's clock passes or fails with the host's load. A wait that wakes
-before its timeout passes, so `#[tokio::test(start_paused = true)]` and loopback I/O under a
-safety `tokio::time::timeout` run cleanly. A native test the preload should load into but that
-never loaded it, such as a statically linked one or a macOS one signed with the hardened
-runtime, fails, naming the fix or `--real-time`.
-A batch on macOS gets the preload alone. A configured runner or a test on another host runs with
-its own environment, clock, and randomness.
-
-### Target runners
-
-Each binary runs as Cargo would run it: through the runner Cargo's configuration sets for its
-target (`target.<triple>.runner`, a `cfg()` runner, or `CARGO_TARGET_<TRIPLE>_RUNNER`), such as
-`xcrun simctl spawn`, Intel SDE, QEMU, `wasmtime`, or an `adb` wrapper, from its package's
-directory, with the environment Cargo gives it. A runner may run the binary elsewhere or strip
-the loader's variables, as `simctl spawn` does, so a binary a runner launches gets no sandbox or
-preload and is never cached.
-
-
-### Test cache
-
-A batch whose every test passed natively on Linux, in the sandbox, under the preload's clock and
-randomness, unshuffled, with no runner and no `--no-cache`, is
-recorded with the workspace files its processes read, and replays while those files hold what
-they held, and `RUST_LOG` what it held, from any checkout of the workspace. `RUST_BACKTRACE`,
-which prints only on a failure, never misses. A batch is keyed by the test binary's loaded ELF
-image, its exact tests, and how it runs, and its inputs are named relative to the
-workspace and the target directory, so another checkout of the same commit, at another path,
-finds the same passes; a binary that holds the checkout's path where it can read it at run
-time, as one built with `env!("CARGO_MANIFEST_DIR")`, replays only in that checkout, and the run
-names it. A batch whose processes read host files outside the workspace, its `TMPDIR`, and the
-host's immutable system paths, enumerate a directory raw, or launch a program the preload cannot
-follow fails, since the cache cannot key it. A cached build is recorded with the files and
-variables it read, so a run of the same request whose every package still reads the same and
-whose every batch replays skips Cargo too.
-
-The loaded ELF image's digest covers the ELF class, endianness, architecture, entry point, loader
-program headers, and `PT_LOAD` bytes, with the ELF header's section-table fields zeroed and
-`.note.gnu.build-id` excluded, so changes confined to non-loaded debug, symbol, or comment
-sections preserve the key. Content opens through `/proc/self/exe` and `/proc/thread-self/exe`
-track the executable of the process that made the call. A content open of the batch executable,
-including through its own path, records a `self:exe` dependency on that file's full contents. A
-batch with this dependency always misses pre-build replay. A link probe such as
-`std::env::current_exe()` adds no such dependency.
-
-The cache lives under `~/.cache/swole/test` (or `$XDG_CACHE_HOME/swole/test`), which keeps about 1 GiB, evicting the least
-recently used, and in mbx's remote cache when mbx's settings name one: `remote.url` (plain
-HTTP, as mbx-cache's local forwarder serves it), `remote.namespace`, `remote.token` or
-`remote.token_file`, and `remote.mode`, read through `mbx settings get` or, without mbx, its
-`MBX_REMOTE_*` variables. A host publishes passes to the remote only once `remote.trust_writes`
-is `true`. The remote is an optimization: once a request fails, swole says so once and runs on
-without it. The run says how many batches replayed.
-
-### Check
-
-`swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>...]`
-runs that same build, with `--no-run`, on Linux, macOS, and Windows: the same lints, targets,
-profile defaults, and, on native Linux without `--no-cache`, the same remap of the
-workspace's path. It runs no test, bench, or example, so a `swole test` after a check that ran Cargo,
-with the same options, compiles nothing. `swole test` remaps only when it caches, so check before a `swole test`
-with `--no-sandbox`, `--real-time`, `--shuffle`, or `--no-cache` with
-`swole check --no-cache`. It refuses what `swole test` refuses (`--doc` and `--message-format`) and arguments after a second `--`; `--no-run`
-is accepted and ignored. On native Linux it first looks up the pre-build cache read-only: when
-a `swole test` of the same request recorded a build whose every package still holds, it says so
-and exits without running Cargo, leaving `target/` as it is; `--no-cache` skips the lookup and
-builds. It never records a
-build itself, since a record names each binary's tests, which only `swole test` lists. The
-build's record keys only what moves the build, so a `swole test` with any `--timeout`, preload,
-or io_uring support records one `swole check` finds; a `swole test --ignored` records none.
-
 ## What it counts
 
-`swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
+### Build and discovery
+
+`swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](../crates/swole/README.md),
 as `bench` measures them. It builds them once, passing Cargo the selectors, such as
 `-p moq-net --bench varint`, and any arguments after `--`. Every mode builds with the same flags,
 so switching between them recompiles nothing. By default, swole passes
@@ -355,8 +167,7 @@ target, such as Criterion's, runs as its `main` does with no arguments and lists
 swole runs a harness target only when the `swole` it was built with, whose wire protocol its
 listing prints (`swole protocol <n>`), speaks swole's own, and the harness refuses a swole of any
 other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
-naming both protocols and which side to upgrade. Protocol 3 adds the `SWOLE_BENCH_FN` client
-request. A breaking change to the environment, stdout or client requests raises the protocol
+naming both protocols and which side to upgrade. A breaking change to the environment, stdout or client requests raises the protocol
 once between published releases. Releases that keep it pair freely. Then each benchmark runs alone in
 its own SwoleSim process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
@@ -376,6 +187,8 @@ for any other target, such as a `wasm32-unknown-unknown` runner on a native buil
 alone. Once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint reads from the
 environment, fails the run too, as does an argument for the targets after Cargo's own `--`, which
 the harness does not take. Choose benchmarks with `--filter` or `--benchmarks`.
+
+### External programs and boundaries
 
 Elsewhere, `sim` counts the programs `--program` names, each a shell command whose program brackets its
 benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
@@ -423,6 +236,8 @@ under instrumentation, zero, then measure. The heap stays shared: what an earlie
 freed moves where a later one's allocations land, and so can its counts, so an allocating
 benchmark repeats exactly only beside the same others in the same order.
 
+### Threads and sampling
+
 SwoleSim runs a process's guest threads one at a time, and which runs next depends on host
 timing. So a benchmark beside which another guest thread ran while it counted, which SwoleSim
 sees even when the thread is gone by the call's end, counts what that thread ran meanwhile, which
@@ -434,6 +249,8 @@ cache misses, branch mispredicts, and estimated cycles alike, in the tables and 
 A benchmark that ran alone counts once: under SwoleSim's [pinned inputs](#randomness-and-the-clock)
 it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
+
+### Kernel emulation boundary
 
 SwoleSim's kernel emulation is frozen to what Rust benchmarks need for compute, memory,
 allocation, and the reactor used by `moq`. This includes Tokio's `epoll`, `eventfd`, and
@@ -544,7 +361,7 @@ instructions, and two layouts or branch patterns that run the same instructions 
 
 SwoleSim places every guest mapping itself, so its misses repeat across hosts, where a QEMU TCG
 plugin or a DynamoRIO client would count at addresses the host kernel picks.
-[docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records
+[docs/sim-backends.md](sim-backends.md) records
 the spikes that chose it over Callgrind and those two.
 
 ### Hot functions
@@ -770,232 +587,6 @@ once both sides are counted, unless `--allow-missing`, which skips it with the s
 lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.
 `swole inspect` lists the same way, and fails on a name only the host lists.
 
-## Fingerprints
-
-Counts compare only within one environment. SwoleSim presents a CPU derived from the host's,
-and a binary that picks a path by CPU feature, such as glibc's string functions or Rust's
-runtime detection, counts differently on another; so can another SwoleSim, or another policy for
-the CPUID it presents, and glibc's tunables, which mask features under the same CPU, and another
-libc; so can another simulated cache or branch predictor, and another cycle model moves the
-estimated cycles; so can the rustflags the host gives the build, such as
-`-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, every
-CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
-mapped for the benchmark processes (by ELF build ID), the
-[simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
-counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
-is shown, the default workspace and Cargo registry remap scheme (independent of the host's
-paths), and the rustflags the environment or Cargo's configuration gave the build. Repeats of
-the default remaps before any other remap are omitted when they leave the same paths in effect.
-Where the flags set a `target-cpu` or `target-feature`, swole also includes what `rustc` resolves
-them to (the CPU `native` names and the target features enabled), since `rustc` reads the real CPU
-where SwoleSim's CPUID hides some of it, AVX-512 for one. A build given no rustflags has the
-label of the host alone, as does a program built outside swole with `--build`, since swole
-never sees its flags.
-
-Swole hashes these inputs into a label such as `x86_64-3059cd1d9e65`.
-The measure every count records names it, `instructions
-(x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
-a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
-a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
-`simulation`, `launch`, `cpus`, `memory`, `remaps`, the rustflags, and the guest's CPUID leaves. A measurement checks
-that its measuring processes loaded a single libc build, and prints the fingerprint for that
-build, which adds the build's rustflags, after counting.
-Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
-
-A native measure, `bench`'s time, follows the host's own CPU, and the
-counters it reads follow what the host lets swole count. So `bench` fingerprints the
-architecture, the CPU's model as `/proc/cpuinfo` or macOS's `machdep.cpu.brand_string` names
-it, how many CPUs the run may use, and the build's rustflags as above; on Linux, everything the [capability probe](#capabilities) finds:
-`kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON`, the PMUs the kernel lists, the
-core PMU and the counters it opens, the mapped libc
-image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
-leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
-routines; and the cpufreq governor of the
-[CPU](#cores) it times on, read and never set. `swole fingerprint bench`
-runs a standalone host probe using the runner's own libc and taking no bench lock, printing that probe's
-label on stdout and its inputs on stderr; when a workspace's benchmark targets load a different libc (such as a
-Nix-packaged runner running benchmarks built in a project dev shell), `bench`
-fingerprints the benchmark's mapped libc instead, and the governor it found, so look up a measurement series by the fingerprint printed by
-the run or recorded in `--out` / `--report`.
-
-SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the host's, less the
-[features it hides](#cpu-features-swolesim-hides), with the leaves that describe one core (its
-APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
-So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
-other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
-policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
-series.
-
-## Compare
-
-All checkouts linked to one Git repository share a single compare worktree under
-`~/.cache/swole` (or `$XDG_CACHE_HOME/swole`), keyed by Git's common directory.
-`sim` builds both sides there, while `bench` and `inspect` build only the base there.
-Cargo builds there share its top-level `target/` even for nested workspaces. A `sim` comparison
-honors `--target-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and Cargo's `build.target-dir`
-setting. Keep the cache outside both the main checkout and the one you run from so Cargo cannot
-inherit either one's `.cargo/config.toml`.
-
-`swole sim <base>` counts `<base>` and the working tree from the same relative directory
-in that worktree and prints a Markdown table of each benchmark's base, head, and change, the largest
-changes first, then the benchmarks one side has, then those that held, with the [likely
-cause](#diagnostics) beside each regression; then one of every other measure that moved: for
-`sim`, each [simulated event](#simulated-cycles) and the estimated cycles, whose change moves a
-benchmark as its instructions' does, the headline's change naming it (`+0.00%, cycles +4.26%`)
-whenever it moved. A
-sampled (`~`) value compares by its spread, never as one exact count: between two sampled values,
-the change says whether their spreads overlap (`within spread`) or not (`beyond spread`), and with
-one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
-benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the profiles SwoleSim already writes
-(the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
-marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
-both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
-[What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
-fails the run (a base on an unreleased Git revision between raises is not caught). One directory
-counts both sides, so a path the build compiles in, such as a panic's location, is the same in
-each and moves neither count. The worktree keeps build products for the next side and the
-next compare, so the head rebuilds only what differs from the base.
-It first snapshots the working tree as a commit on `HEAD`, through an index of its own, so the
-caller's index and stash stay as they were: every tracked file as it is on disk, staged or not,
-and every untracked one Git does not ignore. An ignored file the caller has, such as a local
-`.env`, is on neither side. An ignored one a build leaves in the worktree stays for the next
-side, but for a `Cargo.lock` the side's commit does not track, which is removed before each side
-builds, so each resolves its own dependencies. A submodule with uncommitted changes fails the run, since the snapshot holds
-only its commit. A clean working tree counts `HEAD` itself. It refuses two sides whose environment fingerprints differ (the host's); the rustflags a build was given label the series and may differ between sides, since a change to a repository's rustflags is what the comparison measures. A side
-with no benchmark at all, as a base before the first, counts as none. An
-absolute `--manifest-path` in the repository counts the same manifest in the base's worktree,
-and one outside it is refused, since both sides would count it.
-A change may add or remove a package or benchmark target, so each side builds only the `-p`
-(`--package`) and `--bench` selectors its own revision has, from its `cargo metadata` after its
-checkout, leaving out each `--features` none of the packages it builds declares, or, as
-`package/feature`, that neither such a package nor the dependency of one it names declares
-(as Cargo's own metadata lists features, a renamed or `dep:`-suppressed one included), and
-prints each it left out; a `--bench` is looked for among the packages
-Cargo builds, every member `--workspace` does not `--exclude`, which overrides `-p`, else those
-`-p` selects, else the default ones, and is left out, saying why, when the features the side keeps,
-its defaults, and `--all-features` leave some of its `required-features` off and no row
-`cargo tree` roots its package at, which holds what other members' dependencies unify into it,
-has all of those, so a target a head adds with the feature it requires counts as added. It is kept
-when every row has them all, and also, saying swole cannot tell, when only some rows do (`cargo
-tree` roots a package a build script or proc macro also uses again for that host build, without
-saying which row is which) or one is a `dependency/feature`, which the rows do not list, leaving
-Cargo to decide. A name whose targets in two packages are one on and one
-off fails, asking for one `-p`, unless beside `--benches` or `--all-targets`, where Cargo builds
-those it can. A side left with none of the packages, or under
-`--workspace` none `--exclude` leaves, or none of the targets, unless beside `--benches` or
-`--all-targets`, or without the directory compare runs from or the manifest `--manifest-path`
-names, counts none, and its benchmarks read as added or removed. A selector neither side has
-fails, as does one compare cannot resolve by name alone, such as `name@1.0` or a glob, and a
-`--features package/feature` under Cargo's resolver 1, which also applies it to the current
-package.
-The cached worktree checks out every tracked file even if its first caller uses sparse checkout.
-Another comparison of the same repository names the lock beside the worktree and waits until
-this one has counted both sides.
-
-## Capabilities
-
-`bench` probes once, before anything builds, what the host lets swole count, and
-print it: `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON` (or `CAP_SYS_ADMIN`),
-the PMUs under `/sys/bus/event_source/devices`, the core PMU, and the counters it found. The probe
-opens each counter as a job will, on a thread pinned to the PMU's CPUs, with swole's own
-privileges, so what it finds is what each job gets; the native [fingerprint](#fingerprints) holds
-all of it.
-
-- With `perf_event_paranoid` at most 2, or `CAP_PERFMON`: perf's generic hardware events
-  `instructions`, `cycles`, `branches`, `branch-misses`, and `cache-misses` (which the PMU maps
-  to its last-level, or on AMD its L2, cache misses), each counted in user space alone (`:u`),
-  and the instructions a cycle and [ratios](#diagnostics) they derive. A PMU that lacks one of
-  them counts the rest. The harness starts and stops them with `prctl` around its counted
-  sample, as its clock brackets it, so a count holds only the few dozen user-space instructions
-  either side of those system calls, once a sample, or once a call where the clock brackets each
-  call alone.
-- No counters on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, or
-  without a PMU: `bench` times by wall clock with rusage alone, saying why.
-- No counters on x86_64 Windows, which swole counts no hardware counter on: `bench` times by
-  wall clock with process usage alone.
-
-A PMU holds only so many counters at once, and the kernel shares more among them by turns,
-scaling each up by a guess. swole never lets it: a job opens every counter in one group, which
-the PMU counts whole or not at all, and the probe checks the PMU schedules that group, leaving
-`bench` timing by wall clock alone, saying why, when it cannot, as when the NMI watchdog or
-another perf session holds its counters. A
-counter some other user of the PMU still crowded out during a count fails the run.
-
-### Doctor
-
-`swole doctor` reports every optional capability this host gives swole, with the probes the runs
-themselves use, and changes nothing: it takes no bench lock, writes no cache, and
-builds or runs no benchmark. It names the executable it probed and, on Linux, whether that holds `CAP_PERFMON`,
-and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
-Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
-hardware or kernel lacks it), or `indeterminate` (a probe it needs could not
-run), and each that is not available says what it would unlock and the commands that grant it:
-`sysctl`, `setcap` or a NixOS wrapper, `ulimit -s`,
-or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
-test sandbox through the executable batches run through, whose confinement decides it.
-
-| check | for | probes |
-| --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
-| `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
-| `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
-| `tmp_exec` | `sim` | an executable `/tmp` |
-| `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
-| `test_io_uring` | `test` | an io_uring inside the sandbox |
-
-`--json` prints the same as one object: `schema_version` (4), `executable` (`path`, `cap_perfmon`,
-and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
-its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
-missing, and fails only when a probe itself errs.
-
-A `sim` or `bench` run that a capability the host could grant limits (one `denied` or
-`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run
-(bench_counters denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
-the same object without `executable`, with doctor's `schema_version`, whose `degraded` lists every check not available.
-
-### Privileges
-
-On a host whose `perf_event_paranoid` is above 2, as some distributions set it, or to sample
-with `inspect --native`, grant `CAP_PERFMON` to swole alone, so it counts while every benchmark
-target runs as an ordinary program: swole opens each job's counters before the target `exec`s, which drops the capability, and clears
-the ambient capabilities a wrapper may have raised, so no target inherits it. Anyone who can
-run the granted binary can count what swole launches.
-
-```bash
-sudo setcap cap_perfmon=ep "$(command -v swole)"   # a cargo-installed binary
-```
-
-[`swole inspect --native`](#inspect) needs `perf_event_paranoid` at most 0 or `CAP_PERFMON` to
-sample, and fails rather than run without it.
-
-On NixOS, a wrapper holds the capability, since the store is read-only:
-
-```nix
-security.wrappers.swole = {
-  source = "${swole}/bin/swole";   # swole = github:kixel-ai/swole's packages.<system>.default
-  capabilities = "cap_perfmon+ep";
-  owner = "root";
-  group = "root";
-};
-```
-
-`cargo swole` runs `cargo-swole` from `PATH`, which holds no capability: run `swole` instead.
-A `swole` given the capability itself runs its helpers through the `cargo-swole` installed beside
-it, since glibc strips the launch's `LD_LIBRARY_PATH` from a program that holds capabilities,
-and no benchmark should inherit them.
-
-On Windows, swole needs no privilege and counts no hardware counter, so it never asks for
-elevation. It drops none either: an elevated swole builds and runs both revisions' build scripts
-and benchmarks elevated, as `cargo bench` would, so run it from an unelevated terminal.
-
-glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
-`GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
-everything it runs never see them. A count's fingerprint reads the environment swole sees, so it
-records the tunables as unset.
-
 ## Bench
 
 `swole bench` builds the workspace's benchmark targets as a count does, then times each
@@ -1183,6 +774,310 @@ the run says unless the kernel excludes the CPU from scheduler load balancing (`
 never changes a cpufreq policy: the run reads the governor its CPU times under, which enters the
 [fingerprint](#fingerprints), so times under two governors never share a series.
 
+## Capabilities
+
+`bench` probes once, before anything builds, what the host lets swole count, and
+print it: `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON` (or `CAP_SYS_ADMIN`),
+the PMUs under `/sys/bus/event_source/devices`, the core PMU, and the counters it found. The probe
+opens each counter as a job will, on a thread pinned to the PMU's CPUs, with swole's own
+privileges, so what it finds is what each job gets; the native [fingerprint](#fingerprints) holds
+all of it.
+
+- With `perf_event_paranoid` at most 2, or `CAP_PERFMON`: perf's generic hardware events
+  `instructions`, `cycles`, `branches`, `branch-misses`, and `cache-misses` (which the PMU maps
+  to its last-level, or on AMD its L2, cache misses), each counted in user space alone (`:u`),
+  and the instructions a cycle and [ratios](#diagnostics) they derive. A PMU that lacks one of
+  them counts the rest. The harness starts and stops them with `prctl` around its counted
+  sample, as its clock brackets it, so a count holds only the few dozen user-space instructions
+  either side of those system calls, once a sample, or once a call where the clock brackets each
+  call alone.
+- No counters on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, or
+  without a PMU: `bench` times by wall clock with rusage alone, saying why.
+- No counters on x86_64 Windows, which swole counts no hardware counter on: `bench` times by
+  wall clock with process usage alone.
+
+A PMU holds only so many counters at once, and the kernel shares more among them by turns,
+scaling each up by a guess. swole never lets it: a job opens every counter in one group, which
+the PMU counts whole or not at all, and the probe checks the PMU schedules that group, leaving
+`bench` timing by wall clock alone, saying why, when it cannot, as when the NMI watchdog or
+another perf session holds its counters. A
+counter some other user of the PMU still crowded out during a count fails the run.
+
+### Doctor
+
+`swole doctor` reports every optional capability this host gives swole, with the probes the runs
+themselves use, and changes nothing: it takes no bench lock, writes no cache, and
+builds or runs no benchmark. It names the executable it probed and, on Linux, whether that holds `CAP_PERFMON`,
+and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
+hardware or kernel lacks it), or `indeterminate` (a probe it needs could not
+run), and each that is not available says what it would unlock and the commands that grant it:
+`sysctl`, `setcap` or a NixOS wrapper, `ulimit -s`,
+or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
+test sandbox through the executable batches run through, whose confinement decides it.
+
+| check | for | probes |
+| --- | --- | --- |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
+| `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
+| `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
+| `tmp_exec` | `sim` | an executable `/tmp` |
+| `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
+| `test_io_uring` | `test` | an io_uring inside the sandbox |
+
+`--json` prints the same as one object: `schema_version` (4), `executable` (`path`, `cap_perfmon`,
+and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
+missing, and fails only when a probe itself errs.
+
+A `sim` or `bench` run that a capability the host could grant limits (one `denied` or
+`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run
+(bench_counters denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
+the same object without `executable`, with doctor's `schema_version`, whose `degraded` lists every check not available.
+
+### Privileges
+
+On a host whose `perf_event_paranoid` is above 2, as some distributions set it, or to sample
+with `inspect --native`, grant `CAP_PERFMON` to swole alone, so it counts while every benchmark
+target runs as an ordinary program: swole opens each job's counters before the target `exec`s, which drops the capability, and clears
+the ambient capabilities a wrapper may have raised, so no target inherits it. Anyone who can
+run the granted binary can count what swole launches.
+
+```bash
+sudo setcap cap_perfmon=ep "$(command -v swole)"   # a cargo-installed binary
+```
+
+[`swole inspect --native`](#inspect) needs `perf_event_paranoid` at most 0 or `CAP_PERFMON` to
+sample, and fails rather than run without it.
+
+On NixOS, a wrapper holds the capability, since the store is read-only:
+
+```nix
+security.wrappers.swole = {
+  source = "${swole}/bin/swole";   # swole = github:kixel-ai/swole's packages.<system>.default
+  capabilities = "cap_perfmon+ep";
+  owner = "root";
+  group = "root";
+};
+```
+
+`cargo swole` runs `cargo-swole` from `PATH`, which holds no capability: run `swole` instead.
+A `swole` given the capability itself runs its helpers through the `cargo-swole` installed beside
+it, since glibc strips the launch's `LD_LIBRARY_PATH` from a program that holds capabilities,
+and no benchmark should inherit them.
+
+On Windows, swole needs no privilege and counts no hardware counter, so it never asks for
+elevation. It drops none either: an elevated swole builds and runs both revisions' build scripts
+and benchmarks elevated, as `cargo bench` would, so run it from an unelevated terminal.
+
+glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
+`GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
+everything it runs never see them. A count's fingerprint reads the environment swole sees, so it
+records the tunables as unset.
+
+## Compare
+
+All checkouts linked to one Git repository share a single compare worktree under
+`~/.cache/swole` (or `$XDG_CACHE_HOME/swole`), keyed by Git's common directory.
+`sim` builds both sides there, while `bench` and `inspect` build only the base there.
+Cargo builds there share its top-level `target/` even for nested workspaces. A `sim` comparison
+honors `--target-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and Cargo's `build.target-dir`
+setting. Keep the cache outside both the main checkout and the one you run from so Cargo cannot
+inherit either one's `.cargo/config.toml`.
+
+`swole sim <base>` counts `<base>` and the working tree from the same relative directory
+in that worktree and prints a Markdown table of each benchmark's base, head, and change, the largest
+changes first, then the benchmarks one side has, then those that held, with the [likely
+cause](#diagnostics) beside each regression; then one of every other measure that moved: for
+`sim`, each [simulated event](#simulated-cycles) and the estimated cycles, whose change moves a
+benchmark as its instructions' does, the headline's change naming it (`+0.00%, cycles +4.26%`)
+whenever it moved. A
+sampled (`~`) value compares by its spread, never as one exact count: between two sampled values,
+the change says whether their spreads overlap (`within spread`) or not (`beyond spread`), and with
+one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
+benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the profiles SwoleSim already writes
+(the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
+marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
+both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
+[What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
+fails the run (a base on an unreleased Git revision between raises is not caught). One directory
+counts both sides, so a path the build compiles in, such as a panic's location, is the same in
+each and moves neither count. The worktree keeps build products for the next side and the
+next compare, so the head rebuilds only what differs from the base.
+Compare worktrees unused for 14 days, and worktrees whose original Git registration is gone, are
+pruned opportunistically from the cache when another compare starts.
+It first snapshots the working tree as a commit on `HEAD`, through an index of its own, so the
+caller's index and stash stay as they were: every tracked file as it is on disk, staged or not,
+and every untracked one Git does not ignore. An ignored file the caller has, such as a local
+`.env`, is on neither side. An ignored one a build leaves in the worktree stays for the next
+side, but for a `Cargo.lock` the side's commit does not track, which is removed before each side
+builds, so each resolves its own dependencies. A submodule with uncommitted changes fails the run, since the snapshot holds
+only its commit. A clean working tree counts `HEAD` itself. It refuses two sides whose environment fingerprints differ (the host's); the rustflags a build was given label the series and may differ between sides, since a change to a repository's rustflags is what the comparison measures. A side
+with no benchmark at all, as a base before the first, counts as none. An
+absolute `--manifest-path` in the repository counts the same manifest in the base's worktree,
+and one outside it is refused, since both sides would count it.
+A change may add or remove a package or benchmark target, so each side builds only the `-p`
+(`--package`) and `--bench` selectors its own revision has, from its `cargo metadata` after its
+checkout, leaving out each `--features` none of the packages it builds declares, or, as
+`package/feature`, that neither such a package nor the dependency of one it names declares
+(as Cargo's own metadata lists features, a renamed or `dep:`-suppressed one included), and
+prints each it left out; a `--bench` is looked for among the packages
+Cargo builds, every member `--workspace` does not `--exclude`, which overrides `-p`, else those
+`-p` selects, else the default ones, and is left out, saying why, when the features the side keeps,
+its defaults, and `--all-features` leave some of its `required-features` off and no row
+`cargo tree` roots its package at, which holds what other members' dependencies unify into it,
+has all of those, so a target a head adds with the feature it requires counts as added. It is kept
+when every row has them all, and also, saying swole cannot tell, when only some rows do (`cargo
+tree` roots a package a build script or proc macro also uses again for that host build, without
+saying which row is which) or one is a `dependency/feature`, which the rows do not list, leaving
+Cargo to decide. A name whose targets in two packages are one on and one
+off fails, asking for one `-p`, unless beside `--benches` or `--all-targets`, where Cargo builds
+those it can. A side left with none of the packages, or under
+`--workspace` none `--exclude` leaves, or none of the targets, unless beside `--benches` or
+`--all-targets`, or without the directory compare runs from or the manifest `--manifest-path`
+names, counts none, and its benchmarks read as added or removed. A selector neither side has
+fails, as does one compare cannot resolve by name alone, such as `name@1.0` or a glob, and a
+`--features package/feature` under Cargo's resolver 1, which also applies it to the current
+package.
+The cached worktree checks out every tracked file even if its first caller uses sparse checkout.
+Another comparison of the same repository names the lock beside the worktree and waits until
+this one has counted both sides.
+
+## Inspect
+
+`swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
+cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
+check, or bloated code reads off one command. It builds the benchmarks with symbols and line
+tables, like `bench`, and runs the one named, a whole name or any part that names only one,
+under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
+leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
+fails on a name only the host lists. As in `sim`, a measured call that reads the environment or
+files fails the run. Both forms of `inspect` disassemble x86_64 ELF code in process with
+`iced-x86` and print AT&T syntax. A simulated run prints:
+
+- the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
+  with the byte size of its symbol in the benchmark's executable, and that executable's whole
+  `.text`;
+- the source lines whose cost is greatest, each with its text, a file named relative to the
+  repository, under Rust's library, or as `<crate>-<version>/<file>` for a registry crate's,
+  including one a build remaps to `${cargo_registry}`, whose text is read from that exact version
+  under Cargo's home (`CARGO_HOME`, else `~/.cargo`) and left blank when absent;
+- the disassembly of the three hottest functions of the benchmark's own executable, each executed
+  instruction with the instructions and cycles it cost and its source line, the hottest 120 when
+  more ran.
+
+SwoleSim never runs code paths that need the CPU features it hides, such as AVX-512, and it
+models a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
+--native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
+CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
+(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
+for 10 s at most, saying so when that leaves it short, and
+prints each function's, source line's, and instruction's share, the three hottest symbols
+disassembled, `global_asm!` code with no line table and shared libraries' among them. Intel's PEBS
+lands each sample on the instruction that stalled, and each stands for its period's cycles. AMD's
+IBS op tags whichever op dispatches next, so unweighted its samples track the mix of ops, not where
+time goes; each instead weighs its op's tag-to-complete latency, the cycles from dispatch until its
+result was ready, decoded from the sample's raw `IbsOpData`. Those are shares of sampled latency,
+not of cycles: ops in flight together each count the wait they share, so an op waiting on a stalled
+load's result (such as the bounds check after it) takes a share of the load's stall. They find where
+ops wait, and the report labels them so. Shares move with the host's load and the core's other
+hardware thread, latency-weighted ones most where the host's other work evicts the benchmark's
+cache, so the report says they are one run's. Since it samples whole CPUs, it needs
+`perf_event_paranoid` at most 0 or `CAP_PERFMON` ([Privileges](#privileges)), as `swole doctor`'s
+`sampling` check reports, and fails rather than sample imprecise cycles, whose samples land past
+the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on one with no precise
+PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
+weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
+the report counts them. It takes no `<base>`.
+[docs/native-inspect.md](native-inspect.md) records
+the spike that measured both vendors' samples.
+
+To compare against a commit, pass `<base>`. Swole profiles it in compare's cached worktree.
+If the build needs fetched or untracked files, prepare a directory and run
+`swole inspect sum --base-dir ../prepared`. Swole builds the folder in place, without a Git
+checkout, reset, cleanup, or setup hook. The report and progress messages label the base by
+the supplied path. Source paths are relative to the two directories so lines pair up even
+outside Git. `--base-dir=<folder>` works too. Neither form accepts `<base>` or `--native`.
+
+Supply the directory corresponding to the current directory. Cargo selectors apply to each
+side separately. Swole looks for `Cargo.toml` in the folder or uses the same relative
+`--manifest-path` there, mapping an absolute path under the current directory into the folder.
+The base builds into `<folder>/target` even when the head uses `CARGO_TARGET_DIR` or
+`--target-dir`. Keep the head's build output separate.
+
+Both comparisons print each count, symbol size, and `.text` as base → head,
+the source lines whose cost moved most, and for
+each hot function both sides have, a diff of its disassembly: each instruction only one side
+has, with its cycles and source line. The diff compares decoded instructions and operands.
+It ignores shifts in branch targets and instruction-pointer-relative addresses, keeping the
+names of the symbols they reference when available. A branch inside a function counts as
+changed if its destination no longer matches the same instruction in the diff. Source lines
+compare by file and number, so a line the change moved reads as changed. A run counts once,
+so a benchmark that ran another thread beside it says its costs can move.
+
+Every `--report` of `sim` and `bench` also records `text_bytes`, the size of the
+`.text` of the executable each benchmark ran in, by side, read after the run, so a regression
+in code size shows without inspecting.
+
+## Fingerprints
+
+Counts compare only within one environment. SwoleSim presents a CPU derived from the host's,
+and a binary that picks a path by CPU feature, such as glibc's string functions or Rust's
+runtime detection, counts differently on another; so can another SwoleSim, or another policy for
+the CPUID it presents, and glibc's tunables, which mask features under the same CPU, and another
+libc; so can another simulated cache or branch predictor, and another cycle model moves the
+estimated cycles; so can the rustflags the host gives the build, such as
+`-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
+the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, every
+CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
+mapped for the benchmark processes (by ELF build ID), the
+[simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
+counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
+is shown, the default workspace and Cargo registry remap scheme (independent of the host's
+paths), and the rustflags the environment or Cargo's configuration gave the build. Repeats of
+the default remaps before any other remap are omitted when they leave the same paths in effect.
+Where the flags set a `target-cpu` or `target-feature`, swole also includes what `rustc` resolves
+them to (the CPU `native` names and the target features enabled), since `rustc` reads the real CPU
+where SwoleSim's CPUID hides some of it, AVX-512 for one. A build given no rustflags has the
+label of the host alone, as does a program built outside swole with `--build`, since swole
+never sees its flags.
+
+Swole hashes these inputs into a label such as `x86_64-3059cd1d9e65`.
+The measure every count records names it, `instructions
+(x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
+a hardware change starts a new series instead of reading as a regression. `swole
+fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
+a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
+`simulation`, `launch`, `cpus`, `memory`, `remaps`, the rustflags, and the guest's CPUID leaves. A measurement checks
+that its measuring processes loaded a single libc build, and prints the fingerprint for that
+build, which adds the build's rustflags, after counting.
+Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
+
+A native measure, `bench`'s time, follows the host's own CPU, and the
+counters it reads follow what the host lets swole count. So `bench` fingerprints the
+architecture, the CPU's model as `/proc/cpuinfo` or macOS's `machdep.cpu.brand_string` names
+it, how many CPUs the run may use, and the build's rustflags as above; on Linux, everything the [capability probe](#capabilities) finds:
+`kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON`, the PMUs the kernel lists, the
+core PMU and the counters it opens, the mapped libc
+image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
+leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
+routines; and the cpufreq governor of the
+[CPU](#cores) it times on, read and never set. `swole fingerprint bench`
+runs a standalone host probe using the runner's own libc and taking no bench lock, printing that probe's
+label on stdout and its inputs on stderr; when a workspace's benchmark targets load a different libc (such as a
+Nix-packaged runner running benchmarks built in a project dev shell), `bench`
+fingerprints the benchmark's mapped libc instead, and the governor it found, so look up a measurement series by the fingerprint printed by
+the run or recorded in `--out` / `--report`.
+
+SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the host's, less the
+[features it hides](#cpu-features-swolesim-hides), with the leaves that describe one core (its
+APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
+So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
+other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
+policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
+series.
+
 ## Allocations
 
 Every mode counts each benchmark of swole's harness's heap allocations: `alloc_count`, the
@@ -1261,6 +1156,30 @@ benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes.
+
+## Harness modes
+
+Use `#[bench(setup = make, each = prepare)]` to give each call a fresh input that can
+borrow from a setup built once. The harness passes the setup to `prepare` by mutable or
+shared reference, then measures the benchmark. With a borrowed input it drops the output
+and then the input after measurement, before preparing the next call. By value, the
+benchmark owns the input and any drop inside the benchmark counts. This per-call window
+applies to `sim`, the clock and hardware counters in `bench`, and both forms of `inspect`.
+A sample's process usage still covers all its steps. `each` requires `setup` and excludes
+`before`, `after` and `self_timed`.
+
+Use `#[bench(self_timed)]` for a benchmark that takes `swole::Iterations` last and returns
+the total `std::time::Duration` it timed. It may declare `args`, `setup`, `bytes` or `items`.
+The harness rejects incomplete iteration consumption on every call, including warm-up.
+`sim` rejects a zero duration in the counted call. `bench` rejects it in every sample it
+keeps, allowing calibration to grow a batch past one tick of the host clock.
+Reading `remaining()` or splitting the work with `split(workers)`
+consumes no indices. Workers must consume and drop their shares before the call returns.
+`sim` requests one iteration and counts the whole call, as do the allocation pass and
+the hardware counters over their respective calls. The report's `self_timed: true` and
+the note under the table describe this wider scope. A single-threaded `sim` count and
+its comparison remain exact. Only other threads running alongside it make it sampled.
+`inspect --native` refuses self-timed benchmarks because it cannot see their clock boundaries.
 
 ## Throughput
 
@@ -1382,91 +1301,12 @@ fault count with the least and most a sample took a call. A call's `retained_byt
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
 A comparison names causes instead, and writes no `findings`.
 
-## Inspect
-
-`swole inspect [--json] <benchmark> [<base> | --base-dir <folder>] [<selectors>] [-- <cargo bench args>]` says where one benchmark's simulated
-cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
-check, or bloated code reads off one command. It builds the benchmarks with symbols and line
-tables, like `bench`, and runs the one named, a whole name or any part that names only one,
-under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
-leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
-fails on a name only the host lists. As in `sim`, a measured call that reads the environment or
-files fails the run. Both forms of `inspect` disassemble x86_64 ELF code in process with
-`iced-x86` and print AT&T syntax. A simulated run prints:
-
-- the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
-  with the byte size of its symbol in the benchmark's executable, and that executable's whole
-  `.text`;
-- the source lines whose cost is greatest, each with its text, a file named relative to the
-  repository, under Rust's library, or as `<crate>-<version>/<file>` for a registry crate's,
-  including one a build remaps to `${cargo_registry}`, whose text is read from that exact version
-  under Cargo's home (`CARGO_HOME`, else `~/.cargo`) and left blank when absent;
-- the disassembly of the three hottest functions of the benchmark's own executable, each executed
-  instruction with the instructions and cycles it cost and its source line, the hottest 120 when
-  more ran.
-
-SwoleSim never runs code paths that need the CPU features it hides, such as AVX-512, and it
-models a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
---native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
-CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
-(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
-for 10 s at most, saying so when that leaves it short, and
-prints each function's, source line's, and instruction's share, the three hottest symbols
-disassembled, `global_asm!` code with no line table and shared libraries' among them. Intel's PEBS
-lands each sample on the instruction that stalled, and each stands for its period's cycles. AMD's
-IBS op tags whichever op dispatches next, so unweighted its samples track the mix of ops, not where
-time goes; each instead weighs its op's tag-to-complete latency, the cycles from dispatch until its
-result was ready, decoded from the sample's raw `IbsOpData`. Those are shares of sampled latency,
-not of cycles: ops in flight together each count the wait they share, so an op waiting on a stalled
-load's result (such as the bounds check after it) takes a share of the load's stall. They find where
-ops wait, and the report labels them so. Shares move with the host's load and the core's other
-hardware thread, latency-weighted ones most where the host's other work evicts the benchmark's
-cache, so the report says they are one run's. Since it samples whole CPUs, it needs
-`perf_event_paranoid` at most 0 or `CAP_PERFMON` ([Privileges](#privileges)), as `swole doctor`'s
-`sampling` check reports, and fails rather than sample imprecise cycles, whose samples land past
-the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on one with no precise
-PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
-weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
-the report counts them. It takes no `<base>`.
-[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
-the spike that measured both vendors' samples.
-
-To compare against a commit, pass `<base>`. Swole profiles it in compare's cached worktree.
-If the build needs fetched or untracked files, prepare a directory and run
-`swole inspect sum --base-dir ../prepared`. Swole builds the folder in place, without a Git
-checkout, reset, cleanup, or setup hook. The report and progress messages label the base by
-the supplied path. Source paths are relative to the two directories so lines pair up even
-outside Git. `--base-dir=<folder>` works too. Neither form accepts `<base>` or `--native`.
-
-Supply the directory corresponding to the current directory. Cargo selectors apply to each
-side separately. Swole looks for `Cargo.toml` in the folder or uses the same relative
-`--manifest-path` there, mapping an absolute path under the current directory into the folder.
-The base builds into `<folder>/target` even when the head uses `CARGO_TARGET_DIR` or
-`--target-dir`. Keep the head's build output separate.
-
-Both comparisons print each count, symbol size, and `.text` as base → head,
-the source lines whose cost moved most, and for
-each hot function both sides have, a diff of its disassembly: each instruction only one side
-has, with its cycles and source line. The diff compares decoded instructions and operands.
-It ignores shifts in branch targets and instruction-pointer-relative addresses, keeping the
-names of the symbols they reference when available. A branch inside a function counts as
-changed if its destination no longer matches the same instruction in the diff. Source lines
-compare by file and number, so a line the change moved reads as changed. A run counts once,
-so a benchmark that ran another thread beside it says its costs can move.
-
-Every `--report` of `sim` and `bench` also records `text_bytes`, the size of the
-`.text` of the executable each benchmark ran in, by side, read after the run, so a regression
-in code size shows without inspecting.
-
 ## Wire protocol
 
 The runner drives `swole::main()` through environment variables and, for timing, stdin.
 The harness accepts only Cargo's `--bench` and `--quiet` arguments. It starts each group of
 stdout records on a fresh line, even if the benchmark left a line unfinished. A case name
 can contain spaces and always occupies the rest of its line.
-
-Protocol 2 introduced timing windows. Protocol 3 adds `swole window call each` for
-per-call preparation and includes the aggregation and unit in each `swole recorded` line.
 
 ### Listing and selection
 
@@ -1580,7 +1420,7 @@ swole bench main --json | jq '.benchmarks | map_values(.change.verdict)'
 swole inspect --json encode main | jq '.functions[] | {function, delta}'
 ```
 
-`sim` (schema version 3) and `bench` (4) print their complete [report](#report-json), including in
+`sim` (schema version 3) and `bench` (5) print their complete [report](#report-json), including in
 comparisons. `--report <file>` alone keeps Markdown on stdout. With both flags the file and stdout
 receive identical bytes. `--out <file>` still writes separate metrics wherever supported.
 `--all-details` controls Markdown only and fails with `--json`. [Doctor](#doctor) uses its own schema.
@@ -1717,7 +1557,7 @@ which are available when both sides use the same kind of timer, and its `verdict
 it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,
 `change` keeps its diagnostic `value`, `lower`, `upper`, and `unit`, and adds `"reason"`
 (`"mixed_window"` or `"short_per_call_window"`). A benchmark
-that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
+that declares its [throughput](../crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
@@ -1769,25 +1609,206 @@ Added and removed benchmarks have only their measured side.
   and empty when its totals held. With `"first_run": true` on the benchmark, the movers
   come from the first run on each side and may differ from the change of the medians.
 
-`schema_version` is 3 for `sim` and 5 for `bench`. The `bench` v5 report drops `timers` from
-each row in favor of `windows`. Version 4 added top-level `clock_resolution_ns`,
-per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
-`reason` on `change`. `sim` v3
-renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. The counts still report events per benchmark call in SwoleSim v5.
-Its exclusion of harness work changes the fingerprint, so compare counts only across matching
-fingerprints, even within `sim` v3. Each report's `capabilities` carries doctor's own
-`schema_version`, 4. Doctor v4 reports `sim_cpu_features` as `available`, not `unsupported`, when
-SwoleSim hides only RDRAND and RDSEED. Doctor v3 dropped the `objdump` check. Doctor v2 dropped the `valgrind` check and renamed
-`valgrind_cpu_features` to `sim_cpu_features`. `bench` v3 and
-`sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
-which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`
-also reads its interval alone, with no `cutoff` or `noise`. In `bench` v2, AMD IBS function
-profile values were dispatch samples per call. In `bench` v1, they were scaled by the sampling
-period and labeled cycles. A version moves when a field its reports still write changes meaning or
-goes away; retired options' fields, such as the removed `--shard` reports' `shard` and
-`head_tree`, move none.
-New fields can be ignored by readers of the same version.
+#### Schema versions
+
+| document | `schema_version` |
+| --- | ---: |
+| `sim` report (`--report` / `--json`) | 3 |
+| `bench` report (`--report` / `--json`) | 5 |
+| `doctor --json` and report `capabilities` | 4 |
+| `list --json` | 1 |
+| `inspect --json` (`sim` and `native`) | 1 |
+
+A schema version bumps only when an emitted field changes meaning or is removed; new fields
+keep the version and may be ignored by older readers. Within a schema version, compare `sim`
+counts only across matching [fingerprints](#fingerprints).
 
 A benchmark's name is the one its hooks dump. The harness names its own by
-[file, module, function, and argument](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#names).
+[file, module, function, and argument](../crates/swole/README.md#names).
+## Test
+
+`swole test` runs a Cargo workspace's stock libtest tests with no config file: it builds them in
+one Cargo build linted by Clippy, then runs each test binary's tests in parallel batches, one
+test at a time in each, so each test is bounded and a crash or hang names its test. It needs
+Unix process groups, so it runs on Linux and macOS and fails on Windows; [`swole check`](#check)
+builds the same way, without running anything, on all three. Each argument that is not an
+option is a filter, selecting the tests whose names contain one. Arguments after `--` go to
+Cargo, such as `-p moq-net` or `--target aarch64-linux-android`, never to the test binaries:
+swole refuses a second `--`, `--doc`, `--message-format`, and `--no-run`, which `swole check`
+is for.
+
+| option | default | what it does |
+|---|---|---|
+| `--timeout <dur>` | `60s` | how long each test, and each binary's start-up, may run, as `500ms`, `60s`, or `5m` |
+| `--jobs <n>` | every core | how many batches run at once |
+| `--no-fail-fast` | off | keep starting batches after a failure |
+| `--no-clippy` | off | build without `clippy-driver`'s lints |
+| `--allow-warnings` | off | let a build that warns run its tests |
+| `--no-sandbox` | off | use the host network, filesystem, and environment on native Linux |
+| `--real-time` | off | use the host clock and randomness, allowing sleeps and elapsed waits |
+| `--shuffle <seed>` | off | shuffle batch membership and dispatch order |
+| `--ignored` | off | run only the libtest tests marked `#[ignore]`, such as those needing hardware; a binary whose harness is not libtest's still runs whole |
+| `--no-cache` | off | neither replay nor record passing batches |
+
+`--timeout` bounds each test of a libtest binary, and each test of a libtest harness a test
+runs on the same stdout; a binary whose harness is not libtest's (`harness = false`) runs whole,
+as one test, under one bound. Listing a binary's tests gets at least 30 s, so a short
+`--timeout` does not fail a slow runner before any test runs. Nothing retries a failure into a
+pass, so a flaky test fails the run.
+
+### Build
+
+By default, `swole test` compiles tests, examples and benchmarks in one Cargo build and lints
+them with Clippy (`clippy-driver` as Cargo's workspace wrapper), so no separate `cargo clippy`
+compiles the workspace again. It observes Cargo's `required-features` and preserves library and
+binary `test = false` settings. When selected packages opt out of tests but still opt into
+benchmarks, benchmarks sharing a name are compiled only if every selected package defining that
+name has its required features enabled, including features on selected dependencies under their
+manifest aliases. The pre-build cache validates the workspace's target plan before replaying
+package records from that plan. Explicit target selectors after `--` replace the defaults.
+Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
+only if it declares `test = true`.
+
+The default build denies warnings. It sets
+`profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
+`profile.dev.build-override.debug` to false. On macOS, building for macOS, it also sets `profile.dev.split-debuginfo`
+and `profile.test.split-debuginfo` to `packed`: the default `unpacked` leaves the line tables in
+object files the binary names by path, which a build cache such as mbx remaps and does not
+restore, so backtraces lose their lines. The test profile inherits that build override
+unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
+files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
+defaults, including `profile.dev.debug` and `profile.dev.split-debuginfo` inherited by the test profile. Release and custom
+profiles keep their configured settings.
+
+### Batches
+
+Each binary lists its tests, then splits them into a batch for each of `--jobs`, or one a test
+when it has fewer; a binary whose passes the [test cache](#test-cache) keys always splits into
+32, so hosts of any core count key the same batches. Each batch takes every nth test, so a
+module of slow tests spreads across batches rather than filling one, and the batches take turns
+across binaries, so each binary starts early. A batch is one process running its tests by
+exact name with `--test-threads=1`; when a test crashes the process or runs past `--timeout`,
+that test fails and a new process runs the rest of the batch.
+
+A test that fails after other tests in its process reruns alone. It still fails, and says
+whether it passes alone, so a test before it left state that broke it, or fails alone too. A
+failing test whose output a later crash or hang lost takes its output from that run alone. A
+process that crashed or hung after each of its tests passed fails the batch, naming them.
+
+Once a binary exits, swole kills what is left of its process group and reads the rest of its
+output, however long a loaded host takes. A process that left the group, such as a daemon a test
+started, and still holds the binary's stdout or stderr open a second later fails the batch, or the
+listing, as output cut short: give such a process its own stdout and stderr.
+
+Each failure prints as its batch finishes, as `FAIL [<time>] <test>: <why>` with what the test
+printed, and the run ends with a line counting the tests that passed, failed, and were ignored.
+Libtest's own `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_TEST_SHUFFLE`, and
+`RUST_TEST_SHUFFLE_SEED` are removed from each batch's environment, since each would change what
+libtest prints. `--shuffle <seed>` reshuffles batch membership and dispatch order; nightly
+libtest also shuffles the tests within a batch, while stable libtest runs them by name.
+
+Where mbx's scheduler paces tests (its `scheduler.enabled` and `scheduler.tests` settings are
+both `true`), each batch first waits on `mbx reserve --cpus 1` for a core of its, so tests share
+the host's cores with every other build and test mbx schedules.
+
+### Dispatch
+
+By default, `swole test` starts batches from newly compiled or relinked binaries before
+batches from untouched binaries. Within each group the most recently written binaries go
+first. `--shuffle <seed>` randomizes dispatch order.
+
+After a failed batch, swole stops starting new batches and reports how many it skipped.
+Dispatched batches finish, including resuming after a crash or timeout, and their passing
+results can still populate the test cache. Use `--no-fail-fast` to run every batch.
+
+### Sandbox and clock
+
+A native Linux batch, one built for the host and run with no configured runner, runs in a
+sandbox unless `--no-sandbox`: new user, mount, network, and IPC namespaces, so it has a
+loopback of its own; a fresh writable `TMPDIR`; Cargo's test environment with every other
+variable removed but `RUST_BACKTRACE` and `RUST_LOG`; and private read-only mounts plus
+Landlock, which leave `TMPDIR` the only place it writes. `swole doctor`'s `test_sandbox` and `test_io_uring` checks
+say whether this host allows it, and how to grant it.
+
+Unless `--real-time`, a dynamically linked GNU x86_64 or aarch64 Linux test, or a native macOS
+test, and each program it launches that inherits the preload's variables and can load it (on
+macOS, one SIP does not strip `DYLD_INSERT_LIBRARIES` from), loads swole's test preload, which gives it a deterministic virtual clock and random
+source. A process that sleeps, arms a timer (on Linux), or waits on a timed wait until the
+timeout expires, including a library's background wait, aborts, so its test fails naming the
+call: a test paced by the host's clock passes or fails with the host's load. A wait that wakes
+before its timeout passes, so `#[tokio::test(start_paused = true)]` and loopback I/O under a
+safety `tokio::time::timeout` run cleanly. A native test the preload should load into but that
+never loaded it, such as a statically linked one or a macOS one signed with the hardened
+runtime, fails, naming the fix or `--real-time`.
+A batch on macOS gets the preload alone. A configured runner or a test on another host runs with
+its own environment, clock, and randomness.
+
+### Target runners
+
+Each binary runs as Cargo would run it: through the runner Cargo's configuration sets for its
+target (`target.<triple>.runner`, a `cfg()` runner, or `CARGO_TARGET_<TRIPLE>_RUNNER`), such as
+`xcrun simctl spawn`, Intel SDE, QEMU, `wasmtime`, or an `adb` wrapper, from its package's
+directory, with the environment Cargo gives it. A runner may run the binary elsewhere or strip
+the loader's variables, as `simctl spawn` does, so a binary a runner launches gets no sandbox or
+preload and is never cached.
+
+
+### Test cache
+
+A batch whose every test passed natively on Linux, in the sandbox, under the preload's clock and
+randomness, unshuffled, with no runner and no `--no-cache`, is
+recorded with the workspace files its processes read, and replays while those files hold what
+they held, and `RUST_LOG` what it held, from any checkout of the workspace. `RUST_BACKTRACE`,
+which prints only on a failure, never misses. A batch is keyed by the test binary's loaded ELF
+image, its exact tests, and how it runs, and its inputs are named relative to the
+workspace and the target directory, so another checkout of the same commit, at another path,
+finds the same passes; a binary that holds the checkout's path where it can read it at run
+time, as one built with `env!("CARGO_MANIFEST_DIR")`, replays only in that checkout, and the run
+names it. A batch whose processes read host files outside the workspace, its `TMPDIR`, and the
+host's immutable system paths, enumerate a directory raw, or launch a program the preload cannot
+follow fails, since the cache cannot key it. A cached build is recorded with the files and
+variables it read, so a run of the same request whose every package still reads the same and
+whose every batch replays skips Cargo too.
+
+The loaded ELF image's digest covers the ELF class, endianness, architecture, entry point, loader
+program headers, and `PT_LOAD` bytes, with the ELF header's section-table fields zeroed and
+`.note.gnu.build-id` excluded, so changes confined to non-loaded debug, symbol, or comment
+sections preserve the key. Content opens through `/proc/self/exe` and `/proc/thread-self/exe`
+track the executable of the process that made the call. A content open of the batch executable,
+including through its own path, records a `self:exe` dependency on that file's full contents. A
+batch with this dependency always misses pre-build replay. A link probe such as
+`std::env::current_exe()` adds no such dependency.
+
+The cache lives under `~/.cache/swole/test` (or `$XDG_CACHE_HOME/swole/test`), which keeps about 1 GiB, evicting the least
+recently used, and in mbx's remote cache when mbx's settings name one: `remote.url` (plain
+HTTP, as mbx-cache's local forwarder serves it), `remote.namespace`, `remote.token` or
+`remote.token_file`, and `remote.mode`, read through `mbx settings get` or, without mbx, its
+`MBX_REMOTE_*` variables. A host publishes passes to the remote only once `remote.trust_writes`
+is `true`. The remote is an optimization: once a request fails, swole says so once and runs on
+without it. The run says how many batches replayed.
+
+### Check
+
+`swole check [--no-clippy] [--allow-warnings] [--no-cache] [-- <cargo test args>...]`
+runs that same build, with `--no-run`, on Linux, macOS, and Windows: the same lints, targets,
+profile defaults, and, on native Linux without `--no-cache`, the same remap of the
+workspace's path. It runs no test, bench, or example, so a `swole test` after a check that ran Cargo,
+with the same options, compiles nothing. `swole test` remaps only when it caches, so check before a `swole test`
+with `--no-sandbox`, `--real-time`, `--shuffle`, or `--no-cache` with
+`swole check --no-cache`. It refuses what `swole test` refuses (`--doc` and `--message-format`) and arguments after a second `--`; `--no-run`
+is accepted and ignored. On native Linux it first looks up the pre-build cache read-only: when
+a `swole test` of the same request recorded a build whose every package still holds, it says so
+and exits without running Cargo, leaving `target/` as it is; `--no-cache` skips the lookup and
+builds. It never records a
+build itself, since a record names each binary's tests, which only `swole test` lists. The
+build's record keys only what moves the build, so a `swole test` with any `--timeout`, preload,
+or io_uring support records one `swole check` finds; a `swole test --ignored` records none.
+
+
+## Design records
+
+Historical spikes and measurements that settled major design choices:
+
+- [sim-backends.md](sim-backends.md): SwoleSim vs. Valgrind Callgrind, QEMU TCG, and DynamoRIO.
+- [native-inspect.md](native-inspect.md): Intel PEBS and AMD IBS op sampling and latency weighting for `swole inspect --native` (with fixture [amd-ibs-boundary.rs](amd-ibs-boundary.rs)).
+- [release-ledger.md](release-ledger.md): evaluation of release-range attribution and why a standalone ledger command was dropped.

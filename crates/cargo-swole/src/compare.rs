@@ -1,8 +1,10 @@
 //! A base commit's counts against the working tree's, on this host, from one directory.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use crate::ScratchFile;
 use crate::cargo::{Member, Members};
@@ -60,17 +62,48 @@ impl Repo {
 		use std::fs::TryLockError;
 
 		let path = self.tree.with_added_extension("lock");
-		let lock = std::fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-		match lock.try_lock() {
-			Ok(()) => Ok(()),
-			Err(TryLockError::WouldBlock) => {
-				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
-				crate::lifecycle::lock(&lock)
-			}
-			Err(TryLockError::Error(e)) => Err(e),
+		let mut options = File::options();
+		options.create(true).write(true).truncate(false);
+		// A Windows waiter denies deletion while its handle is open.
+		#[cfg(windows)]
+		{
+			use std::os::windows::fs::OpenOptionsExt;
+			use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+			options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
 		}
-		.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
-		Ok(lock)
+		loop {
+			let lock = options
+				.open(&path)
+				.map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+			match lock.try_lock() {
+				Ok(()) => Ok(()),
+				Err(TryLockError::WouldBlock) => {
+					eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
+					crate::lifecycle::lock(&lock)
+				}
+				Err(TryLockError::Error(e)) => Err(e),
+			}
+			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+			// A sweep may have unlinked the file between open and lock. Only the
+			// named lock protects a checkout another run may already have recreated.
+			if still_named(&lock).map_err(|e| format!("cannot stat {}: {e}", path.display()))? {
+				let _ = lock.set_modified(SystemTime::now());
+				return Ok(lock);
+			}
+		}
+	}
+}
+
+fn still_named(lock: &File) -> std::io::Result<bool> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		Ok(lock.metadata()?.nlink() != 0)
+	}
+	#[cfg(windows)]
+	{
+		let _ = lock;
+		Ok(true)
 	}
 }
 
@@ -88,6 +121,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		&repo.tree.with_added_extension(format!("index-{}", std::process::id())),
 	)?;
 	let lock = repo.lock()?;
+	sweep_worktrees(&crate::cache()?, &repo.tree);
 	let Repo {
 		top,
 		real,
@@ -192,6 +226,7 @@ impl Checkout {
 	pub fn new(base: &str, options: &Options) -> Result<Self, String> {
 		let repo = Repo::open(base)?;
 		let lock = repo.lock()?;
+		sweep_worktrees(&crate::cache()?, &repo.tree);
 		let Repo {
 			top,
 			real,
@@ -1015,7 +1050,110 @@ fn worktree(top: &Path, common: &Path) -> Result<PathBuf, String> {
 	if top.starts_with(&entry) {
 		return Err("cannot compare from inside the cached worktree: run from another checkout".to_owned());
 	}
-	Ok(cache.join(name))
+	let tree = cache.join(name);
+	Ok(tree)
+}
+
+// Match the test store's sweep cadence. Keep two weekly cycles of builds warm before
+// reclaiming their target directories (620 MiB to 2.7 GiB each in the cache audit).
+const COMPARE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+const COMPARE_STALE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const COMPARE_STAMP: &str = "compare-sweep";
+
+/// At most one run scans the cache. Never wait for another sweep or a busy checkout.
+fn sweep_worktrees(cache: &Path, active: &Path) {
+	let stamp_path = cache.join(COMPARE_STAMP);
+	let first = !stamp_path.exists();
+	let Ok(stamp) = File::options()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(stamp_path)
+	else {
+		return;
+	};
+	if stamp.try_lock().is_err() || (!first && !stamp_expired(&stamp, COMPARE_SWEEP_EVERY)) {
+		return;
+	}
+	let Ok(entries) = fs::read_dir(cache) else { return };
+	for entry in entries.flatten() {
+		if crate::lifecycle::interrupted() {
+			break;
+		}
+		let path = entry.path();
+		if path == active || !entry.file_type().is_ok_and(|ty| ty.is_dir()) || !compare_name(&path) {
+			continue;
+		}
+		let name = path.with_added_extension("lock");
+		let Ok(lock) = File::options().create(true).truncate(false).write(true).open(&name) else {
+			continue;
+		};
+		if lock.try_lock().is_err() {
+			continue;
+		}
+		// The lock records each use, even when Git checks out the same commit again.
+		if disposable(&path, expired(&lock, COMPARE_STALE)).unwrap_or(false) {
+			// Removing the marker first makes a partial eviction self-healing. checkout() sees a
+			// missing .git and discards whatever remains before recreating the worktree.
+			let _ = fs::remove_file(path.join(".git"));
+			if fs::remove_dir_all(&path).is_ok() {
+				// Keep the lock through unlink. A waiting compare must never see a half-removed tree.
+				let _ = fs::remove_file(name);
+			}
+		}
+	}
+	let _ = stamp.set_modified(SystemTime::now());
+}
+
+fn expired(file: &File, age: Duration) -> bool {
+	file.metadata()
+		.and_then(|m| m.modified())
+		.is_ok_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed >= age))
+}
+
+fn stamp_expired(file: &File, age: Duration) -> bool {
+	file.metadata()
+		.and_then(|m| m.modified())
+		.map_or(true, |at| at.elapsed().map_or(true, |elapsed| elapsed >= age))
+}
+
+fn compare_name(path: &Path) -> bool {
+	let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+		return false;
+	};
+	let Some((prefix, digest)) = name.rsplit_once('-') else {
+		return false;
+	};
+	!prefix.is_empty() && digest.len() == 12 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A linked worktree's .git and commondir can each be relative to their containing directory.
+/// Leave standalone repositories and unreadable entries alone, and never run Git in a sibling.
+fn disposable(path: &Path, stale: bool) -> std::io::Result<bool> {
+	let git = path.join(".git");
+	let meta = match git.symlink_metadata() {
+		Ok(meta) => meta,
+		Err(err) => return Ok(err.kind() == std::io::ErrorKind::NotFound),
+	};
+	if meta.is_dir() {
+		return Ok(!git.join("HEAD").try_exists()?);
+	}
+	if !meta.is_file() {
+		return Ok(true);
+	}
+	if stale {
+		return Ok(true);
+	}
+	let text = fs::read_to_string(git)?;
+	let Some(target) = text.trim_end().strip_prefix("gitdir: ") else {
+		return Ok(true);
+	};
+	let gitdir = path.join(target);
+	if !gitdir.join("HEAD").try_exists()? || !gitdir.join("commondir").try_exists()? {
+		return Ok(true);
+	}
+	let common = fs::read_to_string(gitdir.join("commondir"))?;
+	Ok(common.trim_end().is_empty() || !gitdir.join(common.trim_end()).try_exists()?)
 }
 
 /// `args` for compare's worktree: an absolute `--manifest-path` in the repository at `top`

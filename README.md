@@ -134,8 +134,8 @@ then apply the one-line edit. You can also run `swole bench` on x86_64 Linux to 
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | Linux, macOS, Windows |
 | `swole skill` | the [agent skill](https://github.com/kixel-ai/swole/blob/main/skills/swole/SKILL.md), which teaches a coding agent all of this | Linux, macOS, Windows |
 
-Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON document](docs/reference.md#output) directly to tools like `jq`.
-`sim` and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
+Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON document](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#output) directly to tools like `jq`.
+`sim` and `bench` also count heap allocations (on x86_64 Linux and macOS; not on Windows or aarch64 Linux) and write
 `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 
 ## Compared

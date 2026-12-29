@@ -7,22 +7,52 @@ default:
 # Lint the crates, the workflows, the flake, and the quest tree.
 check: clippy _lint
 
-_lint:
+[parallel]
+_lint: _lint-cargo _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
+
+# Validate the lock before shear can update it and fetch all targets for offline deny.
+_lint-cargo: _lint-fetch _lint-dependencies
+
+_lint-fetch:
+    cargo fetch --locked
+
+[parallel]
+_lint-dependencies: _lint-windows _lint-shear _lint-deny
+
+_lint-windows:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+_lint-format:
     cargo fmt --all --check
+
+_lint-shear:
     cargo shear
+
+_lint-deny:
     cargo deny --locked --offline check licenses bans sources
+
+_lint-actionlint:
     actionlint
+
+_lint-copies:
     # crabx builds Windows archives from a checkout, where Git writes a symlink as a file holding its path.
     cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
     cmp skills/swole/SKILL.md crates/cargo-swole/SKILL.md
     ! git ls-files -s crates/cargo-swole/LICENSE-MIT crates/cargo-swole/LICENSE-APACHE crates/cargo-swole/SKILL.md | grep -v '^100644 '
+
+_lint-action-pins:
     # Every action pins a release's commit and names its tag, which Dependabot moves; it cannot move a branch's.
     # The public runners admit our reusable queue build only from main.
     # yq parses every form of a job's, step's, or composite step's `uses`, such as a quoted key or an inline mapping.
     find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE -e '^\.github/workflows/queue\.yml:[0-9]+: kixel-ai/swole/\.github/workflows/queue-build\.yml@main #$' -e '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #([a-z-]+-)?v[0-9]\S*)$'; }
+
+_lint-tombi:
     tombi format --offline --check
+
+_lint-nixfmt:
     nixfmt --check flake.nix
+
+_lint-quest:
     quest check
 
 # Cargo prints preload warnings from build.rs even when build.warnings cannot deny them.
@@ -48,8 +78,11 @@ test *args:
 doc:
     cargo test --color=never --locked --workspace {{lint_flags}} --doc 2>&1 | {{warnings}}
 
+# Run both test suites in one macOS CI shell.
+test-doc: test doc
+
 # Run what CI runs: lint, check a release's semver, then test.
-ci: _lint semver test doc
+ci: _lint semver test-doc
 
 # Ensure a release version permits every public API change since its last published tag. Ordinary
 # commits keep the published version and skip this check. The baseline source is a local tag, while
