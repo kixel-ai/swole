@@ -4,7 +4,7 @@
 
 `swole test` never holds the global `manifests.lock` during a 1 GiB cache sweep, and `~/.cache/swole/` automatically prunes orphaned/stale compare worktrees and outdated embedded preload libraries without affecting active runs or adding configuration knobs.
 
-Non-goals: changing `swole test`'s cache schema, keys, or remote `mbx-cache` protocol; changing the shared-worktree key (`--git-common-dir`) or warm-base design (covered by [Spike warm base worktree for sim compare](/quest/m2/spike-sim-warm-base-worktree.md)); or adding a persistent `sim` result cache.
+Non-goals: changing `swole test`'s cache schema, keys, or remote `mbx-cache` protocol; changing the shared-worktree key (`--git-common-dir`) or warm-base design (covered by [Spike warm base worktree for sim compare](/docs/sim-compare-worktree.md)); or adding a persistent `sim` result cache.
 
 ## Plan
 
@@ -29,5 +29,4 @@ Implementation plan:
 
 ## Related
 
-- [Spike warm base worktree for sim compare](/quest/m2/spike-sim-warm-base-worktree.md) - complementary compare-worktree lifecycle work
 - [Try and announce swole](/quest/m2/announce-swole.md) - stays unblocked
