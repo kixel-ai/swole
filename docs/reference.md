@@ -905,6 +905,8 @@ fails the run (a base on an unreleased Git revision between raises is not caught
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree keeps build products for the next side and the
 next compare, so the head rebuilds only what differs from the base.
+Compare worktrees unused for 14 days, and worktrees whose original Git registration is gone, are
+pruned opportunistically from the cache when another compare starts.
 It first snapshots the working tree as a commit on `HEAD`, through an index of its own, so the
 caller's index and stash stay as they were: every tracked file as it is on disk, staged or not,
 and every untracked one Git does not ignore. An ignored file the caller has, such as a local
