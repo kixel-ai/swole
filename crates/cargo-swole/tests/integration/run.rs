@@ -4253,7 +4253,8 @@ fn main() {
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
 }
 
-/// swole in `dir` in `mode`, pinned to `cpus` when given, with `args`.
+/// Run all CPU masks, including the unpinned baseline, outside the host scheduler.
+/// An mbx reservation would inherit the mask and shrink its view of the shared pool.
 fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
 	use std::os::unix::process::CommandExt;
 	unsafe extern "C" {
@@ -4263,6 +4264,7 @@ fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
 	command
 		.args(args)
 		.current_dir(dir)
+		.env("MBX_SCHED_DISABLE", "1")
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY");
 	if let Some(cpus) = cpus {
@@ -4281,6 +4283,17 @@ fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
 		}
 	}
 	command
+}
+
+#[test]
+fn pinned_sim_disables_the_host_scheduler() {
+	// Check the explicit override even when the test suite itself runs under mbx.
+	let command = pinned(Path::new("."), Some(&[0]), &["sim"]);
+	assert!(
+		command
+			.get_envs()
+			.any(|(key, value)| key == "MBX_SCHED_DISABLE" && value == Some("1".as_ref()))
+	);
 }
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by

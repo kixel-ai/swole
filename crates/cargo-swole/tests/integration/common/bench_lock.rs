@@ -26,6 +26,8 @@ pub(super) fn output(mut command: Command) -> Output {
 	lock.lock_shared().unwrap();
 	let cpu = Cpu::take(&cpus);
 	private_shm(&mut command);
+	// The host scheduler must not size its shared pool from this child's CPU mask.
+	command.env("MBX_SCHED_DISABLE", "1");
 	let mut mask = [0u64; 64];
 	for id in cpus.into_iter().take_while(|id| *id <= cpu.0) {
 		mask[id / 64] |= 1 << (id % 64);
@@ -193,9 +195,11 @@ fn child_inherits_the_shared_host_lock_and_can_lock_privately() {
 	// Stdin is a second open of the host lock. Find the inherited descriptor after exec,
 	// check reader and writer exclusion on the host, then lock the same path privately.
 	let mut child = Command::new("sh");
+	child.env_remove("MBX_SCHED_DISABLE");
 	child.stdin(host_lock()).args([
 		"-c",
 		r#"
+			[ "$MBX_SCHED_DISABLE" = 1 ] || exit 1
 			for fd in /proc/self/fd/*; do
 				if [ "$fd" != /proc/self/fd/0 ] && [ "$fd" -ef /proc/self/fd/0 ]; then
 					flock -sn 0 && ! flock -xn 0 && flock -xn "$1" true
