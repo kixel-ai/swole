@@ -421,9 +421,10 @@ future SwoleSim extraction, while this branch ships no production rewrite or pro
 
 ### Measurement setup
 
-The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux. Serial commands
-were pinned to CPU 4 for fixture, codec, SHA-256, and TLS, or CPU 8 for the long table. Four-job
-commands used CPUs 4–7, except the v4 and trace variants on CPUs 8–11. `moq` at
+The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux. Serial fixture,
+codec, SHA-256, and TLS commands used CPU 4. Serial v4, barrier, trace-variant, and long-table runs
+used CPU 8. Only the four-job v4 runs used CPUs 8–11, while the regular four-job comparisons used
+CPUs 4–7. `moq` at
 `014fee96eb678bdff2597b5924327f89083c2123` and
 `rind` at `27bc3d0ce5063344cece2753670a0ae78a2d794e` were archived and built against this checkout's
 `swole` harness. The runner's regular fixed launch layout and guest CPUID policy stayed enabled. The
