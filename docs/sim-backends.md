@@ -406,3 +406,83 @@ The prototype plugins and the scripts that drove these runs are kept out of the 
 [`spike/fast-sim` tag](https://github.com/kixel-ai/swole/tree/spike/fast-sim/docs/sim-backends).
 `setup.sh` there pins the nixpkgs revision measured, builds the plugins, and lays out what the
 others expect.
+
+## SwoleSim zygote and trace-walk spike (2026-12-28)
+
+**Verdict: no-go for a zygote on the current runner, and no-go for the tested `Sim::enter` fast path.**
+The measurements identify a possible startup target, but the safe implementation would require a new
+worker lifecycle and a protocol barrier. The trace shortcut preserved the report and all 13 events,
+then lost to noise on the fixture suite. No production code or protocol change from this spike is
+retained.
+
+### Measurement setup
+
+The runs used the dev shell's release runner on an AMD Ryzen 9 9950X, x86_64 Linux, with each command
+pinned to one CPU by `quest gate`. `moq` and `rind` were archived from their `origin/main` revisions
+and built against this checkout's `swole` harness. The runner's regular fixed launch layout and guest
+CPUID policy stayed enabled. The worker emitted phase stamps at the first `getenv("SWOLE_BENCH")`
+lookup (`barrier`), the harness's `SWOLE_SETUP` request (`setup`), the first counted block (`start`),
+the end of the measured call (`stop`), and report completion (`done`). A phase's translated-block
+column is cumulative for that worker. The phase probe was throwaway and is not part of this tree.
+
+| suite and rows | barrier wall, translated blocks | setup wall, blocks | done wall, blocks | measured rows |
+| --- | ---: | ---: | ---: | ---: |
+| `moq-json/codec`, all cases | 28.0 ms, 3,396 | 37.9 ms, 4,792 | 59.7 ms, 5,668 | 28 |
+| `rind` SHA-256 and TLS records | 27.4 ms, 3,337 | 30.0 ms, 4,083 | 74.0 ms, 11,774 | 30 |
+
+The values are medians, with the full ranges below. `moq-json` phase walls ranged from 21.1 to
+44.2 ms at the barrier and 34.1 to 358.6 ms at completion. `rind` ranged from 20.5 to 45.6 ms at
+the barrier and 33.7 to 1,191.6 ms at completion. The large `rind` tail came from the cryptographic
+rows' setup and measured work, so a pre-case fork cannot remove it. The `moq-json` rows translated
+about 1,400 to 1,900 blocks after the barrier before counting. The `rind` TLS rows translated about
+6,700 to 12,000 blocks after the barrier. This rules out a pure pre-case fork as a 2x end-to-end
+change on these suites.
+
+The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
+For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, and the
+threaded self-timed rows were excluded. SHA-256 and TLS-record rows remained real benchmark bodies.
+This is recorded so the result is not mistaken for a clean downstream CI run.
+
+### Zygote design review
+
+A worker could stop at the `SWOLE_BENCH` lookup, fork children, and reset the guest PID, clock, RNG,
+trace buffer, observer, heap generation, and report path in each child. The current translator makes
+the central optimization unsafe to add as a small wrapper. Its writable and executable code views
+share a memfd, direct exits are patched as blocks link, and guest writable-code mappings can force a
+flush. After a guest fork, the existing implementation deliberately remaps a fresh cache and clears
+its indirect branch tables. Sharing translated bytes would require a frozen immutable cache plus a
+private link table, or a complete copy before any child can run. Both paths add state that the
+current worker does not model, and both need a proof that self-modifying, multithreaded, `fork`, and
+`execve` workloads keep the exact count.
+
+The current protocol has no request for a pre-case barrier or child selection. A protocol v4 design
+would need to make that state explicit, define which setup allocations and observations are copied,
+and preserve `--program` behavior. Since the post-barrier translation remains large and the measured
+upper bound is below the target on both suites, this spike does not justify that wire change.
+
+### Trace-walk fast path
+
+A local prototype skipped `Sim::enter` when the current block was not a function entry and the
+previous block's flow was `Other`. The existing `enter` implementation has no stack effect in that
+case, so this is an exact candidate. The prototype was compared with the unmodified runner on the
+23-case `swole` fixture as five alternating A/B pairs. The JSON reports were byte-identical for every
+pair, including all 13 events, heap totals, allocation sites, function costs, and callers.
+
+| workload | baseline wall median and range | shortcut wall median and range | baseline peak RSS | shortcut peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| fixture, 23 cases | 0.95 s (0.86–1.01) | 0.96 s (0.88–1.03) | 36,152 KiB | 36,020 KiB |
+| `moq-json` table `deltas/100%/20000` | 13.05 s (9.81–15.94) | 11.69 s (8.82–12.64) | 149,992 KiB | 150,136 KiB |
+
+The long table row was also bit-exact in three alternating pairs, but its wall range was wider than
+its median difference. The fixture's five-pair result has no speedup, and the table's three-pair
+result needs more controlled trials before it can support a perf claim. The shortcut is therefore
+not shipped. The measured limiter in the long row is the cache simulator's `sim_ns` work, which is
+orders of magnitude larger than shadow-stack entry bookkeeping, so a future trace optimization
+must target cache lookup or trace decoding with a measured win.
+
+### Reproduction notes
+
+The exact downstream source revisions, phase driver, and local fast-path patch were kept under
+`.tmp` during the run and intentionally are not committed. The durable evidence above is enough to
+close the spike without changing `SwoleSim v5`, `SWOLE_PROTOCOL`, the `#[bench]` API, or the result
+fingerprint.
