@@ -213,6 +213,7 @@ impl File {
 	/// benchmark, and its allocations, when it has them.
 	pub fn counts(counts: &Counts, counter: &Counter) -> Result<Self, String> {
 		let mut units = BTreeMap::new();
+		let mut aggregations = BTreeMap::new();
 		let allocs = crate::heap::fingerprint(&counts.fingerprint, crate::Mode::Sim);
 		let mut values = BTreeMap::new();
 		for (name, details) in &counts.details {
@@ -233,7 +234,9 @@ impl File {
 				units.insert(series.clone(), unit);
 				measures.insert(series, Point::of(found)?);
 			}
-			for (series, found) in crate::recorded::series(details, &env.label(&counts.fingerprint), &mut units)? {
+			for (series, found) in
+				crate::recorded::series(details, &env.label(&counts.fingerprint), &mut units, &mut aggregations)?
+			{
 				measures.insert(series, Point::of(found)?);
 			}
 			values.insert(name.clone(), measures);

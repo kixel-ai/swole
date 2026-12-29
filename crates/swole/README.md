@@ -245,25 +245,25 @@ get per-unit counts only because their timer may measure something other than wa
 
 ## Recorded counts
 
-Declare a static `swole::Counter` to record a count of your own, such as how many worker
-turns a call took. Add to it inside the measured function.
+Declare a static `swole::Counter` for a total or `swole::Peak` for a maximum.
+Update it inside the measured function.
 
 ```rust
 static TURNS: swole::Counter = swole::Counter::new("worker_turns");
-static DELAY: swole::Counter = swole::Counter::max("delay").in_ns();
+static DELAY: swole::Peak = swole::Peak::new("delay").in_ns();
 static PAYLOAD: swole::Counter = swole::Counter::new("payload").in_bytes();
 
 #[swole::bench]
 fn turns() {
 	TURNS.add(3);
-	DELAY.add(45);
-	DELAY.add(12);
+	DELAY.record(45);
+	DELAY.record(12);
 	PAYLOAD.add(256);
 }
 ```
 
-`Counter::new` sums the values passed to `add`. In `bench`, swole divides each sample's
-sum by its iteration count. `Counter::max` keeps the largest value across all calls in
+`Counter::new` sums the values passed to `.add`. In `bench`, swole divides each sample's
+sum by its iteration count. `Peak::new` keeps the largest value passed to `.record` across all calls in
 the sample. In the example, a sample of ten calls reports 3 worker turns, a peak delay
 of 45 ns and 256 bytes of payload. A sample that skips a counter contributes zero.
 The default unit is `count`. The const builders
@@ -278,10 +278,15 @@ Each update is atomic and the first links the counter into the harness's list wi
 locking or allocating. Recording costs time in `bench` and instructions in `sim`, so
 collect values locally and record once per call when possible.
 
-The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
-second counter takes the same name, or if an add lands while no call is measured: in setup, a
+Share one module-level static per name across benchmarks. Two swole counters with the same name
+fail in one process, even if their declarations agree. Across processes, `sim` and `bench`
+require the same unit and aggregation for that name throughout the suite and across
+revisions of a matching benchmark. To change either, give the metric a new name.
+
+The benchmark also fails if a sum exceeds `u64::MAX` or an update lands outside a
+measured call, including in setup, a
 `before`, `after` or `each` step, between samples, in the drop of what the call returned, or from a thread
-that outlived its call. A late add that lands while a later call is measured counts toward that
+that outlived its call. A late update that lands while a later call is measured counts toward that
 call, so gather a worker's count in the call itself, such as from the worker's stats before and
 after it.
 

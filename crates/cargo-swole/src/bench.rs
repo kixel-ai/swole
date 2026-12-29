@@ -539,6 +539,14 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
 	let paired = checkout.is_some();
 	let [base_details, head_details] = &details;
+	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
+	// Construct the metrics file before rendering, so declaration conflicts fail closed. Write it
+	// after the table so a filesystem error does not discard the measurements already collected.
+	let output = options
+		.out
+		.as_ref()
+		.map(|_| file(&times, &details, [&base_host, &head_host], sha))
+		.transpose()?;
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
 	let findings = if paired {
 		BTreeMap::new()
@@ -577,9 +585,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		);
 		print!("{}", crate::diagnose::table(&findings, options.all_details));
 	}
-	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
-	if let Some(out) = &options.out {
-		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
+	if let (Some(out), Some(file)) = (&options.out, output) {
+		file.write(out)?;
 		eprintln!("swole: wrote {}", out.display());
 	}
 	options.write_report(|| {
@@ -2209,6 +2216,7 @@ fn file(
 	base: Option<&str>,
 ) -> Result<metrics::File, String> {
 	let mut units = BTreeMap::new();
+	let mut aggregations = BTreeMap::new();
 	let mut values = |side: usize| -> Result<BTreeMap<String, BTreeMap<String, metrics::Point>>, String> {
 		let host = hosts[side];
 		let allocs_label = crate::heap::fingerprint(host, crate::Mode::Bench);
@@ -2226,7 +2234,7 @@ fn file(
 				measures.insert(series, metrics::Point::of(found)?);
 			}
 			// Native estimates need not be whole.
-			for (series, found) in recorded::series(allocs, host, &mut units)? {
+			for (series, found) in recorded::series(allocs, host, &mut units, &mut aggregations)? {
 				let point = metrics::Point {
 					value: number(found.value),
 					spread: found.spread.map(|(lower, upper)| (number(lower), number(upper))),

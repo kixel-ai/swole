@@ -417,9 +417,9 @@ fn spins(work: u64, extra: &str) -> String {
 		 use swole::bench;\n\
 		 fn spin(n: u64) -> u64 {{ let mut sum = 0u64; for i in 0..n {{ sum = black_box(sum.wrapping_add(i)); }} sum }}\n\
 		 static SPINS: swole::Counter = swole::Counter::new(\"spins\");\n\
-		 static DELAY: swole::Counter = swole::Counter::max(\"delay\").in_ns();\n\
+		 static DELAY: swole::Peak = swole::Peak::new(\"delay\").in_ns();\n\
 		 static PAYLOAD: swole::Counter = swole::Counter::new(\"payload\").in_bytes();\n\
-		 #[bench] fn work() -> u64 {{ SPINS.add({work}); DELAY.add({work}); DELAY.add(2); PAYLOAD.add(24); spin({work}) }}\n\
+		 #[bench] fn work() -> u64 {{ SPINS.add({work}); DELAY.record({work}); DELAY.record(2); PAYLOAD.add(24); spin({work}) }}\n\
 		 #[bench] fn same() -> u64 {{ spin(1000) }}\n\
 		 #[bench] fn {extra}() -> u64 {{ spin(1000) }}\n\
 		 fn main() {{ swole::main(); }}\n"
@@ -490,6 +490,115 @@ fn paired_repo(dir: &common::Scratch, source: &str) -> std::path::PathBuf {
 		],
 	);
 	repo
+}
+
+#[test]
+fn checks_counter_declarations_before_output() {
+	let dir = scratch("counter-declarations");
+	// Each job runs in its own process, so the harness never sees both statics.
+	let source = r#"
+		use swole::{Counter, Peak, bench};
+		static TOTAL: Counter = Counter::new("frames");
+		static HIGH: Peak = Peak::new("frames");
+		static DATA: Counter = Counter::new("frames").in_bytes();
+
+		#[bench] fn total() { TOTAL.add(3); }
+		#[bench] fn high() { HIGH.record(2); }
+		#[bench] fn data() { DATA.add(4); }
+		fn main() { swole::main(); }
+	"#;
+	let repo = paired_repo(&dir, source);
+	let run = |args: &[&str]| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		common::clean_cargo_env(&mut command);
+		command
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap()
+	};
+	let fails = |args: &[&str], message: &str| {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(message), "{args:?}: {err}");
+		assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+		assert!(!repo.join("metrics.json").exists() && !repo.join("report.json").exists());
+	};
+	let modes = [
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		"sim",
+		"bench",
+	];
+	for mode in modes {
+		fails(
+			&[
+				mode,
+				"--filter",
+				"::total",
+				"--filter",
+				"::high",
+				"--report",
+				"report.json",
+				"--out",
+				"metrics.json",
+			],
+			"frames differs between benches/spin.rs::high (max count) and benches/spin.rs::total (sum count)",
+		);
+		fails(
+			&[mode, "--filter", "::total", "--filter", "::data"],
+			"frames differs between benches/spin.rs::data (sum bytes) and benches/spin.rs::total (sum count)",
+		);
+		fails(&[mode, "HEAD", "--json"], "frames differs between");
+	}
+
+	// Rename the two conflicting metrics. The remaining matched declaration is unchanged.
+	let fixed = source
+		.replace("Peak::new(\"frames\")", "Peak::new(\"largest\")")
+		.replace(
+			"Counter::new(\"frames\").in_bytes()",
+			"Counter::new(\"payload\").in_bytes()",
+		);
+	std::fs::write(repo.join("benches/spin.rs"), fixed).unwrap();
+	for mode in modes {
+		let out = run(&[mode, "HEAD", "--json"]);
+		succeeded(&out);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			err.contains("swole: warning: base commit has conflicting counter declarations"),
+			"{err}"
+		);
+		let _: Value = serde_json::from_slice(&out.stdout).unwrap();
+	}
+	// The base still can't be written into a single series.
+	fails(
+		&[
+			"bench",
+			"HEAD",
+			"--filter",
+			"::total",
+			"--filter",
+			"::high",
+			"--out",
+			"metrics.json",
+		],
+		"has two aggregations",
+	);
+
+	// Changing the meaning of a matched metric remains an error even with a consistent head.
+	let changed = source
+		.replace("HIGH.record(2)", "TOTAL.add(2)")
+		.replace("DATA.add(4)", "TOTAL.add(4)");
+	std::fs::write(repo.join("benches/spin.rs"), changed).unwrap();
+	for mode in modes {
+		fails(
+			&[mode, "HEAD", "--filter", "::high"],
+			"high: frames changed aggregation",
+		);
+		fails(&[mode, "HEAD", "--filter", "::data"], "data: frames changed unit");
+	}
 }
 
 #[test]

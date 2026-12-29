@@ -1,4 +1,4 @@
-//! Measures a benchmark records with `swole::Counter`.
+//! Measures a benchmark records with `swole::Counter` or `swole::Peak`.
 
 use std::collections::BTreeMap;
 
@@ -10,6 +10,24 @@ use crate::metrics::{Paired, Throughput, WHOLE_LIMIT};
 pub enum Aggregation {
 	Sum,
 	Max,
+}
+
+impl Aggregation {
+	fn kind(self) -> &'static str {
+		match self {
+			Self::Sum => "swole::Counter",
+			Self::Max => "swole::Peak",
+		}
+	}
+}
+
+impl std::fmt::Display for Aggregation {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::Sum => "sum",
+			Self::Max => "max",
+		})
+	}
 }
 
 /// The raw counter value. The timing pass alone knows how many iterations contributed.
@@ -36,12 +54,13 @@ impl Reading<'_> {
 			counter,
 		} = self;
 		if reserved(counter) {
-			return Err(taken(name, counter));
+			return Err(taken(name, counter, aggregation));
 		}
 		let value = match iterations {
 			None if value >= WHOLE_LIMIT => {
 				return Err(format!(
-					"{name}: its swole::Counter {counter} recorded {value}, but exact counts must be below {WHOLE_LIMIT}"
+					"{name}: its {} {counter} recorded {value}, but exact counts must be below {WHOLE_LIMIT}",
+					aggregation.kind()
 				));
 			}
 			Some(n) if aggregation == Aggregation::Sum => value as f64 / n as f64,
@@ -60,24 +79,25 @@ fn reserved(counter: &str) -> bool {
 }
 
 /// Why the benchmark `name`'s counter `counter` fails.
-fn taken(name: &str, counter: &str) -> String {
-	format!("{name}: its swole::Counter {counter} takes the name of a measure swole reports: rename it")
+fn taken(name: &str, counter: &str, aggregation: Aggregation) -> String {
+	format!(
+		"{name}: its {} {counter} takes the name of a measure swole reports: rename it",
+		aggregation.kind()
+	)
 }
 
 /// Fails on a counter of `name`'s that takes the name of another of its measures, or of one swole
 /// reports elsewhere, so its series never merges with swole's own.
 pub fn distinct(name: &str, measures: &[Measure]) -> Result<(), String> {
 	for (i, measure) in measures.iter().enumerate() {
-		if measure.recorded.is_none() {
-			continue;
-		}
+		let Some(aggregation) = measure.recorded else { continue };
 		let taken_here = reserved(&measure.name)
 			|| measures
 				.iter()
 				.enumerate()
 				.any(|(j, other)| i != j && other.name == measure.name);
 		if taken_here {
-			return Err(taken(name, &measure.name));
+			return Err(taken(name, &measure.name, aggregation));
 		}
 	}
 	Ok(())
@@ -97,7 +117,31 @@ pub fn agree(first: &Measure, other: &Measure) -> Result<(), String> {
 	Ok(())
 }
 
+/// Every benchmark in a run must use a given counter name the same way, even in separate processes.
+pub fn validate_suite(measures: &BTreeMap<String, Vec<Measure>>) -> Result<(), String> {
+	let mut declared = BTreeMap::new();
+	for (bench, rows) in measures {
+		for row in rows {
+			let Some(aggregation) = row.recorded else { continue };
+			let name = &row.name;
+			let (first, kind, unit) = *declared.entry(name).or_insert((bench, aggregation, row.unit));
+			if (kind, unit) != (aggregation, row.unit) {
+				return Err(format!(
+					"counter {name} differs between {first} ({kind} {unit}) and {bench} ({aggregation} {})",
+					row.unit
+				));
+			}
+		}
+	}
+	Ok(())
+}
+
+/// A conflict confined to the base must not block a fix. Matched readings still have to agree.
 pub fn compare(base: &BTreeMap<String, Vec<Measure>>, head: &BTreeMap<String, Vec<Measure>>) -> Result<(), String> {
+	validate_suite(head)?;
+	if let Err(err) = validate_suite(base) {
+		eprintln!("swole: warning: base commit has conflicting counter declarations ({err})");
+	}
 	for (name, measures) in base {
 		let Some(after) = head.get(name) else { continue };
 		for first in measures.iter().filter(|m| m.recorded.is_some()) {
@@ -109,21 +153,28 @@ pub fn compare(base: &BTreeMap<String, Vec<Measure>>, head: &BTreeMap<String, Ve
 	Ok(())
 }
 
-/// The units map in `metrics.json` is shared across benchmarks and commits. Never overwrite
-/// another benchmark's unit for the same series.
+/// A single metrics file can span both commits. Its series names encode neither unit nor aggregation.
 pub fn series<'a>(
 	measures: &'a [Measure],
 	fingerprint: &str,
 	units: &mut BTreeMap<String, &'static str>,
+	aggregations: &mut BTreeMap<String, Aggregation>,
 ) -> Result<Vec<(String, &'a Measure)>, String> {
 	let mut series = Vec::new();
-	for measure in measures.iter().filter(|m| m.recorded.is_some()) {
+	for measure in measures {
+		let Some(aggregation) = measure.recorded else { continue };
 		let key = format!("{} ({fingerprint})", measure.name);
 		let unit = units.entry(key.clone()).or_insert(measure.unit);
 		if *unit != measure.unit {
 			return Err(format!(
 				"metrics.json series {key} has two units: {unit} and {}",
 				measure.unit
+			));
+		}
+		let first = aggregations.entry(key.clone()).or_insert(aggregation);
+		if *first != aggregation {
+			return Err(format!(
+				"metrics.json series {key} has two aggregations: {first} and {aggregation}; rerun without --out or record the head alone"
 			));
 		}
 		series.push((key, measure));

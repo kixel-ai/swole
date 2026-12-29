@@ -61,6 +61,8 @@ fn refuses_recorded_counts_outside_exact_range() {
 	for value in [limit, (1u64 << 53) + 1, u64::MAX] {
 		let err = parse(&format!("swole recorded sum count {value} turns a\n")).unwrap_err();
 		assert!(err.contains(&format!("swole::Counter turns recorded {value}")), "{err}");
+		let err = parse(&format!("swole recorded max ns {value} turns a\n")).unwrap_err();
+		assert!(err.contains(&format!("swole::Peak turns recorded {value}")), "{err}");
 	}
 }
 
@@ -78,12 +80,10 @@ fn harness_and_runner_reject_swole_measure_names() {
 			std::panic::catch_unwind(|| swole::Counter::new(name)).is_err(),
 			"{name}"
 		);
-		assert!(
-			std::panic::catch_unwind(|| swole::Counter::max(name)).is_err(),
-			"{name}"
-		);
+		assert!(std::panic::catch_unwind(|| swole::Peak::new(name)).is_err(), "{name}");
 		if !name.contains(' ') {
-			assert!(timed(&format!("max ns 1 {name} a"), 2).is_err(), "{name}");
+			let err = timed(&format!("max ns 1 {name} a"), 2).unwrap_err();
+			assert!(err.contains(&format!("swole::Peak {name} takes")), "{err}");
 			let err = parse(&format!("swole recorded sum bytes 1 {name} a\n")).unwrap_err();
 			assert!(err.contains(&format!("swole::Counter {name} takes")), "{err}");
 			assert!(distinct("a", &[counter(name, 1.0, "bytes", Aggregation::Max)]).is_err());
@@ -109,9 +109,41 @@ fn refuses_inconsistent_declarations_and_shared_series_units() {
 		assert!(compare(&base, &head).unwrap_err().contains("a: delay"));
 	}
 	let mut units = BTreeMap::new();
-	series(&[first], "host", &mut units).unwrap();
+	let mut aggregations = BTreeMap::new();
+	series(&[first], "host", &mut units, &mut aggregations).unwrap();
+	let sum = counter("delay", 2.0, "ns", Aggregation::Sum);
+	let err = series(std::slice::from_ref(&sum), "host", &mut units, &mut aggregations).unwrap_err();
+	assert!(err.contains("two aggregations: max and sum"), "{err}");
+	series(&[sum], "other", &mut units, &mut aggregations).unwrap();
 	let bytes = counter("delay", 2.0, "bytes", Aggregation::Max);
-	assert!(series(&[bytes], "host", &mut units).unwrap_err().contains("two units"));
+	assert!(
+		series(&[bytes], "host", &mut units, &mut aggregations)
+			.unwrap_err()
+			.contains("two units")
+	);
+}
+
+#[test]
+fn refuses_suite_wide_declaration_conflicts() {
+	let sum = counter("shared", 1.0, "count", Aggregation::Sum);
+	let peak = counter("shared", 1.0, "count", Aggregation::Max);
+	let bytes = counter("shared", 1.0, "bytes", Aggregation::Sum);
+	for rows in [
+		BTreeMap::from([
+			(String::from("first"), vec![sum.clone()]),
+			(String::from("second"), vec![peak.clone()]),
+		]),
+		BTreeMap::from([
+			(String::from("first"), vec![sum]),
+			(String::from("second"), vec![bytes]),
+		]),
+	] {
+		let err = validate_suite(&rows).unwrap_err();
+		assert!(
+			err.contains("shared") && err.contains("first") && err.contains("second"),
+			"{err}"
+		);
+	}
 }
 
 #[test]

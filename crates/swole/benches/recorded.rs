@@ -2,14 +2,14 @@
 
 use std::hint::black_box;
 
-use swole::{Counter, bench};
+use swole::{Counter, Peak, bench};
 
 static TURNS: Counter = Counter::new("turns");
 static PASSES: Counter = Counter::new("passes");
 static WORKER: Counter = Counter::new("worker_adds");
-static DELAY: Counter = Counter::max("delay").in_ns();
+static DELAY: Peak = Peak::new("delay").in_ns();
 static PAYLOAD: Counter = Counter::new("payload").in_bytes();
-static QUEUE: Counter = Counter::max("queue");
+static QUEUE: Peak = Peak::new("queue");
 static ZERO: Counter = Counter::new("zero");
 
 /// Three turns and two passes a call, each call of four items.
@@ -18,8 +18,8 @@ fn steady() -> u64 {
 	TURNS.add(3);
 	PASSES.add(2);
 	ZERO.add(0);
-	DELAY.add(17);
-	DELAY.add(5);
+	DELAY.record(17);
+	DELAY.record(5);
 	PAYLOAD.add(32);
 	PAYLOAD.add(16);
 	(0..1000u64).map(black_box).sum()
@@ -30,9 +30,9 @@ fn steady() -> u64 {
 fn threaded() {
 	let worker = std::thread::spawn(|| {
 		WORKER.add(5);
-		QUEUE.add(7);
+		QUEUE.record(7);
 	});
-	QUEUE.add(2);
+	QUEUE.record(2);
 	worker.join().unwrap();
 }
 

@@ -41,7 +41,7 @@ harness = false
 // benches/codec.rs
 use std::time::{Duration, Instant};
 
-use swole::{Counter, Iterations, bench, black_box};
+use swole::{Counter, Iterations, Peak, bench, black_box};
 
 // Return the result so the optimizer keeps the work.
 #[bench(args = [16, 4096], setup = |n| vec![1_u8; n], bytes = |n| n)]
@@ -83,13 +83,13 @@ fn max(odds: &[u32]) -> Option<u32> {
 
 // Your own counts, reported beside swole's.
 static CHUNKS: Counter = Counter::new("chunks");
-static LARGEST: Counter = Counter::max("largest").in_bytes();
+static LARGEST: Peak = Peak::new("largest").in_bytes();
 
 #[bench(setup = || vec![0_u8; 1000])]
 fn chunk(data: &[u8]) -> usize {
     let chunks = black_box(data).chunks(300);
     CHUNKS.add(chunks.len() as u64);
-    LARGEST.add(300);
+    LARGEST.record(300);
     chunks.map(|chunk| chunk.len()).sum()
 }
 
@@ -126,7 +126,8 @@ A benchmark is a synchronous, non-generic function with at most one input:
 - Read files and environment variables in `setup`: a `sim` call that reads them fails.
 - For async code, build the runtime in `setup` and call `runtime.block_on(..)` in the benchmark. Use
   `tokio::runtime::Builder::new_current_thread()`: other threads make `sim` counts sampled instead of exact.
-- `Counter::new` sums what you `add` and `Counter::max` keeps the peak. Label units with `.in_ns()` or `.in_bytes()`.
+- Use `Counter::new` with `.add(n)` for sums and `Peak::new` with `.record(n)` for maxima. Label units with `.in_ns()` or `.in_bytes()`.
+- Share one module-level static per name. Keep its unit and aggregation consistent across the suite and matching benchmarks in comparisons. Rename the metric if either changes.
   Add only inside the measured call.
 - Names are `<file>::<module>::<function>[<arg>]`, such as `benches/codec.rs::sum[16]` at the crate root.
 

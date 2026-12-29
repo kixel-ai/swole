@@ -1224,8 +1224,9 @@ See the [harness examples](../crates/swole/README.md#throughput) and [report fie
 ## Recorded counts
 
 A benchmark's own [counters](../crates/swole/README.md#recorded-counts) appear beside
-swole's measures. `Counter::new` sums the values passed to `add`, and `Counter::max`
-keeps the largest. Both default to `count`. The const builders `.in_ns()` and
+swole's measures. `swole::Counter::new` sums the values passed to `.add(n)`, and
+`swole::Peak::new` keeps the largest value passed to `.record(n)`. Both default to
+`count`. The const builders `.in_ns()` and
 `.in_bytes()` declare the unit of the supplied values. A static declaration rejects
 swole's reserved measure names at compile time.
 
@@ -1244,8 +1245,13 @@ swole's reserved measure names at compile time.
 Sums also have a share per byte or item of declared
 [throughput](../crates/swole/README.md#throughput), such as `turns/item` in `count/item`.
 Peaks have no such share. A counter present in some samples of a side contributes
-zero in samples of that side that lack it. Reusing a counter name for a different
-aggregation or unit within a benchmark, including across a comparison, fails the run.
+zero in samples of that side that lack it.
+
+Share one module-level static per name in each process. Before printing tables or
+writing results, `sim` and `bench` check that all selected benchmarks in the working tree
+use the same aggregation and unit for each name. A matching benchmark must also agree
+with its base on each name they both record. A conflict between benchmarks confined to
+the base produces a warning so a change that renames the conflicting metric can pass.
 
 The runner checks each [wire declaration](#wire-protocol)
 and rejects duplicate or reserved names. The table, `--report` and `--out` use the
@@ -1253,7 +1259,8 @@ declared unit, with plain counts shown as bare numbers in the table. `--out` hol
 as `<counter> (<fingerprint>)` beside the headline, with the
 [environment's hash](#what-a-benchmark-reads) where the headline has it and
 `lower_value` and `upper_value` for sampled values. All benchmarks sharing a series
-in one metrics file must agree on its unit. Counters enter no fingerprint.
+in one metrics file must agree on its unit and aggregation, even when `bench --out`
+includes a conflicting base. Counters enter no fingerprint.
 `sim` fails if any recorded value reaches `9,000,000,000,000,000`, the exact count limit.
 
 ## Diagnostics
@@ -1346,7 +1353,7 @@ of two operations. The harness rejects a missing or mismatched version before ei
 With neither variable set, the harness runs every case once in name order, as for
 `cargo bench` and `cargo test --benches`. After a normal run or a simulated count, it prints
 `swole recorded <sum|max> <count|ns|bytes> <value> <counter> <name>` for each
-[counter](#recorded-counts) the call added to, then `swole throughput <bytes|items> <n> <name>` if declared, then `swole ran <name>`.
+[counter](#recorded-counts) the call updated, then `swole throughput <bytes|items> <n> <name>` if declared, then `swole ran <name>`.
 `--quiet` suppresses the final `swole ran` record. A runner-driven count also reports
 `swole timer own <name>` for a self-timed benchmark, since it counts the whole function,
 including work outside the benchmark's timer.

@@ -288,6 +288,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new()?;
 				let counts = measure(Path::new("."), &options, &counter, true, true)?;
+				recorded::validate_suite(&counts.details)?;
 				// Write every benchmark before standalone trims the Markdown to the costliest.
 				if let Some(path) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(path)?;

@@ -114,6 +114,10 @@ fn main() {
 `setup` builds the log once outside the measurement. `bytes` tells swole how much each call
 processes so it can report instructions per byte in `sim` and bytes per second in `bench`.
 
+For [custom measurements](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#recorded-counts), use `swole::Counter`
+with `.add(n)` for totals or `swole::Peak` with `.record(n)` for maxima. Keep each name's
+unit and aggregation consistent across the suite and across revisions of a benchmark.
+
 | Platform | First run | Compare an edit with the last commit |
 |---|---|---|
 | x86_64 Linux (glibc) | `swole sim` | `swole sim HEAD` |

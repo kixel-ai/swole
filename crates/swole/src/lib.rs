@@ -37,7 +37,7 @@ pub use core::hint::black_box;
 pub use swole_macros::bench;
 
 pub use iterations::Iterations;
-pub use recorded::Counter;
+pub use recorded::{Counter, Peak};
 pub use throughput::{WithThroughput, with_bytes, with_items};
 
 mod iterations;
@@ -2270,11 +2270,11 @@ mod tests {
 		let at = |needle: &str| out.find(needle).unwrap();
 		assert!(at("swole recorded sum count 6 ") < at("swole sample "), "{out}");
 		// Decreasing readings put the peak in the first call. The second sample starts fresh.
-		static PEAK: Counter = Counter::max("test_peak").in_bytes();
+		static PEAK: Peak = Peak::new("test_peak").in_bytes();
 		let sampler = kept(
 			u64::MAX,
 			|n: &mut u64| {
-				PEAK.add(*n);
+				PEAK.record(*n);
 				*n -= 1;
 			},
 			None,
@@ -2325,6 +2325,7 @@ mod tests {
 	#[test]
 	fn an_add_outside_a_measured_call_fails_naming_its_counter() {
 		static SETUP: Counter = Counter::new("test_setup");
+		static PEAK_SETUP: Peak = Peak::new("test_peak_setup");
 		static STEP: Counter = Counter::new("test_step");
 		static BETWEEN: Counter = Counter::new("test_between");
 		static LATE: Counter = Counter::new("test_late");
@@ -2350,6 +2351,20 @@ mod tests {
 		);
 		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
 		outside("test_setup", err);
+
+		let sampler = fresh(
+			|| {
+				PEAK_SETUP.record(1);
+				Ok(())
+			},
+			|()| (),
+		);
+		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
+		assert!(
+			err.contains("swole::Peak test_peak_setup was recorded while no call was measured"),
+			"{err}"
+		);
+		recorded::forgive();
 
 		// In a step between calls.
 		let sampler = kept((), |_: &mut ()| (), step(|_: &mut ()| STEP.add(1)), None);
@@ -2424,8 +2439,21 @@ mod tests {
 		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
 		assert_eq!(
 			recorded::check().unwrap_err(),
-			"two swole::Counters are named test_twice"
+			"two swole counters are named test_twice: share one module-level static across benchmarks, or rename one"
 		);
+		recorded::forgive();
+
+		static COUNTER: Counter = Counter::new("test_counter_peak");
+		static PEAK: Peak = Peak::new("test_counter_peak");
+		let mut sampler = fresh(
+			|| Ok(()),
+			|()| {
+				COUNTER.add(1);
+				PEAK.record(1);
+			},
+		);
+		sampler.count(&Meter::new("a", false).unwrap(), 0).unwrap();
+		assert!(recorded::check().unwrap_err().contains("test_counter_peak"));
 		recorded::forgive();
 	}
 }
