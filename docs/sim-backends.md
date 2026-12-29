@@ -433,13 +433,17 @@ worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrie
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `moq-json/codec`, 28 | 37.4 ms, 3,396 | 46.9 ms, 4,792 | 57.4 ms, 4,947 | 61.8 ms, 5,240 | 65.4 ms, 5,668 |
 | `rind` SHA-256, 42 | 22.6 ms, 3,379 | 24.4 ms, 3,939 | 25.0 ms, 4,070 | 26.6 ms, 4,112 | 28.0 ms, 4,558 |
-| `rind` TLS records, 21 | 22.8 ms, 3,337 | 25.7 ms, 4,110 | 84.9 ms, 12,800 | 89.1 ms, 13,235 | 91.5 ms, 13,803 |
+| `rind` TLS records, 18 | 22.6 ms, 3,337 | 25.4 ms, 4,110 | 83.6 ms, 12,731 | 87.9 ms, 13,212 | 90.3 ms, 13,780 |
+| `rind` TLS handshakes, 3 | 23.2 ms, 3,337 | 1,112.1 ms, 24,495 | 1,138.5 ms, 26,735 | 1,191.4 ms, 33,010 | 1,194.8 ms, 33,458 |
 
-These are medians across five phase runs. TLS spends most of its time in setup and warmup between
-`setup` and `start`. The measured call adds about 4 ms at the median. The `barrier` to `start`
-translation ranges were 1,294–1,717 blocks for codec, 661–756 for SHA-256, and 7,419–11,495 for
-TLS in the phase files. Sharing setup translations across cases is the more promising TLS direction,
-and this spike did not prototype it.
+These are medians across five phase runs. The three TLS handshake rows spend about 3.3 s per worker
+run before the `setup` stamp, while the 18 record rows spend about 1.0 s from `setup` to `start`.
+Handshake setup therefore dominates the TLS worker cost before the setup request, while record-row
+translation is the only phase where sharing setup translations across cases is a plausible direction.
+The measured call adds about 4 ms for records and 41 ms for handshakes at the median. The `barrier` to
+`start` translation ranges were 1,294–1,717 blocks for codec, 661–756 for SHA-256, 7,419–10,685 for
+TLS records, and 23,050–23,849 for TLS handshakes in the phase files. This spike did not prototype
+translation sharing.
 
 The `rind` checkout's current self-timed threaded rows do not compile against this harness revision.
 For the measurement, the benchmark's `Iterations::get` call was updated to `remaining`, and the
@@ -479,8 +483,9 @@ the fingerprint stayed `f64bb819a3696b0fd3033ff228c6869ee6181b6c08d28f41362d6033
 Threaded rows are deliberately excluded from that exactness claim. A baseline fixture `handed` metric
 row changed across baseline runs, and `kio`'s `channel_create_parallel` differed between the first
 baseline and fork comparison, 5,202,886 versus 5,202,847 instructions. Baseline repeats moved from
-5,202,882 to 5,202,841, and fork repeats moved in the same range. Those counts are labeled as
-scheduler-dependent by the harness and do not prove a zygote mismatch or a zygote match.
+5,202,882 to 5,202,841, while the two fork repeats were 5,202,811 and 5,202,829. The few samples
+do not tell whether that lower fork range is a fork effect. All counts are labeled as scheduler-dependent
+by the harness and do not prove a zygote mismatch or a zygote match.
 One early standalone fixture comparison also changed the report `env` hash after the prototype
 rewrote the selector slot. A production implementation must preserve selector bookkeeping instead of
 assuming that every environment rewrite is ignored.
@@ -495,10 +500,12 @@ v5, while `--program` was exercised only on the non-zygote path. The zygote path
 multithreaded child that creates more threads after the barrier.
 
 The current protocol has no request for a pre-case barrier or child selection. The v4 experiment
-added that request and matched v3 fixture dumps. Six alternating fixture samples measured v4 at
-1.051 s (0.904–1.421) and the barrier prototype at 0.622 s (0.364–1.059), with large cold-start
-spread. The SwoleSim-side interception keeps protocol v3 and is the preferred shape for a follow-up.
-This spike makes no wire change.
+added that request and matched v3 fixture dumps. Six alternating fixture samples measured the v4
+build fork off at 1.051 s (0.904–1.421) and the same build forking at its explicit v4 request at
+0.622 s (0.364–1.059), with large cold-start spread. Those samples compare fork off and fork on
+within v4. They do not time the v4 barrier against SwoleSim-side interception. Interception remains
+the preferred follow-up shape because it avoids a wire change, not because this spike established a
+direct speed comparison. This spike makes no wire change.
 
 ### Trace-walk fast path
 
@@ -514,9 +521,9 @@ events.
 | MRU-2 lookup (`mru`) | 8.168 s (8.030–8.296) | 1.271 s | 150,708 KiB |
 
 The long-row wall ranges overlap and the `Sim::enter` result is not stable enough to ship. The
-fixture's five alternating pairs were byte-identical and showed no speedup. MRU-2 and deferred totals
-were also exact but did not improve the long-row median. These results do not support a trace-walk
-production change.
+fixture's five alternating pairs were byte-identical and showed no speedup. MRU-2 gave a small 1.4%
+wall-median and 4% `sim_ns` reduction, while deferred totals were neutral. The gain is too small for a
+trace-walk production change from this spike.
 
 ### Reproduction notes
 
