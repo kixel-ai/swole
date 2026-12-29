@@ -145,7 +145,8 @@ in setup. Reading them in the measured call fails the run.
 
 ### Async work
 
-Build the runtime in `setup`, borrow it in the benchmark, and call `runtime.block_on(future)`
+A benchmark that returns a `Future` fails to compile because the harness would drop it
+without polling it. Build the runtime in `setup`, borrow it in the benchmark, and call `runtime.block_on(future)`
 inside the function. With Tokio, use `tokio::runtime::Builder::new_current_thread()` for
 exact `sim` counts. If another thread runs during the measured call, `sim` samples the count
 and marks it `~`. Use a multithreaded runtime when concurrency is part of the workload.
@@ -230,9 +231,11 @@ fn main() {
 }
 ```
 
-Declare throughput in just one place. A second declaration, a count of zero, a negative
-count, or a count too large for a `u64` fails the run. A by-value input is still built once
-per call, and every setup of the same case must report the same unit and count.
+Declare throughput in just one place. Declaring it both in `#[bench]` and by returning
+`with_bytes`/`with_items` from setup is a compile error, as is a literal zero or negative
+`bytes`/`items` count. Other counts are checked when the case runs and must be positive
+and fit a `u64`. A by-value input is still built once per call, and every setup of the
+same case must report the same unit and count.
 
 swole reports counts per byte or item, including simulated instructions and cycles,
 hardware counters, and allocation counts and bytes where available. For wall-clock

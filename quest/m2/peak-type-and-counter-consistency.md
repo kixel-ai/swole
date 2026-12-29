@@ -49,5 +49,4 @@ Implementation steps:
 
 ## Related
 
-- [Catch unpolled futures, dual throughput, and invalid counts at compile time](/quest/m2/bench-compile-time-guards.md) - sibling `crates/swole` API anti-misuse cleanup
 - [Try and announce swole](/quest/m2/announce-swole.md) - gated on this pre-announcement breaking change

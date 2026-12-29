@@ -7,6 +7,16 @@ use std::time::{Duration, Instant};
 
 use swole::{Iterations, bench};
 
+#[bench]
+fn error_path() -> Result<(), ()> {
+	Err(())
+}
+
+#[bench(setup = Default::default, items = 2)]
+fn inferred(n: usize) {
+	assert_eq!(n, 0);
+}
+
 fn text() -> String {
 	" a b ".to_owned()
 }

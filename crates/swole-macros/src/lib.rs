@@ -64,7 +64,24 @@ fn options(attr: TokenStream) -> syn::Result<Options> {
 			if options.throughput.is_some() {
 				return Err(meta.error("#[bench] takes one of bytes and items, once"));
 			}
-			options.throughput = Some((unit, meta.value()?.parse()?));
+			let amount = meta.value()?.parse()?;
+			let invalid = match peel(&amount) {
+				Expr::Lit(syn::ExprLit {
+					lit: syn::Lit::Int(n), ..
+				}) => n.base10_digits() == "0",
+				Expr::Unary(neg) if matches!(neg.op, syn::UnOp::Neg(_)) => matches!(
+					peel(&neg.expr),
+					Expr::Lit(syn::ExprLit {
+						lit: syn::Lit::Int(_),
+						..
+					})
+				),
+				_ => false,
+			};
+			if invalid {
+				return Err(Error::new_spanned(amount, format!("{unit} must be a positive integer")));
+			}
+			options.throughput = Some((unit, amount));
 			return Ok(());
 		} else {
 			return Err(meta.error("#[bench] takes args, setup, each, before, after, self_timed, and bytes or items"));
@@ -254,6 +271,17 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		quote!(#abi fn(#ty) #returns)
 	};
 	let pointer = local("function");
+	// Type-check without calling the benchmark. A borrowed output stays inside the closure.
+	let check_output = (!timed).then(|| {
+		let parameter = ty.map(|ty| quote!(#input: #ty));
+		let value = ty.map(|_| quote!(#input));
+		quote! {
+			let _ = |#parameter| {
+				use #h::{CheckFuture as _, CheckNotFuture as _};
+				#h::require_not_future((&&#h::output(#ident(#value))).check_future());
+			};
+		}
+	});
 	let mut passed = Vec::new();
 	match &pass {
 		None => {}
@@ -280,11 +308,11 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		// With each, setup builds the state once. The parameter only describes the prepared value.
 		let make = if options.each.is_some() {
 			let made = apply(setup, options.args.as_ref().map(|_| quote!(#arg)));
-			quote!(#h::setup::<(), _>(move || #made).kept())
+			quote!(#h::setup::<(), _>(move || #made))
 		} else if let Some(reference) = borrows {
 			let ty = &reference.elem;
 			let made = apply(setup, options.args.as_ref().map(|_| quote!(#arg)));
-			quote!(#h::setup::<#ty, _>(move || #made).infer().kept())
+			quote!(#h::setup::<#ty, _>(move || #made).infer())
 		} else {
 			let ty = &*param.expect("a setup has a parameter").ty;
 			// Made once for every call, so one a block makes keeps its state.
@@ -302,17 +330,33 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 				}
 				None => quote!(#setup),
 			};
-			quote!(#h::setup::<#ty, _>(#make).infer().fresh())
+			quote!(#h::setup::<#ty, _>(#make).infer())
+		};
+		let method = if options.each.is_some() || borrows.is_some() {
+			quote!(kept)
+		} else {
+			quote!(fresh)
+		};
+		let checked = if options.throughput.is_some() {
+			let builder = local("setup");
+			quote!({
+				use #h::{CheckHasThroughput as _, CheckPlainSetup as _};
+				let #builder = #make;
+				#h::require_plain_setup((&&#builder).check_no_throughput());
+				#builder
+			})
+		} else {
+			make
 		};
 		quote! {
 			use #h::IntoInput as _;
-			let (#derived, #source) = #make;
+			let (#derived, #source) = #checked.#method();
 		}
 	} else if timed {
 		let cloned = taken.clone().unwrap_or_else(|| quote!(()));
 		quote! {
 			let #derived = ::core::option::Option::None;
-			let #source = move || #cloned;
+			let #source = move || ::core::result::Result::Ok(#cloned);
 		}
 	} else {
 		quote!(let #derived = ::core::option::Option::None;)
@@ -422,6 +466,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 					name: ::core::stringify!(#ident),
 					cases: || {
 						let #pointer = #ident as #signature;
+						#check_output
 						#cases
 					},
 				}

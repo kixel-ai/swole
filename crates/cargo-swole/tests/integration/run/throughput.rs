@@ -90,11 +90,17 @@ fn bytes(data: &[u8]) -> u64 { spin() + data.len() as u64 }
 #[bench(setup = Default::default, items = { assert!(std::env::var_os("SWOLE_LIST").is_none()); 2 })]
 fn inferred(n: usize) -> u64 { spin() + n as u64 }
 
-#[bench(setup = fixture, bytes = 4)]
-fn duplicate(_: &[u8]) { panic!("called") }
-
 #[bench(args = [1], items = |_| { assert!(std::env::var_os("SWOLE_LIST").is_none()); -1 })]
 fn invalid(_: usize) { panic!("called") }
+
+#[bench(args = [0, -1], setup = |n| swole::with_bytes(0u64, n))]
+fn invalid_setup(_: u64) { panic!("called") }
+
+#[bench(setup = {
+	let mut n = 0;
+	move || { n += 1; with_items(n, n) }
+})]
+fn changing(n: i32) -> i32 { n }
 
 fn main() { swole::main(); }
 "#,
@@ -173,17 +179,80 @@ fn main() { swole::main(); }
 		"{listing}"
 	);
 	for (name, reason) in [
-		("moved[0]", "items is not a positive count"),
-		("invalid[1]", "items is not a positive count"),
-		("duplicate", "throughput declared both in #[bench] and by setup"),
+		("moved[0]", "throughput must be positive, got 0"),
+		("invalid_setup[0]", "throughput must be positive, got 0"),
+		("invalid_setup[-1]", "negative or out-of-range value"),
+		("changing", "setup changed throughput between calls"),
+		(
+			"invalid[1]",
+			"throughput must be a positive integer (got negative or out-of-range value)",
+		),
 	] {
 		let name = format!("{prefix}{name}");
 		assert!(listing.contains(&name), "{listing}");
 		let out = harness("SWOLE_BENCH", &name);
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(
-			!out.status.success() && err.contains(&name) && err.contains(reason),
+			out.status.code() == Some(1) && err.contains(&name) && err.contains(reason) && !err.contains("panicked"),
 			"{err}"
 		);
+	}
+}
+
+/// Build all the invalid declarations together and check the compiler's guidance
+/// for each. Even listing a benchmark must catch these mistakes.
+#[test]
+fn rejects_invalid_benchmarks_before_listing() {
+	let dir = scratch("bench-guards");
+	checkout(&dir, "a");
+	std::fs::write(
+		dir.join("a/benches/x.rs"),
+		r#"use std::{future::{Future, Ready, ready}, pin::Pin};
+use swole::{bench, with_bytes, with_items};
+
+#[bench]
+fn opaque() -> impl Future<Output = ()> { async {} }
+
+#[bench]
+fn concrete() -> Ready<u64> { ready(1) }
+
+#[bench(setup = String::new)]
+fn borrowed(s: &str) -> Pin<Box<dyn Future<Output = usize> + '_>> {
+	Box::pin(async move { s.len() })
+}
+
+#[bench(bytes = 8, setup = || with_bytes(0u64, 8))]
+fn kept(_: &u64) {}
+
+#[bench(items = 1, setup = || with_bytes(0u64, 8))]
+fn owned(_: u64) {}
+
+fn prepare(n: &u64) -> u64 { *n }
+#[bench(bytes = 8, setup = || with_items(0u64, 1), each = prepare)]
+fn prepared(_: u64) {}
+
+#[bench(bytes = 0)]
+fn zero() {}
+
+#[bench(items = -1)]
+fn negative() {}
+
+fn main() { swole::main() }
+"#,
+	)
+	.unwrap();
+	let out = swole(&dir, &["list"]);
+	assert!(!out.status.success());
+	let err = String::from_utf8_lossy(&out.stderr);
+	for (diagnostic, times) in [
+		("cannot return an unpolled `Future`", 3),
+		("tokio::runtime::Builder::new_current_thread()", 3),
+		("rt.block_on(...)", 3),
+		("throughput is already declared on `#[bench]`", 3),
+		("remove `with_bytes`/`with_items` from `setup`", 3),
+		("bytes must be a positive integer", 1),
+		("items must be a positive integer", 1),
+	] {
+		assert_eq!(err.matches(diagnostic).count(), times, "{diagnostic}: {err}");
 	}
 }

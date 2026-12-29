@@ -805,8 +805,43 @@ pub mod __private {
 	pub use core::hint::black_box;
 	pub use inventory;
 
+	// Method lookup on &&Output selects the Future impl first, then the
+	// fallback on &Output. Only the latter passes require_not_future.
+	pub struct Output<T>(core::marker::PhantomData<fn() -> T>);
+	pub fn output<T>(_: T) -> Output<T> {
+		Output(core::marker::PhantomData)
+	}
+	pub struct IsFuture;
+	pub struct NotFuture;
+	pub trait CheckFuture {
+		fn check_future(&self) -> IsFuture;
+	}
+	impl<F: core::future::Future> CheckFuture for &Output<F> {
+		fn check_future(&self) -> IsFuture {
+			IsFuture
+		}
+	}
+	pub trait CheckNotFuture {
+		fn check_future(&self) -> NotFuture;
+	}
+	impl<T> CheckNotFuture for Output<T> {
+		fn check_future(&self) -> NotFuture {
+			NotFuture
+		}
+	}
+	#[diagnostic::on_unimplemented(
+		message = "a `#[swole::bench]` function cannot return an unpolled `Future`",
+		note = "drive async work with `tokio::runtime::Builder::new_current_thread()` and `rt.block_on(...)`"
+	)]
+	pub trait AllowedOutput {}
+	impl AllowedOutput for NotFuture {}
+	pub fn require_not_future<T: AllowedOutput>(_: T) {}
+
 	use crate::Iterations;
-	pub use crate::throughput::{Amount, ByArg, IntoInput, Throughput, bytes, items, setup};
+	pub use crate::throughput::{
+		Amount, ByArg, CheckHasThroughput, CheckPlainSetup, Declaration, IntoInput, Throughput, bytes, items,
+		require_plain_setup, setup,
+	};
 
 	/// One `#[bench]` function, registered at link time.
 	pub struct Bench {
@@ -830,13 +865,13 @@ pub mod __private {
 
 	/// A selected case evaluates its attribute before opening the setup allocation window.
 	pub struct Prepared {
-		declared: Option<Throughput>,
+		declared: Option<Declaration>,
 		build: Box<dyn FnOnce() -> Built>,
 	}
 
 	/// Builds a selected case's setup and sampler after its attribute throughput was evaluated.
 	pub struct Built {
-		pub derived: Option<Throughput>,
+		pub derived: Option<Declaration>,
 		pub sampler: Box<dyn Sampler>,
 	}
 
@@ -858,21 +893,16 @@ pub mod __private {
 		pub(crate) fn build_with_size(self, name: &str) -> PreparedSizeResult {
 			let built = std::mem::size_of_val(&*self.build) as i64;
 			let Built { derived, sampler } = (self.build)();
-			let declared = self.declared;
-			if declared.is_some() && derived.is_some() {
-				return Err(format!("{name}: throughput declared both in #[bench] and by setup"));
-			}
-			let throughput = declared.or(derived);
-			if let Some(Throughput { unit, amount: 0 }) = throughput {
-				return Err(format!(
-					"{name}: its {unit} is not a positive count, which each call must process"
-				));
-			}
+			let throughput = self
+				.declared
+				.or(derived)
+				.transpose()
+				.map_err(|err| format!("{name}: {err}"))?;
 			Ok((throughput, sampler, built))
 		}
 	}
 
-	pub fn prepared(declared: Option<Throughput>, build: impl FnOnce() -> Built + 'static) -> Prepared {
+	pub fn prepared(declared: Option<Declaration>, build: impl FnOnce() -> Built + 'static) -> Prepared {
 		Prepared {
 			declared,
 			build: Box::new(build),
@@ -1432,9 +1462,9 @@ pub mod __private {
 		reason: CallReasons,
 	}
 
-	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
+	impl<I, O, M: FnMut() -> Result<I, String>, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
 		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
-			let input = (self.make)();
+			let input = (self.make)()?;
 			Measure::Count(meter, entry).run(|| (self.call)(input));
 			Ok(())
 		}
@@ -1448,26 +1478,26 @@ pub mod __private {
 		}
 
 		fn time(&mut self, iterations: u64) -> Result<u64, String> {
-			Ok(if profiling() {
+			if profiling() {
 				self.timed::<true>(iterations)
 			} else {
 				self.timed::<false>(iterations)
-			})
+			}
 		}
 	}
 
-	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Fresh<M, F> {
+	impl<I, O, M: FnMut() -> Result<I, String>, F: FnMut(I) -> O> Fresh<M, F> {
 		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
-		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
+		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> Result<u64, String> {
 			// A clock around each call, so each setup runs just before its call, and no call's
 			// input or output, such as a large fixture or a lock's guard, is still held when the
 			// next runs.
 			let mut total = Duration::ZERO;
 			for _ in 0..iterations {
-				let input = (self.make)();
+				let input = (self.make)()?;
 				total += timed_call::<PROFILED, _>(|| (self.call)(input));
 			}
-			nanos(total)
+			Ok(nanos(total))
 		}
 	}
 
@@ -1558,14 +1588,14 @@ pub mod __private {
 		call: F,
 	}
 
-	impl<I, M: FnMut() -> I, F: FnMut(I, Iterations) -> Duration> Sampler for FreshTimed<M, F> {
+	impl<I, M: FnMut() -> Result<I, String>, F: FnMut(I, Iterations) -> Duration> Sampler for FreshTimed<M, F> {
 		fn count(&mut self, meter: &Meter, entry: usize) -> Result<(), String> {
-			let input = (self.make)();
+			let input = (self.make)()?;
 			count_own(meter, entry, |iterations| (self.call)(input, iterations))
 		}
 
 		fn time(&mut self, iterations: u64) -> Result<u64, String> {
-			let input = (self.make)();
+			let input = (self.make)()?;
 			own(iterations, |iterations| (self.call)(input, iterations))
 		}
 
@@ -1597,7 +1627,7 @@ pub mod __private {
 
 	/// A benchmark whose every call takes an input its setup, `make`, builds just before it.
 	pub fn fresh<I: 'static, O: 'static>(
-		make: impl FnMut() -> I + 'static,
+		make: impl FnMut() -> Result<I, String> + 'static,
 		call: impl FnMut(I) -> O + 'static,
 	) -> Box<dyn Sampler> {
 		Box::new(Fresh {
@@ -1635,7 +1665,7 @@ pub mod __private {
 		fn sampler(self) -> Box<dyn Sampler> {
 			let (input, call) = self.0.take().expect("new argument");
 			Box::new(Fresh {
-				make: move || input.clone(),
+				make: move || Ok(input.clone()),
 				call,
 				reason: CallReasons::EMPTY.with(CallReasons::INPUT_CLONE, !std::mem::needs_drop::<I>()),
 			})
@@ -1665,7 +1695,7 @@ pub mod __private {
 
 	/// A benchmark that times itself, with an input `make` builds each sample, or none.
 	pub fn fresh_timed<I: 'static>(
-		make: impl FnMut() -> I + 'static,
+		make: impl FnMut() -> Result<I, String> + 'static,
 		call: impl FnMut(I, Iterations) -> Duration + 'static,
 	) -> Box<dyn Sampler> {
 		Box::new(FreshTimed { make, call })
@@ -1847,9 +1877,9 @@ mod tests {
 			argument(CloneOnly(0), |input| input.0).sampler().window().to_string(),
 			"call input_clone"
 		);
-		assert_eq!(fresh(|| 0u64, |n: u64| n).window().to_string(), "call setup");
+		assert_eq!(fresh(|| Ok(0u64), |n: u64| n).window().to_string(), "call setup");
 		assert_eq!(
-			fresh(String::new, |s: String| s).window().to_string(),
+			fresh(|| Ok(String::new()), |s: String| s).window().to_string(),
 			"call setup,input_drop,output_drop"
 		);
 		assert_eq!(
@@ -1880,7 +1910,7 @@ mod tests {
 			"call before,after,output_drop"
 		);
 		assert_eq!(
-			fresh_timed(|| (), |(), _: Iterations| Duration::ZERO)
+			fresh_timed(|| Ok(()), |(), _: Iterations| Duration::ZERO)
 				.window()
 				.to_string(),
 			"own"
@@ -1921,7 +1951,7 @@ mod tests {
 	}
 
 	fn nothing() -> Box<dyn Sampler> {
-		fresh(|| (), |()| ())
+		fresh(|| Ok(()), |()| ())
 	}
 
 	fn empty_case() -> __private::Prepared {
@@ -2050,7 +2080,10 @@ mod tests {
 		let log = Log::default();
 		let (made, called) = (log.clone(), log.clone());
 		let mut sampler = fresh(
-			move || made.borrow_mut().push("make"),
+			move || {
+				made.borrow_mut().push("make");
+				Ok(())
+			},
 			move |()| {
 				called.borrow_mut().push("call");
 				Dropped(called.clone())
@@ -2070,7 +2103,7 @@ mod tests {
 		let mut sampler = fresh(
 			move || {
 				made.borrow_mut().push("make");
-				1u64
+				Ok(1u64)
 			},
 			move |n: u64| {
 				called.borrow_mut().push("call");
@@ -2129,7 +2162,7 @@ mod tests {
 		});
 		assert_eq!(sampler.time(3).unwrap(), 6);
 		let mut sampler = fresh_timed(
-			|| 7u64,
+			|| Ok(7u64),
 			|seven: u64, iterations: Iterations| Duration::from_nanos(seven * iterations.count() as u64),
 		);
 		assert_eq!(sampler.time(2).unwrap(), 14);
@@ -2308,7 +2341,13 @@ mod tests {
 		recorded::forgive();
 
 		// In setup, which runs just before each call.
-		let sampler = fresh(|| SETUP.add(1), |()| ());
+		let sampler = fresh(
+			|| {
+				SETUP.add(1);
+				Ok(())
+			},
+			|()| (),
+		);
 		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
 		outside("test_setup", err);
 
@@ -2376,7 +2415,7 @@ mod tests {
 		let _serial = serial();
 		recorded::forgive();
 		let mut sampler = fresh(
-			|| (),
+			|| Ok(()),
 			|()| {
 				FIRST.add(1);
 				SECOND.add(1);

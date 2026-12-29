@@ -1169,6 +1169,10 @@ not bytes.
 
 ## Harness modes
 
+A benchmark must be synchronous. Returning a `Future` fails to compile. Drive async work
+to completion inside the benchmark with `runtime.block_on(...)`. For exact `sim` counts
+with Tokio, build a current-thread runtime in setup.
+
 Use `#[bench(setup = make, each = prepare)]` to give each call a fresh input that can
 borrow from a setup built once. The harness passes the setup to `prepare` by mutable or
 shared reference, then measures the benchmark. With a borrowed input it drops the output
@@ -1202,8 +1206,9 @@ the selected case's throughput reads enter [its input trace](#what-a-benchmark-r
 Alternatively, setup can return `swole::with_bytes(value, n)` or `swole::with_items(value, n)`.
 The harness reads the count from the first fixture and passes the inner value to the benchmark
 and any steps. Borrowed inputs are built once. For an owned input the first call consumes that
-first fixture, and each later setup must repeat the same unit and count. A second declaration
-on the attribute, a change between calls, or a count outside `1..=u64::MAX` fails the run.
+first fixture, and each later setup must repeat the same unit and count. Declaring throughput
+both on the attribute and in setup is a compile error, as is a literal zero or negative count
+on the attribute. A change between calls or another count outside `1..=u64::MAX` fails the run.
 Both forms produce the same `swole throughput <bytes|items> <n> <name>` record.
 See the [harness examples](../crates/swole/README.md#throughput) and [report fields](#output).
 
