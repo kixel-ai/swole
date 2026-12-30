@@ -31,6 +31,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: kixel-ai/quest/.github/workflows/nix-cache-publish.yml@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
+    uses: kixel-ai/quest/.github/workflows/nix-cache-publish.yml@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
     with:
       verify: ${{ github.event_name != 'push' }}

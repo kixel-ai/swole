@@ -5,11 +5,14 @@ name: Check
 on:
   push:
     branches: [main]
-    # Skip post-merge macOS and Windows runs on quest- and docs-only pushes; default to running on
-    # everything else so build- or checkout-affecting files (such as `.gitattributes`) cannot be missed.
+    # Skip post-merge macOS and Windows runs on quest-, docs-, and repo-guidance-only pushes; default
+    # to running on everything else so build- or checkout-affecting files (such as `.gitattributes`)
+    # cannot be missed.
     paths-ignore:
       - "quest/**"
       - "docs/**"
+      - "VISION.md"
+      - "AGENTS.md"
   workflow_dispatch:
     inputs:
       kodecs:
@@ -41,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kixel-ai/quest/.github/actions/setup-nix@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
+      - uses: kixel-ai/quest/.github/actions/setup-nix@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
       # Cache workspace builds, leaving out integration fixtures and scratch repos in target/tmp.
       # Only main saves, so a manual run on another branch cannot change later builds.
       - id: cargo
@@ -104,7 +107,7 @@ jobs:
           repository: moq-dev/kodecs
           persist-credentials: false
           path: kodecs
-      - uses: kixel-ai/quest/.github/actions/setup-nix@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
+      - uses: kixel-ai/quest/.github/actions/setup-nix@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
       - name: Build swole
         working-directory: swole
         run: nix develop --command cargo build --locked --release --bin swole

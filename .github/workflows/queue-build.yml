@@ -20,7 +20,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: kixel-ai/quest/.github/actions/queue-run@20b0bc73d8f515ed8580dc459f6375c5dbec0d91 # v0.39.36
+      - uses: kixel-ai/quest/.github/actions/queue-run@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
         with:
           # cargo-semver-checks compares against the latest published local tag.
           fetch-depth: 0
