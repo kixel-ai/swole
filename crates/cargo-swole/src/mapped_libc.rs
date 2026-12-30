@@ -64,6 +64,7 @@ pub fn read() -> Result<String, &'static str> {
 	unsafe extern "C" fn visit(info: *mut DlPhdrInfo, _size: usize, data: *mut c_void) -> c_int {
 		// SAFETY: `dl_iterate_phdr` passes valid `info` and our `State` pointer.
 		let info = unsafe { &*info };
+		// SAFETY: dl_iterate_phdr synchronously returns our unique pointer to the live stack State.
 		let state = unsafe { &mut *data.cast::<State>() };
 		if info.dlpi_phdr.is_null() || info.dlpi_phnum == 0 {
 			return 0;

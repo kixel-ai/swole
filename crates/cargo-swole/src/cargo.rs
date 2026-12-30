@@ -2798,6 +2798,32 @@ mod tests {
 	}
 
 	#[test]
+	fn list_schema() {
+		let discovered = Discovered {
+			listed: vec![Listed {
+				target: Target {
+					name: "codec".into(),
+					executable: "codec".into(),
+					manifest: "Cargo.toml".into(),
+				},
+				launch: Launch {
+					args: vec![],
+					dir: ".".into(),
+					env: Default::default(),
+					#[cfg(unix)]
+					target: None,
+				},
+				names: vec!["encode".into()],
+			}],
+			skipped: vec!["foreign".into()],
+			read: Default::default(),
+			rustflags: Default::default(),
+		};
+		let names = discovered.names(None).unwrap();
+		crate::schema::assert_contract(&discovered.document(&names), "list", include_str!("schema/list.json"));
+	}
+
+	#[test]
 	fn lists_each_benchmark_a_target_ran() {
 		let ran = |s: &str| ran(s.as_bytes());
 		assert_eq!(PROTOCOL, 3);

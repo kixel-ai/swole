@@ -11,6 +11,7 @@ pub(super) fn document(
 	rows: &[Row],
 	lines: &[Source],
 	assembly: &[Assembly],
+	base_dir: Option<&str>,
 ) -> Value {
 	let totals = |side: &Side| {
 		let mut value = cost(side.benchmark.costs);
@@ -50,11 +51,15 @@ pub(super) fn document(
 		})
 		.collect();
 	let disassembly: Vec<_> = assembly.iter().map(|code| disassemble(code, base, head)).collect();
-	json!({
+	let mut document = json!({
 		"schema_version": 1, "mode": "sim", "benchmark": name,
 		"base": base.map(totals), "head": totals(head),
 		"functions": functions, "lines": lines, "disassembly": disassembly,
-	})
+	});
+	if let Some(folder) = base_dir {
+		document["base_dir"] = folder.into();
+	}
+	document
 }
 
 fn cost(costs: Costs) -> Value {

@@ -352,8 +352,8 @@ struct Failed {
 impl Failed {
 	/// The file this image, in the calling process, records its failure in.
 	fn path(&self) -> PathBuf {
-		// SAFETY: getpid has no preconditions.
 		self.reports
+			// SAFETY: getpid has no preconditions.
 			.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
 	}
 }

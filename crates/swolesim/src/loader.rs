@@ -141,8 +141,8 @@ impl Elf {
 				if tail {
 					// SAFETY: just mapped writable.
 					unsafe { std::ptr::write_bytes(file_end as *mut u8, 0, (map_end - file_end) as usize) };
-					// SAFETY: the pages were just mapped by this loader.
 					assert_eq!(
+						// SAFETY: the loader just mapped these page-aligned segment pages.
 						unsafe { libc::mprotect(start as *mut _, (map_end - start) as usize, prot & !libc::PROT_EXEC) },
 						0
 					);

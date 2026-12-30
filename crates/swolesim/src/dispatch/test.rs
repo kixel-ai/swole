@@ -37,6 +37,7 @@ fn a_benchmark_waits_for_its_thread_and_outer_stack_depth() {
 	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
 	// SAFETY: disjoint scratch mappings owned by this test.
 	let owner = unsafe { &mut *scratch(&mut d, &mut buffers[0], 1) };
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let peer = unsafe { &mut *scratch(&mut d, &mut buffers[1], 2) };
 	let ret = 0x4000u64;
 	let sp = (&raw const ret).addr() as u64;
@@ -594,6 +595,7 @@ fn the_last_runnable_thread_exiting_reports_a_parked_wait() {
 	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
 	// SAFETY: disjoint scratch mappings owned by this test.
 	let waiter = unsafe { &mut *scratch(&mut d, &mut buffers[0], 1) };
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let worker = unsafe { &mut *scratch(&mut d, &mut buffers[1], 2) };
 	d.syscall = Some((libc::SYS_epoll_wait as u64, 0x2000));
 	d.threads.get_mut(&waiter.tid).unwrap().sleep = Some(reactor::Sleep::Io { timed: false });
@@ -641,6 +643,7 @@ fn invalid_guest_syscall_buffers_return_efault() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
 	let read_only = page.as_ptr() as u64;
@@ -671,6 +674,7 @@ fn zero_length_memory_calls_and_overflowing_brk_are_bounded() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
 	let at = page.as_ptr() as u64;
@@ -703,6 +707,7 @@ fn unmap_and_advise_apply_to_mapped_pieces_around_a_hole() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let start = state::ANON + 0x20_0000;
 	let len = 3 * mem::PAGE;
@@ -737,6 +742,7 @@ fn mremap_of_a_covered_subrange_stays_fail_loud() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let page = memmap2::MmapMut::map_anon((2 * mem::PAGE) as usize).unwrap();
 	let at = page.as_ptr() as u64;
@@ -759,6 +765,7 @@ fn reallocarray_updates_live_allocation_tracking() {
 	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
 	let mut d = dbt(&mut code);
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let ret = 0x4000u64;
 	s.gpr[reg::RSP] = (&raw const ret).addr() as u64;

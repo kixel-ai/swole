@@ -442,6 +442,7 @@ pub(crate) mod tests {
 	pub(crate) fn bare_and_library() -> (u64, u64) {
 		// SAFETY: each reads its argument alone, or nothing.
 		assert_eq!(unsafe { swole_profile_bare(1) }, 2);
+		// SAFETY: getpid has no preconditions.
 		assert!(unsafe { getpid() } > 0);
 		(swole_profile_bare as *const () as u64 + 4, getpid as *const () as u64)
 	}
@@ -762,6 +763,7 @@ mod linux {
 				for i in 0..(header.len - HEADER) / 4 {
 					// SAFETY: as above; each is a new descriptor, which nothing else owns.
 					let fd = unsafe { buffer.add(HEADER + 4 * i).cast::<i32>().read_unaligned() };
+					// SAFETY: the received descriptor is owned by this process and is transferred exactly once.
 					fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
 				}
 			}

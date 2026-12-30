@@ -1,0 +1,7 @@
+{
+  "benchmarks": ["string"],
+  "protocol": "integer",
+  "schema_version": 1,
+  "skipped_targets": ["string"],
+  "targets": [{"benchmarks": ["string"], "name": "string"}]
+}

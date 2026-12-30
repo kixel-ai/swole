@@ -604,12 +604,24 @@ mod tests {
 			cycles: period,
 			..sites[at].clone()
 		});
+		// Fix the line table independently of whether libc debug info is installed.
+		let sample = crate::sampling::Site {
+			line: Some(("a.rs".into(), 1)),
+			cycles: period,
+			..sites[at].clone()
+		};
 		let profile = Profile::new(sites, &taken, &tree).unwrap();
 		let how = How {
 			by: "PEBS",
 			pmu: "cpu_core",
 			cpu: 2,
 		};
+		let located = Profile::new(vec![sample], &taken, &tree).unwrap();
+		crate::schema::assert_contract(
+			&located.document("a.rs::b", &how, &tree),
+			"inspect-native",
+			include_str!("../schema/inspect-native.json"),
+		);
 		let out = profile.render("a.rs::b", &how, &tree);
 		let doc = profile.document("a.rs::b", &how, &tree);
 		assert_eq!(doc["schema_version"], 1);

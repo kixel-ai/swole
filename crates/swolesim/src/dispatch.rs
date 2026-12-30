@@ -960,11 +960,10 @@ impl Dbt {
 /// resume in `state().next`, or returns true once the guest thread ended and the lock is let go.
 pub extern "C" fn dispatch() -> bool {
 	let at = state::state();
-	// SAFETY: the assembly saved the guest into this thread's context before calling us, and the
-	// worker installed its dispatcher before entering guest code; the lock keeps both this
-	// thread's, until a step lets the lock go, after which both are borrowed again.
 	let mut step = {
+		// SAFETY: the assembly saved this thread’s context before calling us with the lock held.
 		let s = unsafe { &mut *at };
+		// SAFETY: the worker installed its dispatcher before guest entry. The lock excludes other workers.
 		exit(unsafe { &mut *s.dbt }, s)
 	};
 	loop {
@@ -987,6 +986,7 @@ pub extern "C" fn dispatch() -> bool {
 				let mut blocked = {
 					// SAFETY: as above; the lock is still held.
 					let s = unsafe { &mut *at };
+					// SAFETY: the lock still protects the live dispatcher.
 					let d = unsafe { &mut *s.dbt };
 					match sleep(d, s, blocked) {
 						Ok(blocked) => blocked,
@@ -1001,6 +1001,7 @@ pub extern "C" fn dispatch() -> bool {
 				thread::acquire();
 				// SAFETY: as above, with the lock taken again.
 				let s = unsafe { &mut *at };
+				// SAFETY: the dispatcher is exclusively ours again after reacquiring the lock.
 				let d = unsafe { &mut *s.dbt };
 				d.threads.get_mut(&s.tid).unwrap().sleep = None;
 				d.unpark(s);
@@ -1620,6 +1621,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			let out = a[0];
 			let len = std::mem::size_of::<libc::sysinfo>() as u64;
 			d.prepare_output(out, len)?;
+			// SAFETY: libc::sysinfo contains only integers and byte arrays, all valid at zero.
 			let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
 			info.uptime = (d.clock / 1_000_000_000) as libc::c_long;
 			info.totalram = GUEST_MEMORY_BYTES;
@@ -1776,8 +1778,8 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				setup_only!(d, "its measured call called {call} on {}", path.display());
 				d.output(buf, len);
 				let ret = raw(nr, a);
-				// SAFETY: a successful readlink wrote exactly ret bytes to the guest's buffer.
 				let target = if ret > 0 {
+					// SAFETY: readlink initialized exactly ret bytes in the checked guest buffer.
 					unsafe { std::slice::from_raw_parts(buf as *const u8, ret as usize) }
 				} else {
 					b""

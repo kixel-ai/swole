@@ -1433,6 +1433,7 @@ mod isolation {{
 			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
 		} else if report.contains("cannot restrict the test filesystem") {
 			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
+			// SAFETY: the probe passes a null pointer and the documented query arguments.
 			let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
 			assert!(
 				abi < 3 && !out.status.success() && report.contains("--no-sandbox"),
@@ -1543,6 +1544,7 @@ mod diagnostics {
 	/// executable without its own profile, as swole's binary and this one both are, is refused.
 	fn user_namespaces_available() -> bool {
 		// Formatted before the fork, after which the child makes system calls alone.
+		// SAFETY: geteuid has no preconditions.
 		let uid = unsafe { libc::geteuid() };
 		let map = format!("{uid} {uid} 1");
 		let path = c"/proc/self/uid_map";

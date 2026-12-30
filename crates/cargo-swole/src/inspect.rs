@@ -770,10 +770,7 @@ fn show(name: &str, base: Option<&Side>, head: &Side, base_dir: Option<&str>, js
 		});
 	}
 	if json {
-		let mut document = json::document(name, base, head, &rows, &lines, &assembly);
-		if let Some(folder) = base_dir {
-			document["base_dir"] = folder.into();
-		}
+		let document = json::document(name, base, head, &rows, &lines, &assembly, base_dir);
 		return crate::print_json(&document);
 	}
 	let mut out = String::new();
@@ -1514,6 +1511,31 @@ mod tests {
 			[(0, Some((0x200, 0x20)), 9), (1, Some((0x100, 0x20)), 5), (2, None, 1)]
 		);
 		assert_eq!(spots[1].name(), "fold (copy 2)");
+
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		{
+			let row = Row {
+				label: "fold".into(),
+				was: Some(&spots[1]),
+				is: Some(&spots[0]),
+				missing: "",
+			};
+			let line = Source {
+				file: "a.rs".into(),
+				line: 1,
+				text: "fold()".into(),
+				base: Some(ir(5)),
+				head: ir(9),
+			};
+			let code = Assembly {
+				spot: &spots[0],
+				insns: disasm::decode(&[0x90], 0x204, &Rc::default()).unwrap(),
+				before: Some((&spots[1], disasm::decode(&[0xc3], 0x100, &Rc::default()).unwrap())),
+				unpaired: false,
+			};
+			let doc = json::document("b", Some(&side), &side, &[row], &[line], &[code], Some("base"));
+			crate::schema::assert_contract(&doc, "inspect-sim", include_str!("schema/inspect-sim.json"));
+		}
 	}
 
 	#[test]

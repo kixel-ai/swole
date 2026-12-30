@@ -232,6 +232,7 @@ pub unsafe extern "C" fn poll(fds: *mut c_void, n: u64, timeout: c_int) -> c_int
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(span: *const Timespec, rest: *mut Timespec) -> c_int {
+	// SAFETY: a non-null span points to the caller’s requested sleep interval.
 	if unsafe { span.as_ref() }.is_some_and(Timespec::positive) {
 		test_shim::denied(b"nanosleep");
 	}
@@ -247,6 +248,7 @@ pub unsafe extern "C" fn clock_nanosleep(
 	at: *const Timespec,
 	rest: *mut Timespec,
 ) -> c_int {
+	// SAFETY: a non-null at points to the caller’s clock deadline or duration.
 	if unsafe { at.as_ref() }.is_some_and(|at| {
 		if flags & TIMER_ABSTIME != 0 && let Some(base) = base(clock) {
 			return ahead(base, at).is_some_and(|ns| ns > 0);
@@ -357,6 +359,7 @@ pub unsafe extern "C" fn timerfd_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
+	// SAFETY: timerfd_settime takes a readable timer specification when non-null.
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timerfd_settime");
 	}
@@ -373,6 +376,7 @@ pub unsafe extern "C" fn timer_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
+	// SAFETY: timer_settime takes a readable timer specification when non-null.
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timer_settime");
 	}
@@ -398,6 +402,7 @@ pub unsafe extern "C" fn syscall(
 ) -> c_long {
 	let real = real!("syscall": Syscall);
 	match n {
+		// SAFETY: forward the intercepted syscall’s arguments unchanged with libc’s syscall pointer.
 		n if test_shim::intercepts(n) => unsafe { test_shim::syscall(real, n, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.
 		SYS_GETRANDOM => (unsafe { getrandom(a as *mut c_void, b as usize, c as c_uint) }) as c_long,

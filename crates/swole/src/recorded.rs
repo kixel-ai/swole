@@ -335,8 +335,8 @@ pub(crate) fn check() -> Result<(), String> {
 	if how == 0 {
 		return Ok(());
 	}
-	// SAFETY: set to a `&'static Recorded` before or just after `MISUSED`; spin out that gap.
 	let counter = loop {
+		// SAFETY: MISUSED_BY is null or points to a &'static Recorded, published by misuse.
 		if let Some(counter) = unsafe { MISUSED_BY.load(Ordering::Acquire).as_ref() } {
 			break counter;
 		}

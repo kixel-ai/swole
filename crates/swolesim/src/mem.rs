@@ -85,6 +85,7 @@ impl Mem {
 			if let Some(n) = bytes.iter().position(|&b| b == 0) {
 				// SAFETY: the entire contiguous range through the first NUL was checked above.
 				let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, consumed as usize + n + 1) };
+				// SAFETY: the slice ends at the first NUL found by the scan.
 				return Ok(unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(bytes) });
 			}
 			// len is bounded by both the remaining limit and the mapping end.

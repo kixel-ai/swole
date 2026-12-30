@@ -170,6 +170,7 @@ pub fn libc() -> Result<String, String> {
 	unsafe extern "C" fn visit(info: *mut DlPhdrInfo, _size: usize, data: *mut c_void) -> c_int {
 		// SAFETY: `dl_iterate_phdr` passes valid `info` and our `State` pointer.
 		let info = unsafe { &*info };
+		// SAFETY: dl_iterate_phdr synchronously returns our unique pointer to the live stack State.
 		let state = unsafe { &mut *(data as *mut State) };
 		if info.dlpi_phdr.is_null() || info.dlpi_phnum == 0 {
 			return 0;
@@ -279,6 +280,7 @@ pub fn libc() -> Result<String, String> {
 	if let Some(ver_sym) = crate::heap::find(c"gnu_get_libc_version") {
 		// SAFETY: glibc defines `gnu_get_libc_version() -> *const c_char`.
 		let ver_fn: unsafe extern "C" fn() -> *const c_char = unsafe { std::mem::transmute(ver_sym) };
+		// SAFETY: the dynamically resolved symbol has the declared C ABI and return type.
 		let ptr = unsafe { ver_fn() };
 		if !ptr.is_null() {
 			// SAFETY: `gnu_get_libc_version` returns a static NUL-terminated string.

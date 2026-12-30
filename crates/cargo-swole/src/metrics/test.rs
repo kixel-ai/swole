@@ -113,10 +113,12 @@ fn compares_spreads_before_rounding_in_either_direction() {
 
 #[test]
 fn attributes_the_first_run_separately_from_the_medians() {
+	let mut probe = crate::Fingerprint::fixture();
+	probe.host_cpu = "00000007.0 00000000 00080000 00000000 00000000\n".into();
 	let counter = Counter {
-		probe: Box::new(crate::Fingerprint::fixture()),
-		fingerprint: String::new(),
-		host: String::new(),
+		probe: Box::new(probe),
+		fingerprint: "fixture".into(),
+		host: "arch: x86_64".into(),
 	};
 	let side = |ir, misses, first, allocations| {
 		let mut counts = Counts::none(&counter);
@@ -147,7 +149,21 @@ fn attributes_the_first_run_separately_from_the_medians() {
 			name: "f|g".into(),
 			object: "bin".into(),
 		};
+		let caller = Function {
+			name: "run".into(),
+			object: "bin".into(),
+		};
+		let call = crate::profile::Call { count: 1, costs };
+		counts
+			.callers
+			.insert("a".into(), [(f.clone(), [(caller, call)].into())].into());
 		counts.functions.insert("a".into(), BTreeMap::from([(f, costs)]));
+		counts.text.insert("a".into(), 123);
+		counts.skipped.insert("other".into());
+		counts.files.insert("a".into(), vec!["input".into()]);
+		let env = counts.env.entry("a".into()).or_default();
+		env.run.insert("INPUT".into(), [Some(ir.to_string())].into());
+		env.build.insert("BUILD".into());
 		let site = Site {
 			function: "keep".into(),
 			calling: "push".into(),
@@ -156,9 +172,22 @@ fn attributes_the_first_run_separately_from_the_medians() {
 		counts
 	};
 	// A serial benchmark can share a repeated job with another, threaded benchmark.
-	let base = side(1000, 2.0, 980, 5);
-	let head = side(1200, 5.0, 1220, 2);
+	let mut base = side(1000, 2.0, 980, 5);
+	let mut head = side(1200, 5.0, 1220, 2);
+	head.self_timed.insert("a".into());
+	head.details
+		.get_mut("a")
+		.unwrap()
+		.push(Measure::new("major faults", 1.0, "faults"));
+	let Report(single) = report(&head, None, &counter, None);
+	head.details.get_mut("a").unwrap().pop();
+	crate::schema::assert_contract(&single, "sim-single", include_str!("../schema/sim-single.json"));
+	head.self_timed.clear();
+	base.counts.insert("scope".into(), 1);
+	head.counts.insert("scope".into(), 1);
+	base.self_timed.insert("scope".into());
 	let Report(doc) = report(&head, Some(&base), &counter, Some("abc"));
+	crate::schema::assert_contract(&doc, "sim", include_str!("../schema/sim.json"));
 	let row = &doc["benchmarks"]["a"];
 	assert_eq!(row["threaded"], false);
 	assert_eq!(row["first_run"], true);

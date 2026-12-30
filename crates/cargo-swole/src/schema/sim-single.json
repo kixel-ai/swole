@@ -1,0 +1,114 @@
+{
+  "benchmarks": {
+    "a": {
+      "alloc_sites": {"head": [{"allocations": "integer", "calling": "string", "function": "string"}]},
+      "build_variables": ["string"],
+      "env": "string",
+      "files": ["string"],
+      "findings": [
+        {
+          "evidence": [
+            {
+              "direction": "string",
+              "measure": "string",
+              "threshold": "number",
+              "unit": "string",
+              "value": "integer"
+            }
+          ],
+          "impact": "integer",
+          "kind": "string",
+          "severity": "string",
+          "summary": "string"
+        }
+      ],
+      "functions": [
+        {
+          "callers": [
+            {
+              "calls": "integer",
+              "function": "string",
+              "inclusive": {"estimated cycles": "integer", "instructions": "integer"},
+              "object": "string"
+            }
+          ],
+          "function": "string",
+          "object": "string",
+          "self": {
+            "D1 read misses": "integer",
+            "D1 write misses": "integer",
+            "I1 misses": "integer",
+            "LL instruction misses": "integer",
+            "LL read misses": "integer",
+            "LL write misses": "integer",
+            "conditional branches": "integer",
+            "conditional mispredicts": "integer",
+            "data reads": "integer",
+            "data writes": "integer",
+            "estimated cycles": "integer",
+            "indirect branches": "integer",
+            "indirect mispredicts": "integer",
+            "instructions": "integer"
+          },
+          "share": "number"
+        }
+      ],
+      "head": {
+        "L1i MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "LL MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "alloc_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "alloc_churn": {"pass": "string", "sampled": "boolean", "unit": "string", "value": "integer"},
+        "alloc_count": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "branch MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "instructions": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "major faults": {"unit": "string", "value": "integer"},
+        "peak_live_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        }
+      },
+      "self_timed": "boolean",
+      "text_bytes": {"head": "integer"},
+      "threaded": "boolean",
+      "variables": ["string"]
+    }
+  },
+  "capabilities": {
+    "checks": [
+      {
+        "affects": ["string"],
+        "detail": "string",
+        "fix": [],
+        "name": "string",
+        "state": "string",
+        "unlocks": "string"
+      }
+    ],
+    "degraded": ["string"],
+    "schema_version": 4
+  },
+  "fingerprint": "string",
+  "hidden_cpu_features": ["string"],
+  "host": ["string"],
+  "mode": "sim",
+  "schema_version": 4,
+  "skipped_by_sim": ["string"]
+}

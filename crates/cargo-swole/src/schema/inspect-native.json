@@ -1,0 +1,44 @@
+{
+  "benchmark": "string",
+  "disassembly": [
+    {
+      "code_bytes": "integer",
+      "entries": [
+        {
+          "address": "string",
+          "file": "string",
+          "line": "integer",
+          "share": "number",
+          "text": "string",
+          "weight": "integer"
+        }
+      ],
+      "function": "string",
+      "object": "string",
+      "share": "number",
+      "truncated": "boolean",
+      "weight": "integer"
+    }
+  ],
+  "functions": [{"function": "string", "object": "string", "share": "number", "weight": "integer"}],
+  "head": {
+    "calls": "integer",
+    "cpu": "integer",
+    "each_call": "boolean",
+    "event": "string",
+    "measure": "string",
+    "period_cycles": "integer",
+    "pmu": "string",
+    "sampler": "string",
+    "samples": "integer",
+    "target_samples": "integer",
+    "threaded": "boolean",
+    "timed_ns": "integer",
+    "unlocated_weight": "integer",
+    "unweighed": "integer",
+    "weight": "integer"
+  },
+  "lines": [{"file": "string", "line": "integer", "share": "number", "source": "string", "weight": "integer"}],
+  "mode": "native",
+  "schema_version": 1
+}

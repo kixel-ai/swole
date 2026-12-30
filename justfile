@@ -8,16 +8,38 @@ default:
 check: clippy _lint
 
 [parallel]
-_lint: _lint-cargo _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
+_lint: _lint-cargo _lint-preloads _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
 
 # Validate the lock before shear can update it and fetch all targets for offline deny.
-_lint-cargo: _lint-fetch _lint-dependencies
+_lint-cargo: _lint-fetch _lint-dependencies _lint-swole-dependencies
 
 _lint-fetch:
     cargo fetch --locked
 
 [parallel]
 _lint-dependencies: _lint-windows _lint-shear _lint-deny
+
+# Check direct edges and the graph a consumer builds, including every platform and feature.
+_lint-swole-dependencies:
+    cargo metadata --locked --no-deps --format-version 1 | yq -p=json -r '.packages[] | select(.name == "swole") | .dependencies[] | select(.kind == null) | .name' | sort | diff -u <(printf '%s\n' inventory swole-macros) -
+    cargo tree --locked -p swole --all-features --target all -e normal,build --prefix none | awk '/^(serde|libc|swolesim|cargo-swole) / { print "forbidden harness dependency:", $0; bad = 1 } END { exit bad }'
+
+# build.rs invokes rustc directly for these libraries, bypassing Cargo's workspace lints.
+_lint-preloads:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd crates/cargo-swole
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    lint() {
+        clippy-driver --edition=2024 --crate-type=cdylib -Cpanic=abort --emit=metadata --out-dir "$out" \
+            -A clippy::all -D clippy::undocumented_unsafe_blocks "$@"
+    }
+    case "$(rustc -vV | awk '/^host:/ {print $2}')" in
+        x86_64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;
+        aarch64-unknown-linux-gnu) lint --cfg test_shim preload_test.rs ;;
+        *-apple-darwin) lint interpose.rs; lint test_interpose.rs ;;
+    esac
 
 _lint-windows:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings

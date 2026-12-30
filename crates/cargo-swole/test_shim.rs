@@ -33,6 +33,7 @@ pub(super) fn denied(call: &[u8]) -> ! {
 fn fatal(line: &[u8]) -> ! {
 	// This is an intentional abort. A system core-dump handler could keep the crashing
 	// test alive beyond the watchdog and hide the diagnostic behind a timeout.
+	// SAFETY: PR_SET_DUMPABLE takes a scalar flag and unused zero arguments.
 	unsafe { prctl(4, 0usize, 0usize, 0usize, 0usize) }; // PR_SET_DUMPABLE
 	super::refuse(line);
 }
@@ -185,6 +186,7 @@ unsafe fn enter(
 		return wait(real, ring, submit, min, flags, arg, size);
 	}
 	let owned = if flags & REGISTERED_RING == 0 {
+		// SAFETY: real is libc’s syscall and ring is the caller’s unregistered ring descriptor.
 		match unsafe { register(real, ring) } {
 			Ok(index) => Some(index),
 			Err(()) => return original(),
@@ -203,6 +205,7 @@ unsafe fn enter(
 	}
 	if let Some(index) = owned {
 		let errno = super::errno();
+		// SAFETY: index is the slot just registered by this thread.
 		unsafe { unregister(real, fd, index) };
 		super::set_errno(errno);
 	}
@@ -1007,19 +1010,27 @@ mod cache {
 	}
 
 	execs! {
+		// SAFETY: execve supplies a live path and environment vector.
 		execve(path: Path, argv: Argv, env: Env), |trace, path, _, env| unsafe { launching(trace, AT_FDCWD, path, 0, env) };
+		// SAFETY: execv supplies the path and inherits the process environment.
 		execv(path: Path, argv: Argv), |trace, path, _| unsafe { launching(trace, AT_FDCWD, path, 0, environ) };
+		// SAFETY: execvp searches for the supplied file with the process environment.
 		execvp(file: Path, argv: Argv), |trace, file, _| unsafe { searching(trace, file, environ) };
+		// SAFETY: execvpe supplies the file and environment vector.
 		execvpe(file: Path, argv: Argv, env: Env), |trace, file, _, env| unsafe { searching(trace, file, env) };
+		// SAFETY: execveat supplies the path relative to dir, flags and environment.
 		execveat(dir: c_int, path: Path, argv: Argv, env: Env, flags: c_int), |trace, dir, path, _, env, flags| unsafe {
 			launching(trace, dir, path, flags, env)
 		};
+		// SAFETY: the static empty path selects the supplied executable fd with AT_EMPTY_PATH.
 		fexecve(fd: c_int, argv: Argv, env: Env), |trace, fd, _, env| unsafe {
 			launching(trace, fd, c"".as_ptr(), AT_EMPTY_PATH, env)
 		};
+		// SAFETY: posix_spawn supplies a live path and environment vector.
 		posix_spawn(pid: Spawned, path: Path, actions: Opaque, attrs: Opaque, argv: Argv, env: Env), |trace, _, path, _, _, _, env| unsafe {
 			launching(trace, AT_FDCWD, path, 0, env)
 		};
+		// SAFETY: posix_spawnp supplies the file and environment vector.
 		posix_spawnp(pid: Spawned, file: Path, actions: Opaque, attrs: Opaque, argv: Argv, env: Env), |trace, _, file, _, _, _, env| unsafe {
 			searching(trace, file, env)
 		};

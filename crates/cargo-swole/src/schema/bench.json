@@ -1,0 +1,86 @@
+{
+  "base": "string",
+  "base_fingerprint": "string",
+  "base_host": ["string"],
+  "benchmarks": {
+    "added": {
+      "findings": [
+        {
+          "evidence": [
+            {
+              "direction": "string",
+              "measure": "string",
+              "threshold": "number",
+              "unit": "string",
+              "value": "integer"
+            }
+          ],
+          "impact": "integer",
+          "kind": "string",
+          "severity": "string",
+          "summary": "string"
+        }
+      ],
+      "head": {"major faults": {"unit": "string", "value": "integer"}, "time": {"unit": "string", "value": "integer"}},
+      "windows": {"head": {"reasons": ["string"], "window": "string"}}
+    },
+    "mixed": {
+      "base": {"time": {"unit": "string", "value": "integer"}},
+      "change": {
+        "lower": "number",
+        "reason": "string",
+        "unit": "string",
+        "upper": "number",
+        "value": "number",
+        "verdict": "string"
+      },
+      "executable_blake3": {"base": "string", "head": "string"},
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}},
+      "text_bytes": {"base": "integer", "head": "integer"},
+      "threaded": "boolean",
+      "windows": {"base": {"window": "string"}, "head": {"reasons": ["string"], "window": "string"}}
+    },
+    "moved": {
+      "base": {"time": {"unit": "string", "value": "integer"}},
+      "change": {"lower": "number", "unit": "string", "upper": "number", "value": "number", "verdict": "string"},
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}},
+      "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
+    },
+    "short_call": {
+      "base": {"time": {"unit": "string", "value": "integer"}},
+      "change": {
+        "lower": "number",
+        "reason": "string",
+        "unit": "string",
+        "upper": "number",
+        "value": "number",
+        "verdict": "string"
+      },
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}},
+      "windows": {"base": {"reasons": ["string"], "window": "string"}, "head": {"reasons": ["string"], "window": "string"}}
+    }
+  },
+  "capabilities": {
+    "checks": [
+      {
+        "affects": ["string"],
+        "detail": "string",
+        "fix": ["string"],
+        "name": "string",
+        "state": "string",
+        "unlocks": "string"
+      }
+    ],
+    "degraded": ["string"],
+    "schema_version": 4
+  },
+  "clock_overhead_ns": "integer",
+  "clock_resolution_ns": "number",
+  "fingerprint": "string",
+  "host": ["string"],
+  "mode": "bench",
+  "schema_version": 6
+}

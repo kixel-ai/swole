@@ -752,10 +752,17 @@ mod tests {
 		assert_eq!(hint(&checks), None);
 		// Denied by `perf_event_paranoid`.
 		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"), true);
-		let hint = hint(&[checks[1].clone(), counted]).unwrap();
+		let hint = hint(&[checks[1].clone(), counted.clone()]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");
 		assert!(hint.contains("`swole doctor`"), "{hint}");
+		let mut executable = exe("/usr/bin/swole");
+		executable.note = Some("grant the runner".into());
+		crate::schema::assert_contract(
+			&document(Some(&executable), &[checks[1].clone(), counted]),
+			"doctor",
+			include_str!("schema/doctor.json"),
+		);
 		let document = document(None, &checks);
 		assert_eq!(document["schema_version"], 4);
 		assert_eq!(document["degraded"], json!(["sim_cpu_features"]));

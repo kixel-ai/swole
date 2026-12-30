@@ -3990,20 +3990,33 @@ mod tests {
 		let native = Native::probe().unwrap();
 		let host = native.label();
 		let sha = "a".repeat(40);
-		let paired_report = report(
+		let mut details = details;
+		details[1].insert("added".into(), vec![Measure::new("major faults", 1.0, "faults")]);
+		let mut paired_report = report(
 			&times,
 			&details,
-			&Default::default(),
-			&BTreeMap::new(),
+			&[
+				BTreeMap::from([("mixed".into(), 123)]),
+				BTreeMap::from([("mixed".into(), 456)]),
+			],
+			&BTreeMap::from([("mixed".into(), false)]),
 			BenchProfiles {
 				#[cfg(unix)]
-				executables: &BTreeMap::new(),
-				findings: &BTreeMap::new(),
+				executables: &BTreeMap::from([("mixed".into(), ["before".into(), "after".into()])]),
+				findings: &findings(&times, &details[1]),
 				clock: clock(APPLE_TICK_NS),
 			},
-			[(&host, &native), (&host, &native)],
+			[("base", &native), (&host, &native)],
 			Some(&sha),
 		);
+		paired_report.capabilities(Ok(vec![crate::doctor::Check {
+			name: "bench_counters",
+			affects: &["bench"],
+			state: crate::doctor::State::Denied,
+			detail: "denied".into(),
+			unlocks: "counters",
+			fix: vec!["grant".into()],
+		}]));
 		let dir = std::env::temp_dir().join(format!("swole-report-v6-{}", std::process::id()));
 		let path = dir.join("paired.json");
 		paired_report.write(Some(&path), false).unwrap();
@@ -4033,6 +4046,12 @@ mod tests {
 			reason: Option<String>,
 		}
 
+		#[cfg(unix)]
+		crate::schema::assert_contract(
+			&serde_json::from_str(&text).unwrap(),
+			"bench",
+			include_str!("schema/bench.json"),
+		);
 		let parsed: ReportV6 = serde_json::from_str(&text).unwrap();
 		assert_eq!(parsed.schema_version, 6);
 		assert!((parsed.clock_resolution_ns - 41.667).abs() < 1e-3);

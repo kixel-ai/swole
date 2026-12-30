@@ -167,6 +167,7 @@ pub(crate) fn probe(helper: &Path) -> Result<Result<(), (Step, String)>, String>
 fn namespaces() -> io::Result<()> {
 	// SAFETY: these calls affect only this single-threaded batch launcher.
 	let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+	// SAFETY: the namespace setup runs before worker threads exist and only changes this child.
 	if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS) } == -1
 	{
 		return Err(io::Error::last_os_error());
@@ -243,6 +244,7 @@ fn private_mounts(tmp: &Path) -> io::Result<()> {
 	let tmp = CString::new(tmp.as_os_str().as_bytes())?;
 	let recursive = libc::AT_RECURSIVE as u32;
 	// No mount event from this namespace may propagate to its parent.
+	// SAFETY: MS_PRIVATE takes just the live target string and ignores the null arguments.
 	if unsafe {
 		libc::mount(
 			std::ptr::null(),
@@ -257,6 +259,7 @@ fn private_mounts(tmp: &Path) -> io::Result<()> {
 	}
 	// The new bind mount gives scratch its own mount flags. Its parent and the rest of the
 	// namespace stay read-only, even when the caller put TMPDIR inside the workspace.
+	// SAFETY: MS_BIND takes two live paths and ignores filesystem type and data.
 	if unsafe {
 		libc::mount(
 			tmp.as_ptr(),

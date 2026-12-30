@@ -60,8 +60,11 @@ swolesim = { path = "../swolesim", version = "=0.4.0" }
 toml = "1.2.3"
 
 [dev-dependencies]
+# Verify the refusal catalog against individual Rust test functions.
+quote = "1.0.47"
 # Check the harness's const name validation against the runner's measures.
 swole = { path = "../swole" }
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "printing"] }
 
 # SwoleSim translates x86_64 code and inspect disassembles it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]

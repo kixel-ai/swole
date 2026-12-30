@@ -50,6 +50,18 @@ fn fixture() {
 		"the program inherited SWOLE_TIME"
 	);
 	match list.as_str() {
+		"measured-kernel" => {
+			use std::io::Read as _;
+			let mut file = std::fs::File::open("/proc/cpuinfo").unwrap();
+			request(START_INSTRUMENTATION, 0);
+			file.read_exact(&mut [0]).unwrap();
+			panic!("measured kernel read succeeded");
+		}
+		"zero-instructions" => {
+			request(ZERO_STATS, 0);
+			request(DUMP_STATS_AT, c"zero".as_ptr() as u64);
+			return;
+		}
 		"old-harness" => {
 			// Protocol 2 sent SWOLE_SETUP and counted the harness around the call.
 			request(0x5357_0001, 0);
@@ -849,6 +861,7 @@ fn fails_on_two_benchmarks_of_one_name() {
 fn refuses_missing_incomplete_or_overlapping_function_counts() {
 	let dir = scratch("bad-function-count");
 	for (case, reason) in [
+		("zero-instructions", "SwoleSim measured nothing for \"zero\""),
 		("old-harness", "harness did not request SWOLE_BENCH_FN for \"old\""),
 		("missing-call", "SWOLE_BENCH_FN for \"missing\" did not complete a call"),
 		("nested-request", "overlapping SWOLE_BENCH_FN request"),
@@ -858,6 +871,54 @@ fn refuses_missing_incomplete_or_overlapping_function_counts() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success() && err.contains(reason), "{case}: {err}");
 	}
+}
+
+#[test]
+fn refuses_a_kernel_read_in_the_measured_call() {
+	let dir = scratch("measured-kernel");
+	let out = bench(&dir, "measured-kernel", "", &[]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("its measured call read /proc/cpuinfo"),
+		"{err}"
+	);
+}
+
+#[test]
+fn bench_refuses_a_static_executable_in_the_heap_pass() {
+	let repo = scratch("static-heap");
+	checkout(&repo, repo.name());
+	let mut flags = "-Ctarget-feature=+crt-static".to_owned();
+	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC") {
+		flags.push_str(&format!(" -Lnative={path}"));
+	}
+	// Drive the heap pass directly. On a PMU host the preceding counter pass
+	// can already reject a static executable for ignoring the thread preload.
+	let mut command = Command::new("cargo");
+	common::clean_cargo_env(&mut command);
+	let out = command
+		.current_dir(&*repo)
+		.env("RUSTFLAGS", flags)
+		.env("SWOLE_PROTOCOL", "3")
+		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
+		.env("SWOLE_HEAP", "1")
+		.args([
+			"bench",
+			"--offline",
+			"--bench",
+			"x",
+			"--target",
+			"x86_64-unknown-linux-gnu",
+		])
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+	assert!(
+		err.contains("SWOLE_HEAP counts allocations only under swole's allocation interposer")
+			&& err.contains("a static executable"),
+		"{err}"
+	);
 }
 
 #[test]

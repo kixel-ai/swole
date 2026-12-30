@@ -1,0 +1,16 @@
+{
+  "checks": [
+    {
+      "affects": ["string"],
+      "detail": "string",
+      "fix": ["string"],
+      "name": "string",
+      "state": "string",
+      "unlocks": "string"
+    },
+    {"affects": ["string"], "detail": "string", "fix": [], "name": "string", "state": "string", "unlocks": "string"}
+  ],
+  "degraded": ["string"],
+  "executable": {"cap_perfmon": "boolean", "note": "string", "path": "string"},
+  "schema_version": 4
+}

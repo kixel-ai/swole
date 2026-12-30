@@ -1,0 +1,140 @@
+{
+  "base": "string",
+  "benchmarks": {
+    "a": {
+      "alloc_sites": {
+        "base": [{"allocations": "integer", "calling": "string", "function": "string"}],
+        "head": [{"allocations": "integer", "calling": "string", "function": "string"}]
+      },
+      "base": {
+        "L1i MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "LL MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "alloc_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "alloc_churn": {"pass": "string", "sampled": "boolean", "unit": "string", "value": "integer"},
+        "alloc_count": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "branch MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "instructions": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "peak_live_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        }
+      },
+      "base_env": "string",
+      "build_variables": ["string"],
+      "cause": {"details": [{"kind": "string", "measure": "string"}], "kind": "string", "summary": "string"},
+      "change": {
+        "L1i MPKI": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "LL MPKI": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "alloc_bytes": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "alloc_churn": {
+          "delta": "integer",
+          "ratio": "number",
+          "reason": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "verdict": "string"
+        },
+        "alloc_count": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "branch MPKI": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "instructions": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"},
+        "peak_live_bytes": {"delta": "integer", "ratio": "number", "sampled": "boolean", "unit": "string", "verdict": "string"}
+      },
+      "env": "string",
+      "files": ["string"],
+      "first_run": "boolean",
+      "head": {
+        "L1i MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "LL MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "alloc_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "alloc_churn": {"pass": "string", "sampled": "boolean", "unit": "string", "value": "integer"},
+        "alloc_count": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        },
+        "branch MPKI": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "instructions": {"lower": "integer", "unit": "string", "upper": "integer", "value": "integer"},
+        "peak_live_bytes": {
+          "lower": "integer",
+          "pass": "string",
+          "sampled": "boolean",
+          "unit": "string",
+          "upper": "integer",
+          "value": "integer"
+        }
+      },
+      "moved_functions": [
+        {
+          "base": "integer",
+          "delta": "integer",
+          "head": "integer",
+          "measure": "string",
+          "name": "string",
+          "object": "string"
+        }
+      ],
+      "moved_sites": [{"base": "integer", "calling": "string", "delta": "integer", "function": "string", "head": "integer"}],
+      "text_bytes": {"base": "integer", "head": "integer"},
+      "threaded": "boolean",
+      "variables": ["string"]
+    },
+    "scope": {
+      "base": {"instructions": {"unit": "string", "value": "integer"}},
+      "change": {
+        "instructions": {"delta": "integer", "ratio": "number", "reason": "string", "unit": "string", "verdict": "string"}
+      },
+      "env": "null",
+      "head": {"instructions": {"unit": "string", "value": "integer"}},
+      "scope_changed": {"base_self_timed": "boolean", "head_self_timed": "boolean"},
+      "threaded": "boolean"
+    }
+  },
+  "capabilities": {
+    "checks": [
+      {
+        "affects": ["string"],
+        "detail": "string",
+        "fix": [],
+        "name": "string",
+        "state": "string",
+        "unlocks": "string"
+      }
+    ],
+    "degraded": ["string"],
+    "schema_version": 4
+  },
+  "fingerprint": "string",
+  "hidden_cpu_features": ["string"],
+  "host": ["string"],
+  "mode": "sim",
+  "schema_version": 4,
+  "skipped_by_sim": ["string"]
+}

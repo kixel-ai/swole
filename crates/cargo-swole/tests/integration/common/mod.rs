@@ -187,8 +187,8 @@ pub fn allowed() -> Vec<usize> {
 		fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
 	}
 	let mut mask = [0u64; 64];
-	// SAFETY: the mask is as large as it says.
 	assert_eq!(
+		// SAFETY: mask is writable for the exact byte count passed to sched_getaffinity.
 		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
 		0
 	);

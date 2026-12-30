@@ -106,8 +106,12 @@ mod protocol;
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
 )]
 mod recorded;
+#[cfg(test)]
+mod refusals;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing samples"))]
 mod sampling;
+#[cfg(test)]
+mod schema;
 #[cfg_attr(
 	not(all(target_os = "linux", target_arch = "x86_64")),
 	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")

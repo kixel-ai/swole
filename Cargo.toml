@@ -18,6 +18,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# Every unsafe block carries a local invariant explaining why it is sound.
+undocumented_unsafe_blocks = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
