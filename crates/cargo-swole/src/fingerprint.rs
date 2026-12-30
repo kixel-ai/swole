@@ -75,25 +75,28 @@ impl Fingerprint {
 	/// libc, which [`Self::with_libc`] replaces with the benchmarks' once they report it.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	pub fn probe() -> Result<Self, String> {
-		let libc = libc()?.ok_or("cannot identify the worker's libc")?;
-		let libc = libc
-			.split_once(" (build-id ")
-			.and_then(|(_, id)| id.strip_suffix(')'))
-			.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
-		Ok(Self {
-			arch: std::env::consts::ARCH,
-			backend: crate::swolesim::BACKEND,
-			policy: crate::swolesim::POLICY,
-			libc,
-			tunables: std::env::var("GLIBC_TUNABLES").ok(),
-			cpu: crate::swolesim::cpu(),
-			host_cpu: cpu(),
-			simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::profile::CYCLES),
-			launch: LAUNCH,
-			cpus: CPUS,
-			memory: MEMORY,
-			remaps: REMAPS,
-			rustflags: HostFlags::default(),
+		let preferred = crate::sim_cpu()?;
+		crate::perf::with_affinity(&[preferred], || {
+			let libc = libc()?.ok_or("cannot identify the worker's libc")?;
+			let libc = libc
+				.split_once(" (build-id ")
+				.and_then(|(_, id)| id.strip_suffix(')'))
+				.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
+			Ok(Self {
+				arch: std::env::consts::ARCH,
+				backend: crate::swolesim::BACKEND,
+				policy: crate::swolesim::POLICY,
+				libc,
+				tunables: std::env::var("GLIBC_TUNABLES").ok(),
+				cpu: crate::swolesim::cpu()?,
+				host_cpu: cpu(),
+				simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::profile::CYCLES),
+				launch: LAUNCH,
+				cpus: CPUS,
+				memory: MEMORY,
+				remaps: REMAPS,
+				rustflags: HostFlags::default(),
+			})
 		})
 	}
 

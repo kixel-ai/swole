@@ -90,7 +90,7 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 
 /// The CPUs swole may run on, only the performance cores' on a hybrid Intel host that lets it run
 /// on one.
-fn performance() -> Result<Vec<usize>, String> {
+pub(crate) fn performance() -> Result<Vec<usize>, String> {
 	let allowed = perf::allowed()?;
 	let path = Path::new(perf::PMUS).join(perf::PERFORMANCE).join("cpus");
 	let Ok(list) = std::fs::read_to_string(&path) else {

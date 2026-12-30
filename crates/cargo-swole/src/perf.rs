@@ -1041,6 +1041,17 @@ pub(crate) fn pin(cpus: &[usize]) -> std::io::Result<()> {
 	set_affinity(&mask(cpus))
 }
 
+/// Runs `f` on `cpus`, restoring the caller's affinity before returning.
+#[cfg(target_os = "linux")]
+pub(crate) fn with_affinity<T>(cpus: &[usize], f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+	let original = allowed()?;
+	pin(cpus).map_err(|e| format!("cannot pin to CPUs {}: {e}", list(cpus)))?;
+	let result = f();
+	// Restore even when the probe itself failed, so a diagnostic cannot leave this process narrowed.
+	pin(&original).map_err(|e| format!("cannot restore CPU affinity: {e}"))?;
+	result
+}
+
 /// Pins the calling thread to the CPUs of `mask`, making the system call alone, as between fork
 /// and exec.
 #[cfg(target_os = "linux")]

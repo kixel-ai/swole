@@ -13,8 +13,8 @@ use std::time::Duration;
 
 /// The mbx executable whose scheduler is enabled, unless this process already runs inside a
 /// reservation.
-fn scheduler_with(disabled: bool, mbx: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-	if disabled {
+fn scheduler_with(disabled: bool, narrowed: bool, mbx: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+	if disabled || narrowed {
 		return None;
 	}
 	let mbx = mbx?;
@@ -26,8 +26,38 @@ fn scheduler_with(disabled: bool, mbx: Option<std::path::PathBuf>) -> Option<std
 pub(crate) fn scheduler() -> Option<std::path::PathBuf> {
 	static SCHEDULER: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
 	SCHEDULER
-		.get_or_init(|| scheduler_with(std::env::var_os("MBX_SCHED_DISABLE").is_some(), crate::which("mbx")))
+		.get_or_init(|| {
+			scheduler_with(
+				std::env::var_os("MBX_SCHED_DISABLE").is_some(),
+				affinity_narrowed(),
+				crate::which("mbx"),
+			)
+		})
 		.clone()
+}
+
+/// Whether the caller's CPU affinity is a strict subset of the host's online CPUs.
+#[cfg(target_os = "linux")]
+fn affinity_narrowed() -> bool {
+	let Ok(allowed) = crate::perf::allowed() else {
+		return false;
+	};
+	let Ok(online) = std::fs::read_to_string("/sys/devices/system/cpu/online") else {
+		return false;
+	};
+	let Ok(online) = crate::perf::cpus(&online) else {
+		return false;
+	};
+	allowed_is_narrower(&allowed, &online)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn affinity_narrowed() -> bool {
+	false
+}
+
+fn allowed_is_narrower(allowed: &[usize], online: &[usize]) -> bool {
+	allowed.len() < online.len() && allowed.iter().all(|cpu| online.contains(cpu))
 }
 
 /// The mbx executable when its scheduler also paces test batches.
@@ -457,7 +487,7 @@ mod test {
 	#[test]
 	fn scheduler_uses_enabled_without_requiring_tests() {
 		let mbx = mbx_script("enabled", true, false);
-		assert_eq!(scheduler_with(false, Some(mbx.clone())), Some(mbx.clone()));
+		assert_eq!(scheduler_with(false, false, Some(mbx.clone())), Some(mbx.clone()));
 		assert_eq!(tests_with(Some(mbx.clone())), None);
 		let _ = std::fs::remove_file(mbx);
 	}
@@ -465,14 +495,24 @@ mod test {
 	#[test]
 	fn scheduler_disable_bypasses_enabled_setting() {
 		let mbx = mbx_script("disabled", true, true);
-		assert_eq!(scheduler_with(true, Some(mbx.clone())), None);
+		assert_eq!(scheduler_with(true, false, Some(mbx.clone())), None);
 		let _ = std::fs::remove_file(mbx);
 	}
 
 	#[test]
 	fn scheduler_tests_requires_enabled_scheduler() {
 		let mbx = mbx_script("tests", false, true);
-		assert_eq!(scheduler_with(false, Some(mbx.clone())), None);
+		assert_eq!(scheduler_with(false, false, Some(mbx.clone())), None);
+		let _ = std::fs::remove_file(mbx);
+	}
+
+	#[test]
+	fn narrowed_affinity_bypasses_scheduler() {
+		assert!(allowed_is_narrower(&[1], &[0, 1]));
+		assert!(!allowed_is_narrower(&[0, 1], &[0, 1]));
+		assert!(!allowed_is_narrower(&[1, 2], &[0, 1]));
+		let mbx = mbx_script("narrowed", true, true);
+		assert_eq!(scheduler_with(false, true, Some(mbx.clone())), None);
 		let _ = std::fs::remove_file(mbx);
 	}
 }

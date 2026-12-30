@@ -445,8 +445,12 @@ libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's p
 that expands a checkout's path, such as `"$PWD/target/probe"`, can still move with that path's
 length.
 
-Each `sim` job also runs pinned to one CPU swole may run on, the one its worker thread is on as
-it starts, so counts spread as the scheduler spreads them, and the guest sees one CPU on every
+Each `sim` job also runs pinned to one CPU swole may run on, preferring a performance core on a
+hybrid host, so counts stay on the CPU class the fingerprint probed. When the caller already
+restricts its CPU affinity, `sim`, `inspect`, and `test` skip `mbx reserve` rather than charging
+that narrowed mask against mbx's shared scheduler pool. Counts spread as the scheduler spreads
+them,
+and the guest sees one CPU on every
 host, whatever its cores, affinity, or cgroup quota: `sched_getaffinity` names one CPU, and opens
 of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
 `std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope. The
@@ -1755,7 +1759,8 @@ Where mbx's scheduler paces tests (its `scheduler.enabled` and `scheduler.tests`
 both `true`), each batch first waits on `mbx reserve --cpus 1` for a core of its, so tests share
 the host's cores with every other build and test mbx schedules. `sim`, `inspect`, and their
 SwoleSim relisting and profile passes use the same reservation whenever `scheduler.enabled` is `true`, regardless of
-`scheduler.tests`. `MBX_SCHED_DISABLE` disables both forms while inside an existing reservation.
+`scheduler.tests`. All three commands skip the reservation when the caller already restricts its
+CPU affinity. `MBX_SCHED_DISABLE` disables both forms while inside an existing reservation.
 
 ### Dispatch
 

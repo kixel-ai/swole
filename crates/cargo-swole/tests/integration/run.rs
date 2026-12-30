@@ -879,6 +879,20 @@ fn harness(args: &[&str]) -> Output {
 
 #[test]
 fn sim_wraps_swolesim_workers_with_mbx_reserve() {
+	let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
+	let online: usize = online
+		.trim()
+		.split(',')
+		.filter(|range| !range.is_empty())
+		.map(|range| {
+			range.split_once('-').map_or(1, |(first, last)| {
+				last.parse::<usize>().unwrap() - first.parse::<usize>().unwrap() + 1
+			})
+		})
+		.sum();
+	if allowed().len() < online {
+		return;
+	}
 	let dir = scratch("sim-mbx-stub");
 	let bin = dir.join("bin");
 	std::fs::create_dir_all(&bin).unwrap();
@@ -933,6 +947,56 @@ exec "$@"
 		paced["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"]["instructions"],
 		bypass["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"]["instructions"]
 	);
+}
+
+#[test]
+fn sim_skips_mbx_reserve_under_narrow_affinity() {
+	let cpus = allowed();
+	if cpus.len() < 2 {
+		return;
+	}
+	use std::os::unix::process::CommandExt;
+	unsafe extern "C" {
+		fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+	}
+	let dir = scratch("sim-mbx-affinity");
+	let bin = dir.join("bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	let mbx = bin.join("mbx");
+	let log = dir.join("mbx.log");
+	common::script(
+		&mbx,
+		r#"#!/bin/sh
+printf '%s\n' "$*" >> "$SWOLE_MBX_LOG"
+if [ "$1" = settings ]; then
+  case "$3" in scheduler.enabled) echo true;; scheduler.tests) echo false;; esac
+  exit 0
+fi
+exit 91
+"#,
+	);
+	let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+	let mut command = target("fixture", &["sim", "--filter", "alone"]);
+	command
+		.env("PATH", &path)
+		.env("SWOLE_MBX_LOG", &log)
+		.env_remove("MBX_SCHED_DISABLE")
+		.env_remove("RUSTC_WRAPPER");
+	let mut mask = [0u64; 64];
+	mask[cpus[0] / 64] |= 1 << (cpus[0] % 64);
+	// SAFETY: between fork and exec this makes one affinity system call with a complete mask.
+	unsafe {
+		command.pre_exec(move || {
+			if sched_setaffinity(0, size_of_val(&mask), mask.as_ptr()) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let out = command.output().unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let log = std::fs::read_to_string(log).unwrap_or_default();
+	assert!(!log.lines().any(|line| line.starts_with("reserve ")), "{log}");
 }
 
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.

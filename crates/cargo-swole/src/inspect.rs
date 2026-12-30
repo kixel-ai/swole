@@ -231,7 +231,7 @@ struct Side {
 /// only the host lists.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn relist(found: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
-	crate::swolesim::relist(found, &crate::swolesim::cpu())
+	crate::swolesim::relist(found, &crate::swolesim::cpu()?)
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
@@ -242,7 +242,7 @@ fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
-	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
+	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu()?, true)?
 		.try_into()
 		.map(|[one]: [_; 1]| one)
 		.map_err(|_| "expected one benchmark for inspect".to_owned())

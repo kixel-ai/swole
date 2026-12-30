@@ -4,15 +4,23 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub(crate) use ::swolesim::{BACKEND, EVENTS, POLICY, WORKER, cpu, launch_layout};
+pub(crate) use ::swolesim::{BACKEND, EVENTS, POLICY, WORKER, launch_layout};
 use ::swolesim::{Instr, Launch as SimLaunch, Name, Pin, Report, Request, ReturnKind, Scope};
 
 /// Re-enter the runner after mbx grants the worker a CPU.
 pub(crate) const GRANTED: &str = "__swolesim-granted";
 
-pub(crate) fn worker() -> Result<(), String> {
+/// The simulated CPU description, probed on the same preferred CPU class as each worker.
+pub(crate) fn cpu() -> Result<String, String> {
 	let cpu = crate::sim_cpu()?;
-	crate::perf::pin(&[cpu]).map_err(|e| format!("cannot pin SwoleSim worker: {e}"))?;
+	crate::perf::with_affinity(&[cpu], || Ok(::swolesim::cpu()))
+}
+
+pub(crate) fn worker() -> Result<(), String> {
+	if crate::perf::allowed()?.len() != 1 {
+		let cpu = crate::sim_cpu()?;
+		crate::perf::pin(&[cpu]).map_err(|e| format!("cannot pin SwoleSim worker: {e}"))?;
+	}
 	::swolesim::worker()
 }
 
@@ -26,7 +34,9 @@ fn worker_command(helper: &Path, mbx: Option<&Path>) -> Command {
 	} else {
 		Command::new(helper)
 	};
-	worker.arg(WORKER);
+	if mbx.is_none() {
+		worker.arg(WORKER);
+	}
 	if mbx.is_none() {
 		worker.env_clear();
 	}

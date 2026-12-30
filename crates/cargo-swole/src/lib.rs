@@ -2156,8 +2156,8 @@ pub(crate) fn environment(command: &Command, preload: &Path) -> BTreeMap<OsStrin
 }
 
 /// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
-/// it may use counts the same on every host: the one the calling thread runs on, which swole may
-/// use, and which spreads counts as the scheduler spreads their threads. Any one counts the same.
+/// it may use counts the same on every host. Keep a performance-core caller where possible, and
+/// choose one of those cores when the scheduler started this thread on an efficiency core.
 pub(crate) fn sim_cpu() -> Result<usize, String> {
 	#[cfg(target_os = "linux")]
 	{
@@ -2165,9 +2165,19 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 			fn sched_getcpu() -> i32;
 		}
 		// SAFETY: it takes nothing.
-		let cpu = unsafe { sched_getcpu() };
-		usize::try_from(cpu)
-			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
+		let current = unsafe { sched_getcpu() };
+		let current = usize::try_from(current)
+			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))?;
+		let performance = cores::performance()?;
+		if performance.contains(&current) {
+			return Ok(current);
+		}
+		crate::perf::with_affinity(&performance, || {
+			// SAFETY: it takes nothing.
+			let cpu = unsafe { sched_getcpu() };
+			usize::try_from(cpu)
+				.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
+		})
 	}
 	#[cfg(not(target_os = "linux"))]
 	Err("sim pins its counts to a CPU on Linux alone".to_owned())
