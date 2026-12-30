@@ -1126,7 +1126,16 @@ fn sweep_worktrees(cache: &Path, active: &Path) {
 			continue;
 		}
 		let name = path.with_added_extension("lock");
-		let Ok(lock) = File::options().create(true).truncate(false).write(true).open(&name) else {
+		let mut options = File::options();
+		options.create(true).truncate(false).write(true);
+		// A Windows waiter must be able to open the marker while the sweep removes the tree.
+		#[cfg(windows)]
+		{
+			use std::os::windows::fs::OpenOptionsExt;
+			use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+			options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+		}
+		let Ok(lock) = options.open(&name) else {
 			continue;
 		};
 		if lock.try_lock().is_err() {
@@ -1139,7 +1148,11 @@ fn sweep_worktrees(cache: &Path, active: &Path) {
 			// missing .git and discards whatever remains before recreating the worktree.
 			let _ = fs::remove_file(path.join(".git"));
 			if fs::remove_dir_all(&path).is_ok() {
-				// Keep the lock through unlink. A waiting compare must never see a half-removed tree.
+				// Unix keeps the lock through unlink, so a waiter never sees a half-removed tree.
+				// Windows must close the handle first: unlinking an open marker enters
+				// STATUS_DELETE_PENDING and makes a concurrent Repo::lock fail to open it.
+				#[cfg(windows)]
+				drop(lock);
 				let _ = fs::remove_file(name);
 			}
 		}

@@ -510,16 +510,12 @@ fn checks_counter_declarations_before_output() {
 	"#;
 	let repo = paired_repo(&dir, source);
 	let run = |args: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		common::clean_cargo_env(&mut command);
+		let mut command = common::fixture();
 		command
 			.args(args)
 			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap()
+			.env("XDG_CACHE_HOME", dir.join("cache"));
+		common::non_timing(command)
 	};
 	let fails = |args: &[&str], message: &str| {
 		let out = run(args);

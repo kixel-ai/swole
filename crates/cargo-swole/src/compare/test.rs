@@ -138,6 +138,25 @@ fn sweep_removes_orphaned_worktrees_but_keeps_locked_and_active_ones() {
 }
 
 #[test]
+fn sweep_removes_the_worktree_lock_after_eviction() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let tree = scratch.0.join("repo-aaaaaaaaaaaa");
+	fs::create_dir(&tree).unwrap();
+	fs::write(tree.join(".git"), "gitdir: ../gone").unwrap();
+	let lock = tree.with_added_extension("lock");
+	fs::File::create(&lock).unwrap().set_modified(UNIX_EPOCH).unwrap();
+	fs::File::create(scratch.0.join(COMPARE_STAMP))
+		.unwrap()
+		.set_modified(UNIX_EPOCH)
+		.unwrap();
+
+	sweep_worktrees(&scratch.0, &scratch.0.join("active"));
+
+	assert!(!tree.exists());
+	assert!(!lock.exists());
+}
+
+#[test]
 #[cfg(unix)]
 fn dropping_a_worktree_lock_releases_it_while_a_child_holds_the_descriptor() {
 	use std::io::{Read, Write};

@@ -21,6 +21,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ plan this
 3. **Validate:**
    - Run `just ci` in `nix develop`.
 
-## Related
 
-- [Eliminate warm preload lock contention, fix Windows sweep race, and wire new fixture tests](/quest/m2/cache-lock-and-fixture-hygiene.md) - parallel follow-up from the 24h PR audit

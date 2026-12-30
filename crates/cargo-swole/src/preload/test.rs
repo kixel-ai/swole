@@ -21,6 +21,33 @@ fn cache_hit_refreshes_a_stale_preload() {
 }
 
 #[test]
+fn warm_hit_shares_the_lock_with_another_reader() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let path = write_at(&scratch.0, "probe", b"library").unwrap();
+	let modified = fs::metadata(&path).unwrap().modified().unwrap();
+	let reader = File::open(scratch.0.join("probe.lock")).unwrap();
+	reader.lock_shared().unwrap();
+	assert_eq!(write_at(&scratch.0, "probe", b"library").unwrap(), path);
+	reader.unlock().unwrap();
+	assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn unavailable_lock_only_allows_matching_bytes() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let path = write_at(&scratch.0, "probe", b"library").unwrap();
+	let lock = scratch.0.join("probe.lock");
+	fs::remove_file(&lock).unwrap();
+	fs::create_dir(&lock).unwrap();
+	assert_eq!(write_at(&scratch.0, "probe", b"library").unwrap(), path);
+	fs::write(&path, b"corrupt").unwrap();
+	assert!(write_at(&scratch.0, "probe", b"library").is_err());
+	fs::remove_dir(&lock).unwrap();
+	write_at(&scratch.0, "probe", b"library").unwrap();
+	assert_eq!(fs::read(path).unwrap(), b"library");
+}
+
+#[test]
 fn installing_a_preload_removes_only_expired_siblings() {
 	let scratch = crate::cargo::Scratch::create().unwrap();
 	let expired = write_at(&scratch.0, "probe", b"old").unwrap();

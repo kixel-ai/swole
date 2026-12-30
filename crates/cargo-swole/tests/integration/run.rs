@@ -4612,9 +4612,9 @@ fn doctor_reports_each_check_and_changes_nothing() {
 #[test]
 fn swolesim_rejects_constant_returns_but_keeps_tiny_work() {
 	let repo = scratch("constant-return");
-	reader(&repo);
+	checkout(&repo, repo.name());
 	std::fs::write(
-		repo.join("a/benches/e.rs"),
+		repo.join("a/benches/x.rs"),
 		r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4664,13 +4664,12 @@ fn main() {
 		"clear",
 		"atomic_read",
 	] {
-		let label = format!("a/benches/e.rs::{name}");
+		let label = format!("a/benches/x.rs::{name}");
 		for args in [&["sim", "--filter", &label][..], &["inspect", &label][..]] {
-			let output = Command::new(env!("CARGO_BIN_EXE_swole"))
+			let output = common::fixture()
 				.current_dir(&*repo)
-				.env("CARGO_NET_OFFLINE", "true")
 				.args(args)
-				.args(["--bench", "e"])
+				.args(["--bench", "x"])
 				.output()
 				.unwrap();
 			let err = String::from_utf8_lossy(&output.stderr);

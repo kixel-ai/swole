@@ -74,35 +74,60 @@ fn write_at(cache: &Path, name: &str, library: &[u8]) -> Result<PathBuf, String>
 			path.display()
 		));
 	}
-	let hit = fs::read(&path).is_ok_and(|bytes| bytes == library);
-	// Serialize refresh and eviction for this library. Otherwise an installer can see an
-	// expired sibling, then unlink it just after a concurrent hit refreshed it.
+	// Warm hits only need a shared lock. Keep the fallback read for read-only caches, where the
+	// lock cannot be opened or locked but an already-installed library is still usable.
+	let lock_path = cache.join(format!("{name}.lock"));
 	let lock = File::options()
 		.create(true)
 		.truncate(false)
+		.read(true)
 		.write(true)
-		.open(cache.join(format!("{name}.lock")))
+		.open(&lock_path)
 		.map_err(|e| format!("cannot open the {name} preload lock: {e}"));
 	let Ok(lock) = lock else {
-		if hit {
+		if fs::read(&path).is_ok_and(|bytes| bytes == library) {
 			return Ok(path);
 		}
 		return Err(lock.unwrap_err());
 	};
-	if crate::lifecycle::lock(&lock).is_err() {
-		if hit {
+	if !matches!(crate::lifecycle::block(|| lock.lock_shared()), Ok(Ok(()))) {
+		if fs::read(&path).is_ok_and(|bytes| bytes == library) {
 			return Ok(path);
 		}
 		return Err(format!("cannot lock the {name} preload"));
 	}
+	let shared = crate::lifecycle::LockedFile::new(lock);
+	let hit = fs::read(&path).is_ok_and(|bytes| bytes == library);
+	let fresh = fs::metadata(&path)
+		.and_then(|meta| meta.modified())
+		.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < REFRESH_EVERY));
+	if hit && fresh {
+		return Ok(path);
+	}
+	drop(shared);
+
+	// Serialize installation, refresh and eviction for this library. Otherwise an installer can
+	// see an expired sibling, then unlink it just after a concurrent hit refreshed it.
+	let lock = match File::options()
+		.create(true)
+		.truncate(false)
+		.read(true)
+		.write(true)
+		.open(&lock_path)
+	{
+		Ok(lock) => lock,
+		Err(_error) if hit => return Ok(path),
+		Err(error) => return Err(format!("cannot open the {name} preload lock: {error}")),
+	};
+	if let Err(error) = crate::lifecycle::lock(&lock) {
+		if hit {
+			return Ok(path);
+		}
+		return Err(format!("cannot lock the {name} preload: {error}"));
+	}
 	let _lock = crate::lifecycle::LockedFile::new(lock);
 	if fs::read(&path).is_ok_and(|bytes| bytes == library) {
-		if let Ok(file) = File::options().write(true).open(&path)
-			&& file
-				.metadata()
-				.and_then(|meta| meta.modified())
-				.is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= REFRESH_EVERY))
-		{
+		if let Ok(file) = File::options().write(true).open(&path) {
 			let _ = file.set_modified(SystemTime::now());
 		}
 		return Ok(path);
