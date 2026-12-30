@@ -56,6 +56,7 @@ fn affinity_narrowed() -> bool {
 	false
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn allowed_is_narrower(allowed: &[usize], online: &[usize]) -> bool {
 	allowed.len() < online.len() && allowed.iter().all(|cpu| online.contains(cpu))
 }

@@ -314,11 +314,14 @@ impl Object {
 			return Found::default();
 		};
 		let i = self.symbols.partition_point(|&(address, _, _)| address <= probe);
-		let symbol = i
+		let symbol_entry = i
 			.checked_sub(1)
 			.map(|i| &self.symbols[i])
-			.filter(|&&(address, size, _)| probe < address + size)
-			.map(|(address, size, name)| (*address, *size, demangle(name)));
+			.filter(|&&(address, size, _)| probe < address + size);
+		let symbol = symbol_entry.map(|(address, size, name)| (*address, *size, demangle(name)));
+		let enclosing = symbol_entry
+			.map(|(_, _, name)| name.as_str())
+			.or_else(|| self.loader.find_symbol(probe));
 		let mut found = Found {
 			address: Some(probe),
 			symbol,
@@ -326,23 +329,36 @@ impl Object {
 		};
 		if let Ok(mut frames) = self.loader.find_frames(probe) {
 			let mut outermost = None;
-			while let Ok(Some(frame)) = frames.next() {
+			let mut current = frames.next();
+			while let Ok(Some(frame)) = current {
+				let next = frames.next();
+				let is_outermost = matches!(next, Ok(None));
 				let location = frame.location.as_ref();
 				let line = location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
 				// A line table's row with no function around it, as assembly has, still says where it is.
 				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
 					found.line = found.line.or(line);
+					current = next;
 					continue;
 				};
 				if !location.and_then(|location| location.file).is_some_and(standard) {
-					found.function = Some(demangle(&name));
+					found.function = Some(if is_outermost {
+						qualified(&name, enclosing)
+					} else {
+						demangle(&name)
+					});
 					found.line = line;
 					return found;
 				}
-				outermost = Some((name.into_owned(), line));
+				outermost = Some((name.into_owned(), line, is_outermost));
+				current = next;
 			}
-			if let Some((name, line)) = outermost {
-				found.function = Some(demangle(&name));
+			if let Some((name, line, is_outermost)) = outermost {
+				found.function = Some(if is_outermost {
+					qualified(&name, enclosing)
+				} else {
+					demangle(&name)
+				});
 				found.line = line;
 				return found;
 			}
@@ -407,6 +423,17 @@ pub(crate) fn ibs_latency(raw: &[u8], ip: u64) -> Result<Option<u64>, String> {
 pub(crate) fn demangle(name: &str) -> String {
 	let name = name.split('@').next().unwrap_or(name);
 	rustc_demangle::try_demangle(name).map_or_else(|_| name.to_owned(), |name| format!("{name:#}"))
+}
+
+/// Restores a Rust symbol-table path when line-tables-only DWARF has only a short source name.
+fn qualified(name: &str, enclosing: Option<&str>) -> String {
+	if rustc_demangle::try_demangle(name).is_err()
+		&& let Some(symbol) = enclosing
+		&& let Ok(demangled) = rustc_demangle::try_demangle(symbol.split('@').next().unwrap_or(symbol))
+	{
+		return format!("{demangled:#}");
+	}
+	demangle(name)
 }
 
 /// The function a sample in the kernel counts as.
@@ -579,6 +606,55 @@ pub(crate) mod tests {
 		];
 		expected.sort();
 		assert_eq!(found, expected);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn locates_rust_paths_with_line_tables_only() {
+		struct Scratch(std::path::PathBuf);
+		impl Drop for Scratch {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+
+		let scratch = std::env::temp_dir().join(format!("swole-line-tables-{}", std::process::id()));
+		std::fs::create_dir_all(&scratch).unwrap();
+		let _scratch = Scratch(scratch.clone());
+		let source = scratch.join("fixture.rs");
+		let binary = scratch.join("fixture");
+		std::fs::write(
+			&source,
+			"#[inline(never)] fn marker(n: u64) -> u64 { std::hint::black_box(n).wrapping_mul(3) }\nfn main() { std::hint::black_box(marker(1)); }\n",
+		)
+		.unwrap();
+		let status = std::process::Command::new("rustc")
+			.args(["-C", "debuginfo=line-tables-only", "-C", "opt-level=0"])
+			.arg(&source)
+			.arg("-o")
+			.arg(&binary)
+			.status()
+			.unwrap();
+		assert!(status.success());
+
+		let object = Object::load(binary.to_str().unwrap()).unwrap();
+		let &(address, _, _) = object
+			.symbols
+			.iter()
+			.find(|(_, _, name)| demangle(name).ends_with("::marker"))
+			.unwrap();
+		let offset = object
+			.segments
+			.iter()
+			.find_map(|&(offset, size, base)| {
+				(base..base + size)
+					.contains(&address)
+					.then_some(offset + address - base)
+			})
+			.unwrap();
+		let found = object.locate(offset);
+		assert_eq!(found.function.as_deref(), Some("fixture::marker"));
+		assert!(found.line.is_some());
 	}
 }
 
