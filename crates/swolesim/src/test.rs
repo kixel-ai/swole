@@ -1,5 +1,7 @@
 use super::*;
 
+mod oracle;
+
 #[test]
 fn worker_invariant_failures_keep_the_source_location() {
 	const CHILD: &str = "SWOLE_TEST_WORKER_PANIC";

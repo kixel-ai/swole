@@ -620,6 +620,11 @@ impl Jit {
 		Some(*point)
 	}
 
+	#[cfg(test)]
+	pub(crate) fn test_points(&self) -> impl Iterator<Item = &Point> {
+		self.points.values()
+	}
+
 	/// Start a forked child in a private, empty cache, including its indirect lookups.
 	pub fn unshare(&mut self, base: u64) {
 		super::mem::unshare_code(self.caches[0].writable).unwrap_or_else(|err| panic!("{err}"));

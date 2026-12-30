@@ -114,6 +114,101 @@ fn gather_counts_its_active_lanes() {
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 2, 2));
 }
 
+#[derive(Clone, Copy)]
+struct CorpusRng(u64);
+
+impl CorpusRng {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+		self.0 ^ (self.0 >> 29)
+	}
+
+	fn range(&mut self, n: usize) -> usize {
+		(self.next() as usize) % n
+	}
+}
+
+#[test]
+fn seeded_records_keep_process_costs_and_detail_in_sync() {
+	let mut rng = CorpusRng(0x5349_4d5f_4f52_4143);
+	for _ in 0..128 {
+		match rng.range(3) {
+			0 => {
+				let size = [1u8, 2, 4, 8][rng.range(4)];
+				let count = rng.range(9) as u64;
+				let step = if rng.next() & 1 == 0 {
+					i64::from(size)
+				} else {
+					-i64::from(size)
+				};
+				let first = rng.next();
+				let second = rng.next();
+				let second_kind = rng.next() & 1 != 0;
+				let end = |start: u64| start.wrapping_add_signed(step * count as i64);
+				let mut entries = vec![first, end(first)];
+				if second_kind {
+					entries.extend([second, end(second)]);
+				}
+				one(
+					Kind::Rep {
+						size,
+						first: Rw::Read,
+						second: second_kind.then_some(Rw::Write),
+					},
+					1,
+					&entries,
+				);
+			}
+			1 => {
+				let size = [4u8, 8][rng.range(2)];
+				let scale = [1u8, 2, 4, 8][rng.range(4)];
+				let mut indices = [0u8; 16];
+				let mut mask = [0u8; 16];
+				for lane in 0..4 {
+					indices[lane * 4..lane * 4 + 4].copy_from_slice(&(rng.next() as i32).to_le_bytes());
+					if rng.next() & 1 != 0 && lane < 16 / usize::from(size) {
+						mask[(lane + 1) * usize::from(size) - 1] = 0x80;
+					}
+				}
+				let mut entries = vec![rng.next()];
+				entries.extend(indices.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+				entries.extend(mask.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+				one(
+					Kind::Gather {
+						size,
+						index: 4,
+						scale,
+						index_bytes: 16,
+						mask_bytes: 16,
+					},
+					0,
+					&entries,
+				);
+			}
+			_ => {
+				let size = [1u8, 2, 4, 8][rng.range(4)];
+				let mut mask = [0u8; 16];
+				for lane in 0..(16 / usize::from(size)) {
+					if rng.next() & 1 != 0 {
+						mask[(lane + 1) * usize::from(size) - 1] = 0x80;
+					}
+				}
+				let mut entries = vec![rng.next()];
+				entries.extend(mask.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+				one(
+					Kind::Masked {
+						size,
+						rw: if rng.next() & 1 == 0 { Rw::Read } else { Rw::Write },
+						mask_bytes: 16,
+					},
+					0,
+					&entries,
+				);
+			}
+		}
+	}
+}
+
 /// A one-instruction block in function `function`, leaving by `flow` with the stack pointer at
 /// `rsp` for a call, return, or indirect jump.
 struct Block {

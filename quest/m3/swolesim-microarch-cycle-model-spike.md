@@ -35,7 +35,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move to `m3` and gate on [sw
 ## Required
 
 - [Add AVX-512 support to swolesim](/quest/m2/swolesim-avx512.md) - ensures SIMD/AVX-512 kernels match between `sim` and native `cycles:u` correlation runs
-
-## Related
-
-- [Add differential x86-64 translator oracle and fuzzing for swolesim](/quest/m2/swolesim-differential-oracle-and-fuzzing.md) - verifies trace invariants stay intact

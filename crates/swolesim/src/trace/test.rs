@@ -227,3 +227,208 @@ fn events_consume_exactly_their_entries() {
 	);
 	assert_eq!(kinds.iter().map(|k| k.entries()).sum::<usize>() + 1, entries.len());
 }
+
+#[derive(Clone, Copy)]
+struct CorpusRng(u64);
+
+impl CorpusRng {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		z ^ (z >> 31)
+	}
+	fn range(&mut self, n: usize) -> usize {
+		(self.next() as usize) % n
+	}
+}
+
+fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
+	match rng.range(8) {
+		0 => {
+			let size = (rng.next() as u32 % 64).max(1);
+			let addr = rng.next();
+			(
+				Kind::Read(size),
+				vec![addr],
+				Seen::Access(Access {
+					addr,
+					size: size.into(),
+					rw: Rw::Read,
+				}),
+			)
+		}
+		1 => {
+			let size = (rng.next() as u32 % 64).max(1);
+			let addr = rng.next();
+			(
+				Kind::Write(size),
+				vec![addr],
+				Seen::Access(Access {
+					addr,
+					size: size.into(),
+					rw: Rw::Write,
+				}),
+			)
+		}
+		2 => {
+			let taken = rng.next() & 1 != 0;
+			(Kind::Cond, vec![taken as u64], Seen::Cond(taken))
+		}
+		3 => {
+			let target = rng.next();
+			(Kind::Indirect, vec![target], Seen::Indirect(target))
+		}
+		4 => {
+			let rsp = rng.next();
+			(Kind::Stack, vec![rsp], Seen::Stack(rsp))
+		}
+		5 => {
+			let size = [1, 2, 4, 8][rng.range(4)];
+			let count = rng.next() % 5;
+			let first = rng.next();
+			let second = rng.next();
+			let backward = rng.next() & 1 != 0;
+			let step = if backward && count != 0 {
+				-(u64::from(size) as i64)
+			} else {
+				i64::from(size)
+			};
+			let second_kind = rng.next() & 1 != 0;
+			let kind = Kind::Rep {
+				size,
+				first: Rw::Read,
+				second: second_kind.then_some(Rw::Write),
+			};
+			let mut entries = vec![first, first.wrapping_add_signed(step * count as i64)];
+			let second_op = RepOp {
+				start: first,
+				step,
+				rw: Rw::Read,
+			};
+			if second_kind {
+				entries.extend([second, second.wrapping_add_signed(step * count as i64)]);
+			}
+			(
+				kind,
+				entries,
+				Seen::Record(Record::Rep {
+					count,
+					size: u64::from(size),
+					first: second_op,
+					second: second_kind.then_some(RepOp {
+						start: second,
+						step,
+						rw: Rw::Write,
+					}),
+				}),
+			)
+		}
+		6 => {
+			let size = [1u8, 2, 4, 8][rng.range(4)];
+			let mask_bytes = 16u8;
+			let mut mask_words = [0u64; 2];
+			for lane in 0..(usize::from(mask_bytes) / usize::from(size)) {
+				if rng.next() & 1 != 0 {
+					mask_words[(lane * usize::from(size)) / 8] |=
+						0x80u64 << ((lane * usize::from(size) + usize::from(size) - 1) % 8 * 8);
+				}
+			}
+			let addr = rng.next();
+			let mut active = (0..(usize::from(mask_bytes) / usize::from(size))).filter(|&lane| {
+				(mask_words[(lane * usize::from(size)) / 8]
+					>> ((lane * usize::from(size) + usize::from(size) - 1) % 8 * 8))
+					& 0x80 != 0
+			});
+			let record = match active.next() {
+				None => Record::NoAccess,
+				Some(first) => {
+					let last = active.next_back().unwrap_or(first);
+					Record::Access(Access {
+						addr: addr + (first * usize::from(size)) as u64,
+						size: ((last + 1 - first) * usize::from(size)) as u64,
+						rw: Rw::Write,
+					})
+				}
+			};
+			(
+				Kind::Masked {
+					size,
+					rw: Rw::Write,
+					mask_bytes,
+				},
+				vec![addr, mask_words[0], mask_words[1]],
+				Seen::Record(record),
+			)
+		}
+		_ => {
+			let indices: [i32; 4] = std::array::from_fn(|_| rng.next() as i32);
+			let masks: [u32; 4] = std::array::from_fn(|_| if rng.next() & 1 == 0 { 0 } else { u32::MAX });
+			let base = rng.next();
+			let mut entries = vec![base];
+			entries.extend(
+				indices
+					.iter()
+					.flat_map(|v| v.to_le_bytes())
+					.collect::<Vec<_>>()
+					.chunks(8)
+					.map(|v| u64::from_le_bytes(v.try_into().unwrap())),
+			);
+			entries.extend(
+				masks
+					.iter()
+					.flat_map(|v| v.to_le_bytes())
+					.collect::<Vec<_>>()
+					.chunks(8)
+					.map(|v| u64::from_le_bytes(v.try_into().unwrap())),
+			);
+			let mut addrs = [0; 8];
+			let mut active = 0;
+			for lane in 0..4 {
+				if masks[lane] >> 31 != 0 {
+					addrs[active] = base.wrapping_add((i64::from(indices[lane]) as u64).wrapping_mul(4));
+					active += 1;
+				}
+			}
+			(
+				Kind::Gather {
+					size: 4,
+					index: 4,
+					scale: 4,
+					index_bytes: 16,
+					mask_bytes: 16,
+				},
+				entries,
+				Seen::Record(Record::Gather { size: 4, addrs, active }),
+			)
+		}
+	}
+}
+
+#[test]
+fn seeded_trace_corpus_consumes_exact_event_entries() {
+	let mut rng = CorpusRng(0x5452_4143_455f_4f52);
+	for _ in 0..256 {
+		let count = 1 + rng.range(8);
+		let mut kinds = Vec::with_capacity(count);
+		let mut entries = Vec::new();
+		let mut expected_seen = Vec::with_capacity(count);
+		for _ in 0..count {
+			let (kind, mut values, expected) = property_kind(&mut rng);
+			kinds.push(kind);
+			entries.append(&mut values);
+			expected_seen.push(expected);
+		}
+		let expected = kinds.iter().map(|kind| kind.entries()).sum::<usize>() + 1;
+		let (events, infos) = block(&kinds);
+		let trace: Vec<u64> = std::iter::once(0).chain(entries).collect();
+		assert_eq!(trace.len(), expected);
+		let mut seen = Vec::new();
+		let consumed = walk(&trace, &events, &infos, &mut seen);
+		assert_eq!(consumed, trace.len(), "trace walk stopped early for {kinds:?}");
+		let mut expected = vec![Seen::Block(0)];
+		expected.extend(expected_seen);
+		assert_eq!(seen, expected);
+	}
+}

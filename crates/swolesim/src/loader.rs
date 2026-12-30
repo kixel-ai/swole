@@ -39,6 +39,7 @@ struct Phdr {
 	vaddr: u64,
 	filesz: u64,
 	memsz: u64,
+	align: u64,
 }
 
 fn header(bytes: &[u8]) -> bool {
@@ -69,10 +70,31 @@ impl Elf {
 			if p.off
 				.checked_add(p.filesz)
 				.is_none_or(|end| end > elf.data.len() as u64)
-				|| p.kind == 1 && (p.filesz > p.memsz || p.off % PAGE != p.vaddr % PAGE)
+				|| p.kind == 1
+					&& (p.filesz > p.memsz
+						|| p.off % PAGE != p.vaddr % PAGE
+						|| p.align > 1 && (!p.align.is_power_of_two() || p.off % p.align != p.vaddr % p.align)
+						|| p.vaddr.checked_add(p.memsz).is_none())
 			{
 				return Err(invalid());
 			}
+		}
+		let loads: Vec<_> = elf
+			.phdrs()
+			.into_iter()
+			.filter(|p| p.kind == 1 && p.memsz != 0)
+			.map(|p| {
+				let end = p.vaddr.checked_add(p.memsz).and_then(mem::try_up);
+				(mem::down(p.vaddr), end)
+			})
+			.collect();
+		if loads.iter().any(|(_, end)| end.is_none()) {
+			return Err(invalid());
+		}
+		let mut loads: Vec<_> = loads.into_iter().map(|(start, end)| (start, end.unwrap())).collect();
+		loads.sort_unstable();
+		if loads.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+			return Err(invalid());
 		}
 		Ok(elf)
 	}
@@ -93,6 +115,7 @@ impl Elf {
 					vaddr: u64_at(&self.data, o + 16),
 					filesz: u64_at(&self.data, o + 32),
 					memsz: u64_at(&self.data, o + 40),
+					align: u64_at(&self.data, o + 48),
 				}
 			})
 			.collect()
