@@ -5,6 +5,108 @@ const CLOCK: Clock = Clock {
 	overhead_ns: 10.0,
 };
 
+/// A deterministic generator for timing distributions. Keeping this in the test module makes
+/// every Monte Carlo result reproducible without adding a runtime dependency to the runner.
+struct MonteCarlo(u64);
+
+struct MonteCarloConfig {
+	base: f64,
+	head: f64,
+	cv: f64,
+	spikes: bool,
+	resolution_ns: f64,
+	drift_per_pair: f64,
+	windows: (TimingWindow, TimingWindow),
+}
+
+impl MonteCarlo {
+	fn new(seed: u64) -> Self {
+		// Splitmix64 makes adjacent trial seeds independent while retaining a cheap, reproducible
+		// stream for each trial.
+		let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		Self((state ^ (state >> 31)) | 1)
+	}
+
+	fn next(&mut self) -> u64 {
+		self.0 ^= self.0 >> 12;
+		self.0 ^= self.0 << 25;
+		self.0 ^= self.0 >> 27;
+		self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+	}
+
+	fn unit(&mut self) -> f64 {
+		(self.next() >> 11) as f64 / (1u64 << 53) as f64
+	}
+
+	/// Twelve uniforms approximate a standard normal closely enough for timing noise and avoid
+	/// logarithms in the hot test loop.
+	fn normal(&mut self) -> f64 {
+		(0..12).map(|_| self.unit()).sum::<f64>() - 6.0
+	}
+
+	fn nanos(&mut self, center: f64, cv: f64, drift: f64, spike: bool) -> u64 {
+		let mut value = center * (1.0 + drift + cv * self.normal());
+		if spike && self.unit() < 0.12 {
+			value *= 2.0 + 8.0 * self.unit();
+		}
+		value.max(1.0).round() as u64
+	}
+}
+
+fn monte_carlo_pairs(seed: u64, config: MonteCarloConfig) -> (Times, usize) {
+	let mut random = MonteCarlo::new(seed);
+	let clock = Clock {
+		resolution_ns: config.resolution_ns,
+		overhead_ns: 10.0,
+	};
+	let pairs = paired(1, config.windows, [None; 2], clock, |index| {
+		let drift = index as f64 * config.drift_per_pair;
+		// The logical wall reaches the normal three-second cap after thirty pairs, while
+		// checkpoints still occur at ten and twenty. No time is actually slept.
+		let wall = Duration::from_millis(100);
+		let quantize =
+			|nanos: u64| ((nanos as f64 / config.resolution_ns).round() * config.resolution_ns).max(1.0) as u64;
+		let base = Sample {
+			nanos: quantize(random.nanos(config.base, config.cv, drift, config.spikes)),
+			wall,
+			usage: None,
+			window: None,
+			recorded: Vec::new(),
+		};
+		let head = Sample {
+			nanos: quantize(random.nanos(config.head, config.cv, drift, config.spikes)),
+			wall,
+			usage: None,
+			window: None,
+			recorded: Vec::new(),
+		};
+		Ok(((base, head), wall))
+	})
+	.unwrap();
+	let count = pairs.len();
+	let nanos = pairs
+		.iter()
+		.map(|(base, head)| (base.nanos, head.nanos))
+		.collect::<Vec<_>>();
+	(
+		Times::pairs(config.windows, 1, &nanos, [None; 2], clock).unwrap(),
+		count,
+	)
+}
+
+fn directional(verdict: Verdict) -> bool {
+	matches!(verdict, Verdict::Faster | Verdict::Slower)
+}
+
+fn verdict_of(times: &Times) -> (Verdict, Estimate) {
+	let Times::Both { verdict, ratio, .. } = times else {
+		panic!("expected a paired timing, got {times:?}");
+	};
+	(*verdict, *ratio)
+}
+
 #[test]
 fn setup_allowance_ends_at_the_second_checkpoint_or_either_time_limit() {
 	let run = |wall_ms, sample_nanos, steady| {
@@ -269,4 +371,282 @@ fn same_unit_throughput_keeps_sampling_until_the_normalized_interval_settles() {
 fn clock_overhead_probe_is_positive_and_finite() {
 	let overhead = clock_overhead_ns();
 	assert!(overhead.is_finite() && overhead > 0.0, "{overhead}");
+}
+
+#[test]
+fn monte_carlo_aa_stays_within_the_directional_error_budget() {
+	// Nine or fewer rejects a true 5% false-direction rate at 95% confidence. Each stream is
+	// paired before its interval is estimated.
+	for (name, cv, spikes, resolution) in [
+		("low", 0.005, false, 1.0),
+		("wide", 0.02, false, 125.0 / 3.0),
+		("preempted", 0.02, true, 100.0),
+	] {
+		let mut false_directional = 0;
+		let mut missed_true_ratio = 0;
+		let mut inconclusive = 0;
+		for trial in 0..320 {
+			let (times, pairs) = monte_carlo_pairs(
+				0x7e57_0000 + trial,
+				MonteCarloConfig {
+					base: 1_000_000.0,
+					head: 1_000_000.0,
+					cv,
+					spikes,
+					resolution_ns: resolution,
+					drift_per_pair: 0.02,
+					windows: (TimingWindow::Sample, TimingWindow::Sample),
+				},
+			);
+			assert!((10..=30).contains(&pairs), "{name} stopped at {pairs} pairs");
+			let (verdict, ratio) = verdict_of(&times);
+			false_directional += directional(verdict) as usize;
+			inconclusive += matches!(verdict, Verdict::Inconclusive) as usize;
+			missed_true_ratio += (ratio.lower > 1.0 || ratio.upper < 1.0) as usize;
+			if ratio.lower < 0.98 || ratio.upper > 1.02 {
+				assert_ne!(
+					verdict,
+					Verdict::Unchanged,
+					"{name} hid a straddling interval: {ratio:?}"
+				);
+			}
+		}
+		assert!(
+			false_directional <= 9,
+			"{name}: {false_directional}/320 false directions"
+		);
+		assert!(
+			missed_true_ratio <= 9,
+			"{name}: {missed_true_ratio}/320 intervals missed 1.0"
+		);
+		if name != "low" {
+			assert!(inconclusive >= 64, "{name}: only {inconclusive}/320 inconclusive");
+		}
+	}
+
+	let call = TimingWindow::parse("call before").unwrap();
+	for (name, resolution) in [("apple", 125.0 / 3.0), ("windows", 100.0)] {
+		let threshold = Clock {
+			resolution_ns: resolution,
+			overhead_ns: 10.0,
+		}
+		.per_call_threshold_ns();
+		let mut false_directional = 0;
+		let mut missed_true_ratio = 0;
+		for trial in 0..320 {
+			let (times, _) = monte_carlo_pairs(
+				0x7100_0000 + trial,
+				MonteCarloConfig {
+					base: threshold * 1.2,
+					head: threshold * 1.2,
+					cv: 0.02,
+					spikes: false,
+					resolution_ns: resolution,
+					drift_per_pair: 0.0,
+					windows: (call, call),
+				},
+			);
+			let (verdict, ratio) = verdict_of(&times);
+			false_directional += directional(verdict) as usize;
+			missed_true_ratio += (ratio.lower > 1.0 || ratio.upper < 1.0) as usize;
+		}
+		assert!(
+			false_directional <= 9,
+			"{name} above threshold: {false_directional}/320 false directions"
+		);
+		assert!(
+			missed_true_ratio <= 9,
+			"{name} above threshold: {missed_true_ratio}/320 intervals missed 1.0"
+		);
+
+		for trial in 0..64 {
+			let (times, _) = monte_carlo_pairs(
+				0x7200_0000 + trial,
+				MonteCarloConfig {
+					base: threshold * 0.95,
+					head: threshold * 0.95,
+					cv: 0.005,
+					spikes: false,
+					resolution_ns: resolution,
+					drift_per_pair: 0.0,
+					windows: (call, call),
+				},
+			);
+			assert!(matches!(
+				verdict_of(&times).0,
+				Verdict::Unresolved(UnresolvedReason::ShortPerCallWindow)
+			));
+		}
+	}
+}
+
+#[test]
+fn monte_carlo_ab_has_power_and_equivalence_settles() {
+	for shift in [0.05, 0.10, -0.05, -0.10] {
+		let mut flagged = 0;
+		for trial in 0..320 {
+			let (times, pairs) = monte_carlo_pairs(
+				0xabc0_0000 + trial,
+				MonteCarloConfig {
+					base: 1_000_000.0,
+					head: 1_000_000.0 * (1.0 + shift),
+					cv: 0.005,
+					spikes: false,
+					resolution_ns: 1.0,
+					drift_per_pair: 0.0005,
+					windows: (TimingWindow::Sample, TimingWindow::Sample),
+				},
+			);
+			let (verdict, _) = verdict_of(&times);
+			flagged += matches!(
+				(shift > 0.0, verdict),
+				(true, Verdict::Slower) | (false, Verdict::Faster)
+			) as usize;
+			assert!((10..=30).contains(&pairs), "shift {shift} stopped at {pairs} pairs");
+		}
+		assert!(flagged >= 300, "shift {shift}: only {flagged}/320 directional verdicts");
+	}
+
+	for (trial, shift) in (0..320).flat_map(|trial| [(trial, -0.005), (trial, 0.005)]) {
+		let (times, pairs) = monte_carlo_pairs(
+			(0xcafe_0000 + trial * 2 + (shift > 0.0) as usize) as u64,
+			MonteCarloConfig {
+				base: 1_000_000.0,
+				head: 1_000_000.0 * (1.0 + shift),
+				cv: 0.001,
+				spikes: false,
+				resolution_ns: 1.0,
+				drift_per_pair: 0.0005,
+				windows: (TimingWindow::Sample, TimingWindow::Sample),
+			},
+		);
+		let (verdict, _) = verdict_of(&times);
+		assert_eq!(
+			verdict,
+			Verdict::Unchanged,
+			"equivalent shift {shift} settled as {verdict:?}"
+		);
+		assert_eq!(pairs, 10, "equivalent shift {shift} needed {pairs} pairs");
+	}
+}
+
+#[test]
+fn quantized_clocks_and_randomized_scope_changes_fail_closed() {
+	let call = TimingWindow::parse("call before").unwrap();
+	for (resolution, overhead, nanos) in [(1.0, 250.0, 2_000), (125.0 / 3.0, 0.0, 2_000), (100.0, 0.0, 2_000)] {
+		let clock = Clock {
+			resolution_ns: resolution,
+			overhead_ns: overhead,
+		};
+		assert!(clock.per_call_threshold_ns() >= 2_000.0);
+		let quantize = |value: f64| (value / resolution).round() * resolution;
+		let pair = (quantize(nanos as f64) as u64, quantize((nanos + 100) as f64) as u64);
+		let times = Times::pairs((call, call), 1, &[pair; 20], [None; 2], clock).unwrap();
+		assert!(matches!(
+			verdict_of(&times).0,
+			Verdict::Unresolved(UnresolvedReason::ShortPerCallWindow)
+		));
+	}
+	let coarse = vec![100.0; 128 * 50];
+	assert_eq!(clock_overhead_from(&coarse), 100.0);
+	let mut quantized = vec![0.0; 128 * 50];
+	for (i, reading) in quantized.iter_mut().enumerate() {
+		*reading = if i % 128 == 0 { 100.0 } else { 0.0 };
+	}
+	assert_eq!(clock_overhead_from(&quantized), 100.0 / 128.0);
+
+	use metrics::Throughput::{Bytes, Items};
+	for trial in 0..64 {
+		let mut random = MonteCarlo::new(0xfeed_0000 + trial * 2);
+		let paired_samples = paired(
+			1,
+			(TimingWindow::Sample, TimingWindow::Sample),
+			[Some(Items(1)), Some(Items(2))],
+			CLOCK,
+			|_| {
+				let wall = Duration::from_millis(100);
+				let base = Sample {
+					nanos: random.nanos(1_000_000.0, 0.001, 0.0, false),
+					wall,
+					usage: None,
+					window: None,
+					recorded: Vec::new(),
+				};
+				let head = Sample {
+					nanos: random.nanos(2_000_000.0, 0.001, 0.0, false),
+					wall,
+					usage: None,
+					window: None,
+					recorded: Vec::new(),
+				};
+				Ok(((base, head), wall))
+			},
+		)
+		.unwrap();
+		assert!((10..=30).contains(&paired_samples.len()));
+		let pairs = paired_samples
+			.iter()
+			.map(|(base, head)| (base.nanos, head.nanos))
+			.collect::<Vec<_>>();
+		let same_unit = Times::pairs(
+			(TimingWindow::Sample, TimingWindow::Sample),
+			1,
+			&pairs,
+			[Some(Items(1)), Some(Items(2))],
+			CLOCK,
+		)
+		.unwrap();
+		assert!(matches!(
+			verdict_of(&same_unit).0,
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. })
+		));
+		assert!(
+			same_unit
+				.paired_rate([Some(Items(1)), Some(Items(2))])
+				.unwrap()
+				.change
+				.contains("(unchanged)")
+		);
+
+		let mixed = Times::pairs(
+			(TimingWindow::Sample, call),
+			1,
+			&pairs,
+			[Some(Bytes(1)), Some(Bytes(2))],
+			CLOCK,
+		)
+		.unwrap();
+		assert!(matches!(
+			verdict_of(&mixed).0,
+			Verdict::Unresolved(UnresolvedReason::MixedWindow)
+		));
+
+		let units = Times::pairs(
+			(TimingWindow::Sample, TimingWindow::Sample),
+			1,
+			&pairs,
+			[Some(Bytes(1)), Some(Items(2))],
+			CLOCK,
+		)
+		.unwrap();
+		assert!(matches!(
+			verdict_of(&units).0,
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. })
+		));
+		assert!(units.paired_rate([Some(Bytes(1)), Some(Items(2))]).is_none());
+
+		let self_timed = Times::pairs(
+			(TimingWindow::Own, TimingWindow::Own),
+			1,
+			&pairs,
+			[Some(Items(1)), Some(Items(2))],
+			CLOCK,
+		)
+		.unwrap();
+		assert!(matches!(
+			verdict_of(&self_timed).0,
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. })
+		));
+		assert!(self_timed.paired_rate([Some(Items(1)), Some(Items(2))]).is_none());
+	}
 }

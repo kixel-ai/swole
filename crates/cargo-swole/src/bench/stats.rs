@@ -334,17 +334,23 @@ pub(super) fn clock_overhead_ns() -> f64 {
 		std::hint::black_box(());
 		std::hint::black_box(start.elapsed());
 	}
-	let means = (0..50)
+	let readings = (0..50 * 128)
 		.map(|_| {
-			let sum: f64 = (0..128)
-				.map(|_| {
-					let start = Instant::now();
-					std::hint::black_box(());
-					start.elapsed().as_nanos() as f64
-				})
-				.sum();
-			sum / 128.0
+			let start = Instant::now();
+			std::hint::black_box(());
+			start.elapsed().as_nanos() as f64
 		})
+		.collect::<Vec<_>>();
+	clock_overhead_from(&readings)
+}
+
+/// Estimate a clock's empty bracket from batched readings. Batching makes coarse ticks visible
+/// instead of returning a zero median when most individual brackets quantize away.
+pub(super) fn clock_overhead_from(readings: &[f64]) -> f64 {
+	let (batches, _) = readings.as_chunks::<128>();
+	let means = batches
+		.iter()
+		.map(|batch| batch.iter().sum::<f64>() / batch.len() as f64)
 		.collect();
 	Estimate::median(means, ALPHA).value
 }
