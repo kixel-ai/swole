@@ -1,11 +1,11 @@
 name: Check
 
-# Runs native macOS and Windows checks after each push to main; Linux `just ci` already gates
+# Runs native macOS, Windows and ARM Linux checks on main. x86_64 Linux `just ci` gates
 # every merge candidate in `queue.yml`, and pull requests run `just ci` locally before pushing.
 on:
   push:
     branches: [main]
-    # Skip post-merge macOS and Windows runs on quest-, docs-, and repo-guidance-only pushes; default
+    # Skip post-merge checks on quest-, docs-, and repo-guidance-only pushes; default
     # to running on everything else so build- or checkout-affecting files (such as `.gitattributes`)
     # cannot be missed.
     paths-ignore:
@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
-    steps:
+    steps: &nix-tests
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,6 +62,14 @@ jobs:
         with:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  aarch64-linux:
+    runs-on: ubuntu-24.04-arm
+    if: ${{ !inputs.kodecs }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    steps: *nix-tests
 
   # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
   # a broken spawn, pin, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,

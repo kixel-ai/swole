@@ -23,7 +23,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ widen `perf::COUNTS` to `aar
 
 - linux
 - aarch64
-
-## Related
-
-- [Add permanent path/ASLR repeatability tests and aarch64 Linux CI](/quest/m2/repeatability-perturbation-and-aarch64-ci.md) - exercises `aarch64` Linux in `check.yml`

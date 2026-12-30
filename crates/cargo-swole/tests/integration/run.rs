@@ -4180,8 +4180,7 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		scratch("unified-with-a-much-longer-checkout-path"),
 	);
 	let mut counts = Vec::new();
-	let mut heads = Vec::new();
-	let mut fingerprints = Vec::new();
+	let mut reports = Vec::new();
 	for dir in [&first, &second] {
 		checkout(dir, "a");
 		std::fs::write(
@@ -4200,8 +4199,8 @@ fn program() -> String {
 }
 
 #[swole::bench(setup = program)]
-fn argv(program: &String) -> usize {
-	program.len()
+fn argv(program: &String) -> String {
+	program.clone()
 }
 
 fn boxes() -> (String, Vec<Box<u64>>) {
@@ -4225,35 +4224,18 @@ fn main() {
 		)
 		.unwrap();
 		let metrics = dir.join("metrics.json");
-		let report = dir.join("report.json");
-		let out = swole(
-			dir,
-			&[
-				"sim",
-				"--out",
-				metrics.to_str().unwrap(),
-				"--report",
-				report.to_str().unwrap(),
-			],
-		);
+		let out = swole(dir, &["sim", "--json", "--out", metrics.to_str().unwrap()]);
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		assert!(String::from_utf8_lossy(&out.stderr).contains("Compiling a "));
 		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
 		counts.push(metrics["samples"][0]["metrics"].clone());
-		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-		assert!(report["fingerprint"].is_string());
-		fingerprints.push(report["fingerprint"].clone());
-		let head = |name: &str| report["benchmarks"][format!("a/benches/x.rs::{name}")]["head"].clone();
-		let argv = head("argv");
-		assert!(
-			argv["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
-			"{argv}"
-		);
-		heads.push([head("spin"), argv, head("addresses")]);
+		let report = String::from_utf8(out.stdout).unwrap();
+		repeatability::check_argv(&report, dir);
+		reports.push(report);
 	}
-	assert_eq!(heads[0], heads[1]);
+	assert_eq!(reports[0], reports[1]);
 	assert_eq!(counts[0], counts[1]);
-	assert_eq!(fingerprints[0], fingerprints[1]);
+	repeatability::perturb(&first);
 	assert_eq!(
 		std::fs::read(executable(&first)).unwrap(),
 		std::fs::read(executable(&second)).unwrap()
@@ -5713,6 +5695,7 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 
 mod memory;
 mod reactor;
+mod repeatability;
 mod runtime;
 mod throughput;
 mod uring;
