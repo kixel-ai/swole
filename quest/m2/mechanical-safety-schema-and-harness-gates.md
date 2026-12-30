@@ -26,5 +26,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ turn prose rules in `AGENTS.
 
 ## Related
 
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - touches `crates/swolesim` exports
 - [Prune legacy shims, Valgrind module names, and inline harness tests](/quest/m2/prune-legacy-shims-and-valgrind-names.md) - touches `crates/swole` and `crates/cargo-swole`

@@ -1,4 +1,6 @@
-//! SwoleSim, `sim`'s x86-64 Linux simulator, run in a fresh worker for each guest.
+//! SwoleSim is the internal x86-64 Linux simulator for [`cargo-swole`](https://docs.rs/cargo-swole).
+//! Write benchmarks with [`swole`](https://docs.rs/swole) and run them with `swole sim`.
+//! The runner and simulator share a private worker protocol and are released together.
 
 mod frame;
 mod inputs;

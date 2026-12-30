@@ -4,8 +4,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub(crate) use ::swolesim::{BACKEND, EVENTS, GRANTED, POLICY, WORKER, cpu, launch_layout};
+pub(crate) use ::swolesim::{BACKEND, EVENTS, POLICY, WORKER, cpu, launch_layout};
 use ::swolesim::{Instr, Launch as SimLaunch, Name, Pin, Report, Request, ReturnKind, Scope};
+
+/// Re-enter the runner after mbx grants the worker a CPU.
+pub(crate) const GRANTED: &str = "__swolesim-granted";
 
 pub(crate) fn worker() -> Result<(), String> {
 	let cpu = crate::sim_cpu()?;
@@ -230,7 +233,7 @@ pub(crate) fn measure(
 			allocator_reaches,
 			libc: _,
 		} = image;
-		let mut one = crate::inputs::from_swolesim(raw);
+		let mut one = crate::inputs::Trace::from(raw);
 		if enumerated {
 			// The ordered set of names and values can affect an array scan even when it
 			// only tests pointers. Use the command before its temporary path aliases.

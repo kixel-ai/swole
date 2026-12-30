@@ -23,5 +23,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ plan this
 
 ## Related
 
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - moves `GRANTED` from `swolesim` into `cargo-swole/src/swolesim/mod.rs`
 - [Eliminate warm preload lock contention, fix Windows sweep race, and wire new fixture tests](/quest/m2/cache-lock-and-fixture-hygiene.md) - parallel follow-up from the 24h PR audit

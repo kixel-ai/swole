@@ -30,4 +30,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ defer to `m3` alongside [swo
 ## Related
 
 - [Reuse translated startup code in SwoleSim with a pre-case zygote fork-server](/quest/m3/swolesim-zygote-fork-server.md) - benefits from the cleaner `dispatch/` boundary
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - independent `swolesim` crate boundary cleanup

@@ -37,6 +37,5 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move to `m3` so this long-ho
 
 ## Related
 
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - establishes `crates/swolesim`'s crate structure
 - [Add differential x86-64 translator oracle and fuzzing for swolesim](/quest/m2/swolesim-differential-oracle-and-fuzzing.md) - establishes the differential oracle pattern to replicate on `aarch64`
 - [Enable Linux hardware PMU counters in bench on aarch64 Linux](/quest/m2/bench-aarch64-linux-pmu.md) - provides hardware `instructions:u` oracle on PMU-enabled ARM64 hosts

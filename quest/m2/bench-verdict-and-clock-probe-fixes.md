@@ -30,4 +30,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ plan this
 
 - [Try and announce swole](/quest/m2/announce-swole.md) - gated on this pre-`v0.5.0` fix
 - [Publish swolesim's initial crates.io release](/quest/m2/publish-swolesim-initial.md) - waits for pre-`v0.5.0` fixes before releasing `v0.5.0`
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - parallel pre-`v0.5.0` cleanup

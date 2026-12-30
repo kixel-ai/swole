@@ -36,5 +36,4 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ gate this quest on [swolesim
 
 ## Related
 
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - also edits `crates/swolesim/src/implementation.rs`
 - [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - parallel `crates/swolesim` refactor

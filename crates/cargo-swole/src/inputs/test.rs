@@ -47,28 +47,28 @@ fn preserves_the_series_and_report_across_the_worker_boundary() {
 		)]),
 		first: BTreeMap::from([("RUST_LOG".to_owned(), BTreeSet::from([None]))]),
 		files: [
-			swolesim::adapter::Entry {
+			Entry {
 				call: "readlink".into(),
 				errno: 0,
 				path: "/a b".into(),
 				flags: 0,
-				detail: swolesim::adapter::Detail::Target("c/d -> e".into()),
+				detail: Detail::Target("c/d -> e".into()),
 				loader: false,
 			},
-			swolesim::adapter::Entry {
+			Entry {
 				call: "faccessat".into(),
 				errno: 13,
 				path: "/a flags=0x1".into(),
 				flags: 0x100,
-				detail: swolesim::adapter::Detail::Mode(4),
+				detail: Detail::Mode(4),
 				loader: false,
 			},
-			swolesim::adapter::Entry {
+			Entry {
 				call: "statx".into(),
 				errno: 2,
 				path: "/dev/sysgenid".into(),
 				flags: 0,
-				detail: swolesim::adapter::Detail::Mask(2047),
+				detail: Detail::Mask(2047),
 				loader: false,
 			},
 		]
@@ -77,7 +77,7 @@ fn preserves_the_series_and_report_across_the_worker_boundary() {
 		..Default::default()
 	};
 	let raw: swolesim::adapter::Trace = serde_json::from_slice(&serde_json::to_vec(&raw).unwrap()).unwrap();
-	let trace = crate::inputs::from_swolesim(raw);
+	let trace = Trace::from(raw);
 	assert_eq!(
 		trace.files(Path::new("/checkout")),
 		[

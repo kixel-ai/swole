@@ -24,6 +24,7 @@ mod loader;
 mod mem;
 mod observe;
 mod process;
+#[doc(hidden)]
 pub use process::{Launch, Pin, Pipe};
 mod reactor;
 mod signal;
@@ -40,17 +41,23 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use dispatch::Dbt;
+#[doc(hidden)]
 pub use body::ReturnKind;
+#[doc(hidden)]
 pub use heap::Counts;
 /// The host inputs a worker observed for one guest image.
+#[doc(hidden)]
 pub type Observations = inputs::Trace;
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
 pub const WORKER: &str = "__swolesim";
-pub const GRANTED: &str = "__swolesim-granted";
+#[doc(hidden)]
 pub const BACKEND: &str = "SwoleSim v5";
+#[doc(hidden)]
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP and per-lane gather v2";
+#[doc(hidden)]
 pub const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \
 	 hidden, cache leaves synthesized from the simulated caches v3";
 
@@ -62,6 +69,7 @@ pub(crate) fn loader_variable(name: &[u8]) -> bool {
 }
 
 /// Names determine the slots of later environment strings, even if setup ignores their values.
+#[doc(hidden)]
 pub fn launch_layout<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> String {
 	let mut hash = blake3::Hasher::new();
 	for name in names {
@@ -112,6 +120,7 @@ const HIDDEN_7_1_EDX: u32 = 1 << 8 | 1 << 19 | 1 << 21;
 
 /// A CPUID leaf as the guest reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum Leaf {
 	/// The same registers for every subleaf.
 	Flat([u32; 4]),
@@ -121,6 +130,7 @@ pub enum Leaf {
 
 /// The guest's CPUID, every leaf it does not list reading zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Cpuid(pub(crate) std::collections::BTreeMap<u32, Leaf>);
 
 impl Cpuid {
@@ -177,6 +187,7 @@ fn cache_leaves() -> [(u32, Leaf); 5] {
 /// and features pinned according to [`POLICY`].
 ///
 /// This is public so cargo-swole can verify that every hidden bit has a user-facing name.
+#[doc(hidden)]
 pub fn pin_cpuid(leaf: u32, sub: u32, [mut eax, mut ebx, mut ecx, mut edx]: [u32; 4]) -> [u32; 4] {
 	match leaf {
 		1 => {
@@ -244,6 +255,7 @@ fn leaf_from(mut subs: Vec<[u32; 4]>) -> Leaf {
 	Leaf::Indexed(subs)
 }
 
+#[doc(hidden)]
 pub fn cpu() -> String {
 	cpu_description(&cpuid())
 }
@@ -347,6 +359,7 @@ impl Failed {
 }
 
 #[derive(Serialize, Deserialize)]
+#[doc(hidden)]
 pub struct Request {
 	/// The guest executable.
 	pub program: Vec<u8>,
@@ -357,6 +370,7 @@ pub struct Request {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[doc(hidden)]
 pub struct Report {
 	pub dumps: Vec<Dump>,
 	pub inputs: inputs::Trace,
@@ -366,13 +380,16 @@ pub struct Report {
 }
 
 /// A function as (object, demangled name).
+#[doc(hidden)]
 pub type Name = (String, String);
 
 /// An instruction's address in its object, its source file and line, and its costs.
+#[doc(hidden)]
 pub type Instr = (u64, String, u64, [u64; 13]);
 
 /// The boundary the guest used to count this benchmark.
 #[derive(Default, Deserialize, Serialize)]
+#[doc(hidden)]
 pub enum Scope {
 	#[default]
 	Callgrind,
@@ -380,6 +397,7 @@ pub enum Scope {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[doc(hidden)]
 pub struct Dump {
 	pub name: String,
 	pub scope: Scope,
@@ -396,6 +414,7 @@ pub struct Dump {
 	pub detail: Vec<(Name, Vec<Instr>)>,
 }
 
+#[doc(hidden)]
 pub fn worker() -> Result<(), String> {
 	#[repr(C)]
 	struct CapHeader {

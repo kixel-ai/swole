@@ -22,7 +22,7 @@ Decided 2026-12-26 (PR #482 review, W8-P6): ✅ gate announcement on the two pre
 
 Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-announcement breaking anti-misuse quests ([sim-reject-constant-folded](https://github.com/kixel-ai/swole/pull/533), [bench-compile-time-guards](https://github.com/kixel-ai/swole/pull/532), [peak-type-and-counter-consistency](https://github.com/kixel-ai/swole/pull/531), [bench-honest-verdicts-and-clock-overhead](https://github.com/kixel-ai/swole/pull/535), and [sim-honest-comparison-verdicts](https://github.com/kixel-ai/swole/pull/534)), following the 2026-12-24 and 2026-12-26 policy so `Counter::max` removal (`swole::Peak`), compile-time `Future`/dual-throughput guards, constant-folded rejection, and report schema v4/v6 ship before announcing (rejected: leaving announcement unblocked before breaking public API/CLI/schema changes; gating only on harness API changes while breaking report schemas post-announcement).
 
-Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](/quest/m2/bench-verdict-and-clock-probe-fixes.md) and [swolesim-boundary-and-release-gate](/quest/m2/swolesim-boundary-and-release-gate.md)) before publishing `swolesim` and `v0.5.0`, while keeping [mbx-affinity-guard-and-worker-pinning](/quest/m2/mbx-affinity-guard-and-worker-pinning.md) and [cache-lock-and-fixture-hygiene](/quest/m2/cache-lock-and-fixture-hygiene.md) unblocked in `m2` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
+Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](/quest/m2/bench-verdict-and-clock-probe-fixes.md) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0`, while keeping [mbx-affinity-guard-and-worker-pinning](/quest/m2/mbx-affinity-guard-and-worker-pinning.md) and [cache-lock-and-fixture-hygiene](/quest/m2/cache-lock-and-fixture-hygiene.md) unblocked in `m2` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
@@ -47,7 +47,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 ## Required
 
 - [Fix bench clock-overhead probe and verdict edge cases](/quest/m2/bench-verdict-and-clock-probe-fixes.md) - pre-`v0.5.0` fixes for coarse-clock `clock_overhead_ns` quantization and same-unit `throughput_changed` settling
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - pre-`v0.5.0` cleanup before `swolesim`'s initial crates.io publish
 
 ## Waiting
 

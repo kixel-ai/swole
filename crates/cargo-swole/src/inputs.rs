@@ -12,6 +12,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub(crate) use swolesim::adapter::traced_hash;
+use swolesim::adapter::{Detail, Entry, Stamp};
+#[cfg(unix)]
+pub(crate) use swolesim::adapter::{hash_contents, stamp};
 
 use crate::fingerprint::Fnv;
 
@@ -35,40 +39,18 @@ pub struct Trace {
 	pub(crate) layout: BTreeSet<String>,
 }
 
-/// A syscall observation. OsString preserves raw filename bytes across the JSON report.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Entry {
-	pub call: String,
-	pub errno: i32,
-	pub path: OsString,
-	pub flags: i32,
-	pub detail: Detail,
-	/// The loader's search belongs in the series but stays out of the program's file list.
-	pub loader: bool,
+impl From<swolesim::adapter::Trace> for Trace {
+	fn from(raw: swolesim::adapter::Trace) -> Self {
+		Self {
+			env: raw.env,
+			first: raw.first,
+			files: raw.files,
+			libraries: raw.libraries,
+			metadata: raw.metadata,
+			..Self::default()
+		}
+	}
 }
-
-/// The result or argument specific to a file operation.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) enum Detail {
-	None,
-	Target(String),
-	Mode(u64),
-	Mask(i32),
-	Open { resolved: OsString, stamp: Stamp },
-}
-
-/// What setup's open found through its descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) enum Stamp {
-	Regular(String),
-	Path,
-	Unlinked,
-	Unknown,
-}
-
-pub(crate) use swolesim::adapter::traced_hash;
-#[cfg(unix)]
-pub(crate) use swolesim::adapter::{hash_contents, stamp};
 
 struct Opened<'a> {
 	requested: &'a Path,
@@ -982,42 +964,3 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool, String> {
 
 #[cfg(test)]
 mod test;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-pub(crate) fn from_swolesim(raw: swolesim::adapter::Trace) -> Trace {
-	let files = raw
-		.files
-		.into_iter()
-		.map(|entry| Entry {
-			call: entry.call,
-			errno: entry.errno,
-			path: entry.path,
-			flags: entry.flags,
-			detail: match entry.detail {
-				swolesim::adapter::Detail::None => Detail::None,
-				swolesim::adapter::Detail::Target(target) => Detail::Target(target),
-				swolesim::adapter::Detail::Mode(mode) => Detail::Mode(mode),
-				swolesim::adapter::Detail::Mask(mask) => Detail::Mask(mask),
-				swolesim::adapter::Detail::Open { resolved, stamp } => Detail::Open {
-					resolved,
-					stamp: match stamp {
-						swolesim::adapter::Stamp::Regular(stamp) => Stamp::Regular(stamp),
-						swolesim::adapter::Stamp::Path => Stamp::Path,
-						swolesim::adapter::Stamp::Unlinked => Stamp::Unlinked,
-						swolesim::adapter::Stamp::Unknown => Stamp::Unknown,
-					},
-				},
-			},
-			loader: entry.loader,
-		})
-		.collect();
-	Trace {
-		env: raw.env,
-		first: raw.first,
-		files,
-		libraries: raw.libraries,
-		metadata: raw.metadata,
-		environment_arrays: Default::default(),
-		layout: Default::default(),
-	}
-}

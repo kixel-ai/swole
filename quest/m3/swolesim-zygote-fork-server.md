@@ -37,7 +37,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ defer to `m3` behind `m2`'s 
 
 ## Required
 
-- [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - finalizes `crates/swolesim`'s public/internal companion boundary before adding zygote APIs
 - [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - decomposes `dispatch.rs` ahead of adding zygote lifecycle hooks
 
 ## Related
