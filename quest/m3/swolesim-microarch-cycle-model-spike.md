@@ -39,4 +39,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move to `m3` and gate on [sw
 ## Related
 
 - [Add differential x86-64 translator oracle and fuzzing for swolesim](/quest/m2/swolesim-differential-oracle-and-fuzzing.md) - verifies trace invariants stay intact
-- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - parallel `crates/swolesim` cleanup

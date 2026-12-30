@@ -33,5 +33,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ build a differential x86-64 
 
 ## Related
 
-- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - touches `crates/swolesim/src/dispatch*`
 - [Add AVX-512 support to swolesim](/quest/m2/swolesim-avx512.md) - extends this differential oracle to EVEX masked and gather/scatter instructions

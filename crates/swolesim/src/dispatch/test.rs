@@ -1,4 +1,5 @@
 use super::*;
+use super::super::mem;
 use crate::sim::{D1MR, IR};
 
 fn dbt(code: &mut [u8]) -> Dbt {

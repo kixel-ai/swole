@@ -33,7 +33,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ gate this quest on [swolesim
 ## Required
 
 - [Add differential x86-64 translator oracle and fuzzing for swolesim](/quest/m2/swolesim-differential-oracle-and-fuzzing.md) - establishes the differential execution oracle that EVEX masked and gather/scatter translation extends
-
-## Related
-
-- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - parallel `crates/swolesim` refactor
