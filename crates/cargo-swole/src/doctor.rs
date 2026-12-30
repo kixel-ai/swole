@@ -669,7 +669,7 @@ mod tests {
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
 		}
-		// A target swole counts nothing on, as aarch64 Linux, is unsupported however paranoid.
+		// A target swole counts nothing on, such as macOS, is unsupported however paranoid.
 		let elsewhere = bench_counters(&host3, &swole, false);
 		assert_eq!(elsewhere.state, State::Unsupported, "{elsewhere:?}");
 		assert!(elsewhere.fix.is_empty(), "{elsewhere:?}");

@@ -13,7 +13,7 @@ tree:
   third-party service in the loop.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
   with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
-  used and the basic perf counters the host's [capabilities](#capabilities) allow (only on x86_64 Linux).
+  used and the basic perf counters the host's [capabilities](#capabilities) allow (on x86_64 or aarch64 Linux with glibc).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege. `sim` counts them in the same SwoleSim pass as its instructions. `bench` uses a separate
@@ -774,10 +774,11 @@ done, shared by every user and every checkout, which the kernel drops however th
 that finds it held says so and waits, so concurrent `swole bench` and `swole inspect --native` runs
 time one after another and never beside each other. Holding it, the run times every benchmark
 process that runs no other thread on one CPU, so a sample never migrates and a pair's two sides
-run on one CPU: the last CPU swole may run on, leaving the first, where the kernel does most of
-its own work, alone. On a hybrid Intel host it takes a performance core, counted by the `cpu_core`
-PMU. Each benchmark starts on every CPU swole
-may time on, so one that checks at setup that it may use the host's CPUs can, and narrows to the
+run on the last CPU in the allowed set. On hybrid Intel hosts swole prefers the `cpu_core`
+performance cores. With counters, the allowed set is restricted to the selected PMU. On
+heterogeneous Arm hosts swole prefers the PMU whose last allowed CPU has the highest kernel
+`cpu_capacity`. Ties or missing capacities favor the PMU with the most allowed CPUs, then the
+first by name. Each benchmark starts on every CPU swole may time on, so one that checks at setup that it may use the host's CPUs can, and narrows to the
 one CPU, in a new process, once its first call runs no other thread. One whose first call runs
 another thread would have its threads serialized on one CPU, so it keeps every CPU, and the run
 says so; its counting processes run there too, and count every thread, as above. One whose threads
@@ -802,14 +803,14 @@ privileges, so what it finds is what each job gets; the native [fingerprint](#fi
 all of it.
 
 - With `perf_event_paranoid` at most 2, or `CAP_PERFMON`: perf's generic hardware events
-  `instructions`, `cycles`, `branches`, `branch-misses`, and `cache-misses` (which the PMU maps
-  to its last-level, or on AMD its L2, cache misses), each counted in user space alone (`:u`),
+  `instructions`, `cycles`, `branches`, `branch-misses`, and `cache-misses` (which Linux maps to
+  the last-level cache on Intel, L2 on AMD Zen, and L1D refills on ARM), each counted in user space alone (`:u`),
   and the instructions a cycle and [ratios](#diagnostics) they derive. A PMU that lacks one of
   them counts the rest. The harness starts and stops them with `prctl` around its counted
   sample, as its clock brackets it, so a count holds only the few dozen user-space instructions
   either side of those system calls, once a sample, or once a call where the clock brackets each
   call alone.
-- No counters on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, or
+- No counters on macOS, on x86_64 or aarch64 Linux above 2 without `CAP_PERFMON`, or
   without a PMU: `bench` times by wall clock with rusage alone, saying why.
 - No counters on x86_64 Windows, which swole counts no hardware counter on: `bench` times by
   wall clock with process usage alone.
@@ -836,7 +837,7 @@ test sandbox through the executable batches run through, whose confinement decid
 
 | check | for | probes |
 | --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
+| `bench_counters` | `bench` | the counters `bench` opens on x86_64 and aarch64 Linux with glibc. A VM without PMU passthrough reports `unsupported` once permissions allow the probe |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
 | `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
@@ -1016,6 +1017,8 @@ the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on 
 PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
 weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
 the report counts them. It takes no `<base>`.
+An Arm PMU can open `cycles:pp` as imprecise cycles, so `inspect --native` is explicitly unsupported
+on aarch64 Linux.
 [docs/native-inspect.md](native-inspect.md) records
 the spike that measured both vendors' samples.
 
@@ -1323,7 +1326,7 @@ is past: its least above a threshold, its most below one.
 | `alloc-count` | above 1 allocation per 1000 instructions |
 | `major-faults` | above 0.01 major faults a call, always `high` |
 | `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
-| `cache-misses` | `cache MPKI:u` above 1, which counts whichever cache level the CPU names its misses at (the last on Intel, L2 on AMD's Zen) |
+| `cache-misses` | `cache MPKI:u` above 1 on x86, or above 20 on aarch64 where Linux maps the generic event to L1D refills |
 | `ll-misses`, `l1d-misses`, `l1i-misses` | under `sim`, the simulated last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |

@@ -205,6 +205,12 @@ impl Sampling {
 	/// reads samples from ring buffers needs none of the counters `bench` reads.
 	#[cfg(target_os = "linux")]
 	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
+		// Arm PMUs can accept precise_ip but deliver imprecise samples.
+		if !cfg!(target_arch = "x86_64") {
+			return Err(Unsampled::Unsupported(
+				"swole inspect --native needs precise sampling on x86_64 Linux (Intel PEBS or AMD IBS)".to_owned(),
+			));
+		}
 		let pmu = Pmu::find().map_err(Unsampled::Unsupported)?;
 		let sampling = Self::new(&pmu).check(&pmu)?;
 		Ok((pmu, sampling))
@@ -301,14 +307,21 @@ impl Host {
 }
 
 /// Whether `bench` supports hardware counters on this target.
-pub const COUNTS: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+pub const COUNTS: bool = cfg!(all(
+	target_os = "linux",
+	any(target_arch = "x86_64", target_arch = "aarch64"),
+	target_env = "gnu",
+));
+
+/// Why this runner cannot open the hardware counters on another target.
+const COUNTS_REQUIREMENT: &str = "swole supports perf counters only on x86_64 or aarch64 Linux with glibc";
 
 impl Perf {
 	/// The counters this host lets swole open, or why none.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool) -> Result<Self, String> {
 		if !COUNTS {
-			return Err("swole supports perf counters only on x86_64 Linux".to_owned());
+			return Err(COUNTS_REQUIREMENT.to_owned());
 		}
 		match paranoid {
 			_ if perfmon => {}
@@ -337,7 +350,7 @@ impl Perf {
 
 	#[cfg(not(target_os = "linux"))]
 	fn probe(_: Option<i32>, _: bool) -> Result<Self, String> {
-		Err("perf counters are Linux's".to_owned())
+		Err(COUNTS_REQUIREMENT.to_owned())
 	}
 
 	/// Which of [`EVENTS`] `pmu` counts on this thread, failing unless it counts them all at once.
@@ -391,18 +404,31 @@ fn refused(err: &std::io::Error) -> String {
 }
 
 impl Pmu {
-	/// The core PMU `bench` times on: the performance cores' when swole may run on one, else that
-	/// of the most CPUs swole may run on. On a host whose CPUs are of several
-	/// kinds, such as Intel's P- and E-cores, each kind has its own PMU, which counts only on its CPUs.
+	/// The core PMU `bench` times on: Intel's `cpu_core`, else the PMU with the highest-capacity
+	/// allowed CPU on heterogeneous Arm, then the most allowed CPUs and first name. Each PMU counts
+	/// only on its listed CPUs.
 	#[cfg(target_os = "linux")]
 	fn find() -> Result<Self, String> {
-		let allowed = allowed()?;
+		Self::find_in(Path::new(PMUS), allowed()?, |cpu| {
+			if !cfg!(target_arch = "aarch64") {
+				return None;
+			}
+			let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+			std::fs::read_to_string(path).ok()?.trim().parse().ok()
+		})
+	}
+
+	/// Only compare capacities across clusters where the kernel reports them for all candidates.
+	#[cfg(target_os = "linux")]
+	fn find_in(root: &Path, allowed: Vec<usize>, capacity: impl Fn(usize) -> Option<u32>) -> Result<Self, String> {
 		let mut cores = Vec::new();
-		let entries = std::fs::read_dir(PMUS).map_err(|e| format!("cannot list {PMUS}: {e}"))?;
+		let entries = std::fs::read_dir(root).map_err(|e| format!("cannot list {}: {e}", root.display()))?;
 		for entry in entries {
-			let dir = entry.map_err(|e| format!("cannot list {PMUS}: {e}"))?.path();
-			// Only a core PMU of a host with several lists the CPUs it counts on; an uncore one
-			// names a `cpumask` instead.
+			let dir = entry
+				.map_err(|e| format!("cannot list {}: {e}", root.display()))?
+				.path();
+			// Arm core PMUs and hybrid Intel core PMUs list CPUs. Uncore devices such as
+			// Arm CMN instead expose a cpumask of CPUs that can service their interrupts.
 			let Ok(list) = std::fs::read_to_string(dir.join("cpus")) else {
 				continue;
 			};
@@ -417,14 +443,25 @@ impl Pmu {
 				.collect();
 			cores.push(Pmu { name, extended, cpus });
 		}
-		// The most CPUs, then the first name, so a host always picks the same one.
+		// Break ties by the most allowed CPUs, then the first name.
 		cores.sort_by(|a, b| b.cpus.len().cmp(&a.cpus.len()).then(a.name.cmp(&b.name)));
-		if let Some(i) = cores
+		let preferred = cores
 			.iter()
-			.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty())
-		{
-			let performance = cores.remove(i);
-			cores.insert(0, performance);
+			.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty());
+		if let Some(i) = preferred {
+			cores.swap(0, i);
+		} else if cores.len() > 1 {
+			// reserve() times on the last allowed CPU of the chosen PMU.
+			let ranks: Option<Vec<_>> = cores
+				.iter()
+				.filter_map(|pmu| pmu.cpus.last())
+				.map(|&cpu| capacity(cpu))
+				.collect();
+			if let Some(ranks) = ranks
+				&& let Some((i, _)) = ranks.iter().enumerate().rev().max_by_key(|&(_, rank)| rank)
+			{
+				cores.swap(0, i);
+			}
 		}
 		let pmu = match cores.len() {
 			0 => Pmu {

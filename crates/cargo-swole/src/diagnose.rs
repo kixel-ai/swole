@@ -370,6 +370,12 @@ mod flag {
 	pub const LL_MPKI: f64 = 1.0;
 	/// First-level data cache misses per thousand instructions.
 	pub const L1D_MPKI: f64 = 20.0;
+	/// Linux drivers/perf/arm_pmuv3.c maps PERF_COUNT_HW_CACHE_MISSES to L1D_CACHE_REFILL.
+	pub const NATIVE_MPKI: f64 = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+		L1D_MPKI
+	} else {
+		LL_MPKI
+	};
 	/// First-level instruction cache misses per thousand instructions.
 	pub const L1I_MPKI: f64 = 5.0;
 	/// The branch miss rate, in percent, and misses per thousand instructions.
@@ -592,11 +598,11 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		},
 	));
 	// The CPU and its microarchitecture.
-	// The generic event counts whichever level the CPU names its cache misses at: the last on
-	// Intel, L2 on AMD's Zen, so only the simulated one says the misses go to memory.
+	// ARM maps the generic event to L1D refills, while Intel names the last-level cache and AMD's
+	// Zen names L2, so use the matching threshold rather than calling ARM's refills memory misses.
 	out.extend(flagged(
 		"cache-misses",
-		mpki(single, &[&at("cache MPKI")]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		mpki(single, &[&at("cache MPKI")]).and_then(|mpki| past(mpki, flag::NATIVE_MPKI, true)),
 		&|shown| format!("cache misses ({shown}): shrink or reorder the data the call touches"),
 	));
 	out.extend(flagged(
@@ -924,6 +930,9 @@ mod tests {
 	#[test]
 	fn flags_each_measure_past_its_threshold_and_none_short_of_it() {
 		for (name, unit, short, past, kind) in [
+			#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+			("cache MPKI:u", "MPKI", 20.0, 21.0, "cache-misses"),
+			#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 			("cache MPKI:u", "MPKI", 0.9, 1.5, "cache-misses"),
 			("LL MPKI", "MPKI", 0.9, 1.5, "ll-misses"),
 			("L1d MPKI", "MPKI", 19.0, 25.0, "l1d-misses"),
@@ -984,10 +993,16 @@ mod tests {
 
 	#[test]
 	fn a_sampled_measure_flags_only_when_its_whole_spread_is_past() {
+		let limit = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+			20
+		} else {
+			1
+		};
+		let scale = f64::from(limit);
 		// Above: the least must exceed it.
-		assert!(kinds(&[sampled("cache MPKI:u", 2.0, (0.8, 3.0), "MPKI")]).is_empty());
+		assert!(kinds(&[sampled("cache MPKI:u", 2.0 * scale, (0.8 * scale, 3.0 * scale), "MPKI")]).is_empty());
 		assert_eq!(
-			kinds(&[sampled("cache MPKI:u", 2.0, (1.2, 3.0), "MPKI")]),
+			kinds(&[sampled("cache MPKI:u", 2.0 * scale, (1.2 * scale, 3.0 * scale), "MPKI")]),
 			["cache-misses"]
 		);
 		// Below: the most must stay under it.
@@ -996,15 +1011,15 @@ mod tests {
 		assert!(kinds(&[sampled("major faults", 1.0, (0.0, 2.0), "faults")]).is_empty());
 		// The impact is the bound nearest the threshold over it.
 		let found = findings(&Single {
-			measures: &[sampled("cache MPKI:u", 3.0, (2.0, 5.0), "MPKI")],
+			measures: &[sampled("cache MPKI:u", 3.0 * scale, (2.0 * scale, 5.0 * scale), "MPKI")],
 			..Single::default()
 		});
 		assert_eq!(found[0].impact, 2.0);
 		assert_eq!(found[0].severity(), "medium");
 		let report = found[0].report();
 		assert_eq!(report["evidence"][0]["measure"], "cache MPKI:u");
-		assert_eq!(report["evidence"][0]["lower"], 2);
-		assert_eq!(report["evidence"][0]["threshold"], 1);
+		assert_eq!(report["evidence"][0]["lower"], 2 * limit);
+		assert_eq!(report["evidence"][0]["threshold"], limit);
 		assert_eq!(report["evidence"][0]["direction"], "above");
 		assert_eq!(report["severity"], "medium");
 	}

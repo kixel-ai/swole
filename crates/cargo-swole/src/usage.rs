@@ -35,7 +35,7 @@ commands:
   sim [<base>]                     count each benchmark under SwoleSim, the same on any host that
                                    shares its fingerprint (x86_64 Linux)
   bench [<base>]                   time each benchmark by wall clock, with basic perf counters on
-                                   x86_64 Linux
+                                   x86_64 or aarch64 Linux with glibc when available
   inspect <benchmark> [<base>]     show one benchmark's hottest functions, source lines, and
                                    instructions (x86_64 Linux)
   list                             build the benchmarks and print their names, running none
@@ -93,8 +93,9 @@ pub(crate) const BENCH: &str = concat!(
 usage: swole bench [<base>] [options] [selectors] [-- cargo bench args...]
 
 Times each benchmark by wall clock on this host, one at a time, with basic perf counters on x86_64
-Linux. With <base>, a git commit, pairs its samples with the working tree's and prints each
-change. A `hint:` line names each limit this host puts on a run (see swole doctor).
+or aarch64 Linux with glibc when available. With <base>, a git commit, pairs its samples with the
+working tree's and prints each change. A `hint:` line names each limit this host puts on a run (see
+swole doctor).
 
 examples:
   swole bench

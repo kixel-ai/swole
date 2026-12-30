@@ -227,7 +227,7 @@ pub fn main() -> ExitCode {
 pub(crate) enum Mode {
 	/// Under SwoleSim.
 	Sim,
-	/// By wall clock, with basic perf counters on x86_64 Linux.
+	/// By wall clock, with basic perf counters on x86_64 and aarch64 Linux with glibc.
 	Bench,
 }
 

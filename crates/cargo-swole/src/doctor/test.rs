@@ -24,3 +24,25 @@ fn arg_max_must_hold_the_whole_padded_launch() {
 	assert_eq!(probe(launch - 1).state, State::Denied);
 	assert_eq!(probe(-1).state, State::Indeterminate);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_pmu_and_missing_permissions_have_distinct_remedies() {
+	let mut host = perf::Host {
+		paranoid: Some(2),
+		perfmon: false,
+		pmus: vec!["software".to_owned()],
+		perf: Err("VM without its PMU passed through".to_owned()),
+	};
+	let checks = timed(&host).unwrap();
+	assert_eq!(checks[0].state, State::Unsupported);
+	assert!(checks[0].detail.contains("PMU passed through"));
+	assert!(checks[0].fix.is_empty());
+	assert_eq!(document(None, &checks)["degraded"], json!(["bench_counters"]));
+	host.paranoid = Some(3);
+	host.perf = Err("above 2".to_owned());
+	let checks = timed(&host).unwrap();
+	assert_eq!(checks[0].state, State::Denied);
+	assert!(checks[0].fix.contains(&paranoid(2)));
+	assert!(hint(&checks).unwrap().contains("swole doctor"));
+}

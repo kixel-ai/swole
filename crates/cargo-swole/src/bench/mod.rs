@@ -58,7 +58,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	if cfg!(target_os = "linux")
 		&& let Err(why) = &native.host.perf
 	{
-		eprintln!("swole: no perf counters, since {why}: timing by wall clock, with rusage");
+		eprintln!(
+			"swole: no perf counters, since {why}: timing by wall clock, with rusage. See `swole doctor` for details"
+		);
 	}
 	// Each timed process's arguments and environment are padded, which the stack limit must hold.
 	#[cfg(target_os = "linux")]

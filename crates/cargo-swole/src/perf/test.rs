@@ -204,3 +204,57 @@ fn every_event_counts_user_space_alone_in_one_group_opened_stopped() {
 		assert_eq!(attr.flags & INHERIT_THREADS != 0, every_thread);
 	}
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn arm_core_pmus_count_only_on_their_allowed_cpus() {
+	let dir = crate::cargo::Scratch::create().unwrap();
+	let device = |name: &str, kind: &str, file: &str, list: &str| {
+		let path = dir.0.join(name);
+		std::fs::create_dir(&path).unwrap();
+		std::fs::write(path.join("type"), kind).unwrap();
+		std::fs::write(path.join(file), list).unwrap();
+	};
+	device("arm_cmn_0", "8", "cpumask", "0");
+	device("armv8_pmuv3_0", "7", "cpus", "0-3\n");
+	let pmu = Pmu::find_in(&dir.0, vec![1, 3], |_| None).unwrap();
+	assert_eq!(pmu.name, "armv8_pmuv3_0");
+	assert_eq!(pmu.cpus, [1, 3]);
+	assert_eq!(Event::new(&pmu, "instructions", 1).attr(false).config, 1);
+
+	device("armv8_pmuv3_1", "9", "cpus", "4-7");
+	let capacity = |cpu| Some(if cpu < 4 { 512 } else { 1024 });
+	for allowed in [vec![1, 3, 4, 6], vec![0, 1, 3, 6, 7]] {
+		let pmu = Pmu::find_in(&dir.0, allowed.clone(), capacity).unwrap();
+		assert_eq!(pmu.name, "armv8_pmuv3_1");
+		assert_eq!(pmu.cpus, allowed[allowed.len() - 2..]);
+		assert_eq!(Event::new(&pmu, "instructions", 1).attr(false).config, (9 << 32) | 1);
+	}
+	// Restricting affinity does not turn two hardware PMUs into a generic one.
+	let pmu = Pmu::find_in(&dir.0, vec![0], capacity).unwrap();
+	assert_eq!(pmu.cpus, [0]);
+	assert_eq!(pmu.extended, 7);
+	let pmu = Pmu::find_in(&dir.0, vec![2, 4, 6], |_| None).unwrap();
+	assert_eq!(pmu.cpus, [4, 6]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_vm_without_a_core_pmu_still_probes_generic_instructions() {
+	let dir = crate::cargo::Scratch::create().unwrap();
+	let pmu = Pmu::find_in(&dir.0, vec![2, 4], |_| None).unwrap();
+	assert_eq!(pmu.name, "cpu");
+	assert_eq!(pmu.cpus, [2, 4]);
+	let event = Event::new(&pmu, "instructions", 1).attr(false);
+	assert_eq!((event.kind, event.config), (PERF_TYPE_HARDWARE, 1));
+	assert!(refused(&std::io::Error::from_raw_os_error(ENOENT)).contains("VM without its PMU"));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn arm_counters_never_enable_precise_sampling() {
+	let Err(Unsampled::Unsupported(why)) = Sampling::precise() else {
+		panic!("Arm cannot provide Intel PEBS or AMD IBS");
+	};
+	assert!(why.contains("x86_64 Linux"), "{why}");
+}

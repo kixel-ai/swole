@@ -362,10 +362,14 @@ fn times_each_harness_benchmark() {
 			"\nOther threads ran beside {}, so bench counted every thread",
 			THREADED.map(|name| format!("{file}{name}")).join(", ")
 		)));
-		// A call of `alone` spins a thousand times, some four thousand instructions, as `sim`
-		// counts it, and as many calls of a counter pass share them.
+		// A thousand spins. The optimized loop takes six instructions on aarch64 and
+		// four on x86_64, with the counter brackets shared across calls.
 		let instructions = head("alone")["instructions:u"]["value"].as_f64().unwrap();
-		assert!((3600.0..4400.0).contains(&instructions), "{instructions}");
+		let expected = if cfg!(target_arch = "aarch64") { 6000.0 } else { 4000.0 };
+		assert!(
+			(0.9 * expected..1.1 * expected).contains(&instructions),
+			"{instructions}"
+		);
 		let unstable = head("unstable[8000]")["instructions:u"]["value"].as_f64().unwrap();
 		// The profiling bracket used by inspect --native must leave out both long steps.
 		assert!(head("prepared[1000]")["instructions:u"]["value"].as_f64().unwrap() < unstable);
