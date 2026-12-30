@@ -22,7 +22,7 @@ Decided 2026-12-26 (PR #482 review, W8-P6): ✅ gate announcement on the two pre
 
 Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-announcement breaking anti-misuse quests ([sim-reject-constant-folded](https://github.com/kixel-ai/swole/pull/533), [bench-compile-time-guards](https://github.com/kixel-ai/swole/pull/532), [peak-type-and-counter-consistency](https://github.com/kixel-ai/swole/pull/531), [bench-honest-verdicts-and-clock-overhead](https://github.com/kixel-ai/swole/pull/535), and [sim-honest-comparison-verdicts](https://github.com/kixel-ai/swole/pull/534)), following the 2026-12-24 and 2026-12-26 policy so `Counter::max` removal (`swole::Peak`), compile-time `Future`/dual-throughput guards, constant-folded rejection, and report schema v4/v6 ship before announcing (rejected: leaving announcement unblocked before breaking public API/CLI/schema changes; gating only on harness API changes while breaking report schemas post-announcement).
 
-Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](/quest/m2/bench-verdict-and-clock-probe-fixes.md) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
+Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
@@ -43,10 +43,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
-
-## Required
-
-- [Fix bench clock-overhead probe and verdict edge cases](/quest/m2/bench-verdict-and-clock-probe-fixes.md) - pre-`v0.5.0` fixes for coarse-clock `clock_overhead_ns` quantization and same-unit `throughput_changed` settling
 
 ## Waiting
 

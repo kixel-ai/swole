@@ -68,7 +68,7 @@ fn options(attr: TokenStream) -> syn::Result<Options> {
 			let invalid = match peel(&amount) {
 				Expr::Lit(syn::ExprLit {
 					lit: syn::Lit::Int(n), ..
-				}) => n.base10_digits() == "0",
+				}) => n.base10_parse::<u128>().is_ok_and(|value| value == 0),
 				Expr::Unary(neg) if matches!(neg.op, syn::UnOp::Neg(_)) => matches!(
 					peel(&neg.expr),
 					Expr::Lit(syn::ExprLit {
@@ -498,6 +498,8 @@ mod tests {
 
 	#[test]
 	fn refuses_what_it_cannot_call() {
+		let err = error("bytes = 00", "fn f() {}");
+		assert!(err.contains("bytes must be a positive integer"), "{err}");
 		let err = error("", "async fn f() {}");
 		assert!(err.contains("cannot be async"), "{err}");
 		assert!(err.contains("tokio::runtime::Builder::new_current_thread()"), "{err}");

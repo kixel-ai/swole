@@ -1178,15 +1178,29 @@ fn paired_settled(
 	declared: [Option<metrics::Throughput>; 2],
 	clock: Clock,
 ) -> bool {
-	Verdict::unresolved_reason(windows, declared, clock, || {
+	let reason = Verdict::unresolved_reason(windows, declared, clock, || {
 		let base = pairs.iter().map(|(b, _)| b.nanos as f64 / iterations as f64).collect();
 		let head = pairs.iter().map(|(_, h)| h.nanos as f64 / iterations as f64).collect();
 		Estimate::median(base, ALPHA)
 			.value
 			.min(Estimate::median(head, ALPHA).value)
-	})
-	.is_some()
-		|| settled(logs, true)
+	});
+	match reason {
+		Some(UnresolvedReason::ThroughputChanged { base, head })
+			if !windows.0.is_own() && !windows.1.is_own() && head.scale(base).is_some() =>
+		{
+			let scale = head.scale(base).expect("same-unit throughput has a scale");
+			// `logs` is ln(head time / base time). Throughput is work / time, so its
+			// normalized ratio is scale / (head time / base time).
+			let normalized = logs.iter().map(|log| scale.ln() - log).collect::<Vec<_>>();
+			settled(&normalized, true)
+		}
+		Some(UnresolvedReason::MixedWindow)
+		| Some(UnresolvedReason::ShortPerCallWindow)
+		| Some(UnresolvedReason::TimerChanged)
+		| Some(UnresolvedReason::ThroughputChanged { .. }) => true,
+		None => settled(logs, true),
+	}
 }
 
 /// Samples `side` alone until its time is known well enough.
@@ -1344,7 +1358,7 @@ impl Estimate {
 
 	/// Whether the whole interval, a ratio, lies within [`PRACTICAL`] of no change.
 	fn within_practical(&self) -> bool {
-		self.lower >= 1.0 - PRACTICAL && self.upper <= 1.0 + PRACTICAL
+		self.lower >= 1.0 - metrics::PRACTICAL && self.upper <= 1.0 + metrics::PRACTICAL
 	}
 
 	pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Self {
@@ -1401,7 +1415,7 @@ struct Clock {
 impl Clock {
 	/// At the boundary a tick already costs 2% or an empty bracket 10% of a call.
 	fn per_call_threshold_ns(self) -> f64 {
-		(self.resolution_ns / PRACTICAL).max(self.overhead_ns / 0.10)
+		(self.resolution_ns / metrics::PRACTICAL).max(self.overhead_ns / 0.10)
 	}
 
 	fn limit(self) -> String {
@@ -1414,15 +1428,27 @@ impl Clock {
 	}
 }
 
-/// Median empty clock bracket, including zero readings on coarse clocks. Warm the clock
-/// pages first. The probe sets a guard only, never a correction to the measured times.
+/// Median of batched empty clock brackets. Warm the clock pages first. The probe sets a guard
+/// only, never a correction to the measured times. Batching averages coarse clock ticks.
 fn clock_overhead_ns() -> f64 {
-	let reads = (0..1010).map(|_| {
+	for _ in 0..10 {
 		let start = Instant::now();
 		std::hint::black_box(());
-		start.elapsed().as_nanos() as f64
-	});
-	Estimate::median(reads.skip(10).collect(), ALPHA).value
+		std::hint::black_box(start.elapsed());
+	}
+	let means = (0..50)
+		.map(|_| {
+			let sum: f64 = (0..128)
+				.map(|_| {
+					let start = Instant::now();
+					std::hint::black_box(());
+					start.elapsed().as_nanos() as f64
+				})
+				.sum();
+			sum / 128.0
+		})
+		.collect();
+	Estimate::median(means, ALPHA).value
 }
 
 /// Probes the host monotonic clock's tick resolution in nanoseconds without confusing clock-read
@@ -1756,10 +1782,6 @@ impl Time {
 	}
 }
 
-/// How far past no change a paired change's whole interval must lie for its verdict to flag it: 2%,
-/// below which a change is too small to gate on.
-const PRACTICAL: f64 = 0.02;
-
 /// Why a paired comparison withheld a directional verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnresolvedReason {
@@ -1802,9 +1824,9 @@ impl Verdict {
 	/// What `ratio`, head over base, says from the interval alone: a change only where its whole
 	/// interval, the one the report prints, lies more than [`PRACTICAL`] past no change.
 	fn of(ratio: Estimate) -> Self {
-		if ratio.lower > 1.0 + PRACTICAL {
+		if ratio.lower > 1.0 + metrics::PRACTICAL {
 			Self::Slower
-		} else if ratio.upper < 1.0 - PRACTICAL {
+		} else if ratio.upper < 1.0 - metrics::PRACTICAL {
 			Self::Faster
 		} else if ratio.within_practical() {
 			Self::Unchanged
@@ -1929,7 +1951,10 @@ impl Times {
 					held: false,
 				}
 			}
-			_ => metrics::Paired::rate(scale / ratio.value - 1.0),
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. }) => {
+				metrics::Paired::rate(scale / ratio.value, scale / ratio.upper, scale / ratio.lower)
+			}
+			_ => metrics::Paired::point(scale / ratio.value - 1.0),
 		})
 	}
 
@@ -2117,6 +2142,15 @@ fn unresolved_note(times: &BTreeMap<String, Times>, clock: Clock) -> String {
 	let mut mixed = Vec::new();
 	let mut short = Vec::new();
 	for (name, timed) in times {
+		if let Times::Unlike { base, head } = timed {
+			writeln!(
+				out,
+				"\nUnresolved (timer changed) for {name} from base {} to head {}. Match `self_timed` on both sides.",
+				base.window, head.window
+			)
+			.expect("a String takes every write");
+			continue;
+		}
 		let Times::Both {
 			base, head, verdict, ..
 		} = timed

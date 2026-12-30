@@ -23,10 +23,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ add seeded Monte Carlo stati
    - Keep the full Monte Carlo suite deterministic and under ~1 s in debug builds.
    - Run `just ci` in `nix develop`.
 
-## Required
-
-- [Fix bench clock-overhead probe and verdict edge cases](/quest/m2/bench-verdict-and-clock-probe-fixes.md) - fixes the `#535` coarse-clock `clock_overhead_ns` quantization and same-unit `throughput_changed` settling bugs that this suite asserts
-
 ## Related
 
 - [Split crates/cargo-swole/src/bench.rs into focused submodules](/quest/m3/split-bench-module.md) - splits `bench.rs` into `bench/stats.rs`

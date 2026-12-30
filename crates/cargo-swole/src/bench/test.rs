@@ -101,7 +101,30 @@ fn workload_changes_keep_only_comparable_rates() {
 	let timed = compare((sample, sample), changed);
 	assert!(!timed.flagged());
 	assert!(timed.summary().contains("(unresolved: throughput changed)"));
-	assert_eq!(timed.paired_rate(changed).unwrap().change, "+100.00%");
+	assert_eq!(
+		timed.paired_rate(changed).unwrap().change,
+		"+100.00% (+100.00% to +100.00%)"
+	);
+	let steady_pairs: Vec<_> = (0..10)
+		.map(|i| if i % 2 == 0 { (1000, 3980) } else { (1000, 4020) })
+		.collect();
+	let steady = Times::pairs((sample, sample), 1, &steady_pairs, changed, CLOCK).unwrap();
+	assert!(
+		steady.paired_rate(changed).unwrap().change.contains("(unchanged)"),
+		"{}",
+		steady.paired_rate(changed).unwrap().change
+	);
+	let uncertain_pairs: Vec<_> = (0..10)
+		.map(|i| if i % 2 == 0 { (1000, 3880) } else { (1000, 4120) })
+		.collect();
+	let uncertain = Times::pairs((sample, sample), 1, &uncertain_pairs, changed, CLOCK).unwrap();
+	assert!(
+		uncertain
+			.paired_rate(changed)
+			.unwrap()
+			.change
+			.contains("(inconclusive)")
+	);
 	let units = [Some(Bytes(1024)), Some(Items(1024))];
 	let different = compare((call, call), units);
 	assert!(!different.flagged());
@@ -120,6 +143,23 @@ fn workload_changes_keep_only_comparable_rates() {
 		"{notes}"
 	);
 	assert!(notes.contains("Self-timed calls have no wall-clock rate"), "{notes}");
+	let unlike = Times::Unlike {
+		base: Time {
+			nanos: 10.0,
+			window: sample,
+			iterations: 1,
+		},
+		head: Time {
+			nanos: 20.0,
+			window: TimingWindow::Own,
+			iterations: 1,
+		},
+	};
+	let note = unresolved_note(&BTreeMap::from([("unlike".into(), unlike)]), CLOCK);
+	assert!(
+		note.contains("base sample to head own") && note.contains("self_timed"),
+		"{note}"
+	);
 	for declared in [[None, changed[1]], [changed[0], None], [changed[0]; 2]] {
 		assert!(compare((sample, sample), declared).flagged());
 	}
@@ -177,4 +217,56 @@ fn changed_work_stops_at_first_eligible_checkpoint_despite_inconclusive_interval
 		.map(|(b, h)| (h.nanos as f64 / b.nanos as f64).ln())
 		.collect();
 	assert!(!settled(&logs, true));
+}
+
+#[test]
+fn same_unit_throughput_keeps_sampling_until_the_normalized_interval_settles() {
+	let sample = |nanos| Sample {
+		nanos,
+		wall: Duration::from_millis(10),
+		usage: None,
+		window: None,
+		recorded: vec![],
+	};
+	let declared = [1, 2].map(|n| Some(metrics::Throughput::Items(n)));
+	let pairs = paired(1, (TimingWindow::Sample, TimingWindow::Sample), declared, CLOCK, |i| {
+		let head = if i % 2 == 0 { 1970 } else { 2050 };
+		Ok(((sample(1000), sample(head)), Duration::from_millis(10)))
+	})
+	.unwrap();
+	assert!(
+		pairs.len() > 10,
+		"same-unit throughput stopped at {} pairs",
+		pairs.len()
+	);
+	let changed_units = [Some(metrics::Throughput::Items(1)), Some(metrics::Throughput::Bytes(2))];
+	let pairs = paired(
+		1,
+		(TimingWindow::Sample, TimingWindow::Sample),
+		changed_units,
+		CLOCK,
+		|_| Ok(((sample(1000), sample(1000)), Duration::from_millis(10))),
+	)
+	.unwrap();
+	assert_eq!(
+		pairs.len(),
+		10,
+		"unit-changed throughput should stop at the first checkpoint"
+	);
+	let self_timed = [Some(metrics::Throughput::Items(1)), Some(metrics::Throughput::Items(2))];
+	let pairs = paired(1, (TimingWindow::Own, TimingWindow::Own), self_timed, CLOCK, |_| {
+		Ok(((sample(1000), sample(1000)), Duration::from_millis(10)))
+	})
+	.unwrap();
+	assert_eq!(
+		pairs.len(),
+		10,
+		"self-timed throughput should stop at the first checkpoint"
+	);
+}
+
+#[test]
+fn clock_overhead_probe_is_positive_and_finite() {
+	let overhead = clock_overhead_ns();
+	assert!(overhead.is_finite() && overhead > 0.0, "{overhead}");
 }

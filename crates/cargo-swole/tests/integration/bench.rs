@@ -1370,7 +1370,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 			.collect();
 		if name == "resized" {
 			assert_eq!(rates.len(), 1, "{rates:?}");
-			assert!(rates[0].ends_with("% |"), "{rates:?}");
+			assert!(rates[0].contains("% (") && rates[0].contains(" to "), "{rates:?}");
 		} else {
 			assert_eq!(rates.len(), 2, "{rates:?}");
 			assert!(rates.iter().any(|line| line.contains("items/s | added |")), "{rates:?}");

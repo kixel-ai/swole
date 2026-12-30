@@ -4,7 +4,7 @@
 
 `crates/cargo-swole/src/bench.rs` (4,073 lines) is decomposed into small, cohesive submodules—orchestration, statistics/verdicts/clock probes, reporting/tables, and timed-process protocol—reducing agent context overhead and merge conflicts across upcoming `bench` work with zero behavior, CLI, or report schema changes.
 
-Non-goals: changing any timing algorithm, verdict rule, clock probe, or report schema (owned by [bench-verdict-and-clock-probe-fixes](/quest/m2/bench-verdict-and-clock-probe-fixes.md)).
+Non-goals: changing any timing algorithm, verdict rule, clock probe, or report schema (owned by [bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558)).
 
 ## Plan
 
@@ -21,7 +21,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ defer to `m3` so `bench.rs` 
 2. **Preserve exact behavior and verify:**
    - Keep every current `pub` and `pub(crate)` item of `bench` (including `ALPHA`, `LAUNCH`, `INSPECTED`, `INSPECT_WALL`, `bench`, `Taken`, `inspect`, `Estimate`, `CallReason`, `CallReasons`, `TimingWindow`, `Time`, `UnresolvedReason`, `Verdict`, `Times`, and `table`) re-exported with identical signatures and visibility so callers outside `bench/` need no churn.
    - Run `just ci` in `nix develop` (including Linux tests, doc tests, and Windows cross-clippy).
-
-## Required
-
-- [Fix bench clock-overhead probe and verdict edge cases](/quest/m2/bench-verdict-and-clock-probe-fixes.md) - lands pre-`v0.5.0` behavioral fixes in `bench.rs` before moving code into `bench/` submodules

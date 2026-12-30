@@ -688,9 +688,9 @@ applicable reason wins.
   separate added and removed rows. Mixed or short windows leave the paired rate
   unresolved too.
 
-At startup, `bench` measures `clock_overhead_ns` as the median of 1,000 empty
-`Instant::now()`/elapsed brackets after ten warm-up reads. This can be zero on a coarse
-clock. No overhead is subtracted from the timings. Standalone runs warn at the same
+At startup, `bench` measures `clock_overhead_ns` as the median of 50 means, each from 128
+empty `Instant::now()`/elapsed brackets after ten warm-up reads. Batching keeps coarse clock
+ticks from quantizing the estimate to zero. No overhead is subtracted from the timings. Standalone runs warn at the same
 per-call limit and suggest `swole sim` for sub-microsecond work.
 
 `bench` probes the host monotonic clock's tick resolution without confusing read latency for
@@ -699,12 +699,14 @@ quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Wind
 quantized steps where repeated back-to-back reads return identical timestamps.
 
 Paired sampling takes at least ten pairs. It stops at a checkpoint after the floor if the
-interval is past 2% or wholly within it, or the pair is already `unresolved`. The usual
-sampling budget is 3 s. At ten pairs the interval spans the full range, so one unusual
-launch can mask a change. If the budget runs out before the second checkpoint and the
-interval is still inconclusive, sampling can continue until the first of 20 pairs, 1 s
-spent on measured benchmark time across both sides, or
-15 s of total pair time. These limits are checked after each complete pair. The 15 s
+interval is past 2% or wholly within it, or the pair is already unresolved. Same-unit
+throughput changes on wall-clock windows keep sampling until their normalized rate interval
+settles, while unit changes, self-timed work, mixed windows, and short per-call windows stop
+at the first eligible checkpoint. The usual sampling budget is 3 s. At ten pairs the
+interval spans the full range, so one unusual launch can mask a change. If the budget runs
+out before the second checkpoint and the interval is still inconclusive, sampling can
+continue until the first of 20 pairs, 1 s spent on measured benchmark time across both sides,
+or 15 s of total pair time. These limits are checked after each complete pair. The 15 s
 allowance includes 12 s for 40 setups of 300 ms each plus the usual 3 s.
 
 The table marks each

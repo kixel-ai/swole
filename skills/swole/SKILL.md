@@ -128,7 +128,6 @@ A benchmark is a synchronous, non-generic function with at most one input:
   `tokio::runtime::Builder::new_current_thread()`: other threads make `sim` counts sampled instead of exact.
 - Use `Counter::new` with `.add(n)` for sums and `Peak::new` with `.record(n)` for maxima. Label units with `.in_ns()` or `.in_bytes()`.
 - Share one module-level static per name. Keep its unit and aggregation consistent across the suite and matching benchmarks in comparisons. Rename the metric if either changes.
-  Add only inside the measured call.
 - Names are `<file>::<module>::<function>[<arg>]`, such as `benches/codec.rs::sum[16]` at the crate root.
 
 `swole sim --program '<command>'` counts an external program, such as a Rust or C binary, that brackets its

@@ -31,6 +31,9 @@ const SCHEMA_VERSION: u64 = 4;
 /// intervals from unchanged ones, reports timer and throughput changes, and probes clock overhead.
 pub(crate) const BENCH_SCHEMA_VERSION: u64 = 6;
 
+/// How far past no change a paired change's whole interval must lie for its verdict to flag it.
+pub(crate) const PRACTICAL: f64 = 0.02;
+
 /// What each call of a benchmark processes, as its `#[bench(bytes = ..)]` or `items` declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Throughput {
@@ -967,11 +970,31 @@ pub struct Paired {
 }
 
 impl Paired {
-	/// A throughput's change from its paired timing, `rate` over one.
-	pub fn rate(rate: f64) -> Self {
+	/// A throughput's point change from its paired timing, `rate` over one.
+	pub fn point(rate: f64) -> Self {
 		Self {
 			change: format!("{:+.2}%", rate * 100.0),
 			held: rate.abs() < 0.00005,
+		}
+	}
+
+	/// A throughput's change and 95% interval from its paired timing, each rate over one.
+	pub fn rate(value: f64, lower: f64, upper: f64) -> Self {
+		let note = if lower >= 1.0 - PRACTICAL && upper <= 1.0 + PRACTICAL {
+			" (unchanged)"
+		} else if lower > 1.0 + PRACTICAL || upper < 1.0 - PRACTICAL {
+			""
+		} else {
+			" (inconclusive)"
+		};
+		Self {
+			change: format!(
+				"{:+.2}% ({:+.2}% to {:+.2}%){note}",
+				(value - 1.0) * 100.0,
+				(lower - 1.0) * 100.0,
+				(upper - 1.0) * 100.0,
+			),
+			held: false,
 		}
 	}
 }
@@ -1384,7 +1407,7 @@ mod tests {
 				&head,
 				&BTreeMap::from([(
 					"b".to_owned(),
-					BTreeMap::from([("throughput".to_owned(), Paired::rate(0.25))])
+					BTreeMap::from([("throughput".to_owned(), Paired::point(0.25))])
 				)]),
 				&every(&["a", "b"])
 			),
