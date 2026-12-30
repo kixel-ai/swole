@@ -10,12 +10,14 @@ Non-goals: shipping a breaking fingerprint/cycle-model change in this spike PR, 
 
 Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ spike a deterministic microarchitectural cycle model in `crates/swolesim` so `sim`'s `estimated cycles` reflects real-core bottlenecks (instruction latencies like `div`/`mul`/`vaesenc`, register dependency chains, ILP/superscalar issue width, and cache miss overlap) rather than treating every instruction as 1 cycle in-order (rejected: keeping KCachegrind's 2002 flat-IPC formula forever without measuring a better deterministic model).
 
+Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move to `m3` and gate on [swolesim-avx512](/quest/m2/swolesim-avx512.md) so correlation against hardware `cycles:u` runs after `v0.5.0`, soundness verification, and AVX-512 land rather than against scalar/AVX2 fallback kernels (rejected: dropping this spike; keeping it unblocked in `m2`).
+
 1. **Prototype a deterministic microarchitectural simulator over `swolesim`'s trace (archived on a `spike/swolesim-cycle-model` tag):**
    - Extract per-instruction static metadata once at block translation time in `crates/swolesim/src/jit.rs` using `iced-x86`'s `InstructionInfo` (read/written architectural registers, memory operands, instruction class/width/latency/port class—e.g., ALU, load, store, branch, FP/SIMD, mul/div, AES/SHA/crypto, vector widths).
    - Model a clean, deterministic modern out-of-order core (e.g., fixed-parameter Zen-class / Skylake-class reference core: finite ROB/issue width, register-readiness timestamps for RAW dependencies, execution port throughput queues, and existing L1/LL/branch-mispredict flush penalties, with zero nondeterminism).
    - Keep trace walking fast: precompute per-block dependency summaries or compact uop descriptors so simulation overhead stays within a small factor of the current `Sim::process` cost.
 2. **Validate correlation against real hardware `swole bench` (`cycles:u`) and measure overhead:**
-   - **Same-code-path gate:** before comparing simulated cycles against native `cycles:u`, verify that `sim` and `bench` execute the same kernel (checking that `sim` `Ir` matches native `instructions:u` within the expected bracket/call overhead). On an AVX-512 host, either run after [swolesim-avx512](/quest/m2/swolesim-avx512.md) lands or disable AVX-512 on the native side (or run on a non-AVX-512 host) so correlation tables never compare an AVX-512 native kernel against a scalar/AVX2 simulated fallback.
+   - **Same-code-path gate:** before comparing simulated cycles against native `cycles:u`, verify that `sim` and `bench` execute the same kernel (checking that `sim` `Ir` matches native `instructions:u` within the expected bracket/call overhead), leveraging [swolesim-avx512](/quest/m2/swolesim-avx512.md) so correlation tables on AVX-512 hosts compare matching native and simulated kernels rather than an AVX-512 native kernel against a scalar/AVX2 fallback.
    - Compare current KCachegrind `estimated cycles` vs. prototype microarch `estimated cycles` against real-hardware `swole bench` `cycles:u` (both absolute ratio accuracy and directional agreement on optimization diffs) across:
      - synthetic microbenchmarks where flat IPC fails (`div` dependency chain vs. independent `add`s, pointer chase vs. parallel loads, scalar vs. AVX2/AVX-512 SIMD, unrolled ILP vs. serial loop);
      - real `moq` benchmarks (`moq-net` `varint`, `moq-json` `codec`, `kio`) and `rind` crypto benchmarks (`sha2`, `aes_gcm`, `rustls`, RSA).
@@ -30,8 +32,11 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ spike a deterministic microa
 - linux
 - x86_64
 
+## Required
+
+- [Add AVX-512 support to swolesim](/quest/m2/swolesim-avx512.md) - ensures SIMD/AVX-512 kernels match between `sim` and native `cycles:u` correlation runs
+
 ## Related
 
-- [Add AVX-512 support to swolesim](/quest/m2/swolesim-avx512.md) - widens the SIMD instruction classes the cycle model evaluates
 - [Add differential x86-64 translator oracle and fuzzing for swolesim](/quest/m2/swolesim-differential-oracle-and-fuzzing.md) - verifies trace invariants stay intact
-- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m2/split-swolesim-dispatch.md) - parallel `crates/swolesim` cleanup
+- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - parallel `crates/swolesim` cleanup

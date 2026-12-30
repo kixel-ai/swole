@@ -21,6 +21,8 @@ When it stabilizes:
 
 Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ move from `m0` to `m2` so the upstream `-Clinker-features` stabilization wait stops blocking `m0` closure and `m1` audits (rejected: deleting; keeping in `m0`).
 
+Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move from `m2` to `m3` alongside the other post-`v0.5.0` long-horizon items so `m2` stays focused on `v0.5.0`, live fixes, soundness verification, and near-term platform parity (rejected: keeping in `m2`).
+
 ## Waiting
 
 - rust-lang/rust: stabilize `-Clinker-features`; check that `rustc -Clinker-features=+lld -o /dev/null x.rs` on the pinned toolchain stops printing `is unstable`

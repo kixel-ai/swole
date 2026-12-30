@@ -10,6 +10,8 @@ Non-goals: changing `SWOLE_PROTOCOL` or the `#[bench]` source API, running `--pr
 
 Decided 2026-12-29 (agent, under the maintainer's post-[#549](https://github.com/kixel-ai/swole/pull/549) directive to reconsider over-pruned compounding work and decide autonomously): ✅ pursue the pre-case SwoleSim zygote fork-server from [#538](https://github.com/kixel-ai/swole/pull/538)'s prototype (`118/118` single-threaded bit-exact parity; `--jobs 1` speedups `2.3×` fixture, `3.1×` SHA-256, `1.41×` `moq-json/codec`, `1.15×` `rind` TLS; `--jobs 4` speedups `1.62×` fixture `0.289s → 0.178s`, `1.96×` SHA-256 `1.018s → 0.519s`, `1.18×` `moq-json/codec` `1.000s → 0.845s`, `1.05×` `rind` TLS `3.460s → 3.307s`) via SwoleSim-side `getenv("SWOLE_BENCH")` interception, hard-gated in Step 1 on measuring default `--jobs` on `moq` and `rind` (including threaded-heavy `kio`) before landing production fork-server plumbing (rejected: skipping the zygote without measuring default `--jobs`; shipping production fork-server code without a default-`--jobs` gate; adding a `SWOLE_PROTOCOL` v4 barrier message).
 
+Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ defer to `m3` behind `m2`'s `v0.5.0` release, live fixes, soundness proofs, and AVX-512 work while keeping the Step-1 default-`--jobs` go/no-go gate (rejected: dropping this quest; keeping it in `m2`).
+
 1. **Measure default `--jobs` scaling and check the go/no-go gate first:**
    - Using the archived `spike/swolesim-zygote` prototype, measure alternating fork-off vs fork-on wall time at **default `--jobs`** (alongside `--jobs 1` and `--jobs 4`) on `swole` fixture, `rind` SHA-256, `moq-json/codec`, `rind` TLS, and a threaded-heavy target (`moq`'s `kio`, 51/135 threaded rows), plus a multi-target workspace run. For `kio`, record the raw prototype overhead and bound the expected fallback cost (at most the first 2 threaded cases running one extra zygote probe before Step 3 routes the remaining cases to fresh workers).
    - **Hard go/no-go gate:** proceed to Steps 2–4 only if default `--jobs` achieves a ≥20% wall-time reduction on real multi-case single-threaded suites (such as `sha2` or `codec`/`fixture`) and `kio`'s bounded fallback overhead stays negligible. If single-zygote fork serialization erases the win at default `--jobs`, record the default-`--jobs` table in `docs/sim-backends.md` and stop without landing production fork-server machinery.
@@ -36,7 +38,7 @@ Decided 2026-12-29 (agent, under the maintainer's post-[#549](https://github.com
 ## Required
 
 - [Clean up swolesim crate boundary and release tag gate](/quest/m2/swolesim-boundary-and-release-gate.md) - finalizes `crates/swolesim`'s public/internal companion boundary before adding zygote APIs
-- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m2/split-swolesim-dispatch.md) - decomposes `dispatch.rs` ahead of adding zygote lifecycle hooks
+- [Split crates/swolesim/src/dispatch.rs into focused submodules](/quest/m3/split-swolesim-dispatch.md) - decomposes `dispatch.rs` ahead of adding zygote lifecycle hooks
 
 ## Related
 

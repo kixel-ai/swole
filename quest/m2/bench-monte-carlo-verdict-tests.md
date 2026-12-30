@@ -29,4 +29,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ add seeded Monte Carlo stati
 
 ## Related
 
-- [Split crates/cargo-swole/src/bench.rs into focused submodules](/quest/m2/split-bench-module.md) - splits `bench.rs` into `bench/stats.rs`
+- [Split crates/cargo-swole/src/bench.rs into focused submodules](/quest/m3/split-bench-module.md) - splits `bench.rs` into `bench/stats.rs`

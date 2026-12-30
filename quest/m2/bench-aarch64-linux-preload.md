@@ -31,4 +31,4 @@ Decided 2026-12-29 (agent, under the maintainer's post-[#549](https://github.com
 ## Related
 
 - [Eliminate warm preload lock contention, fix Windows sweep race, and wire new fixture tests](/quest/m2/cache-lock-and-fixture-hygiene.md) - shares `crates/cargo-swole/src/preload.rs`
-- [Split crates/cargo-swole/src/bench.rs into focused submodules](/quest/m2/split-bench-module.md) - touches `bench.rs` / `bench/mod.rs`
+- [Split crates/cargo-swole/src/bench.rs into focused submodules](/quest/m3/split-bench-module.md) - touches `bench.rs` / `bench/mod.rs`

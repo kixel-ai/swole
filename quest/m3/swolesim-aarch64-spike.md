@@ -10,6 +10,8 @@ Non-goals: shipping production `aarch64` `swole sim` in this spike PR, changing 
 
 Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ spike a same-ISA `aarch64` `swolesim` backend so deterministic `swole sim` and `swole inspect` can expand beyond x86-64 Linux to `aarch64` Linux (`azure-arm`) and Apple Silicon macOS (rejected: restricting `sim`/`inspect` permanently to x86-64 Linux; deferring all `aarch64` simulation work).
 
+Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ move to `m3` so this long-horizon cross-architecture spike runs after `m2`'s `v0.5.0` release, live fixes, soundness proofs, and near-term `aarch64` Linux `bench` parity (rejected: keeping in `m2`).
+
 1. **Build a throwaway `aarch64-unknown-linux-gnu` same-ISA translator prototype (archived on a `spike/swolesim-aarch64` tag):**
    - Reuse `crates/swolesim`'s architecture-independent cache/branch/shadow-stack simulator (`sim.rs`, `trace.rs`, `heap.rs`, `inputs.rs`) and fixed-address ELF64 loader (`loader.rs`, adapted for `EM_AARCH64` relocations and `TPIDR_EL0` TLS).
    - Implement a minimal fixed-width 32-bit ARM64 block translator covering `swole`'s `fixture` benchmark and a real crypto/codec kernel (`rind` SHA-256 or `moq-net` varint):

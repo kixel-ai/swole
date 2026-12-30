@@ -27,4 +27,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ turn `docs/sim-compare-workt
 
 - [Enable bench heap allocation and thread-detection preloads on aarch64 Linux](/quest/m2/bench-aarch64-linux-preload.md) - gains continuous CI coverage from `check.yml`'s new `ubuntu-24.04-arm` job
 - [Enable Linux hardware PMU counters in bench on aarch64 Linux](/quest/m2/bench-aarch64-linux-pmu.md) - gains continuous CI coverage on `ubuntu-24.04-arm`
-- [Keep sim comparison bases warm with canonical-path mount namespaces](/quest/m2/sim-canonical-mount-warm-base.md) - uses the permanent six-probe path-leak suite as its soundness gate

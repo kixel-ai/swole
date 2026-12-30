@@ -25,4 +25,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ clean up surviving Valgrind 
 ## Related
 
 - [Enforce unsafe safety docs, schema versions, harness deps, and refusal tests mechanically](/quest/m2/mechanical-safety-schema-and-harness-gates.md) - checks `crates/swole` dependency budget
-- [Split cargo.rs, compare.rs, and tests/integration/run.rs into focused submodules](/quest/m2/split-cargo-compare-and-run-tests.md) - also touches `crates/cargo-swole/src/cargo.rs`
