@@ -1,5 +1,5 @@
 use super::*;
-use crate::callgrind::{Costs, Function};
+use crate::profile::{Costs, Function};
 use crate::sites::Site;
 
 #[test]

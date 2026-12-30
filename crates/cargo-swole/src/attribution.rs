@@ -8,7 +8,7 @@ use std::fmt::Write;
 use serde_json::{Map, Value, json};
 
 use crate::Counts;
-use crate::callgrind::{Costs, Function, Functions};
+use crate::profile::{Costs, Function, Functions};
 use crate::sites::Site;
 
 /// The most functions shown for one measure of one benchmark.

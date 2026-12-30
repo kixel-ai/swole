@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 
-use crate::callgrind::{Function, object};
 use crate::perf::Sampler;
+use crate::profile::{Function, object};
 
 /// What a profile's ring buffers held: user and kernel sample totals, and what was missed.
 #[derive(Debug)]

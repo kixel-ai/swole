@@ -9,7 +9,7 @@ use std::fmt::Write;
 use serde_json::{Map, Value, json};
 
 use crate::Counts;
-use crate::callgrind::{Call, Callers, Costs, Function, Functions};
+use crate::profile::{Call, Callers, Costs, Function, Functions};
 
 /// How many of each benchmark's hottest functions `--report` writes.
 const REPORTED: usize = 10;
@@ -86,7 +86,7 @@ pub fn report(counts: &Counts, name: &str) -> Option<Value> {
 							"calls": call.count,
 							"inclusive": {
 								"instructions": call.costs.ir(),
-								crate::callgrind::ESTIMATED: call.costs.cycles(),
+								crate::profile::ESTIMATED: call.costs.cycles(),
 							},
 						})
 					})
@@ -243,11 +243,11 @@ mod tests {
 		let memcpy = &report[0];
 		assert_eq!(memcpy["object"], "libc.so.6");
 		assert_eq!(memcpy["self"]["instructions"], 100);
-		assert_eq!(memcpy["self"][crate::callgrind::ESTIMATED], 700);
+		assert_eq!(memcpy["self"][crate::profile::ESTIMATED], 700);
 		assert_eq!(memcpy["self"]["D1 read misses"], 60);
 		assert_eq!(
 			memcpy["self"].as_object().unwrap().len(),
-			crate::callgrind::EVENTS.len() + 1
+			crate::profile::EVENTS.len() + 1
 		);
 		assert_eq!(
 			memcpy["callers"],

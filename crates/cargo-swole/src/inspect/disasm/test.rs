@@ -159,8 +159,8 @@ fn refuses_missing_or_truncated_code() {
 
 #[test]
 fn rejects_a_profile_in_the_middle_of_an_instruction() {
-	use crate::callgrind::{Costs, Function, Instr};
 	use crate::inspect::Spot;
+	use crate::profile::{Costs, Function, Instr};
 
 	let elf = Elf {
 		code: [(0x100, vec![0x48, 0x89, 0xe5, 0xc3])].into(),

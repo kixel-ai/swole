@@ -168,7 +168,7 @@ pub(crate) fn count(job: &crate::Job, dir: &crate::Work, cpu: usize, policy: &st
 		.collect())
 }
 
-type Measurement = (crate::Found, crate::callgrind::Costs, crate::callgrind::Detail);
+type Measurement = (crate::Found, crate::profile::Costs, crate::profile::Detail);
 
 /// Run the guest for one job, costing each instruction when `detail`, and parse its result: what
 /// it found, its costs, and that detail.
@@ -278,7 +278,7 @@ pub(crate) fn measure(
 			if dump.costs[0] == 0 {
 				return Err(format!("{label}: SwoleSim measured nothing for {:?}", dump.name));
 			}
-			let costs = crate::callgrind::Costs(dump.costs);
+			let costs = crate::profile::Costs(dump.costs);
 			let mut details = costs.measures();
 			details.extend(harness.recorded.remove(dump.name.as_str()).unwrap_or_default());
 			crate::recorded::distinct(&dump.name, &details)?;
@@ -307,22 +307,22 @@ pub(crate) fn measure(
 					.collect();
 				Some(crate::heap::Allocs::Counted { measures })
 			};
-			let function = |(object, name): &Name| crate::callgrind::Function {
+			let function = |(object, name): &Name| crate::profile::Function {
 				name: name.clone(),
 				object: object.clone(),
 			};
 			let functions = dump
 				.functions
 				.iter()
-				.map(|(name, costs)| (function(name), crate::callgrind::Costs(*costs)))
+				.map(|(name, costs)| (function(name), crate::profile::Costs(*costs)))
 				.collect();
-			let mut callers = crate::callgrind::Callers::new();
+			let mut callers = crate::profile::Callers::new();
 			for (callee, caller, count, costs) in &dump.calls {
 				callers.entry(function(callee)).or_default().insert(
 					function(caller),
-					crate::callgrind::Call {
+					crate::profile::Call {
 						count: *count,
-						costs: crate::callgrind::Costs(*costs),
+						costs: crate::profile::Costs(*costs),
 					},
 				);
 			}
@@ -369,13 +369,13 @@ pub(crate) fn measure(
 	Ok(measured)
 }
 
-/// The [`crate::callgrind::Detail`] of a dump's instructions, which must add up to its `total`.
+/// The [`crate::profile::Detail`] of a dump's instructions, which must add up to its `total`.
 fn instructions(
 	dumped: &[(Name, Vec<Instr>)],
-	total: &crate::callgrind::Costs,
-) -> Result<crate::callgrind::Detail, String> {
-	use crate::callgrind::{Costs, Function, Hot, Instr};
-	let mut detail = crate::callgrind::Detail::new();
+	total: &crate::profile::Costs,
+) -> Result<crate::profile::Detail, String> {
+	use crate::profile::{Costs, Function, Hot, Instr};
+	let mut detail = crate::profile::Detail::new();
 	if dumped.is_empty() {
 		return Ok(detail);
 	}

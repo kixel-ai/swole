@@ -36,11 +36,6 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it does not sample for inspect --native")
 )]
 mod bench;
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
-mod callgrind;
 mod cargo;
 mod check;
 mod compare;
@@ -48,6 +43,11 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
+#[cfg_attr(
+	not(all(target_os = "linux", target_arch = "x86_64")),
+	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
+)]
+mod profile;
 /// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -1044,9 +1044,9 @@ pub(crate) struct Counts {
 	/// with their least and most when it took several.
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from SwoleSim's profile.
-	pub functions: BTreeMap<String, callgrind::Functions>,
+	pub functions: BTreeMap<String, profile::Functions>,
 	/// Each function's callers in a benchmark's first run, from SwoleSim's profile.
-	pub callers: BTreeMap<String, callgrind::Callers>,
+	pub callers: BTreeMap<String, profile::Callers>,
 	/// Where the allocations of a benchmark's first run came from, from SwoleSim's profile, of
 	/// each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
@@ -1127,7 +1127,7 @@ impl Counts {
 			.iter()
 			.map(|(name, measures)| {
 				let hot_code = self.functions.get(name).and_then(|functions| {
-					let total: u64 = functions.values().map(callgrind::Costs::i1_misses).sum();
+					let total: u64 = functions.values().map(profile::Costs::i1_misses).sum();
 					let (function, costs) = functions.iter().max_by_key(|(_, costs)| costs.i1_misses())?;
 					(total > 0).then(|| (function.name.as_str(), costs.i1_misses() as f64 / total as f64))
 				});
@@ -1164,7 +1164,7 @@ impl Counts {
 			self.details
 				.get(name)?
 				.iter()
-				.find(|measure| measure.name == callgrind::ESTIMATED)
+				.find(|measure| measure.name == profile::ESTIMATED)
 				.map(|measure| measure.value)
 		};
 		let mut ranked: Vec<(Option<f64>, u64, &str)> = self
@@ -1251,8 +1251,8 @@ impl Counter {
 		vec![
 			("instructions", format!("instructions ({fingerprint})"), "instructions"),
 			(
-				callgrind::ESTIMATED,
-				format!("{} ({fingerprint})", callgrind::ESTIMATED),
+				profile::ESTIMATED,
+				format!("{} ({fingerprint})", profile::ESTIMATED),
 				"cycles",
 			),
 		]
@@ -2107,9 +2107,9 @@ struct Found {
 	/// What its allocation pass found, when the round ran one.
 	allocs: Option<heap::Allocs>,
 	/// The self cost of each function that ran.
-	functions: callgrind::Functions,
+	functions: profile::Functions,
 	/// Each function's callers.
-	callers: callgrind::Callers,
+	callers: profile::Callers,
 	/// The stacks its allocations came from.
 	stacks: sites::Stacks,
 	/// What its processes read of the host.

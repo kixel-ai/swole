@@ -88,7 +88,7 @@ impl Fingerprint {
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu: crate::swolesim::cpu(),
 			host_cpu: cpu(),
-			simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::callgrind::CYCLES),
+			simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::profile::CYCLES),
 			launch: LAUNCH,
 			cpus: CPUS,
 			memory: MEMORY,

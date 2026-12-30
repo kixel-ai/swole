@@ -265,7 +265,7 @@ struct Detail {
 /// degenerate spread `[value, value]` when it is compared with a sampled side.
 pub fn sim_cause(base: &[Measure], head: &[Measure]) -> Option<Cause> {
 	let sides = Sides { base, head };
-	let regressed = ["instructions", crate::callgrind::ESTIMATED]
+	let regressed = ["instructions", crate::profile::ESTIMATED]
 		.iter()
 		.any(|name| sides.get(name).is_some_and(|m| m.head.least > m.base.most));
 	regressed.then(|| diagnose(sides, None)).flatten()

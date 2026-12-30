@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::{Checkout, Sides};
 use crate::lifecycle::Capture as _;
+use crate::profile::{Benchmark, Costs, Function, Instr};
 use crate::{Job, Options, args, cargo, usage};
 
 /// The most hot functions tabled, and the most of them disassembled.
@@ -241,7 +241,7 @@ fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
+fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
 	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
 		.try_into()
 		.map(|[one]: [_; 1]| one)
@@ -249,7 +249,7 @@ fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-fn profile(_: &Job, _: &crate::Work) -> Result<(crate::Found, Costs, crate::callgrind::Detail), String> {
+fn profile(_: &Job, _: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
 	Err(HOST.to_owned())
 }
 
@@ -293,7 +293,7 @@ fn measure(
 		tree: Tree::find(&dir, build.args, prepared)?,
 		benchmark,
 		threaded,
-		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
+		object: crate::profile::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
 		elf,
 	};
 	// Without line tables, every hot line is `???` and the tables below would say nothing.
@@ -1464,7 +1464,7 @@ mod tests {
 
 	#[test]
 	fn splits_a_function_monomorphized_twice_into_a_spot_each() {
-		use crate::callgrind::Hot;
+		use crate::profile::Hot;
 		let function = Function {
 			name: "fold".to_owned(),
 			object: "bench".to_owned(),
@@ -1518,7 +1518,7 @@ mod tests {
 
 	#[test]
 	fn keeps_the_instructions_of_a_symbol_nested_in_another_with_the_inner_one() {
-		use crate::callgrind::Hot;
+		use crate::profile::Hot;
 		let function = Function {
 			name: "f".to_owned(),
 			object: "bench".to_owned(),

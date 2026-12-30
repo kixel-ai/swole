@@ -1375,7 +1375,7 @@ fn table(before: &Counts, after: &Counts) -> (String, Vec<(String, bool)>) {
 				let cycles = |side: &BTreeMap<String, Vec<crate::Measure>>| {
 					side.get(name)?
 						.iter()
-						.find(|m| m.name == crate::callgrind::ESTIMATED)
+						.find(|m| m.name == crate::profile::ESTIMATED)
 						.map(|m| (m.value, m.spread))
 				};
 				let headlines = std::iter::once((b_side, a_side)).chain(cycles(&base).zip(cycles(&head)));
@@ -1601,7 +1601,7 @@ mod tests {
 
 	#[test]
 	fn sorts_a_moved_benchmark_by_the_headlines_that_moved() {
-		let cycles = |value: f64| vec![crate::Measure::new(crate::callgrind::ESTIMATED, value, "cycles")];
+		let cycles = |value: f64| vec![crate::Measure::new(crate::profile::ESTIMATED, value, "cycles")];
 		let mut before = counts("f", &[("wide", 1000), ("small", 100)]);
 		let mut after = counts("f", &[("wide", 1500), ("small", 120)]);
 		// Its instructions held within their spreads, so only its cycles' 5% moved it.
@@ -1618,7 +1618,7 @@ mod tests {
 
 	#[test]
 	fn shows_the_cycles_change_beside_moved_instructions() {
-		let cycles = |value: f64| vec![crate::Measure::new(crate::callgrind::ESTIMATED, value, "cycles")];
+		let cycles = |value: f64| vec![crate::Measure::new(crate::profile::ESTIMATED, value, "cycles")];
 		let mut before = counts("f", &[("a", 10_000)]);
 		let mut after = counts("f", &[("a", 9_900)]);
 		before.details.insert("a".to_owned(), cycles(10_000.0));
@@ -1655,7 +1655,7 @@ mod tests {
 		let cycles = |misses: f64| {
 			let mut measures = measures(10_000.0, misses);
 			measures.push(crate::Measure::new(
-				crate::callgrind::ESTIMATED,
+				crate::profile::ESTIMATED,
 				10_000.0 + 100.0 * misses,
 				"cycles",
 			));

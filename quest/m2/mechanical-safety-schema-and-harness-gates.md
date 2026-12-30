@@ -26,4 +26,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ turn prose rules in `AGENTS.
 
 ## Related
 
-- [Prune legacy shims, Valgrind module names, and inline harness tests](/quest/m2/prune-legacy-shims-and-valgrind-names.md) - touches `crates/swole` and `crates/cargo-swole`
+- [Prune legacy shims, Valgrind module names, and inline harness tests](https://github.com/kixel-ai/swole/pull/564) - touches `crates/swole` and `crates/cargo-swole`

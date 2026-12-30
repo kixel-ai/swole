@@ -69,12 +69,12 @@ fn refuses_recorded_counts_outside_exact_range() {
 #[test]
 fn harness_and_runner_reject_swole_measure_names() {
 	let heap = crate::heap::MEASURES.map(|(name, _)| name);
-	let events = crate::callgrind::EVENTS.map(|(_, name)| name);
+	let events = crate::profile::EVENTS.map(|(_, name)| name);
 	for name in RESERVED
 		.into_iter()
 		.chain(heap)
 		.chain(events)
-		.chain([crate::callgrind::ESTIMATED])
+		.chain([crate::profile::ESTIMATED])
 	{
 		assert!(
 			std::panic::catch_unwind(|| swole::Counter::new(name)).is_err(),

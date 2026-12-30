@@ -1349,9 +1349,8 @@ fn claim(seen: &mut BTreeMap<String, String>, name: &str, key: fn(&str) -> Strin
 	}
 }
 
-/// The name a benchmark is selected and paired by: on Windows, its file separated by `/`, as a
-/// harness older than Windows support does not, so a base it builds pairs with the head and
-/// `--benchmarks` names match on every host.
+/// The name a benchmark is selected and paired by, with Cargo's `src_path` and user-supplied
+/// Windows paths normalized to `/` on Windows.
 pub(crate) fn key(name: &str) -> String {
 	if cfg!(windows) { portable(name) } else { name.to_owned() }
 }

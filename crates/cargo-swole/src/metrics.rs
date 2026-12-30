@@ -701,7 +701,7 @@ pub fn table(counts: &Counts) -> String {
 			cells: format!(
 				"{} | {}",
 				cell(find(measures, "instructions", "instructions"), "instructions"),
-				cell(find(measures, crate::callgrind::ESTIMATED, "cycles"), "cycles")
+				cell(find(measures, crate::profile::ESTIMATED, "cycles"), "cycles")
 			),
 			rank: Rank::Held,
 			impact: 0.0,
@@ -1107,7 +1107,7 @@ mod tests {
 		let details = |ir: u64| {
 			vec![
 				Measure::new("instructions", ir as f64, "instructions"),
-				Measure::new(crate::callgrind::ESTIMATED, 3.0 * ir as f64, "cycles"),
+				Measure::new(crate::profile::ESTIMATED, 3.0 * ir as f64, "cycles"),
 				Measure::new("data reads", 1.0, "events"),
 			]
 		};
@@ -1202,7 +1202,7 @@ mod tests {
 		// Fewer instructions but more cycles: cycles rank, not instructions.
 		counts.details.insert(
 			"a".to_owned(),
-			vec![Measure::new(crate::callgrind::ESTIMATED, 1000.0, "cycles")],
+			vec![Measure::new(crate::profile::ESTIMATED, 1000.0, "cycles")],
 		);
 		// Cycles tie with d's: more instructions first.
 		counts.counts.insert("e".to_owned(), 31);

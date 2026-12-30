@@ -19,8 +19,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, find, group};
-use crate::callgrind::Function;
 use crate::perf::Sampler;
+use crate::profile::Function;
 use crate::sampling::Site;
 use crate::{Options, cargo, perf};
 
