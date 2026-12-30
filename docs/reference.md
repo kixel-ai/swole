@@ -1861,3 +1861,4 @@ Historical spikes and measurements that settled major design choices:
 - [native-inspect.md](native-inspect.md): Intel PEBS and AMD IBS op sampling and latency weighting for `swole inspect --native` (with fixture [amd-ibs-boundary.rs](amd-ibs-boundary.rs)).
 - [release-ledger.md](release-ledger.md): evaluation of release-range attribution and why a standalone ledger command was dropped.
 - [bench-execution-spike.md](bench-execution-spike.md): measured launch and counter experiments for native `bench`.
+- [sim-aarch64.md](sim-aarch64.md): same-ISA ARM64 translator measurements, Linux design, and Apple Silicon loader split.
