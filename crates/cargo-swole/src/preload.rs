@@ -7,11 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use crate::fingerprint::Fnv;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 const HEAP_THREADS: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/heap-threads.so")));
 #[cfg(target_os = "macos")]
 const HEAP_THREADS: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/heap-threads.dylib")));
-#[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(windows)]
 const HEAP_THREADS: Option<&[u8]> = None;
 
 fn digest(library: &[u8]) -> String {
@@ -38,10 +38,10 @@ pub fn test() -> Result<PathBuf, String> {
 
 /// Writes the library that counts threads alone into swole's cache.
 pub fn threads() -> Result<PathBuf, String> {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	return write("threads", include_bytes!(concat!(env!("OUT_DIR"), "/threads.so")));
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-	Err("swole's preload is built for x86_64 Linux alone, where it counts".to_owned())
+	#[cfg(not(target_os = "linux"))]
+	Err("swole's thread preload requires x86_64 or aarch64 Linux with glibc".to_owned())
 }
 
 /// Installs the allocation interposer where `bench` has one.

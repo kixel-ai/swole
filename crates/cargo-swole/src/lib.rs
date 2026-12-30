@@ -2219,7 +2219,7 @@ mod tests {
 		assert!(named("SystemRoot").is_empty());
 	}
 
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	pub(super) fn harness_job(command: Command) -> Job {
 		Job {
 			label: "fixture".to_owned(),

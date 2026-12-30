@@ -297,14 +297,14 @@ pub fn series<'a>(measures: &'a [Measure], fingerprint: &str) -> Vec<(String, &'
 		.collect()
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(all(test, target_os = "linux"))]
 mod test;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -341,7 +341,7 @@ mod tests {
 	/// Every run of a native pass launches the one copy made as the pass starts, so a relink of the
 	/// original mid-pass, as another `cargo` of a shared target directory can make, neither fails a
 	/// later run nor swaps what it measures.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn native_pass_runs_one_copy_of_an_executable_relinked_mid_pass() {
 		use std::os::unix::fs::PermissionsExt;

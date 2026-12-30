@@ -24,10 +24,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ widen `perf::COUNTS` to `aar
 - linux
 - aarch64
 
-## Required
-
-- [Enable bench heap allocation and thread-detection preloads on aarch64 Linux](/quest/m2/bench-aarch64-linux-preload.md) - provides `threads.so` on `aarch64-unknown-linux-gnu`, required for calling-thread counter passes
-
 ## Related
 
 - [Add permanent path/ASLR repeatability tests and aarch64 Linux CI](/quest/m2/repeatability-perturbation-and-aarch64-ci.md) - exercises `aarch64` Linux in `check.yml`

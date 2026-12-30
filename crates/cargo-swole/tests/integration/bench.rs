@@ -304,18 +304,12 @@ fn times_each_harness_benchmark() {
 		table.contains("| crates/swole/benches/fixture.rs::sized[2000] | throughput | "),
 		"{table}"
 	);
-	// Each one's allocations, on a host with the interposer: none in a loop alone, exactly, and a
-	// sample's beside another thread.
-	if cfg!(any(
-		all(target_os = "linux", target_arch = "x86_64"),
-		target_os = "macos"
-	)) {
-		assert_eq!(head("alone")["alloc_count"]["value"], 0);
-		assert_eq!(head("alone")["alloc_count"]["sampled"], false);
-		assert_eq!(head("alone")["retained_bytes"]["value"], 0);
-		for name in THREADED {
-			assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
-		}
+	// The loop alone allocates nothing. Threaded counts are sampled.
+	assert_eq!(head("alone")["alloc_count"]["value"], 0);
+	assert_eq!(head("alone")["alloc_count"]["sampled"], false);
+	assert_eq!(head("alone")["retained_bytes"]["value"], 0);
+	for name in THREADED {
+		assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
 	}
 	let host: Vec<&str> = report["host"]
 		.as_array()
@@ -323,10 +317,17 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|line| line.as_str().unwrap())
 		.collect();
-	// Thread tracking covers the timing pass even on hosts with no counters. The two
-	// spawned cases join their workers before the end of every call.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	{
+		// Setup owns 64 bytes. The call returns one vector holding two slices.
+		let fields = head("fields[64]");
+		assert_eq!(fields["setup_bytes"]["value"], 64);
+		assert_eq!(fields["alloc_count"]["value"], 1);
+		for measure in ["alloc_bytes", "peak_live_bytes", "retained_bytes"] {
+			assert_eq!(fields[measure]["value"], 2 * size_of::<&[u8]>(), "{measure}: {fields}");
+		}
+
+		// Even without counters, timing sees workers joined before the end of every call.
 		assert_eq!(row("alone")["threaded"], false);
 		for name in THREADED {
 			assert_eq!(row(name)["threaded"], true, "{name}: {}", row(name));
@@ -1010,24 +1011,19 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			assert!(keys.contains(&format!("{timing} ({fingerprint})")), "{keys:?}");
 			assert!(keys.contains(&format!("{counter} ({fingerprint})")), "{keys:?}");
 		}
-		if cfg!(any(
-			all(target_os = "linux", target_arch = "x86_64"),
-			target_os = "macos"
-		)) {
-			let keys = series(sample, &work);
-			for alloc in [
-				"alloc_bytes",
-				"alloc_count",
-				"peak_live_bytes",
-				"retained_bytes",
-				"setup_bytes",
-			] {
-				assert!(
-					keys.iter()
-						.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
-					"{keys:?}"
-				);
-			}
+		let keys = series(sample, &work);
+		for alloc in [
+			"alloc_bytes",
+			"alloc_count",
+			"peak_live_bytes",
+			"retained_bytes",
+			"setup_bytes",
+		] {
+			assert!(
+				keys.iter()
+					.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
+				"{keys:?}"
+			);
 		}
 		units.extend(alone["units"].as_object().unwrap().clone());
 	}

@@ -1,5 +1,6 @@
-//! The GNU x86_64 Linux preload for `bench`. The timing and counter passes both count threads and
-//! leave the host's clock and randomness alone. Only the allocation pass builds with `--cfg heap`.
+//! The `bench` preload for x86_64 and aarch64 Linux with glibc. Timing and counter passes
+//! count threads and leave the host's clock and randomness alone. Only the allocation pass
+//! builds with `--cfg heap`.
 
 #![no_std]
 

@@ -26,12 +26,11 @@ fn main() {
 	// Each library's output, entry point and extra rustc flags.
 	const TEST: (&str, &str, &[&str]) = ("test-preload.so", "preload_test.rs", &["--cfg=test_shim"]);
 	let builds: &[(&str, &str, &[&str])] = match target.as_str() {
-		"x86_64-unknown-linux-gnu" => &[
+		"x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => &[
 			TEST,
 			("threads.so", "preload_bench.rs", &[]),
 			("heap-threads.so", "preload_bench.rs", &["--cfg=heap"]),
 		],
-		"aarch64-unknown-linux-gnu" => &[TEST],
 		target if target.ends_with("-apple-darwin") => &[
 			("heap-threads.dylib", "interpose.rs", &[]),
 			("test-interpose.dylib", "test_interpose.rs", &[]),

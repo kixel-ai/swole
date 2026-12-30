@@ -16,8 +16,8 @@ tree:
   used and the basic perf counters the host's [capabilities](#capabilities) allow (only on x86_64 Linux).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
-privilege: `sim` in the same SwoleSim pass as its counts, and `bench` in a pass of its own, where
-swole has an allocation interposer (not on Windows or aarch64 Linux).
+privilege. `sim` counts them in the same SwoleSim pass as its instructions. `bench` uses a separate
+pass on x86_64 and aarch64 Linux with glibc and on macOS.
 
 Benchmarks are plain `#[bench]` functions written with [its harness](../crates/swole/README.md).
 
@@ -728,8 +728,8 @@ sample started or ended, which a worker the loader adds under load may be. A sam
 calls, so a thread started and joined within one goes unseen. When none was seen, thread coverage
 is unknown. Usage covers the whole sample, including steps and inputs built between calls.
 
-On GNU x86_64 Linux, `bench` always preloads `threads.so` into timed processes, even without perf
-counters. It detects workers started and joined within a sample so they can use all the
+On x86_64 and aarch64 Linux with glibc, `bench` always preloads `threads.so` into timed processes,
+even without perf counters. It detects workers started and joined within a sample so they can use all the
 [cores](#cores) available to the benchmark. The report records `threaded` as true or false
 even when only timing observed the threads. The preload leaves the host clock and randomness alone.
 
@@ -1130,8 +1130,8 @@ an allocation of its new size and a free of the old block.
   clock, as its times are. The interposer tracks every block it hands out from the start of the
   process, though not one the loader allocated before the interposer found the allocator. No
   other pass loads it, so its hooks' instructions are in no time or counter. On macOS, `bench`
-  inserts an interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux
-  and Windows, `bench` reports that allocation counts are unavailable.
+  inserts an interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On Windows,
+  `bench` reports that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](#thread-detection),
 counts exactly, the same on every run, but for one whose allocations follow an input the host

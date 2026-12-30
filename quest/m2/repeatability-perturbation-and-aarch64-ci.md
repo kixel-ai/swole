@@ -25,5 +25,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ turn `docs/sim-compare-workt
 
 ## Related
 
-- [Enable bench heap allocation and thread-detection preloads on aarch64 Linux](/quest/m2/bench-aarch64-linux-preload.md) - gains continuous CI coverage from `check.yml`'s new `ubuntu-24.04-arm` job
 - [Enable Linux hardware PMU counters in bench on aarch64 Linux](/quest/m2/bench-aarch64-linux-pmu.md) - gains continuous CI coverage on `ubuntu-24.04-arm`

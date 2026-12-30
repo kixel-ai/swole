@@ -113,9 +113,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let perf = native.host.perf.as_ref().ok();
 	// Even without counters, timing needs to see workers started and joined within a sample
 	// to decide which CPUs to run on. The thread preload needs no perf access.
-	let preload = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-		.then(crate::preload::threads)
-		.transpose()?;
+	let preload = cfg!(target_os = "linux").then(crate::preload::threads).transpose()?;
 	// Held until the base is timed, so no other compare checks out another commit under it.
 	let checkout = base.map(|base| Checkout::new(base, options)).transpose()?;
 	// Each side builds only the packages and targets of the Cargo args its revision has.
@@ -221,9 +219,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// needs no privilege, so they keep the host's clock and randomness as its times do.
 	let heap = crate::heap::library()?;
 	if heap.is_none() {
-		eprintln!(
-			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux and macOS alone"
-		);
+		eprintln!("swole: allocation counts are unavailable on Windows");
 	}
 	let work = work(Path::new("."))?;
 	let spawn = |job: &Job, cpus: Option<&[usize]>, dir: &Work| Process::spawn(job, cpus, preload.as_deref(), dir);
@@ -2400,7 +2396,7 @@ impl Process {
 		self.window.expect("Process::start requires a timing window")
 	}
 	/// Starts `job`'s target timing its benchmark, pinned to `cpus` when given, preloading `preload`
-	/// (threads-only) on GNU x86_64 Linux so short-lived workers spawned during timed
+	/// (threads-only) on Linux so short-lived workers spawned during timed
 	/// samples are detected, its output in `dir`, and waits until its benchmark is set up: a sample
 	/// of one call, which no time keeps, answers only after setup, so no kept sample's wall time
 	/// takes it in.
@@ -2716,7 +2712,7 @@ mod tests {
 		std::fs::remove_dir_all(root).unwrap();
 	}
 
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn counting_pass_must_repeat_the_timed_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();

@@ -25,4 +25,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan`): ✅ defer to `m3` so `bench.rs` 
 ## Required
 
 - [Fix bench clock-overhead probe and verdict edge cases](/quest/m2/bench-verdict-and-clock-probe-fixes.md) - lands pre-`v0.5.0` behavioral fixes in `bench.rs` before moving code into `bench/` submodules
-- [Enable bench heap allocation and thread-detection preloads on aarch64 Linux](/quest/m2/bench-aarch64-linux-preload.md) - edits `bench.rs` preload `cfg!` gates before `bench.rs` moves into submodules
