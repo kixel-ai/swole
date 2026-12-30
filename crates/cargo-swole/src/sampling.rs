@@ -325,31 +325,91 @@ impl Object {
 			..Found::default()
 		};
 		if let Ok(mut frames) = self.loader.find_frames(probe) {
-			let mut outermost = None;
-			while let Ok(Some(frame)) = frames.next() {
-				let location = frame.location.as_ref();
-				let line = location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
-				// A line table's row with no function around it, as assembly has, still says where it is.
-				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
-					found.line = found.line.or(line);
-					continue;
-				};
-				if !location.and_then(|location| location.file).is_some_and(standard) {
-					found.function = Some(demangle(&name));
-					found.line = line;
-					return found;
+			let mut list = Vec::new();
+			let completed = loop {
+				match frames.next() {
+					Ok(Some(frame)) => {
+						let location = frame.location.as_ref();
+						let line =
+							location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
+						let name = frame
+							.function
+							.as_ref()
+							.and_then(|name| name.raw_name().ok())
+							.map(std::borrow::Cow::into_owned);
+						list.push(Frame { name, line });
+					}
+					Ok(None) => break true,
+					Err(_) => break false,
 				}
-				outermost = Some((name.into_owned(), line));
-			}
-			if let Some((name, line)) = outermost {
-				found.function = Some(demangle(&name));
-				found.line = line;
+			};
+			let (function, line) = choose_frame(&list, completed, found.symbol.as_ref());
+			found.line = line;
+			if let Some(function) = function {
+				found.function = Some(function);
 				return found;
 			}
 		}
 		found.function = self.loader.find_symbol(probe).map(demangle);
 		found
 	}
+}
+
+/// One DWARF frame at a sampled address, from innermost inlined subroutine to outermost concrete
+/// subprogram, with its raw DWARF name (if any) and source location.
+struct Frame {
+	name: Option<String>,
+	line: Option<(String, u64)>,
+}
+
+/// Chooses the function name and source line from `frames` (innermost first) and the ELF `symbol`
+/// whose bytes hold the address: the innermost frame outside Rust's standard library, or the
+/// outermost when every frame is. When the chosen frame is the outermost concrete subprogram
+/// (`completed` and last in `frames`) and its DWARF name is not already a mangled linkage name—as
+/// under `-Cdebuginfo=line-tables-only`, which omits `DW_AT_linkage_name`—prefer the covering ELF
+/// symbol so non-inlined functions keep their full symbol path.
+fn choose_frame(
+	frames: &[Frame],
+	completed: bool,
+	symbol: Option<&(u64, u64, String)>,
+) -> (Option<String>, Option<(String, u64)>) {
+	let mut bare_line = None;
+	let mut picked = None;
+	let mut outermost = None;
+	for (index, frame) in frames.iter().enumerate() {
+		// A line table's row with no function around it, as assembly has, still says where it is.
+		let Some(name) = frame.name.as_deref() else {
+			bare_line = bare_line.or_else(|| frame.line.clone());
+			continue;
+		};
+		let is_std = frame.line.as_ref().is_some_and(|(file, _)| standard(file));
+		if !is_std && picked.is_none() {
+			picked = Some((index, name, frame.line.clone()));
+		}
+		outermost = Some((index, name, frame.line.clone()));
+	}
+	let Some((index, name, line)) = picked.or(outermost) else {
+		return (None, bare_line);
+	};
+	let is_outermost = completed && index + 1 == frames.len();
+	let function = if is_outermost {
+		outermost_name(name, symbol)
+	} else {
+		demangle(name)
+	};
+	(Some(function), line)
+}
+
+/// The name of an outermost (non-inlined) DWARF subprogram: its demangled linkage name when DWARF
+/// carries one, otherwise the covering ELF symbol's demangled name, else the bare DWARF name.
+fn outermost_name(raw_name: &str, symbol: Option<&(u64, u64, String)>) -> String {
+	if let Ok(demangled) = rustc_demangle::try_demangle(raw_name) {
+		return format!("{demangled:#}");
+	}
+	if let Some((_, _, symbol)) = symbol {
+		return symbol.clone();
+	}
+	demangle(raw_name)
 }
 
 /// Whether the source file `path` is Rust's standard library's, or a crate it vendors: as
@@ -579,6 +639,263 @@ pub(crate) mod tests {
 		];
 		expected.sort();
 		assert_eq!(found, expected);
+	}
+
+	#[test]
+	fn qualifies_outermost_frames_from_elf_symbols_when_dwarf_omits_linkage_names() {
+		let frame = |name: Option<&str>, file: Option<&str>, line: u64| Frame {
+			name: name.map(str::to_owned),
+			line: file.map(|file| (file.to_owned(), line)),
+		};
+		let symbol = (0x1000, 0x20, "cargo_swole::sampling::tests::marker".to_owned());
+
+		// Plain and generic `line-tables-only` DWARF names (including generics whose type arguments
+		// contain `::`) resolve through the covering ELF symbol when they are the outermost frame.
+		assert_eq!(
+			choose_frame(
+				&[frame(Some("marker"), Some("src/sampling.rs"), 552)],
+				true,
+				Some(&symbol)
+			),
+			(
+				Some("cargo_swole::sampling::tests::marker".to_owned()),
+				Some(("src/sampling.rs".to_owned(), 552))
+			)
+		);
+		let generic_symbol = (0x2000, 0x40, "<alloc::vec::Vec<cargo_swole::Measure>>::push".to_owned());
+		assert_eq!(
+			choose_frame(
+				&[frame(
+					Some("push<cargo_swole::Measure, alloc::alloc::Global>"),
+					Some("/rustc/hash/library/alloc/src/vec/mod.rs"),
+					100
+				)],
+				true,
+				Some(&generic_symbol)
+			),
+			(
+				Some("<alloc::vec::Vec<cargo_swole::Measure>>::push".to_owned()),
+				Some(("/rustc/hash/library/alloc/src/vec/mod.rs".to_owned(), 100))
+			)
+		);
+
+		// Skipping an inlined standard-library frame still reaches the outermost frame and upgrades it.
+		assert_eq!(
+			choose_frame(
+				&[
+					frame(
+						Some("wrapping_mul"),
+						Some("/rustc/hash/library/core/src/num/uint_macros.rs"),
+						2688
+					),
+					frame(Some("marker"), Some("src/sampling.rs"), 553),
+				],
+				true,
+				Some(&symbol)
+			),
+			(
+				Some("cargo_swole::sampling::tests::marker".to_owned()),
+				Some(("src/sampling.rs".to_owned(), 553))
+			)
+		);
+
+		// An inlined non-std frame keeps its own DWARF name rather than borrowing the outer symbol.
+		assert_eq!(
+			choose_frame(
+				&[
+					frame(Some("inner"), Some("src/app.rs"), 10),
+					frame(Some("outer"), Some("src/app.rs"), 20),
+				],
+				true,
+				Some(&(0x3000, 0x40, "app::outer".to_owned()))
+			),
+			(Some("inner".to_owned()), Some(("src/app.rs".to_owned(), 10)))
+		);
+
+		// A mangled DWARF linkage name wins over any ELF symbol alias at the same address.
+		assert_eq!(
+			choose_frame(
+				&[frame(
+					Some("_RNvNtNtCs8iOblmCiPww_11cargo_swole8sampling5tests6marker"),
+					Some("src/sampling.rs"),
+					552
+				)],
+				true,
+				Some(&(0x1000, 0x20, "some_other_alias".to_owned()))
+			),
+			(
+				Some("cargo_swole::sampling::tests::marker".to_owned()),
+				Some(("src/sampling.rs".to_owned(), 552))
+			)
+		);
+
+		// Incomplete iteration or a missing ELF symbol never misattributes a frame.
+		assert_eq!(
+			choose_frame(
+				&[frame(Some("inner"), Some("src/app.rs"), 10)],
+				false,
+				Some(&(0x3000, 0x40, "app::outer".to_owned()))
+			),
+			(Some("inner".to_owned()), Some(("src/app.rs".to_owned(), 10)))
+		);
+		assert_eq!(
+			choose_frame(&[frame(Some("static_helper"), Some("src/lib.c"), 7)], true, None),
+			(Some("static_helper".to_owned()), Some(("src/lib.c".to_owned(), 7)))
+		);
+		assert_eq!(
+			choose_frame(&[frame(None, Some("src/asm.S"), 12)], true, Some(&symbol)),
+			(None, Some(("src/asm.S".to_owned(), 12)))
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn locates_qualified_symbols_across_debuginfo_levels() {
+		struct Cleanup(std::path::PathBuf);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+		let dir = std::env::temp_dir().join(format!("swole-sampling-dwarf-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let _cleanup = Cleanup(dir.clone());
+		let src = dir.join("fixture.rs");
+		std::fs::write(
+			&src,
+			r#"mod nested {
+	#[inline(always)]
+	pub fn inlined_helper(n: u64) -> u64 {
+		std::hint::black_box(n ^ 0x55)
+	}
+
+	#[inline(never)]
+	pub fn rust_marker(n: u64) -> u64 {
+		std::hint::black_box(n).wrapping_mul(3)
+	}
+
+	#[inline(never)]
+	pub fn generic_marker<T: Copy>(x: T) -> T {
+		std::hint::black_box(x)
+	}
+
+	#[inline(never)]
+	pub fn caller_of_inlined(n: u64) -> u64 {
+		inlined_helper(n)
+	}
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn c_marker(n: u64) -> u64 {
+	std::hint::black_box(n).wrapping_add(1)
+}
+
+fn main() {
+	let a = nested::rust_marker(std::hint::black_box(1));
+	let b = nested::generic_marker::<u64>(a);
+	let c = nested::caller_of_inlined(b);
+	let d = c_marker(c);
+	std::hint::black_box(d);
+}
+"#,
+		)
+		.unwrap();
+
+		let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+		let file_range = |object: &Object, wanted: &str| -> (u64, u64) {
+			let &(vaddr, size, _) = object
+				.symbols
+				.iter()
+				.find(|(_, _, name)| demangle(name) == wanted)
+				.unwrap_or_else(|| panic!("missing symbol {wanted}"));
+			let &(seg_off, seg_size, seg_vaddr) = object
+				.segments
+				.iter()
+				.find(|&&(_, seg_size, seg_vaddr)| (seg_vaddr..seg_vaddr + seg_size).contains(&vaddr))
+				.unwrap_or_else(|| panic!("no segment covers {wanted} at {vaddr:#x}"));
+			assert!(vaddr + size <= seg_vaddr + seg_size);
+			(vaddr - seg_vaddr + seg_off, size)
+		};
+
+		for level in ["0", "line-tables-only", "limited"] {
+			let bin = dir.join(format!("fixture-{level}"));
+			let out = std::process::Command::new(&rustc)
+				.args([
+					"--edition=2024",
+					"--crate-name=fixture",
+					"-Copt-level=0",
+					"-Cstrip=none",
+					&format!("-Cdebuginfo={level}"),
+				])
+				.arg(&src)
+				.arg("-o")
+				.arg(&bin)
+				.output()
+				.unwrap();
+			assert!(
+				out.status.success(),
+				"rustc -Cdebuginfo={level} failed:\n{}",
+				String::from_utf8_lossy(&out.stderr)
+			);
+			let object = Object::load(bin.to_str().unwrap()).unwrap();
+
+			for wanted in [
+				"fixture::nested::rust_marker",
+				"fixture::nested::generic_marker::<u64>",
+				"c_marker",
+			] {
+				let (offset, size) = file_range(&object, wanted);
+				let mut saw_line = false;
+				for delta in (0..size).step_by(4) {
+					let found = object.locate(offset + delta);
+					assert_eq!(
+						found.function.as_deref(),
+						Some(wanted),
+						"debuginfo={level}, symbol={wanted}, delta={delta}: {found:?}"
+					);
+					if let Some((file, _)) = &found.line {
+						assert!(file.ends_with("fixture.rs"), "{found:?}");
+						saw_line = true;
+					}
+				}
+				// Also verify an unaligned interior byte (such as `ip + 1`).
+				let interior = object.locate(offset + 1);
+				assert_eq!(
+					interior.function.as_deref(),
+					Some(wanted),
+					"debuginfo={level}, symbol={wanted}, delta=1: {interior:?}"
+				);
+				assert_eq!(saw_line, level != "0", "debuginfo={level}, symbol={wanted}");
+			}
+
+			// Inside `caller_of_inlined`, the inlined user helper must not be overwritten with the
+			// caller's ELF symbol, while the caller's own instructions keep their qualified symbol.
+			let (caller_off, caller_size) = file_range(&object, "fixture::nested::caller_of_inlined");
+			let names: Vec<String> = (0..caller_size)
+				.filter_map(|delta| object.locate(caller_off + delta).function)
+				.collect();
+			assert!(
+				names.iter().any(|name| name == "fixture::nested::caller_of_inlined"),
+				"debuginfo={level}: {names:?}"
+			);
+			match level {
+				"0" => assert!(
+					names.iter().all(|name| name == "fixture::nested::caller_of_inlined"),
+					"debuginfo={level}: {names:?}"
+				),
+				"line-tables-only" => assert!(
+					names.iter().any(|name| name == "inlined_helper"),
+					"debuginfo={level}: {names:?}"
+				),
+				"limited" => assert!(
+					names.iter().any(|name| name == "fixture::nested::inlined_helper"),
+					"debuginfo={level}: {names:?}"
+				),
+				_ => unreachable!(),
+			}
+		}
 	}
 }
 
