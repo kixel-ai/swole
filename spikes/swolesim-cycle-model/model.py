@@ -36,7 +36,7 @@ class Core:
                     continue
                 if any(finish[dep] is None or finish[dep] > now for dep in uop.deps):
                     continue
-                port = next((p for p in uop.ports if used.get(p, -1) <= now), None)
+                port = next((p for p in uop.ports if used.get(p, -1) < now), None)
                 if port is None:
                     continue
                 used[port] = now
