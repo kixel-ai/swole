@@ -10,7 +10,7 @@ macro_rules! require {
 /// An operation whose host inputs can only be observed outside the measurement.
 macro_rules! setup_only {
     ($d:expr, $($message:tt)*) => {
-        if $d.mode != 0 {
+        if $d.mode != 0 && !$d.warming {
             $d.refuse(format_args!($($message)*), $crate::SETUP)
         }
     };

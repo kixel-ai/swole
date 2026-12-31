@@ -50,6 +50,8 @@ pub struct Dbt {
 	pub jit: Jit,
 	pub mem: Mem,
 	pub sim: Sim,
+	/// SPIKE: replaying an uncounted call.
+	pub warming: bool,
 	pub syms: Symbolizer,
 	pub heap: super::heap::Heap,
 	pub observe: Observations,
@@ -172,6 +174,7 @@ impl Dbt {
 			jit: Jit::new(writable),
 			mem: Mem::default(),
 			sim: Sim::new(),
+			warming: false,
 			syms: Symbolizer::default(),
 			heap: Default::default(),
 			observe: Observations::default(),
@@ -488,7 +491,7 @@ impl Dbt {
 		}
 			if let Err((end, pc, message)) =
 				self.observe
-					.accesses(trace, &self.jit.events, &self.jit.infos, self.mode == 1)
+					.accesses(trace, &self.jit.events, &self.jit.infos, self.mode == 1 && !self.warming)
 			{
 				// Later blocks in the buffer can already have returned from the offending call.
 				self.sim.process(&trace[..end], &self.jit.events, &self.jit.infos);
@@ -1245,6 +1248,9 @@ fn unlink_indirect(s: &State, target: u64) {
 	}
 }
 
+/// SPIKE: whether the harness's uncounted call warms the model, `SWOLE_SPIKE_MODEL=warm` at build time.
+const WARM: bool = option_env!("SWOLE_SPIKE_MODEL").is_some();
+
 const CT: u64 = ((b'C' as u64) << 24) | ((b'T' as u64) << 16);
 
 fn client(d: &mut Dbt, s: &mut State, next: u64) {
@@ -1284,6 +1290,12 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 				entry: args[1],
 			});
 			unlink_indirect(s, args[1]);
+		}
+		0x5357_0006 if WARM => {
+			d.drain(s);
+			d.unwind();
+			d.mode = usize::from(args[1] == 1);
+			d.warming = args[1] == 1;
 		}
 		x if d.benchmark.is_some() && (x == CT + 1 || x == CT + 4 || x == CT + 5) => {
 			panic!("Callgrind request would change a SWOLE_BENCH_FN count");

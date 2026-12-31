@@ -342,7 +342,15 @@ fn run() -> Result<(), String> {
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
 		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
 		if watched {
-			time_sample(&name, sampler.as_mut(), 1)?;
+			// SPIKE: replay the uncounted calls through the simulator's caches, predictor, and core.
+			let calls = std::env::var("SWOLE_SPIKE_WARM").map_or(1, |calls| calls.parse().expect("a call count"));
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			client::request(client::SWOLE_WARM, 1);
+			for _ in 0..calls {
+				time_sample(&name, sampler.as_mut(), 1)?;
+			}
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			client::request(client::SWOLE_WARM, 0);
 		}
 		recorded::reset();
 		sampler.count(&meter, entry).map_err(|err| format!("{name}: {err}"))?;
@@ -1760,6 +1768,7 @@ mod client {
 	const BASE: usize = ((b'C' as usize) << 24) | ((b'T' as usize) << 16);
 	pub const DUMP_STATS_AT: usize = BASE + 3;
 	pub const SWOLE_BENCH_FN: usize = 0x5357_0005;
+	pub const SWOLE_WARM: usize = 0x5357_0006;
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub const SWOLE_SETUP: usize = 0x5357_0001;
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]

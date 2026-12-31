@@ -57,3 +57,20 @@ fn dependencies_and_width_bound_the_core() {
 	// aesenc xmm0, xmm1.
 	near(cycles(&[0x66, 0x0f, 0x38, 0xdc, 0xc1], 0), 4.0);
 }
+
+/// Compares this table with another one: `SWOLE_SPIKE_LATENCIES` names a file of "aa bb ..." lines.
+#[test]
+fn prints_latencies() {
+	let Ok(path) = std::env::var("SWOLE_SPIKE_LATENCIES") else { return };
+	let mut factory = InstructionInfoFactory::new();
+	for line in std::fs::read_to_string(path).unwrap().lines() {
+		let bytes: Vec<u8> = line
+			.split(',')
+			.map(|b| u8::from_str_radix(b.trim_start_matches("0x"), 16).unwrap())
+			.collect();
+		let i = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE).decode();
+		let op = describe(&i, factory.info(&i), None);
+		let load = if op.load { L1_LATENCY + if op.vector { VECTOR_LOAD } else { 0 } } else { 0 };
+		println!("LAT {} {:?} {} {}", u64::from(op.latency) + load, op.port, op.busy, op.uops);
+	}
+}
