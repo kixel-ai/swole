@@ -133,7 +133,7 @@ then apply the one-line edit. You can also run `swole bench` on Linux to check t
 | `swole sim [<base>]` | exact simulated instruction and cycle counts, for merge gates | x86_64 Linux |
 | `swole bench [<base>]` | paired wall-clock timing, with basic hardware counters on x86_64 or aarch64 Linux with glibc when available, for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
-| `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
+| `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AMX | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole list` | sorted benchmark names, one per line | Linux, macOS, Windows |
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | Linux, macOS, Windows |
 | `swole skill` | the [agent skill](https://github.com/kixel-ai/swole/blob/main/skills/swole/SKILL.md), which teaches a coding agent all of this | Linux, macOS, Windows |
