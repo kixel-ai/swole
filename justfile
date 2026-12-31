@@ -37,7 +37,7 @@ _lint-preloads:
     }
     case "$(rustc -vV | awk '/^host:/ {print $2}')" in
         x86_64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;
-        aarch64-unknown-linux-gnu) lint --cfg test_shim preload_test.rs ;;
+        aarch64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;
         *-apple-darwin) lint interpose.rs; lint test_interpose.rs ;;
     esac
 

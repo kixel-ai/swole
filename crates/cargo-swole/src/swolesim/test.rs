@@ -31,6 +31,30 @@ fn every_hidden_feature_is_named() {
 }
 
 #[test]
+fn avx512f_without_bw_hides_dependent_features() {
+	let f = 1 << 16;
+	let bw = 1 << 30;
+	let kept = ::swolesim::pin_cpuid(
+		7,
+		0,
+		[
+			0,
+			f | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 31),
+			(1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14),
+			(1 << 2) | (1 << 3) | (1 << 8) | (1 << 23),
+		],
+	);
+	assert_eq!(
+		kept[1] & (f | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 31)),
+		0
+	);
+	assert_eq!(kept[2], 0);
+	assert_eq!(kept[3], 0);
+	let kept_with_bw = ::swolesim::pin_cpuid(7, 0, [0, f | bw, 0, 0]);
+	assert_eq!(kept_with_bw[1] & (f | bw), f | bw);
+}
+
+#[test]
 fn mbx_worker_reserves_one_cpu() {
 	let command = worker_command(Path::new("/bin/swole"), Some(Path::new("/bin/mbx")));
 	let args: Vec<_> = command

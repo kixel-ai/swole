@@ -892,7 +892,7 @@ fn snapshot_suffix(start: u64) -> Vec<u8> {
 		let rip = start + bytes.len() as u64;
 		bytes.extend(store_vector_rip(vector, SHARED + SNAPSHOT_VECTORS + vector as u64 * 32, rip));
 	}
-	if std::arch::is_x86_feature_detected!("avx512f") {
+	if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
 		for mask in 1..=7 {
 			bytes.extend(encode_at(
 				Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1 + mask - 1).unwrap(),
@@ -1985,8 +1985,8 @@ fn avx2_gather_and_masked_memory_families_match_native() {
 
 #[test]
 fn avx512_masked_gather_scatter_family_matches_native() {
-	if !std::arch::is_x86_feature_detected!("avx512f") {
-		eprintln!("swole oracle: skipping AVX-512 family, host lacks avx512f");
+	if !(std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw")) {
+		eprintln!("swole oracle: skipping AVX-512 family, host lacks avx512f or avx512bw");
 		return;
 	}
 	let corpus_seed = seed().wrapping_add(0x5000);

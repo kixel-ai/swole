@@ -1,4 +1,4 @@
-use iced_x86::Encoder;
+use iced_x86::{Decoder, DecoderOptions, Encoder};
 
 use super::*;
 
@@ -24,7 +24,14 @@ fn try_plan_without_avx512(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
 	assert!(!i.is_invalid());
 	let mut info = InstructionInfoFactory::new();
-	plan_with_avx512(&i, info.info(&i), false)
+	plan_with_features(&i, info.info(&i), false, false)
+}
+
+fn try_plan_with_avx512f_without_bw(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
+	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
+	assert!(!i.is_invalid());
+	let mut info = InstructionInfoFactory::new();
+	plan_with_features(&i, info.info(&i), true, false)
 }
 
 fn kinds(plan: &[Planned]) -> Vec<Kind> {
@@ -141,8 +148,82 @@ fn evex_planning_refuses_without_avx512f() {
 	.unwrap();
 	assert!(matches!(
 		try_plan_without_avx512(&e.take_buffer()),
-		Err("AVX-512 requires a host with AVX-512F")
+		Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
 	));
+}
+
+#[test]
+fn avx512f_without_bw_refuses_before_emitting_kmovq() {
+	let mut e = Encoder::new(64);
+	e.encode(
+		&Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+			Register::ZMM0,
+			MemoryOperand::with_base(Register::RAX),
+		)
+		.unwrap(),
+		0x1000,
+	)
+	.unwrap();
+	assert!(matches!(
+		try_plan_with_avx512f_without_bw(&e.take_buffer()),
+		Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
+	));
+}
+
+#[test]
+fn kmovq_refuses_without_avx512bw() {
+	for instruction in [
+		Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1).unwrap(),
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		Instruction::with2(
+			Code::VEX_Kmovq_kr_km64,
+			Register::K1,
+			MemoryOperand::with_base(Register::RAX),
+		)
+		.unwrap(),
+		Instruction::with2(
+			Code::VEX_Kmovq_m64_kr,
+			MemoryOperand::with_base(Register::RAX),
+			Register::K1,
+		)
+		.unwrap(),
+	] {
+		let mut e = Encoder::new(64);
+		e.encode(&instruction, 0x1000).unwrap();
+		assert!(matches!(
+			try_plan_with_avx512f_without_bw(&e.take_buffer()),
+			Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
+		));
+	}
+}
+
+#[test]
+fn record_vector_sources_are_unmasked_and_leave_k1_untouched() {
+	let mut e = Emit {
+		entries: 0,
+		buf: Vec::new(),
+		base: 0x1000,
+	};
+	e.record(&[
+		Src::Vector(Register::ZMM0),
+		Src::Vector(Register::YMM16),
+		Src::Vector(Register::XMM16),
+	]);
+	let mut decoder = Decoder::with_ip(64, &e.buf, e.base, DecoderOptions::NONE);
+	let mut evex = 0;
+	while decoder.can_decode() {
+		let i = decoder.decode();
+		if i.encoding() == EncodingKind::EVEX {
+			evex += 1;
+			assert_eq!(i.op_mask(), Register::None, "{i:?}");
+			assert!(!i.zeroing_masking(), "{i:?}");
+			let mut info = InstructionInfoFactory::new();
+			assert!(!info.info(&i).used_registers().iter().any(|r| r.register().is_k()), "{i:?}");
+		}
+		assert!(!matches!(i.code(), Code::VEX_Kmovq_r64_kr | Code::VEX_Kmovq_kr_r64), "{i:?}");
+	}
+	assert_eq!(evex, 3);
 }
 
 #[test]
@@ -198,7 +279,7 @@ fn masked_loads_and_stores_record_their_mask() {
 
 #[test]
 fn untraceable_vector_accesses_fail() {
-	if !std::arch::is_x86_feature_detected!("avx512f") {
+	if !(std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw")) {
 		return;
 	}
 	let mut i = Instruction::with2(
@@ -410,7 +491,7 @@ fn untraceable_vector_accesses_fail() {
 
 #[test]
 fn evex_masked_memory_records_k_masks_and_zmm_lanes() {
-	if !std::arch::is_x86_feature_detected!("avx512f") {
+	if !(std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw")) {
 		return;
 	}
 	let mut load = Instruction::with2(

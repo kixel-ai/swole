@@ -4919,6 +4919,25 @@ fn avx512() {
 	masked_load(&[0; 64]);
 }
 
+#[inline(never)]
+fn evex_non_elementwise(data: &[u8; 16]) {
+	// SAFETY: the source and destination registers are scratch, and the memory operand is in bounds.
+	unsafe {
+		std::arch::asm!(
+			"vinserti32x4 zmm0 {{k1}}, zmm1, [rdi], 2",
+			in("rdi") data,
+			out("zmm0") _,
+			out("zmm1") _,
+			options(nostack, readonly),
+		);
+	}
+}
+
+#[swole::bench]
+fn evex_refusal() {
+	evex_non_elementwise(&[0; 16]);
+}
+
 #[swole::bench]
 fn spawn() -> u64 {
 	std::thread::spawn(|| 1).join().unwrap()
@@ -5564,10 +5583,15 @@ fn main() { swole::main(); }
 		"gather_three",
 		"gather_none",
 	];
-	if std::is_x86_feature_detected!("avx512f") {
+	if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
 		passing.push("avx512");
 	}
 	let first = ok(&passing, true, "abc", false, "first");
+	if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+		let (err, benchmarks) = run_many(&["evex_refusal"], true, "abc", false, "evex-refusal");
+		assert!(benchmarks.is_none(), "unexpectedly accepted EVEX refusal: {err}");
+		assert!(err.contains("EVEX masked non-elementwise memory form"), "{err}");
+	}
 	let (static_stderr, static_rows) = run_many(&["leaf[42]", "recursive[4]"], true, "abc", false, "static-zygote");
 	assert!(static_rows.is_some(), "{static_stderr}");
 	assert!(!static_stderr.contains("swole: zygote served"), "{static_stderr}");
@@ -6676,7 +6700,11 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		std::arch::is_x86_feature_detected!("rdrand"),
 		"{hidden:?}"
 	);
-	assert!(!hidden.contains(&"avx512f"), "{hidden:?}");
+	assert_eq!(
+		hidden.contains(&"avx512f"),
+		std::arch::is_x86_feature_detected!("avx512f") && !std::arch::is_x86_feature_detected!("avx512bw"),
+		"{hidden:?}"
+	);
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
 		stderr.contains("SwoleSim hides this host's CPU features"),

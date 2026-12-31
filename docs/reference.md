@@ -580,7 +580,8 @@ the store change with each system generation.
 ## CPU features SwoleSim hides
 
 SwoleSim's guest CPUID is the host's with features hidden: RDRAND and RDSEED, whose randomness
-it [pins](#randomness-and-the-clock) through `getrandom` instead, and AVX10, AMX, and APX,
+it [pins](#randomness-and-the-clock) through `getrandom` instead, AVX-512F and its dependent
+features when AVX-512BW is unavailable, and AVX10, AMX, and APX,
 which remain unavailable to the guest. A `sim` run names
 the host's features it hides on stderr as it starts, as `swole doctor`'s `sim_cpu_features`
 check does, and code that picks a path by one, such as a tile-accelerated kernel, counts its

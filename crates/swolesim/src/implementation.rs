@@ -59,8 +59,8 @@ pub const BACKEND: &str = "SwoleSim v6";
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP, per-lane gather, and EVEX masks v3";
 #[doc(hidden)]
-pub const POLICY: &str = "host CPUID with pinned topology and random features, AVX10, AMX and APX \
-	 hidden, cache leaves synthesized from the simulated caches v4";
+pub const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512F without AVX-512BW, \
+	AVX10, AMX and APX hidden, cache leaves synthesized from the simulated caches v5";
 
 /// Variables libc and its loader consume directly, including before the first getenv hook.
 pub(crate) fn loader_variable(name: &[u8]) -> bool {
@@ -104,6 +104,10 @@ const CORE_LEAVES: &[u32] = &[
 
 /// AMX-BF16, AMX-TILE and AMX-INT8.
 const AMX_7_0_EDX: u32 = 1 << 22 | 1 << 24 | 1 << 25;
+/// AVX-512 features in CPUID leaf 7, subleaf 0.
+const AVX512_7_0_EBX: u32 = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 30 | 1 << 31;
+const AVX512_7_0_ECX: u32 = 1 << 1 | 1 << 6 | 1 << 11 | 1 << 12 | 1 << 14;
+const AVX512_7_0_EDX: u32 = 1 << 2 | 1 << 3 | 1 << 8 | 1 << 23;
 /// AMX-FP16.
 const HIDDEN_7_1_EAX: u32 = 1 << 21;
 /// AMX-COMPLEX, AVX10 and APX_F.
@@ -187,6 +191,14 @@ pub fn pin_cpuid(leaf: u32, sub: u32, [mut eax, mut ebx, mut ecx, mut edx]: [u32
 		}
 		7 if sub == 0 => {
 			ebx &= !(1 << 18); // RDSEED
+			// SwoleSim's mask trace uses KMOVQ, which requires AVX-512BW on the
+			// host. Hide AVX-512F with it when BW is absent so guest code cannot
+			// enter a translation path the host cannot execute.
+			if ebx & (1 << 16) != 0 && ebx & (1 << 30) == 0 {
+				ebx &= !AVX512_7_0_EBX;
+				ecx &= !AVX512_7_0_ECX;
+				edx &= !AVX512_7_0_EDX;
+			}
 			edx &= !AMX_7_0_EDX;
 		}
 		7 if sub == 1 => {

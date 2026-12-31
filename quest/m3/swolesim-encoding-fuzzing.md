@@ -23,10 +23,6 @@ Implementation steps:
    - Replace reliance on tiny hand-encoded opcode tables by synthesizing randomized safe instruction sequences via `iced_x86::Encoder` spanning all 16 GPRs, high-8 registers, `XMM`/`YMM` (and `ZMM`/`K1`–`K7` on AVX-512 hosts), ModRM/SIB addressing modes, RIP-relative loads/stores, and conditional/indirect control flow, comparing native vs `Dbt` architectural state and `Ir`.
 4. **Verification:** Run `just ci` in `nix develop` on x86_64 Linux (plus an extended `SWOLESIM_FUZZ_ITERS` soak run recorded in the PR validation notes).
 
-## Related
-
-- [pre-release-avx512-and-hygiene-fixes](/quest/m2/pre-release-avx512-and-hygiene-fixes.md) - fixes the `K1` and AVX-512BW `KMOVQ` translator bugs this fuzzer guards against regressing
-
 ## Hosts
 
 - linux

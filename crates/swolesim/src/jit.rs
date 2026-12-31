@@ -256,20 +256,6 @@ impl Emit {
 	fn record(&mut self, srcs: &[Src]) {
 		self.store(slot::S0 + 1, state::reg::RAX);
 		self.load(state::reg::RAX, slot::TRACE_PTR);
-		let uses_k1 = srcs
-			.iter()
-			.any(|src| matches!(src, Src::Vector(r) if r.size() >= 64 || r.number() >= 16));
-		if uses_k1 {
-			// EVEX extraction encodings use an implicit {k1}{z}. Preserve the guest mask
-			// while making those stores unconditional. Keep the effective address in
-			// S0+5 because rcx is also the temporary used by kmovq.
-			self.store(slot::S0 + 5, state::reg::RCX);
-			self.ins(Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RCX, Register::K1).unwrap());
-			self.store(slot::S0 + 4, state::reg::RCX);
-			self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, u64::MAX).unwrap());
-			self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
-			self.load(state::reg::RCX, slot::S0 + 5);
-		}
 		let mut at = 0;
 		let mut rcx_clobbered = false;
 		for &src in srcs {
@@ -281,13 +267,7 @@ impl Emit {
 					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
 				}
 				Src::Mask(r) => {
-					if uses_k1 && r == Register::K1 {
-						// K1 is temporarily all ones for the implicit-mask extraction stores.
-						// The saved guest value is the one that belongs in the trace.
-						self.load(state::reg::RCX, slot::S0 + 4);
-					} else {
-						self.ins(Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RCX, r).unwrap());
-					}
+					self.ins(Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RCX, r).unwrap());
 					rcx_clobbered = true;
 					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
 				}
@@ -310,16 +290,7 @@ impl Emit {
 						(64, _) => Instruction::with2(Code::EVEX_Vmovdqu64_zmmm512_k1z_zmm, to, r),
 						_ => unreachable!("non-vector source {r:?}"),
 					};
-					if r.size() >= 64 || r.number() >= 16 {
-						self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, u64::MAX).unwrap());
-						self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
-					}
 					self.ins(store.unwrap());
-					if r.size() >= 64 || r.number() >= 16 {
-						self.load(state::reg::RCX, slot::S0 + 4);
-						self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
-						rcx_clobbered = true;
-					}
 					at += r.size() as i64 - 8;
 				}
 			}
@@ -546,12 +517,22 @@ fn evex_masked(i: &Instruction, rw: Rw) -> Result<Kind, &'static str> {
 /// What `i` records for its memory accesses, failing on any form whose addresses it cannot
 /// trace exactly.
 fn plan(i: &Instruction, info: &InstructionInfo) -> Result<Vec<Planned>, &'static str> {
-	plan_with_avx512(i, info, std::is_x86_feature_detected!("avx512f"))
+	plan_with_features(
+		i,
+		info,
+		std::is_x86_feature_detected!("avx512f"),
+		std::is_x86_feature_detected!("avx512bw"),
+	)
 }
 
-fn plan_with_avx512(i: &Instruction, info: &InstructionInfo, avx512: bool) -> Result<Vec<Planned>, &'static str> {
-	if i.encoding() == EncodingKind::EVEX && !avx512 {
-		return Err("AVX-512 requires a host with AVX-512F");
+fn plan_with_features(
+	i: &Instruction,
+	info: &InstructionInfo,
+	avx512f: bool,
+	avx512bw: bool,
+) -> Result<Vec<Planned>, &'static str> {
+	if (i.encoding() == EncodingKind::EVEX && !(avx512f && avx512bw)) || (i.mnemonic() == Mnemonic::Kmovq && !avx512bw) {
+		return Err("AVX-512 requires a host with AVX-512F and AVX-512BW");
 	}
 	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
 	let byte = |n: usize| u8::try_from(n).unwrap();
