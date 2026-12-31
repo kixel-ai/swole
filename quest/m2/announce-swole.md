@@ -24,6 +24,8 @@ Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-anno
 
 Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
+Decided 2026-12-31 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on [pre-release-avx512-and-hygiene-fixes](/quest/m2/pre-release-avx512-and-hygiene-fixes.md) before publishing `swolesim` and `v0.5.0` (rejected: leaving `v0.5.0` and announcement unblocked; dropping).
+
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
 in moq (`kuic`, `kuic-sock`, `kio`, `moq-uring`, `moq-relay`), rind (`rustls.rs`),
@@ -43,6 +45,10 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
+
+## Required
+
+- [pre-release-avx512-and-hygiene-fixes](/quest/m2/pre-release-avx512-and-hygiene-fixes.md) - fix `#571` AVX-512 JIT bugs, `#563` aarch64 preload lints/`refusals.rs` pruning, and `#570` `bench` test layout before publishing `v0.5.0` and announcing
 
 ## Waiting
 
