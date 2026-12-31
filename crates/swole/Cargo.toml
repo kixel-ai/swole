@@ -40,6 +40,10 @@ name = "hardware"
 harness = false
 name = "shapes"
 
+[[bench]]
+harness = false
+name = "cycle_spike"
+
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
