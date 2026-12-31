@@ -70,7 +70,7 @@ def workloads(count: int = 4096) -> dict[str, list[Uop]]:
         "add_ilp": ilp_add(count),
         "div_chain": chain("div", count, 14, ("div",)),
         "pointer_chase": chain("load", count, 4, ("load",)),
-        "avx2": chain("vadd", count, 1, ("vec0", "vec1")),
+        "avx2": chain("vadd", count // 8, 1, ("vec0", "vec1")),
     }
 
 
