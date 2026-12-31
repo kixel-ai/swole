@@ -96,7 +96,7 @@ impl Opened<'_> {
 	fn current(&self, expected: &str) -> bool {
 		// A descriptor link, or one into the process's own `/proc` entry, resolves elsewhere in
 		// swole's process, so only the file it reached can be checked.
-		let path = if self.descriptor() || process_entry(self.resolved) {
+		let path = if self.descriptor() || process_entry(self.requested) {
 			self.resolved
 		} else if self.requested.canonicalize().ok().as_deref() != Some(self.resolved) {
 			return false;
@@ -445,7 +445,7 @@ impl Trace {
 			{
 				continue;
 			}
-			let mut line = format!("{} {} {}", entry.call, entry.errno, path.display());
+			let mut line = format!("{} {} {}", entry.call, entry.errno, path_text(&path));
 			if let Detail::Target(target) = &entry.detail {
 				// A relative target is relative to its link's directory. Targets under the build
 				// or the Nix store move with the checkout or each system generation.

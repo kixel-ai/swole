@@ -115,6 +115,8 @@ pub struct Sampling {
 pub enum Unsampled {
 	/// A permission or setting the host can grant, with the syscall's error.
 	Denied(String),
+	/// The sampling ring exceeded Linux's per-user locked-memory budget.
+	Mlock(String),
 	/// The hardware, the kernel, or the platform lacks it.
 	Unsupported(String),
 }
@@ -125,6 +127,10 @@ impl Unsampled {
 			Self::Denied(err) => format!(
 				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
 				 ({err})",
+				Sampling::NAME
+			),
+			Self::Mlock(err) => format!(
+				"sampling {} needs a larger kernel.perf_event_mlock_kb budget for its ring buffers ({err})",
 				Sampling::NAME
 			),
 			Self::Unsupported(why) => why,
@@ -197,8 +203,17 @@ impl Sampling {
 		let fd = self.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-		crate::sampling::Ring::map(fd).map_err(Unsampled::Unsupported)?;
+		crate::sampling::Ring::map(fd).map_err(Self::ring_error)?;
 		Ok(self)
+	}
+
+	#[cfg(target_os = "linux")]
+	fn ring_error(error: String) -> Unsampled {
+		if error.starts_with("EPERM:") {
+			Unsampled::Mlock(error)
+		} else {
+			Unsampled::Unsupported(error)
+		}
 	}
 
 	/// The PMU `inspect --native` samples on, and the precise sampling it takes, probed alone: what

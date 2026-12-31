@@ -186,9 +186,9 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	checks.push(tmp());
 	checks.extend(test()?);
 	if json {
-		println!("{:#}", document(Some(&exe), &checks));
+		crate::print_json(&document(Some(&exe), &checks))?;
 	} else {
-		print!("{}", text(&exe, &checks));
+		crate::write_stdout(&text(&exe, &checks))?;
 	}
 	Ok(())
 }
@@ -346,6 +346,15 @@ fn sampling(host: &perf::Host, exe: &Executable, found: Result<perf::Sampler, pe
 		Err(denied @ perf::Unsampled::Denied(_)) if !grants(host, 0) => {
 			check.found(State::Denied, denied.why()).fix(privilege(host, exe, 0))
 		}
+		Err(perf::Unsampled::Mlock(err)) => check
+			.found(
+				State::Denied,
+				format!(
+					"sampling {} could not lock its ring buffers ({err})",
+					perf::Sampling::NAME
+				),
+			)
+			.fix(["sudo sysctl kernel.perf_event_mlock_kb=1024".to_owned()]),
 		// No setting left to lower, so whatever refused it, such as a container's seccomp or an LSM,
 		// is the host's to say.
 		Err(perf::Unsampled::Denied(err)) => check.found(
@@ -373,16 +382,23 @@ const LINUX: bool = cfg!(target_os = "linux");
 fn sim_cpu_features() -> Check {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	{
-		let simulated = match crate::swolesim::cpu() {
+		let cpu = match crate::sim_cpu() {
 			Ok(cpu) => cpu,
 			Err(err) => {
 				return Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Indeterminate, err);
 			}
 		};
-		hidden(&crate::fingerprint::hidden_cpu_features(
-			&crate::fingerprint::cpu(),
-			&simulated,
-		))
+		let simulated = match crate::perf::with_affinity(&[cpu], || {
+			let simulated = crate::swolesim::cpu()?;
+			let host = crate::fingerprint::cpu();
+			Ok(crate::fingerprint::hidden_cpu_features(&host, &simulated))
+		}) {
+			Ok(features) => features,
+			Err(err) => {
+				return Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Indeterminate, err);
+			}
+		};
+		hidden(&simulated)
 	}
 	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 	Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Unsupported, crate::SIM_HOST)
@@ -696,6 +712,22 @@ mod tests {
 				"{sampled:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn mlock_denial_is_denied_with_an_mlock_fix() {
+		let swole = exe("/usr/bin/swole");
+		let sampled = sampling(
+			&host(Some(0), false, "paranoid 0"),
+			&swole,
+			Err(perf::Unsampled::Mlock("EPERM: mlock limit".to_owned())),
+		);
+		assert_eq!(sampled.state, State::Denied, "{sampled:?}");
+		assert!(sampled.detail.contains("ring buffers"), "{sampled:?}");
+		assert!(
+			sampled.fix.iter().any(|fix| fix.contains("kernel.perf_event_mlock_kb")),
+			"{sampled:?}"
+		);
 	}
 
 	#[test]

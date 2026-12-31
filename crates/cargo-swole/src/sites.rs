@@ -105,17 +105,36 @@ pub fn sites(stacks: &Stacks, own: &BTreeSet<String>) -> Sites {
 /// the first caller in one of the `own` crates, else the first outside the allocator, glibc, and
 /// Rust's standard library, else the first outside glibc.
 fn site(stack: &[Frame], own: &BTreeSet<String>) -> Site {
+	let unknown = || Site {
+		function: "???".to_owned(),
+		calling: "???".to_owned(),
+	};
+	if stack.is_empty() {
+		return unknown();
+	}
+	if stack.len() == 1 {
+		return Site {
+			function: "???".to_owned(),
+			calling: stack[0].name.clone(),
+		};
+	}
 	let site = |i: usize| Site {
 		function: stack[i].name.clone(),
-		calling: stack[i - 1].name.clone(),
+		calling: i
+			.checked_sub(1)
+			.map_or_else(|| "???".to_owned(), |caller| stack[caller].name.clone()),
 	};
 	// A global allocator's own code, between Rust's allocation shim and glibc, is the allocator's.
-	let start = stack
-		.iter()
-		.rposition(|frame| shim(&frame.name))
-		.map_or(1, |shim| shim + 1)
-		.min(stack.len() - 1)
-		.max(1);
+	let start = if stack.len() <= 1 {
+		0
+	} else {
+		stack
+			.iter()
+			.rposition(|frame| shim(&frame.name))
+			.map_or(1, |shim| shim + 1)
+			.min(stack.len() - 1)
+			.max(1)
+	};
 	let first = |pick: &dyn Fn(&Frame, &[&str]) -> bool| {
 		(start..stack.len()).find(|&i| {
 			let frame = &stack[i];
@@ -305,6 +324,25 @@ mod tests {
 				},
 				5
 			)]
+		);
+	}
+
+	#[test]
+	fn keeps_short_allocation_stacks_honest() {
+		let own = BTreeSet::new();
+		assert_eq!(
+			site(&[], &own),
+			Site {
+				function: "???".into(),
+				calling: "???".into()
+			}
+		);
+		assert_eq!(
+			site(&[Frame::new("malloc", "libc.so.6")], &own),
+			Site {
+				function: "???".into(),
+				calling: "malloc".into()
+			}
 		);
 	}
 }

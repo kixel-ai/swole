@@ -10,6 +10,7 @@ use iced_x86::{
 };
 
 use super::{Insn, Names, Normal};
+use crate::sampling::{SymbolIndex, symbol_index};
 
 /// Name PLT entries by the slot each jumps through. Before the jump, a CET stub can have
 /// endbr64 and mold can load the relocation index into r11d.
@@ -30,9 +31,29 @@ pub(super) fn plt(bytes: &[u8], start: u64, names: &mut Names) {
 	}
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Table {
+	entries: Rc<Vec<(u64, u64, Rc<str>)>>,
+	index: SymbolIndex,
+}
+
+impl Table {
+	pub(super) fn new(names: &Rc<Names>) -> Self {
+		let entries: Vec<_> = names
+			.iter()
+			.map(|(&start, &(size, ref name))| (start, size, name.clone()))
+			.collect();
+		let intervals: Vec<_> = entries.iter().map(|&(start, size, _)| (start, size)).collect();
+		Self {
+			entries: Rc::new(entries),
+			index: symbol_index(&intervals),
+		}
+	}
+}
+
 #[derive(Clone)]
 struct Symbols {
-	names: Rc<Names>,
+	table: Rc<Table>,
 	function: Range<u64>,
 }
 
@@ -48,14 +69,24 @@ impl Symbols {
 		} else {
 			branch(instruction).filter(|target| !self.function.contains(target))?
 		};
-		let (&start, (size, name)) = self.names.range(..=address).next_back()?;
-		(address == start || address - start < *size).then_some((start, name))
+		self.table
+			.index
+			.lookup(address)
+			.and_then(|index| self.table.entries.get(index))
+			.map(|&(start, _, ref name)| (start, name))
 	}
 
 	/// iced compares instructions independently of IP and length. Also ignore relocation and
 	/// short vs near branch encoding, keeping the referenced symbol and all other operands.
 	fn normal(&self, mut instruction: Instruction) -> Normal {
-		let symbol = self.resolve(&instruction).map(|(_, name)| name.clone());
+		let symbol = self.resolve(&instruction).map(|(start, name)| {
+			let offset = if instruction.is_ip_rel_memory_operand() {
+				instruction.ip_rel_memory_address().saturating_sub(start)
+			} else {
+				0
+			};
+			(name.clone(), offset)
+		});
 		if branch(&instruction).is_some() {
 			instruction.set_near_branch64(0);
 			instruction.as_near_branch();
@@ -86,12 +117,17 @@ impl SymbolResolver for Symbols {
 	}
 }
 
+#[cfg(test)]
 pub(super) fn decode(bytes: &[u8], start: u64, names: &Rc<Names>) -> Result<Vec<Insn>, String> {
+	decode_with_table(bytes, start, &Rc::new(Table::new(names)))
+}
+
+pub(super) fn decode_with_table(bytes: &[u8], start: u64, table: &Rc<Table>) -> Result<Vec<Insn>, String> {
 	let end = start
 		.checked_add(bytes.len() as u64)
 		.ok_or("function address overflow")?;
 	let symbols = Symbols {
-		names: names.clone(),
+		table: table.clone(),
 		function: start..end,
 	};
 	let mut formatter = GasFormatter::with_options(Some(Box::new(symbols.clone())), None);

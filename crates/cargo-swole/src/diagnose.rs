@@ -144,7 +144,7 @@ pub fn kernel_share(samples: impl IntoIterator<Item = (u64, u64)>) -> Option<Mea
 	let share = |user: f64, system: f64| 100.0 * system / (user + system);
 	let (mut user, mut system) = (0.0, 0.0);
 	let (mut least, mut most) = (f64::INFINITY, 0.0f64);
-	for (user_ns, system_ns) in samples.into_iter().filter(|&(user, system)| user + system > 0) {
+	for (user_ns, system_ns) in samples.into_iter().filter(|&(user, system)| user > 0 || system > 0) {
 		let (u, s) = (user_ns as f64, system_ns as f64);
 		(user, system) = (user + u, system + s);
 		(least, most) = (least.min(share(u, s)), most.max(share(u, s)));

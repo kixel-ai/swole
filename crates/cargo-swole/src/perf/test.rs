@@ -43,6 +43,26 @@ fn probe_fits_the_same_group_beside_a_flexible_cpu_event() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn classifies_ring_mlock_permission_as_denied() {
+	assert!(matches!(
+		Sampling::ring_error("EPERM: mlock limit".into()),
+		Unsampled::Mlock(_)
+	));
+	assert!(matches!(
+		Sampling::ring_error("cannot map".into()),
+		Unsampled::Unsupported(_)
+	));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explains_ring_mlock_denial_separately_from_perf_permissions() {
+	let why = Unsampled::Mlock("EPERM: mlock limit".into()).why();
+	assert!(why.contains("kernel.perf_event_mlock_kb"), "{why}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn says_why_precise_cycles_cannot_be_sampled() {
 	let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
 	// A host that lets a user sample only their own processes, and no CPU whole.

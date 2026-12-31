@@ -268,6 +268,30 @@ fn scope_takes_priority_over_resizing_and_only_changes_for_paired_benchmarks() {
 }
 
 #[test]
+fn reports_a_base_fingerprint_and_host_when_rustflags_differ() {
+	let counter = Counter {
+		probe: Box::new(crate::Fingerprint::fixture()),
+		fingerprint: "head-fingerprint".into(),
+		host: "head-host\nhead-input".into(),
+	};
+	let mut base = Counts::none(&counter);
+	base.fingerprint = "base-fingerprint".into();
+	base.host = "base-host\nbase-input".into();
+	let head = Counts::none(&counter);
+	let Report(document) = report(&head, Some(&base), &counter, Some("abc"));
+	assert_eq!(document["base"], "abc");
+	assert_eq!(document["base_fingerprint"], "base-fingerprint");
+	assert_eq!(document["base_host"], json!(["base-host", "base-input"]));
+}
+
+#[test]
+fn marks_an_unchanged_paired_rate_as_held() {
+	let paired = Paired::rate(1.0, 0.99, 1.01);
+	assert!(paired.held);
+	assert!(!Paired::rate(1.0, 0.97, 1.01).held);
+}
+
+#[test]
 fn a_single_native_counter_reading_is_not_an_exact_point() {
 	let side = |value, spread| {
 		BTreeMap::from([(

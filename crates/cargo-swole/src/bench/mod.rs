@@ -522,36 +522,34 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		findings(&times, head_details)
 	};
 	if !options.json {
-		print!("{}", crate::fingerprint_line(&head_host));
+		let mut output = crate::fingerprint_line(&head_host);
 		let environment_changed = base_host != head_host;
 		let (rendered, order) = table(&times, paired, &details, environment_changed);
-		print!("{rendered}");
+		output.push_str(&rendered);
 		if paired {
-			print!("{}", unresolved_note(&times, clock));
+			output.push_str(&unresolved_note(&times, clock));
 		} else {
-			print!("{}", short_per_call_note(&times, clock));
+			output.push_str(&short_per_call_note(&times, clock));
 		}
 		if !every.is_empty() {
 			let names: Vec<&str> = every.iter().map(String::as_str).collect();
-			println!(
+			output.push_str(&format!(
 				"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
-			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.",
+				 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.\n",
 				names.join(", "),
 				metrics::SAMPLED
-			);
+			));
 		}
 		let pick = metrics::Pick::new(order, options.all_details, paired);
-		print!(
-			"{}",
-			metrics::details(
-				crate::Mode::Bench,
-				paired.then_some(base_details),
-				head_details,
-				&changes,
-				&pick
-			)
-		);
-		print!("{}", crate::diagnose::table(&findings, options.all_details));
+		output.push_str(&metrics::details(
+			crate::Mode::Bench,
+			paired.then_some(base_details),
+			head_details,
+			&changes,
+			&pick,
+		));
+		output.push_str(&crate::diagnose::table(&findings, options.all_details));
+		crate::write_stdout(&output)?;
 	}
 	if let (Some(out), Some(file)) = (&options.out, output) {
 		file.write(out)?;
@@ -638,7 +636,7 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		pairs.push((used.user_ns, used.system_ns));
 		windows = windows.zip(sample.window).map(|(mut windows, window)| {
-			windows.push((used.user_ns + used.system_ns, window.as_nanos()));
+			windows.push((used.user_ns.saturating_add(used.system_ns), window.as_nanos()));
 			windows
 		});
 	}
@@ -942,6 +940,13 @@ pub(crate) fn inspect<T>(
 ) -> Result<T, String> {
 	let cpus = [cpu];
 	let mut process = Process::spawn(job, Some(&cpus), Some(preload), &dir.job("time"))?;
+	if process.window().is_own() {
+		process.finish()?;
+		return Err(format!(
+			"{} times itself, so its samples could hold work its time leaves out: swole inspect --native samples only what swole's clock brackets",
+			job.label
+		));
+	}
 	let Single { time, .. } = time_one(&mut process)?;
 	process.finish()?;
 	let how = Profiling {

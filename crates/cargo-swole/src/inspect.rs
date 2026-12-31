@@ -215,6 +215,26 @@ fn pick(jobs: Vec<Job>, name: Name, tree: &Path) -> Result<Job, String> {
 	}
 }
 
+fn partial_vanished<'a>(
+	runnable: impl Iterator<Item = &'a str>,
+	skipped: &'a BTreeSet<String>,
+	query: Name<'a>,
+) -> Option<Vec<&'a str>> {
+	let matches = |name: &str| match query {
+		Name::Whole(query) => name == query,
+		Name::Part(query) => name.contains(query),
+	};
+	if runnable.into_iter().any(matches) {
+		return None;
+	}
+	let vanished: Vec<&str> = skipped
+		.iter()
+		.map(String::as_str)
+		.filter(|name| matches(name))
+		.collect();
+	(!vanished.is_empty()).then_some(vanished)
+}
+
 /// Everything one side's profile gives.
 struct Side {
 	tree: Tree,
@@ -271,7 +291,20 @@ fn measure(
 	if skipped.contains(whole) {
 		return Err(crate::vanished(&[whole], &crate::hidden_cpu_features()?));
 	}
-	let job = find(&found, query, &dir)?;
+	let job = match find(&found, query, &dir) {
+		Ok(job) => job,
+		Err(error) => {
+			let runnable = found
+				.jobs()
+				.into_iter()
+				.filter_map(|job| job.expect)
+				.collect::<Vec<_>>();
+			let Some(vanished) = partial_vanished(runnable.iter().map(String::as_str), &skipped, query) else {
+				return Err(error);
+			};
+			return Err(crate::vanished(&vanished, &crate::hidden_cpu_features()?));
+		}
+	};
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
@@ -447,7 +480,11 @@ type Names = BTreeMap<u64, (u64, Rc<str>)>;
 struct Elf {
 	/// Each sized function symbol's address and size, by address.
 	symbols: Vec<(u64, u64)>,
+	index: crate::sampling::SymbolIndex,
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 	names: Rc<Names>,
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	table: Rc<disasm::Table>,
 	/// The report measures `.text`, but a hot function can live in any executable section.
 	text_size: u64,
 	code: BTreeMap<u64, Vec<u8>>,
@@ -471,6 +508,7 @@ impl Elf {
 			.map(|symbol| (symbol.address(), symbol.size()))
 			.collect();
 		symbols.sort();
+		let index = crate::sampling::symbol_index(&symbols);
 		// The symbol map also covers data and, in a stripped library, dynamic symbols.
 		let mut names: Names = file
 			.symbol_map()
@@ -508,9 +546,15 @@ impl Elf {
 			}
 			code.insert(section.address(), bytes.to_vec());
 		}
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		let table = Rc::new(disasm::Table::new(&Rc::new(names.clone())));
 		Ok(Self {
 			symbols,
+			index,
+			#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 			names: Rc::new(names),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			table,
 			text_size,
 			code,
 		})
@@ -525,6 +569,11 @@ impl Elf {
 			.and_then(|(&address, bytes)| bytes.as_slice().read_bytes_at(start - address, size).ok())
 			.filter(|bytes| !bytes.is_empty())
 			.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		{
+			disasm::decode_with_table(bytes, start, &self.table)
+		}
+		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 		decode(bytes, start, &self.names)
 	}
 
@@ -550,9 +599,11 @@ impl Elf {
 
 	/// The symbol whose bytes hold `address`: its address and size.
 	fn symbol(&self, address: u64) -> Option<(u64, u64)> {
-		let i = self.symbols.partition_point(|&(start, _)| start <= address);
-		let &(start, size) = self.symbols.get(i.checked_sub(1)?)?;
-		(address - start < size).then_some((start, size))
+		if self.index.is_empty() && !self.symbols.is_empty() {
+			let index = crate::sampling::symbol_index(&self.symbols);
+			return crate::sampling::symbol(&self.symbols, &index, address).map(|&(start, size)| (start, size));
+		}
+		crate::sampling::symbol(&self.symbols, &self.index, address).map(|&(start, size)| (start, size))
 	}
 }
 
@@ -1119,9 +1170,6 @@ fn source_table(out: &mut String, lines: &[Source], comparing: bool) {
 	}
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use disasm::decode;
-
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn decode(_: &[u8], _: u64, _: &Rc<Names>) -> Result<Vec<Insn>, String> {
 	Err("swole inspect needs x86_64 Linux".to_owned())
@@ -1139,7 +1187,7 @@ struct Insn {
 struct Normal {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	instruction: iced_x86::Instruction,
-	symbol: Option<Rc<str>>,
+	symbol: Option<(Rc<str>, u64)>,
 }
 
 /// The instruction a branch within the function lands on, by its index in `insns`.
@@ -1402,6 +1450,19 @@ mod tests {
 		// Past the last byte of `b`, and before every symbol.
 		assert_eq!(elf.symbol(0x130), None);
 		assert_eq!(elf.symbol(0xff), None);
+	}
+
+	#[test]
+	fn partial_inspect_uses_vanished_diagnostics_only_without_a_runnable_match() {
+		let skipped = BTreeSet::from(["crate::sum".to_owned()]);
+		assert_eq!(
+			partial_vanished(["crate::sum"].into_iter(), &skipped, Name::Part("sum")),
+			None
+		);
+		assert_eq!(
+			partial_vanished([].into_iter(), &skipped, Name::Part("sum")),
+			Some(vec!["crate::sum"])
+		);
 	}
 
 	#[test]

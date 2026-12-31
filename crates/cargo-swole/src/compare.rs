@@ -182,7 +182,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	comparable(&before, &after)?;
 	if !options.json {
 		let (rendered, order) = table(&before, &after);
-		print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
+		let mut output = format!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
 		let mut caveats = Counts::none(&counter);
 		caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
 		let mut changed = Vec::new();
@@ -198,12 +198,12 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 				caveats.self_timed.insert(name.clone());
 			}
 		}
-		print!("{}", crate::caveats(&caveats));
+		output.push_str(&crate::caveats(&caveats));
 		if !changed.is_empty() {
-			println!(
-				"\nScope changed for {}. Only the self-timed side counts the whole call including setup and teardown.",
+			output.push_str(&format!(
+				"\nScope changed for {}. Only the self-timed side counts the whole call including setup and teardown.\n",
 				changed.join(", ")
-			);
+			));
 		}
 
 		let pick = metrics::Pick::new(order, options.all_details, true);
@@ -232,12 +232,16 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 				.collect();
 			paired.insert(name.clone(), rows);
 		}
-		print!(
-			"{}",
-			metrics::details(crate::Mode::Sim, Some(&base_shown), &head_shown, &paired, &pick)
-		);
-		print!("{}", crate::attribution::table(&before, &after, &attribution_names));
-		print!("{}", crate::attribution::sites(&before, &after, &attribution_names));
+		output.push_str(&metrics::details(
+			crate::Mode::Sim,
+			Some(&base_shown),
+			&head_shown,
+			&paired,
+			&pick,
+		));
+		output.push_str(&crate::attribution::table(&before, &after, &attribution_names));
+		output.push_str(&crate::attribution::sites(&before, &after, &attribution_names));
+		crate::write_stdout(&output)?;
 	}
 	options.write_report(|| metrics::report(&after, Some(&before), &counter, Some(&sha)))
 }

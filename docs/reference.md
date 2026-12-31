@@ -101,8 +101,9 @@ it, byte for byte, and takes no arguments.
 `sim`, `bench`, and `list` take either repeatable `--filter <pattern>`
 or `--benchmarks <file>`. A filter selects **every** name containing its literal, case-sensitive
 pattern. Multiple filters select their union. The file selects exact names, one per line, ignoring
-blank lines and surrounding whitespace. Use `--benchmarks -` to read that list once from stdin.
-If you repeat `--benchmarks`, the last list selects the benchmarks.
+blank lines and surrounding whitespace. An empty benchmark file is refused. Use `--benchmarks -`
+to read that list once from stdin. Repeating `--benchmarks -` is refused because stdin can be read
+only once. Repeating a file path uses the last list.
 
 ```sh
 swole list --filter benches/encode.rs:: --filter=decode
@@ -1618,7 +1619,7 @@ built on both sides, under `executable_blake3.base` and `executable_blake3.head`
 rule out a difference in those files. Libraries and runtime inputs can still differ. The digests
 are diagnostic only and never affect a verdict.
 
-In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
+In a paired `sim` or `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 A `sim` or `bench` report holds the host checks the run depends on under

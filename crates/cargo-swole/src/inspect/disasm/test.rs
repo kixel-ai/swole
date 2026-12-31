@@ -49,6 +49,7 @@ fn aligns_a_branch_by_its_landing_even_when_it_grows() {
 
 #[test]
 fn compares_calls_and_rip_relative_memory_by_symbol() {
+	let names = Rc::new([(0x1000, (16, Rc::from("a::grow"))), (0x2000, (32, Rc::from("data")))].into());
 	let listing = |start, callee: &str, data: &str| {
 		let names = Rc::new([(0x1000, (16, Rc::from(callee))), (0x2000, (32, Rc::from(data)))].into());
 		let mut bytes = Vec::new();
@@ -72,6 +73,15 @@ fn compares_calls_and_rip_relative_memory_by_symbol() {
 		settle(lcs(&a, &b), &a, &b),
 		[Step::Same(0, 0), Step::Same(1, 1), Step::Same(2, 2)]
 	);
+	let shifted_data = {
+		let start = 0x100u64;
+		let target = 0x2008u64;
+		let displacement = (target as i64 - (start + 7) as i64) as i32;
+		let mut bytes = vec![0x48, 0x8b, 0x05];
+		bytes.extend(displacement.to_le_bytes());
+		decode(&bytes, start, &names).unwrap()
+	};
+	assert_ne!(a[1].normal, shifted_data[0].normal);
 	let other = listing(0x100, "b::sort", "other");
 	for (before, after) in a.iter().zip(other) {
 		assert_ne!(before.normal, after.normal);
@@ -112,10 +122,11 @@ fn tells_imports_apart_in_a_custom_code_section() {
 	}
 	std::hint::black_box(swole_inspect_calls as *const ());
 	let elf = Elf::load(&std::env::current_exe().unwrap()).unwrap();
-	let (&start, &(size, _)) = elf
-		.names
+	let &(start, size, _) = elf
+		.table
+		.entries
 		.iter()
-		.find(|(_, (_, name))| &**name == "swole_inspect_calls")
+		.find(|(_, _, name)| &**name == "swole_inspect_calls")
 		.unwrap();
 	let calls = elf.decode(start, size).unwrap();
 	assert_eq!(calls[0].text, "call getpid@plt");

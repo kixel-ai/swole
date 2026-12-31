@@ -9,10 +9,101 @@
 //! around exactly what its clock brackets, so setup, steps, and inputs built between calls stay out
 //! of a profile as they stay out of a time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::perf::Sampler;
 use crate::profile::{Function, object};
+
+/// The address and size of an ELF symbol entry.
+pub(crate) trait SymbolInterval {
+	fn interval(&self) -> (u64, u64);
+}
+
+impl SymbolInterval for (u64, u64) {
+	fn interval(&self) -> (u64, u64) {
+		*self
+	}
+}
+
+impl<T> SymbolInterval for (u64, u64, T) {
+	fn interval(&self) -> (u64, u64) {
+		(self.0, self.1)
+	}
+}
+
+/// A disjoint address index, preferring the innermost symbol when ELF intervals overlap.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SymbolIndex {
+	segments: Vec<(u64, u64, usize)>,
+	points: BTreeMap<u64, (u64, usize)>,
+}
+
+impl SymbolIndex {
+	pub(crate) fn is_empty(&self) -> bool {
+		self.segments.is_empty() && self.points.is_empty()
+	}
+
+	pub(crate) fn lookup(&self, address: u64) -> Option<usize> {
+		let i = self.segments.partition_point(|&(start, _, _)| start <= address);
+		let segment = i
+			.checked_sub(1)
+			.and_then(|i| self.segments.get(i))
+			.filter(|&&(_, end, _)| address < end);
+		match (segment, self.points.get(&address)) {
+			(Some(&(start, _, _)), Some(&(point_start, point))) if point_start > start => Some(point),
+			(Some(&(_, _, index)), _) => Some(index),
+			(None, Some(&(_, point))) => Some(point),
+			(None, None) => None,
+		}
+	}
+}
+
+pub(crate) fn symbol_index<T: SymbolInterval>(symbols: &[T]) -> SymbolIndex {
+	let mut events: BTreeMap<u64, Vec<(bool, usize)>> = BTreeMap::new();
+	let mut points = BTreeMap::new();
+	for (index, symbol) in symbols.iter().enumerate() {
+		let (start, size) = symbol.interval();
+		let Some(end) = start.checked_add(size).filter(|&end| end > start) else {
+			if size == 0 {
+				points.insert(start, (start, index));
+			}
+			continue;
+		};
+		events.entry(start).or_default().push((true, index));
+		events.entry(end).or_default().push((false, index));
+	}
+	let mut active = BTreeSet::new();
+	let mut segments = Vec::new();
+	let mut events = events.into_iter().peekable();
+	while let Some((start, changes)) = events.next() {
+		for &(added, index) in &changes {
+			if !added {
+				active.remove(&(symbols[index].interval().0, index));
+			}
+		}
+		for &(added, index) in &changes {
+			if added {
+				active.insert((symbols[index].interval().0, index));
+			}
+		}
+		let Some(&(end, _)) = events.peek() else { break };
+		if let Some(&(_, index)) = active.iter().next_back() {
+			if segments
+				.last()
+				.is_some_and(|&(_, prior_end, prior)| prior == index && prior_end == start)
+			{
+				segments.last_mut().expect("segment exists").1 = end;
+			} else {
+				segments.push((start, end, index));
+			}
+		}
+	}
+	SymbolIndex { segments, points }
+}
+
+pub(crate) fn symbol<'a, T>(symbols: &'a [T], index: &SymbolIndex, address: u64) -> Option<&'a T> {
+	index.lookup(address).and_then(|index| symbols.get(index))
+}
 
 /// What a profile's ring buffers held: user and kernel sample totals, and what was missed.
 #[derive(Debug)]
@@ -119,7 +210,9 @@ impl Samples {
 		if self.kernel > 0 {
 			sites.push(Site::bare(function(KERNEL, "kernel"), self.kernel));
 		}
-		for (&ip, &weight) in &self.user {
+		let mut user: Vec<_> = self.user.iter().collect();
+		user.sort_unstable_by_key(|&(ip, _)| *ip);
+		for (&ip, &weight) in user {
 			let Some(mapping) = mapped(&mappings, ip) else {
 				sites.push(Site::bare(function("[unmapped]", ""), weight));
 				continue;
@@ -264,6 +357,7 @@ pub(crate) struct Object {
 	/// Each function symbol's address, size, and name, by address: the symbol table's, or without
 	/// one, the dynamic symbols'.
 	symbols: Vec<(u64, u64, String)>,
+	index: SymbolIndex,
 }
 
 impl Object {
@@ -289,10 +383,12 @@ impl Object {
 			.filter_map(|symbol| Some((symbol.address(), symbol.size(), symbol.name().ok()?.to_owned())))
 			.collect();
 		symbols.sort();
+		let index = symbol_index(&symbols);
 		Some(Self {
 			loader: addr2line::Loader::new(path).ok()?,
 			segments,
 			symbols,
+			index,
 		})
 	}
 
@@ -313,12 +409,8 @@ impl Object {
 		let Some(probe) = self.address(offset) else {
 			return Found::default();
 		};
-		let i = self.symbols.partition_point(|&(address, _, _)| address <= probe);
-		let symbol_entry = i
-			.checked_sub(1)
-			.map(|i| &self.symbols[i])
-			.filter(|&&(address, size, _)| probe < address + size);
-		let symbol = symbol_entry.map(|(address, size, name)| (*address, *size, demangle(name)));
+		let symbol_entry = symbol(&self.symbols, &self.index, probe);
+		let symbol = symbol_entry.map(|&(address, size, ref name)| (address, size, demangle(name)));
 		let enclosing = symbol_entry
 			.map(|(_, _, name)| name.as_str())
 			.or_else(|| self.loader.find_symbol(probe));
@@ -574,6 +666,15 @@ pub(crate) mod tests {
 		assert!(!standard("/home/me/repo/benches/spin.rs"));
 	}
 
+	#[test]
+	fn resolves_nested_symbols_after_the_inner_one_ends() {
+		let symbols = [(0x100, 0x40, "outer"), (0x120, 0x10, "inner")];
+		let index = symbol_index(&symbols);
+		assert_eq!(symbol(&symbols, &index, 0x124), Some(&symbols[1]));
+		assert_eq!(symbol(&symbols, &index, 0x134), Some(&symbols[0]));
+		assert_eq!(symbol(&symbols, &index, u64::MAX), None);
+	}
+
 	#[cfg(target_os = "linux")]
 	#[inline(never)]
 	fn marker(n: u64) -> u64 {
@@ -798,6 +899,7 @@ mod linux {
 			let mut fds = Vec::with_capacity(count);
 			let mut control = vec![0u64; space(CHUNK) / 8];
 			while fds.len() < count {
+				control.fill(0);
 				let mut byte = 0u8;
 				let mut iov = IoVec {
 					base: (&raw mut byte).cast(),
@@ -830,15 +932,9 @@ mod linux {
 				if message.flags & MSG_CTRUNC != 0 {
 					return Err("the benchmark handed over more perf events than asked".to_owned());
 				}
-				let buffer = control.as_ptr().cast::<u8>();
-				// SAFETY: the kernel wrote one header of this kind and its descriptors, as sent.
-				let header = unsafe { buffer.cast::<CmsgHdr>().read() };
-				if message.controllen < HEADER || header.level != SOL_SOCKET || header.kind != SCM_RIGHTS {
-					return Err("the benchmark handed over no perf events".to_owned());
-				}
-				for i in 0..(header.len - HEADER) / 4 {
+				let received = received_fds(&control, message.controllen, count - fds.len())?;
+				for fd in received {
 					// SAFETY: as above; each is a new descriptor, which nothing else owns.
-					let fd = unsafe { buffer.add(HEADER + 4 * i).cast::<i32>().read_unaligned() };
 					// SAFETY: the received descriptor is owned by this process and is transferred exactly once.
 					fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
 				}
@@ -1071,7 +1167,8 @@ mod linux {
 		fn map_pages(fd: OwnedFd, pages: usize) -> Result<Self, String> {
 			// SAFETY: asks the page size alone.
 			let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
-			let len = (1 + pages) * page;
+			let len = (1usize.checked_add(pages).and_then(|pages| pages.checked_mul(page)))
+				.ok_or("sampling ring buffer size overflows")?;
 			// SAFETY: maps the event's buffer, shared, read and written as the kernel's protocol
 			// says; unmapped on drop.
 			let base = unsafe {
@@ -1085,8 +1182,10 @@ mod linux {
 				)
 			};
 			if base == MAP_FAILED {
+				let error = std::io::Error::last_os_error();
+				let prefix = if error.raw_os_error() == Some(1) { "EPERM: " } else { "" };
 				return Err(format!(
-					"cannot map a {} KiB ring buffer for samples: {}, as past what the kernel lets a user lock \
+					"{prefix}cannot map a {} KiB ring buffer for samples: {}, as past what the kernel lets a user lock \
 					 (kernel.perf_event_mlock_kb)",
 					len / 1024,
 					std::io::Error::last_os_error()
@@ -1106,6 +1205,11 @@ mod linux {
 			} else {
 				(offset, size)
 			};
+			if let Err(error) = validate_ring(offset, size, len) {
+				// SAFETY: the mapping was made above, with this length.
+				unsafe { munmap(base.cast(), len) };
+				return Err(error);
+			}
 			Ok(Self {
 				fd,
 				base,
@@ -1157,16 +1261,20 @@ mod linux {
 		) -> Result<bool, String> {
 			let head = self.word(DATA_HEAD).load(Ordering::Acquire);
 			let mut tail = self.word(DATA_TAIL).load(Ordering::Relaxed);
+			let room = self
+				.size
+				.checked_sub(most)
+				.ok_or_else(|| format!("a perf ring buffer is smaller than its {most}-byte record"))?;
 			// Without room for another record, the kernel dropped what came next, and says so only
 			// in a record it writes once there is room again, which may never come. It keeps a
 			// byte of the ring free, so a record fits only in less than the rest.
-			let filled = head - tail >= (self.size - most) as u64;
+			let filled = head.saturating_sub(tail) >= room as u64;
 			while tail < head {
 				let header = self.copy(tail, 8);
 				let kind = u32::from_ne_bytes(header[0..4].try_into().expect("4 bytes"));
 				let misc = u16::from_ne_bytes(header[4..6].try_into().expect("2 bytes"));
 				let size = u16::from_ne_bytes(header[6..8].try_into().expect("2 bytes")) as u64;
-				if size < 8 || tail + size > head {
+				if size < 8 || size as usize > self.size || tail.checked_add(size).is_none_or(|end| end > head) {
 					return Err(format!(
 						"a perf ring buffer holds a record of {size} bytes, which no kernel writes"
 					));
@@ -1180,9 +1288,11 @@ mod linux {
 
 		/// `len` bytes of data from `at`, which may wrap around the data's end.
 		fn copy(&self, at: u64, len: usize) -> Vec<u8> {
+			debug_assert!(self.size > 0);
+			let start = (at % self.size as u64) as usize;
 			(0..len)
 				.map(|i| {
-					let index = self.offset + (at as usize + i) % self.size;
+					let index = self.offset + (start + i) % self.size;
 					// SAFETY: the index lies within the mapped data.
 					unsafe { self.base.add(index).read_volatile() }
 				})
@@ -1241,6 +1351,46 @@ mod linux {
 	const MAP_SHARED: i32 = 1;
 	const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
+	fn received_fds(control: &[u64], controllen: usize, count: usize) -> Result<Vec<i32>, String> {
+		if controllen < HEADER || control.len().checked_mul(8).is_none_or(|len| len < HEADER) {
+			return Err("the benchmark handed over no perf events".to_owned());
+		}
+		let buffer = control.as_ptr().cast::<u8>();
+		// SAFETY: the caller supplies the kernel's control buffer and its reported length. The
+		// header is read only after the reported length is known to hold it.
+		let header = unsafe { buffer.cast::<CmsgHdr>().read() };
+		if header.len < HEADER || header.len > controllen || header.len > control.len() * 8 {
+			return Err("the benchmark handed over malformed perf events".to_owned());
+		}
+		if header.level != SOL_SOCKET || header.kind != SCM_RIGHTS {
+			return Err("the benchmark handed over no perf events".to_owned());
+		}
+		let bytes = header.len - HEADER;
+		if !bytes.is_multiple_of(4) {
+			return Err("the benchmark handed over malformed perf events".to_owned());
+		}
+		let received = bytes / 4;
+		if received > count {
+			return Err("the benchmark handed over more perf events than asked".to_owned());
+		}
+		Ok((0..received)
+			.map(|i| {
+				// SAFETY: `header.len` bounds every descriptor read.
+				unsafe { buffer.add(HEADER + 4 * i).cast::<i32>().read_unaligned() }
+			})
+			.collect())
+	}
+
+	fn validate_ring(offset: usize, size: usize, len: usize) -> Result<(), String> {
+		if size < MOST_RAW_RECORD || offset.checked_add(size).is_none_or(|end| end > len) {
+			return Err(format!(
+				"sampling ring buffer data range {offset:#x}..{:#x} is outside its {len:#x}-byte mapping or too small",
+				offset.saturating_add(size)
+			));
+		}
+		Ok(())
+	}
+
 	unsafe extern "C" {
 		fn socketpair(domain: i32, kind: i32, protocol: i32, fds: *mut i32) -> i32;
 		fn sendmsg(socket: i32, message: *const MsgHdr, flags: i32) -> isize;
@@ -1269,6 +1419,23 @@ mod linux {
 
 		/// Bounds the test if either the kernel or reader stops making progress.
 		const WATCHDOG: Duration = Duration::from_secs(300);
+
+		#[test]
+		fn refuses_malformed_control_headers_before_reading_descriptors() {
+			let mut control = vec![0u64; 2];
+			assert!(received_fds(&control, HEADER - 1, 1).is_err());
+			control[0] = 1;
+			assert!(received_fds(&control, HEADER, 1).is_err());
+			control[0] = (HEADER + 8) as u64;
+			assert!(received_fds(&control, HEADER + 8, 1).is_err());
+		}
+
+		#[test]
+		fn refuses_ring_data_outside_the_mapping_or_shorter_than_a_record() {
+			assert!(validate_ring(4096, 128, 4096).is_err());
+			assert!(validate_ring(4000, MOST_RAW_RECORD, 4096).is_err());
+			assert!(validate_ring(4096, MOST_RAW_RECORD, 8192).is_ok());
+		}
 
 		/// A sample record of the process `pid` at `ip`, user space's, with IBS op's raw data as
 		/// the kernel writes it: its size, the capabilities, then 8 registers, `IbsOpRip` and

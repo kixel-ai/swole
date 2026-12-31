@@ -278,7 +278,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			"-h" | "--help" | "help" | "-V" | "--version" => usage::SWOLE,
 			_ => return Err(usage::SWOLE.to_owned()),
 		};
-		println!("{usage}");
+		write_stdout(&format!("{usage}\n"))?;
 		return Ok(());
 	}
 	if let Some(mode) = Mode::parse(command) {
@@ -302,7 +302,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				}
 				options.write_report(|| metrics::report(&counts, None, &counter, None))?;
 				if !options.json {
-					print!("{}", standalone(counts, options.all_details));
+					write_stdout(&standalone(counts, options.all_details))?;
 				}
 				Ok(())
 			}
@@ -353,7 +353,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			match mode {
 				Mode::Sim => {
 					let fingerprint = Fingerprint::probe()?;
-					println!("{}", fingerprint.label());
+					write_stdout(&format!("{}\n", fingerprint.label()))?;
 					eprint!("{}", fingerprint.describe());
 					eprintln!(
 						"note: host probe uses the mapped libc of swole's probe; sim fingerprints the benchmark's"
@@ -361,7 +361,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				}
 				Mode::Bench => {
 					let native = Native::probe()?;
-					println!("{}", native.label());
+					write_stdout(&format!("{}\n", native.label()))?;
 					eprint!("{}", native.describe());
 					if cfg!(target_os = "linux") {
 						eprintln!(
@@ -378,14 +378,8 @@ fn cli(args: &[String]) -> Result<(), String> {
 			}
 			write_stdout(SKILL)
 		}
-		"-h" | "--help" | "help" => {
-			println!("{}", usage::SWOLE);
-			Ok(())
-		}
-		"-V" | "--version" => {
-			println!("swole {}", env!("CARGO_PKG_VERSION"));
-			Ok(())
-		}
+		"-h" | "--help" | "help" => write_stdout(&format!("{}\n", usage::SWOLE)),
+		"-V" | "--version" => write_stdout(&format!("swole {}\n", env!("CARGO_PKG_VERSION"))),
 		_ => Err(usage::SWOLE.to_owned()),
 	}
 }
@@ -515,7 +509,13 @@ impl Options {
 			let (flag, attached) = args::attached(Self::VALUED, arg);
 			let mut value = || args::value(flag, attached, &mut args);
 			match flag {
-				"--benchmarks" => files.push(value()?),
+				"--benchmarks" => {
+					let path = value()?;
+					if path == "-" && files.contains(&"-") {
+						return Err("--benchmarks - may be given only once".to_owned());
+					}
+					files.push(path);
+				}
 				"--filter" => {
 					let pattern = value()?;
 					if attached.is_none() && pattern.starts_with('-') {
@@ -558,6 +558,9 @@ impl Options {
 			})
 			.map_err(|e| format!("cannot read {path}: {e}"))?
 			.map_err(|e| format!("cannot read {path}: {e}"))?;
+			if names(&text).is_empty() {
+				return Err(format!("--benchmarks {path} is empty"));
+			}
 			// Repeated lists intentionally use the last list, preserving the existing CLI behavior.
 			options.benchmarks = Some(Benchmarks::Exact(names(&text)));
 		}
@@ -1633,6 +1636,18 @@ pub(crate) fn measure(
 	// Each benchmark's allocation counts, one for each round that counted it: another thread can
 	// move them as it moves the instructions, so a repeated job's are sampled too.
 	let mut allocs: BTreeMap<String, Vec<Vec<Measure>>> = BTreeMap::new();
+	let allocation_kind: BTreeMap<String, Option<bool>> = first
+		.iter()
+		.flatten()
+		.map(|found| {
+			let kind = match found.allocs.as_ref() {
+				Some(heap::Allocs::Counted { .. }) => Some(true),
+				Some(heap::Allocs::Bypassed) => Some(false),
+				None => None,
+			};
+			(found.name.clone(), kind)
+		})
+		.collect();
 	for round in 1..SAMPLES {
 		if repeated.is_empty() {
 			break;
@@ -1668,6 +1683,20 @@ pub(crate) fn measure(
 			if found.threaded {
 				counts.threaded.insert(found.name.clone());
 			}
+			let expected_self_timed = counts.self_timed.contains(&found.name);
+			let kind = match found.allocs.as_ref() {
+				Some(heap::Allocs::Counted { .. }) => Some(true),
+				Some(heap::Allocs::Bypassed) => Some(false),
+				None => None,
+			};
+			check_repeat_declarations(
+				round + 1,
+				&found.name,
+				expected_self_timed,
+				found.self_timed,
+				allocation_kind.get(&found.name).copied().flatten(),
+				kind,
+			)?;
 			if let Some((trace, _)) = read.get_mut(&found.name) {
 				trace.extend(&found.inputs);
 			}
@@ -1766,6 +1795,27 @@ pub(crate) fn measure(
 		recorded::distinct(name, &counts.measures(name).unwrap_or_default())?;
 	}
 	Ok(counts)
+}
+
+fn check_repeat_declarations(
+	round: usize,
+	name: &str,
+	expected_self_timed: bool,
+	self_timed: bool,
+	expected_allocs: Option<bool>,
+	allocs: Option<bool>,
+) -> Result<(), String> {
+	if self_timed != expected_self_timed {
+		return Err(format!(
+			"count {round} of {name} declared another self_timed scope than its first"
+		));
+	}
+	if allocs != expected_allocs {
+		return Err(format!(
+			"count {round} of {name} declared another allocation mode than its first"
+		));
+	}
+	Ok(())
 }
 
 /// Each measure's median and observed spread, a sample's own spread included.
@@ -2550,6 +2600,15 @@ mod tests {
 	}
 
 	#[test]
+	fn repeated_counts_reject_self_timed_and_allocation_mode_changes() {
+		let self_timed = check_repeat_declarations(2, "bench", true, false, Some(true), Some(true)).unwrap_err();
+		assert!(self_timed.contains("self_timed"), "{self_timed}");
+		let allocs = check_repeat_declarations(2, "bench", false, false, Some(true), Some(false)).unwrap_err();
+		assert!(allocs.contains("allocation mode"), "{allocs}");
+		assert!(check_repeat_declarations(2, "bench", true, true, Some(false), Some(false)).is_ok());
+	}
+
+	#[test]
 	fn a_list_holds_one_name_a_line() {
 		let wanted = names("a::b\n\n  c[1]  \na::b\n");
 		assert_eq!(wanted.into_iter().collect::<Vec<_>>(), ["a::b", "c[1]"]);
@@ -2781,6 +2840,19 @@ mod tests {
 		assert!(sim(&["--build", "make"]).is_err());
 		assert!(sim(&["--jobs", "0"]).is_err());
 		assert!(sim(&["--jobs"]).is_err());
+		let err = match Options::parse(&args(&["--benchmarks", "-", "--benchmarks", "-"]), Mode::Sim) {
+			Err(err) => err,
+			Ok(_) => panic!("repeated stdin selector was accepted"),
+		};
+		assert_eq!(err, "--benchmarks - may be given only once");
+		let empty = std::env::temp_dir().join(format!("swole-empty-benchmarks-{}", std::process::id()));
+		std::fs::write(&empty, "\n  \t\n").unwrap();
+		let err = match Options::parse(&args(&["--benchmarks", empty.to_str().unwrap()]), Mode::Sim) {
+			Err(err) => err,
+			Ok(_) => panic!("empty benchmark file was accepted"),
+		};
+		std::fs::remove_file(empty).unwrap();
+		assert!(err.contains("--benchmarks") && err.contains("is empty"), "{err}");
 		assert!(sim(&["--frobnicate"]).is_err());
 		assert!(sim(&["--allow-missing"]).is_err());
 		// A sim count writes its own host's series, but no compare writes any.

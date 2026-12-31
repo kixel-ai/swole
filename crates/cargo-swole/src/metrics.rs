@@ -549,7 +549,12 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
-	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
+	let base_sha = sha.map(|commit| ReportBase {
+		commit,
+		host: base
+			.filter(|base| base.fingerprint != counts.fingerprint)
+			.map(|base| (base.fingerprint.as_str(), base.host.as_str())),
+	});
 	let mut report = Report::new(
 		crate::Mode::Sim,
 		(&counts.fingerprint, &counts.host),
@@ -994,7 +999,7 @@ impl Paired {
 				(lower - 1.0) * 100.0,
 				(upper - 1.0) * 100.0,
 			),
-			held: false,
+			held: note == " (unchanged)",
 		}
 	}
 }

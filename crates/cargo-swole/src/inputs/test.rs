@@ -431,6 +431,21 @@ fn verifies_both_the_file_and_the_path_setup_used() {
 	std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn verifies_a_file_opened_through_a_process_cwd_entry() {
+	let path = PathBuf::from("/proc/4294967295/cwd/Cargo.toml");
+	let resolved = std::env::current_dir().unwrap().join("Cargo.toml");
+	let meta = resolved.metadata().unwrap();
+	let expected = stamp(&meta);
+	let opened = Opened {
+		requested: &path,
+		resolved: &resolved,
+		stamp: &Stamp::Regular(expected.clone()),
+	};
+	assert!(opened.current(&expected));
+}
+
 #[test]
 fn makes_paths_relative_under_a_root_with_spaces() {
 	let trace = trace_of([entry("open", 0, "/my work/a b"), link("/my work/l", "/my work")]);
@@ -576,6 +591,20 @@ fn keeps_hashed_paths_that_differ_only_in_non_utf8_bytes_apart() {
 		})
 		.collect();
 	assert_eq!(names.len(), 3, "{names:?}");
+	let trace = trace_of([&b"/x/a\xfe"[..], b"/x/a\xff", b"/x/a\\xff"].into_iter().map(|name| {
+		let path = Path::new(std::ffi::OsStr::from_bytes(name));
+		let mut read = open("/alias", path, Stamp::Path);
+		read.path = path.as_os_str().to_owned();
+		read
+	}));
+	let host = trace
+		.host(
+			&Roots::new(&BTreeMap::new(), Path::new("/checkout"), []),
+			true,
+			&mut Digests::new(),
+		)
+		.unwrap();
+	assert_eq!(host.len(), 3, "{host:?}");
 }
 
 #[test]
