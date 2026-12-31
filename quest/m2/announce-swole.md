@@ -24,6 +24,8 @@ Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-anno
 
 Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
+Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate [publish-swolesim-initial](/quest/m2/publish-swolesim-initial.md) and announcement on the five UB, memory-safety, zygote, and cache-poisoning quests ([preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md), [swolesim-jit-soundness-and-oracle](/quest/m2/swolesim-jit-soundness-and-oracle.md), [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md), [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md), and [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md)), following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
+
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
 in moq (`kuic`, `kuic-sock`, `kio`, `moq-uring`, `moq-relay`), rind (`rustls.rs`),
@@ -43,6 +45,14 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
+
+## Required
+
+- [preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md) - fix preload data-race UB, torn-table `fork()` UB, `Table::insert` corruption, and `bootstrap()` overflow before announcing
+- [swolesim-jit-soundness-and-oracle](/quest/m2/swolesim-jit-soundness-and-oracle.md) - fix x86-64 JIT miscompilation, panics, and XSAVE/FPU-env determinism leaks before announcing
+- [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - fix `#574` zygote `EINTR`/`SIGCHLD`/`dup2`/fd-0/hybrid-CPU bugs and stale ELF hook lifecycle before announcing
+- [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - eliminate guest-triggerable host SIGSEGVs, translator memory corruption, and `MADV_DONTFORK` desync before announcing
+- [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md) - close `swole test` cache-poisoning, allowlist-bypass, and secret-keying bugs before announcing
 
 ## Waiting
 
