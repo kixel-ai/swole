@@ -25,7 +25,7 @@ pub fn path_bytes(mem: &Mem, p: u64) -> Result<&[u8], i64> {
 }
 
 pub(super) fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
-	if d.mode != 0 {
+	if d.mode != 0 && !d.warming {
 		d.drain(s);
 	}
 	d.syscall = Some((s.gpr[reg::RAX], next.saturating_sub(2)));

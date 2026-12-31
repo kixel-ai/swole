@@ -1208,7 +1208,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 					return d.go(s, ret);
 				}
 			}
-			match d.observe.enter(call, &s.gpr, d.mode == 1, &d.mem) {
+			match d.observe.enter(call, &s.gpr, d.mode == 1 && !d.warming, &d.mem) {
 				Ok(Some(ret)) => unlink_indirect(s, ret),
 				Ok(None) => {}
 				Err(observe::ObserveError::Fault) => {
