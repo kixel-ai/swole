@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn prefers_any_isolated_allowed_cpu() {
+	assert_eq!(preferred_cpu(&[2, 4, 8], Some(&[0, 4])), Some((4, true)));
+	assert_eq!(preferred_cpu(&[2, 4, 8], Some(&[0, 8])), Some((8, true)));
+	assert_eq!(preferred_cpu(&[2, 4, 8], Some(&[0, 1])), Some((8, false)));
+	assert_eq!(preferred_cpu(&[], None), None);
+}
+
+#[test]
+fn chooses_highest_capacity_cpus_without_a_pmu() {
+	assert_eq!(
+		highest_capacity(&[1, 2, 3], |cpu| Some([512, 1024, 1024][cpu - 1])),
+		Some(vec![2, 3])
+	);
+	assert_eq!(highest_capacity(&[1, 2], |_| None), None);
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
 	let dir = std::env::temp_dir()
 		.join(format!("swole-cores-{}", std::process::id()))

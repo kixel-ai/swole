@@ -145,6 +145,9 @@ pub fn libc() -> Result<String, String> {
 		dlpi_phnum: u16,
 	}
 	unsafe extern "C" {
+		#[cfg(target_env = "gnu")]
+		fn gnu_get_libc_version() -> *const c_char;
+		#[cfg(not(target_env = "gnu"))]
 		fn getpid() -> i32;
 		fn dl_iterate_phdr(
 			callback: unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int,
@@ -219,7 +222,7 @@ pub fn libc() -> Result<String, String> {
 			let bytes = unsafe { std::slice::from_raw_parts(note_ptr, note_len) };
 			let align = if p.p_align == 8 { 8usize } else { 4usize };
 			let mut offset = 0usize;
-			while let Some(header) = bytes.get(offset..offset + 12) {
+			while let Some(header) = bytes.get(offset..).and_then(|tail| tail.first_chunk::<12>()) {
 				let namesz = u32::from_ne_bytes(header[0..4].try_into().expect("4 bytes")) as usize;
 				let descsz = u32::from_ne_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
 				let ntype = u32::from_ne_bytes(header[8..12].try_into().expect("4 bytes"));
@@ -259,8 +262,12 @@ pub fn libc() -> Result<String, String> {
 		1
 	}
 
+	#[cfg(target_env = "gnu")]
+	let target = gnu_get_libc_version as *const () as usize;
+	#[cfg(not(target_env = "gnu"))]
+	let target = getpid as *const () as usize;
 	let mut state = State {
-		target: getpid as *const () as usize,
+		target,
 		own: libc as *const () as usize,
 		result: None,
 	};

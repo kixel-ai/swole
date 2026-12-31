@@ -176,7 +176,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	for input in &sig.inputs {
 		match input {
 			FnArg::Receiver(receiver) => return refuse(receiver, "a benchmark is a free function, not a method"),
-			FnArg::Typed(param) if matches!(&*param.ty, Type::ImplTrait(_)) => {
+			FnArg::Typed(param) if names_impl(param.ty.to_token_stream()) => {
 				return refuse(&param.ty, "a benchmark cannot be generic: name its parameter's type");
 			}
 			FnArg::Typed(param) => typed.push(param),
@@ -579,6 +579,10 @@ mod tests {
 		] {
 			let err = error(attr, item);
 			assert!(err.contains(message), "#[bench({attr})] {item}: {err}");
+		}
+		for item in ["fn f(a: &[impl Copy]) {}", "fn f(a: Option<impl Copy>) {}"] {
+			let err = error("args = [1]", item);
+			assert!(err.contains("cannot be generic"), "{item}: {err}");
 		}
 	}
 

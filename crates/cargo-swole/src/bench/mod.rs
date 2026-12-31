@@ -48,10 +48,7 @@ pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe()?;
-	let clock = Clock {
-		resolution_ns: clock_resolution_ns()?,
-		overhead_ns: clock_overhead_ns(),
-	};
+	let resolution_ns = clock_resolution_ns()?;
 	if cfg!(target_os = "linux") {
 		eprint!("{}", crate::indent(&native.host.describe()));
 	}
@@ -138,6 +135,23 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let (mut before, mut after) = (before, after);
 	// Locked once the builds are done, so a run holds the host's CPUs only while it times.
 	let reservation = crate::cores::reserve(perf.map(|perf| &perf.pmu))?;
+	let overhead_ns = {
+		#[cfg(target_os = "linux")]
+		{
+			match reservation.as_ref() {
+				Some(reservation) => perf::with_affinity(&[reservation.cpu()], || Ok(clock_overhead_ns()))?,
+				None => clock_overhead_ns(),
+			}
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			clock_overhead_ns()
+		}
+	};
+	let clock = Clock {
+		resolution_ns,
+		overhead_ns,
+	};
 	match &reservation {
 		Some(reservation) => {
 			eprintln!("swole: {}", reservation.describe());
@@ -600,10 +614,16 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut minor, mut major) = ((u64::MAX, 0), (u64::MAX, 0));
+	let (mut voluntary, mut involuntary) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
-		for (range, count) in [(&mut minor, used.minor_faults), (&mut major, used.major_faults)] {
+		for (range, count) in [
+			(&mut minor, used.minor_faults),
+			(&mut major, used.major_faults),
+			(&mut voluntary, used.voluntary_switches),
+			(&mut involuntary, used.involuntary_switches),
+		] {
 			if let Some(count) = count {
 				*range = (range.0.min(count), range.1.max(count));
 			}
@@ -637,6 +657,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"system time" => ends(system),
 			"minor faults" => ends(minor),
 			"major faults" => ends(major),
+			"voluntary switches" => ends(voluntary),
+			"involuntary switches" => ends(involuntary),
 			_ => continue,
 		};
 		// Held to the total's own mean, which the samples left out pull below their least.
@@ -691,8 +713,12 @@ struct Counting<'a> {
 /// calling thread's counters sees one, whose work they miss. Counted by every thread, what the
 /// scheduler runs beside a call moves the count, so it counts [`SAMPLES`] times.
 fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Work) -> Result<(Counted, Option<String>), String> {
+	let command = job.command();
+	// Stage once for the whole counter pass. Every round must count the same executable, even if
+	// another cargo build relinks the working-tree target while samples are being collected.
+	let staged = crate::Launch::native(&command, &dir.job("count-exe"), Some(&job.owned))?;
 	if !how.threaded
-		&& let Some((values, libc)) = counted(job, &perf.events, how, &dir.job("count"), false)?
+		&& let Some((values, libc)) = counted(job, &staged, &perf.events, how, &dir.job("count"), false)?
 	{
 		let measures = perf::measures(&perf.events, &values, how.iterations);
 		let every_thread = false;
@@ -702,8 +728,15 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Work) -> Result<(Cou
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	for round in 1..=SAMPLES {
 		let label = format!("{} (every thread, count {round})", job.label);
-		let (values, libc) = counted(job, &perf.events, how, &dir.job(format!("threads-{round}")), true)?
-			.expect("counters every thread inherits count a threaded call");
+		let (values, libc) = counted(
+			job,
+			&staged,
+			&perf.events,
+			how,
+			&dir.job(format!("threads-{round}")),
+			true,
+		)?
+		.expect("counters every thread inherits count a threaded call");
 		rounds.push(perf::measures(&perf.events, &values, how.iterations));
 		libcs.push((label, libc));
 	}
@@ -939,6 +972,7 @@ type Count = (Vec<u64>, Option<String>);
 /// none when another thread ran beside counters of the calling thread alone, which miss its work.
 fn counted(
 	job: &Job,
+	staged: &crate::Launch,
 	events: &[perf::Event],
 	how: Counting,
 	dir: &Work,
@@ -955,9 +989,9 @@ fn counted(
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let mut command = job.command();
-	perf::launch(&mut command, cpus, events, every_thread);
+	let mut command = staged.command(&job.command());
 	command.env(protocol::ITERATIONS, iterations.to_string());
+	perf::launch(&mut command, cpus, events, every_thread);
 	// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
 	let env = match preload {
 		Some(preload) => crate::environment(&command, preload),

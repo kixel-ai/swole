@@ -421,6 +421,31 @@ fn serves_a_sample_for_each_line() {
 }
 
 static TURNS: Counter = Counter::new("test_turns");
+static STRESS: Counter = Counter::new("test_recorded_stress");
+
+#[test]
+fn recorded_counter_registration_is_safe_when_threads_race() {
+	let _serial = serial();
+	recorded::forgive();
+	recorded::reset();
+	recorded::open();
+	std::thread::scope(|scope| {
+		for _ in 0..16 {
+			scope.spawn(|| {
+				for _ in 0..1_000 {
+					STRESS.add(1);
+				}
+			});
+		}
+	});
+	recorded::close();
+	let value = recorded::values()
+		.into_iter()
+		.find(|reading| reading.to_string().contains("test_recorded_stress"))
+		.expect("the raced counter is reported");
+	assert_eq!(value.to_string(), "sum count 16000 test_recorded_stress");
+	recorded::check().unwrap();
+}
 
 #[test]
 fn records_what_each_measured_call_or_sample_added() {

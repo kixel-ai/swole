@@ -57,6 +57,88 @@ impl MonteCarlo {
 	}
 }
 
+#[derive(Clone, Copy)]
+enum Distribution {
+	LogNormal,
+	Pareto,
+	Cauchy,
+	Bimodal,
+	Quantized,
+	PreemptionSpike,
+}
+
+impl Distribution {
+	fn multiplier(self, random: &mut MonteCarlo) -> f64 {
+		let value = match self {
+			Self::LogNormal => (0.01 * random.normal()).exp(),
+			Self::Pareto => (1.0 - random.unit()).max(1e-6).powf(-1.5) / 2.0_f64.powf(2.0 / 3.0),
+			Self::Cauchy => (1.0 + 0.08 * (std::f64::consts::PI * (random.unit() - 0.5)).tan()).clamp(0.1, 10.0),
+			Self::Bimodal => {
+				if random.unit() < 0.5 {
+					0.8
+				} else {
+					1.2
+				}
+			}
+			Self::Quantized => (0.9 + 0.2 * random.unit()).mul_add(50.0, 0.5).floor() / 50.0,
+			Self::PreemptionSpike => {
+				if random.unit() < 0.08 {
+					5.0 + 20.0 * random.unit()
+				} else {
+					1.0 + 0.02 * random.normal()
+				}
+			}
+		};
+		value.max(0.01)
+	}
+}
+
+fn shaped_pairs(seed: u64, distribution: Distribution, shift: f64) -> (Times, usize) {
+	let mut random = MonteCarlo::new(seed);
+	let clock = CLOCK;
+	let pairs = paired(
+		1,
+		(TimingWindow::Sample, TimingWindow::Sample),
+		[None; 2],
+		clock,
+		|_| {
+			let wall = Duration::from_millis(100);
+			let base = Sample {
+				nanos: (1_000_000.0 * distribution.multiplier(&mut random)).round() as u64,
+				wall,
+				usage: None,
+				window: None,
+				recorded: Vec::new(),
+			};
+			let head = Sample {
+				nanos: (1_000_000.0 * (1.0 + shift) * distribution.multiplier(&mut random)).round() as u64,
+				wall,
+				usage: None,
+				window: None,
+				recorded: Vec::new(),
+			};
+			Ok(((base, head), wall))
+		},
+	)
+	.unwrap();
+	let count = pairs.len();
+	let nanos = pairs
+		.iter()
+		.map(|(base, head)| (base.nanos, head.nanos))
+		.collect::<Vec<_>>();
+	(
+		Times::pairs(
+			(TimingWindow::Sample, TimingWindow::Sample),
+			1,
+			&nanos,
+			[None; 2],
+			clock,
+		)
+		.unwrap(),
+		count,
+	)
+}
+
 fn monte_carlo_pairs(seed: u64, config: MonteCarloConfig) -> (Times, usize) {
 	let mut random = MonteCarlo::new(seed);
 	let clock = Clock {
@@ -370,6 +452,84 @@ fn same_unit_throughput_keeps_sampling_until_the_normalized_interval_settles() {
 }
 
 #[test]
+fn setup_cap_extends_only_an_inconclusive_pair_run() {
+	let sample = |nanos| Sample {
+		nanos,
+		wall: Duration::from_millis(300),
+		usage: None,
+		window: None,
+		recorded: vec![],
+	};
+	let pairs = paired(
+		1,
+		(TimingWindow::Sample, TimingWindow::Sample),
+		[None; 2],
+		CLOCK,
+		|index| {
+			let head = if index % 2 == 0 { 900_000 } else { 1_100_000 };
+			Ok(((sample(1_000_000), sample(head)), Duration::from_millis(600)))
+		},
+	)
+	.unwrap();
+	// The setup allowance carries the run well past the normal three-second cap and into the
+	// second checkpoint, where the next pair can be excluded as the cap is reached.
+	assert!(
+		pairs.len() >= 19,
+		"the setup allowance stopped at {} pairs",
+		pairs.len()
+	);
+	assert!(pairs.iter().map(|(base, head)| base.wall + head.wall).sum::<Duration>() >= Duration::from_secs(11));
+}
+
+#[test]
+fn monte_carlo_normalized_throughput_stopping_keeps_the_rate_unchanged() {
+	use metrics::Throughput::Items;
+	for trial in 0..128 {
+		let mut random = MonteCarlo::new(0x7a11_0000 + trial);
+		let declared = [Some(Items(1)), Some(Items(2))];
+		let pairs = paired(1, (TimingWindow::Sample, TimingWindow::Sample), declared, CLOCK, |_| {
+			let base = (1_000_000.0 * (1.0 + 0.005 * random.normal())).max(1.0) as u64;
+			let head = (2_000_000.0 * (1.0 + 0.005 * random.normal())).max(1.0) as u64;
+			Ok((
+				(
+					Sample {
+						nanos: base,
+						wall: Duration::from_millis(10),
+						usage: None,
+						window: None,
+						recorded: vec![],
+					},
+					Sample {
+						nanos: head,
+						wall: Duration::from_millis(10),
+						usage: None,
+						window: None,
+						recorded: vec![],
+					},
+				),
+				Duration::from_millis(10),
+			))
+		})
+		.unwrap();
+		assert!(
+			(10..=80).contains(&pairs.len()),
+			"trial {trial} took {} pairs",
+			pairs.len()
+		);
+		let nanos = pairs
+			.iter()
+			.map(|(base, head)| (base.nanos, head.nanos))
+			.collect::<Vec<_>>();
+		let times = Times::pairs((TimingWindow::Sample, TimingWindow::Sample), 1, &nanos, declared, CLOCK).unwrap();
+		assert!(matches!(
+			verdict_of(&times).0,
+			Verdict::Unresolved(UnresolvedReason::ThroughputChanged { .. })
+		));
+		assert!(times.paired_rate(declared).unwrap().change.contains("(unchanged)"));
+	}
+}
+
+#[test]
 fn clock_overhead_probe_is_positive_and_finite() {
 	let overhead = clock_overhead_ns();
 	assert!(overhead.is_finite() && overhead > 0.0, "{overhead}");
@@ -529,6 +689,53 @@ fn monte_carlo_ab_has_power_and_equivalence_settles() {
 			"equivalent shift {shift} settled as {verdict:?}"
 		);
 		assert_eq!(pairs, 10, "equivalent shift {shift} needed {pairs} pairs");
+	}
+}
+
+#[test]
+fn monte_carlo_coverage_holds_across_non_normal_inputs_and_adaptive_stopping() {
+	for (distribution, name) in [
+		(Distribution::LogNormal, "log-normal"),
+		(Distribution::Pareto, "Pareto"),
+		(Distribution::Cauchy, "Cauchy"),
+		(Distribution::Bimodal, "bimodal"),
+		(Distribution::Quantized, "quantized"),
+		(Distribution::PreemptionSpike, "preemption-spiked"),
+	] {
+		let mut covered = 0;
+		let mut false_positive = 0;
+		for trial in 0..128 {
+			let (times, pairs) = shaped_pairs(0xd15e_0000 + trial, distribution, 0.0);
+			let (verdict, ratio) = verdict_of(&times);
+			covered += (ratio.lower <= 1.0 && 1.0 <= ratio.upper) as usize;
+			false_positive += directional(verdict) as usize;
+			assert!((10..=30).contains(&pairs), "{name} stopped at {pairs} pairs");
+		}
+		assert!(covered >= 120, "{name}: only {covered}/128 intervals covered the null");
+		assert!(
+			false_positive <= 8,
+			"{name}: {false_positive}/128 false directional verdicts"
+		);
+	}
+}
+
+#[test]
+fn monte_carlo_classifies_shifts_just_beyond_and_inside_two_percent() {
+	for (shift, expected) in [
+		(0.05, Verdict::Slower),
+		(-0.05, Verdict::Faster),
+		(0.01, Verdict::Unchanged),
+		(-0.01, Verdict::Unchanged),
+	] {
+		let mut classified = 0;
+		for trial in 0..128 {
+			let (times, _) = shaped_pairs(0xe11e_0000 + trial, Distribution::LogNormal, shift);
+			classified += (verdict_of(&times).0 == expected) as usize;
+		}
+		assert!(
+			classified >= 64,
+			"shift {shift}: {classified}/128 classified as {expected:?}"
+		);
 	}
 }
 

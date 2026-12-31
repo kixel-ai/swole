@@ -412,9 +412,18 @@ pub(crate) fn cpu_sets() -> Result<Vec<(u8, usize)>, String> {
 	let mut cpus = Vec::new();
 	let mut offset = 0;
 	while offset < len as usize {
-		// SAFETY: each entry lies within what Windows wrote, and a CPU set entry's union holds its CpuSet.
+		let Some(end) = offset.checked_add(size_of::<SYSTEM_CPU_SET_INFORMATION>()) else {
+			break;
+		};
+		if end > len as usize {
+			break;
+		}
+		// SAFETY: the fixed header lies within what Windows wrote, and the type identifies the CpuSet union.
 		let (size, set) = unsafe {
 			let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
+			if info.Type != windows_sys::Win32::System::SystemInformation::CpuSetInformation {
+				break;
+			}
 			(info.Size as usize, info.Anonymous.CpuSet)
 		};
 		let index = usize::from(set.LogicalProcessorIndex);

@@ -14,7 +14,8 @@ fn counting_pass_must_repeat_the_timed_throughput() {
 	// The fake harness needs no PMU descriptors to print its declaration.
 	for script in [":", "echo 'swole throughput bytes 9 fixture'"] {
 		let job = crate::tests::harness_job(crate::shell(script, &dir));
-		let err = counted(&job, &[], how, &dir, false).err().unwrap();
+		let staged = crate::Launch::native(&job.command(), &dir.join("staged"), Some(&job.owned)).unwrap();
+		let err = counted(&job, &staged, &[], how, &dir, false).err().unwrap();
 		assert!(
 			err.contains("fixture declared another throughput (or none) counting than timing"),
 			"{err}"
@@ -52,6 +53,25 @@ fn spreads_user_time_over_every_sample_including_those_charged_no_tick() {
 		measures.iter().find(|m| m.name == "user time").unwrap().spread,
 		Some((0.0, 0.0))
 	);
+}
+
+#[test]
+fn spreads_every_per_sample_switch_counter() {
+	let sample = |voluntary_switches, involuntary_switches| Sample {
+		nanos: 1,
+		wall: Duration::from_millis(1),
+		usage: Some(perf::Usage {
+			voluntary_switches: Some(voluntary_switches),
+			involuntary_switches: Some(involuntary_switches),
+			..Default::default()
+		}),
+		window: None,
+		recorded: Vec::new(),
+	};
+	let measures = usage([sample(1, 4), sample(3, 9)].iter(), 1).unwrap();
+	let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
+	assert_eq!(spread("voluntary switches"), Some((1.0, 3.0)));
+	assert_eq!(spread("involuntary switches"), Some((4.0, 9.0)));
 }
 
 #[test]

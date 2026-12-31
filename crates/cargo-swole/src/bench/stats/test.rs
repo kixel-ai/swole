@@ -145,6 +145,29 @@ fn stops_on_a_change_only_where_its_verdict_flags_it() {
 }
 
 #[test]
+fn own_and_sample_timers_are_unresolved() {
+	let own = Time {
+		nanos: 100.0,
+		window: TimingWindow::Own,
+		iterations: 1,
+	};
+	let sample = Time {
+		nanos: 100.0,
+		window: TimingWindow::Sample,
+		iterations: 1,
+	};
+	let ratio = Estimate {
+		value: 1.0,
+		lower: 1.0,
+		upper: 1.0,
+	};
+	assert!(matches!(
+		Verdict::judge(own, sample, ratio, [None; 2], clock(1.0)),
+		Verdict::Unresolved(UnresolvedReason::TimerChanged)
+	));
+}
+
+#[test]
 fn stops_at_the_first_checkpoint_after_the_floor_once_a_change_is_clear() {
 	let log = Default::default();
 	let mut base = Fake {

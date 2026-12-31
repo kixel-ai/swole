@@ -29,6 +29,36 @@ pub struct Reservation {
 	lock: crate::lifecycle::LockedFile,
 }
 
+fn preferred_cpu(cpus: &[usize], isolated: Option<&[usize]>) -> Option<(usize, bool)> {
+	let cpu = isolated
+		.and_then(|isolated| cpus.iter().rev().find(|cpu| isolated.contains(cpu)))
+		.copied()
+		.or_else(|| cpus.last().copied())?;
+	Some((cpu, isolated.is_some_and(|isolated| isolated.contains(&cpu))))
+}
+
+#[cfg_attr(
+	not(target_arch = "aarch64"),
+	allow(
+		dead_code,
+		reason = "used by the Arm CPU-capacity fallback and its platform-independent test"
+	)
+)]
+fn highest_capacity(cpus: &[usize], capacity: impl Fn(usize) -> Option<u32>) -> Option<Vec<usize>> {
+	let ranked: Vec<_> = cpus
+		.iter()
+		.copied()
+		.map(|cpu| Some((cpu, capacity(cpu)?)))
+		.collect::<Option<Vec<_>>>()?;
+	let max = ranked.iter().map(|(_, capacity)| *capacity).max()?;
+	Some(
+		ranked
+			.into_iter()
+			.filter_map(|(cpu, capacity)| (capacity == max).then_some(cpu))
+			.collect(),
+	)
+}
+
 impl Reservation {
 	/// The CPU every benchmark process that runs no other thread is pinned to.
 	pub fn cpu(&self) -> usize {
@@ -69,11 +99,11 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 		None => performance()?,
 	};
 	let sys = Path::new(SYS);
-	let cpu = *cpus.last().ok_or("swole may run on no CPU to time on")?;
 	let isolated = match std::fs::read_to_string(sys.join("isolated")) {
-		Ok(list) => perf::cpus(&list)?.contains(&cpu),
-		Err(_) => false,
+		Ok(list) => Some(perf::cpus(&list).map_err(|err| format!("{}: {err}", sys.join("isolated").display()))?),
+		Err(_) => None,
 	};
+	let (cpu, isolated) = preferred_cpu(&cpus, isolated.as_deref()).ok_or("swole may run on no CPU to time on")?;
 	// Once the run knows it can time, so one that cannot fails without waiting for another to
 	// finish, and before the governor, which may change while it waits.
 	let lock = wait(Path::new(LOCK))?;
@@ -94,6 +124,18 @@ pub(crate) fn performance() -> Result<Vec<usize>, String> {
 	let allowed = perf::allowed()?;
 	let path = Path::new(perf::PMUS).join(perf::PERFORMANCE).join("cpus");
 	let Ok(list) = std::fs::read_to_string(&path) else {
+		#[cfg(target_arch = "aarch64")]
+		{
+			if let Some(cpus) = highest_capacity(&allowed, |cpu| {
+				std::fs::read_to_string(format!("{SYS}/cpu{cpu}/cpu_capacity"))
+					.ok()?
+					.trim()
+					.parse()
+					.ok()
+			}) {
+				return Ok(cpus);
+			}
+		}
 		return Ok(allowed);
 	};
 	let cores: Vec<usize> = perf::cpus(&list)

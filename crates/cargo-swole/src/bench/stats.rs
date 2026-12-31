@@ -427,6 +427,8 @@ fn linux_clocksource_tick_ns() -> Option<f64> {
 	match source.trim() {
 		// ACPI Power Management timer is fixed by specification at 3,579,545 Hz (~279.37 ns).
 		"acpi_pm" => Some(1e9 / 3_579_545.0),
+		// HPET's main counter is fixed by specification at 10 MHz (~100 ns).
+		"hpet" => Some(100.0),
 		_ => None,
 	}
 }
@@ -747,6 +749,10 @@ impl Verdict {
 		shorter_ns: impl FnOnce() -> f64,
 	) -> Option<UnresolvedReason> {
 		match windows {
+			(TimingWindow::Own, TimingWindow::Sample | TimingWindow::Call(_))
+			| (TimingWindow::Sample | TimingWindow::Call(_), TimingWindow::Own) => {
+				return Some(UnresolvedReason::TimerChanged);
+			}
 			(TimingWindow::Sample, TimingWindow::Call(_)) | (TimingWindow::Call(_), TimingWindow::Sample) => {
 				return Some(UnresolvedReason::MixedWindow);
 			}

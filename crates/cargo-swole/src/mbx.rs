@@ -394,7 +394,7 @@ impl Remote {
 				.send(&body[..])
 		})?;
 		match response.status().as_u16() {
-			200 | 201 | 204 | 409 => Ok(()),
+			200 | 201 | 204 | 409 | 412 => Ok(()),
 			status => Err(self.fail(&format!("refused an action result write with {status}"))),
 		}
 	}
@@ -473,6 +473,8 @@ impl Remote {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use std::io::{BufRead, BufReader, Read, Write};
+	use std::net::TcpListener;
 
 	fn mbx_script(name: &str, enabled: bool, tests: bool) -> std::path::PathBuf {
 		let path = std::env::temp_dir().join(format!("swole-mbx-{}-{name}", std::process::id()));
@@ -515,5 +517,51 @@ mod test {
 		let mbx = mbx_script("narrowed", true, true);
 		assert_eq!(scheduler_with(false, true, Some(mbx.clone())), None);
 		let _ = std::fs::remove_file(mbx);
+	}
+
+	#[test]
+	fn accepts_http_412_when_publishing_an_action_result() {
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = std::thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream.try_clone().unwrap());
+			let mut writer = stream;
+			for (status, body) in [
+				(200, br#"{"protocol":{"major":1},"action_kinds":{"task":{"action_schema":1,"metadata_schema":1}},"features":{"action_manifests":true}}"#.to_vec()),
+				(412, Vec::new()),
+			] {
+				let mut line = String::new();
+				reader.read_line(&mut line).unwrap();
+				assert!(line.starts_with("GET ") || line.starts_with("PUT "));
+				let mut length = 0;
+				loop {
+					line.clear();
+					reader.read_line(&mut line).unwrap();
+					if line == "\r\n" {
+						break;
+					}
+					if let Some(value) = line.strip_prefix("content-length:") {
+						length = value.trim().parse().unwrap();
+					}
+				}
+				let mut request = vec![0; length];
+				reader.read_exact(&mut request).unwrap();
+				let reason = if status == 200 { "OK" } else { "Precondition Failed" };
+				write!(writer, "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+				writer.write_all(&body).unwrap();
+				writer.flush().unwrap();
+			}
+		});
+
+		let remote = Remote::new(format!("http://{address}"), "test".to_owned(), None, true, true, 0);
+		let result = ActionResult {
+			action: Digest::blake3(b"action"),
+			metadata: None,
+			output_root: None,
+			version: 1,
+		};
+		assert!(remote.put_action_result(&result).is_ok());
+		server.join().unwrap();
 	}
 }

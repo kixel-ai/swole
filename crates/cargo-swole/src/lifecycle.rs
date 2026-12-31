@@ -14,15 +14,43 @@ mod signals {
 
 	// As for kill(2), a negative ID targets a benchmark group, a positive one a helper.
 	static CHILDREN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
-	static SIGNAL: AtomicI32 = AtomicI32::new(0);
+	pub(super) static SIGNAL: AtomicI32 = AtomicI32::new(0);
 	static WAKE: AtomicI32 = AtomicI32::new(-1);
 
-	extern "C" fn interrupt(signal: i32) {
+	#[cfg(target_os = "linux")]
+	unsafe extern "C" {
+		fn __errno_location() -> *mut libc::c_int;
+	}
+	#[cfg(target_os = "macos")]
+	unsafe extern "C" {
+		fn __error() -> *mut libc::c_int;
+	}
+
+	pub(super) fn errno() -> *mut libc::c_int {
+		#[cfg(target_os = "linux")]
+		// SAFETY: libc exposes the calling thread's errno slot for this target.
+		unsafe {
+			__errno_location()
+		}
+		#[cfg(target_os = "macos")]
+		// SAFETY: libc exposes the calling thread's errno slot for this target.
+		unsafe {
+			__error()
+		}
+	}
+
+	pub(super) extern "C" fn interrupt(signal: i32) {
+		// libc::write is allowed to overwrite errno. Preserve the interrupted operation's error so
+		// a signal cannot turn a caller's real failure into EPIPE or EBADF.
+		// SAFETY: errno() returns the calling thread's valid errno slot.
+		let saved = unsafe { *errno() };
 		// A single byte, even across repeated interrupts, so the handler cannot fill the pipe.
 		if SIGNAL.compare_exchange(0, signal, SeqCst, SeqCst).is_ok() {
 			// SAFETY: write is async-signal-safe. The pipe lives until process exit.
 			unsafe { libc::write(WAKE.load(SeqCst), (&raw const signal).cast(), 1) };
 		}
+		// SAFETY: errno() returns the same valid slot captured above.
+		unsafe { *errno() = saved };
 	}
 
 	fn handlers(action: libc::sighandler_t) -> io::Result<()> {
@@ -58,9 +86,12 @@ mod signals {
 	}
 
 	pub(super) fn finish() -> io::Result<()> {
-		handlers(libc::SIG_DFL)?;
+		let no_children = CHILDREN.lock().unwrap().is_empty();
+		if no_children {
+			handlers(libc::SIG_DFL)?;
+		}
 		let signal = SIGNAL.load(SeqCst);
-		if signal != 0 {
+		if signal != 0 && no_children {
 			// SAFETY: our own thread, after restoring the default action.
 			unsafe { libc::raise(signal) };
 			return Err(io::ErrorKind::Interrupted.into());
@@ -122,9 +153,14 @@ mod signals {
 		if !watching() {
 			return file.lock();
 		}
-		finish()?;
+		let no_children = CHILDREN.lock().unwrap().is_empty();
+		if no_children {
+			finish()?;
+		}
 		let result = file.lock();
-		handlers(interrupt as *const () as libc::sighandler_t)?;
+		if no_children {
+			handlers(interrupt as *const () as libc::sighandler_t)?;
+		}
 		result
 	}
 
@@ -132,9 +168,14 @@ mod signals {
 		if !watching() {
 			return Ok(f());
 		}
-		handlers(libc::SIG_DFL)?;
+		let no_children = CHILDREN.lock().unwrap().is_empty();
+		if no_children {
+			handlers(libc::SIG_DFL)?;
+		}
 		let result = f();
-		handlers(interrupt as *const () as libc::sighandler_t)?;
+		if no_children {
+			handlers(interrupt as *const () as libc::sighandler_t)?;
+		}
 		Ok(result)
 	}
 }
@@ -323,5 +364,71 @@ impl Capture for Command {
 			return Child::spawn(self.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.output();
 		}
 		self.output()
+	}
+}
+
+#[cfg(all(test, unix))]
+mod test {
+	use super::signals;
+	use std::sync::atomic::Ordering::SeqCst;
+
+	fn current_action(signal: libc::c_int) -> libc::sighandler_t {
+		let mut action = std::mem::MaybeUninit::uninit();
+		let result = {
+			// SAFETY: sigaction writes one sigaction to the valid output pointer and changes nothing.
+			unsafe { libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) }
+		};
+		assert_eq!(result, 0);
+		// SAFETY: the call above initialized the action on success.
+		unsafe { action.assume_init() }.sa_sigaction
+	}
+
+	#[test]
+	fn interrupt_preserves_errno() {
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		{
+			signals::SIGNAL.store(0, SeqCst);
+			let errno = signals::errno();
+			// SAFETY: errno() returns the calling thread's valid errno slot.
+			unsafe { *errno = libc::EAGAIN };
+			signals::interrupt(libc::SIGINT);
+			// SAFETY: errno() remains the calling thread's valid errno slot.
+			assert_eq!(unsafe { *errno }, libc::EAGAIN);
+			signals::SIGNAL.store(0, SeqCst);
+		}
+	}
+
+	#[test]
+	fn block_restores_default_only_without_registered_children() {
+		const CHILD: &str = "SWOLE_LIFECYCLE_SIGNAL_TEST_CHILD";
+		if std::env::var_os(CHILD).is_none() {
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.args([
+					"--exact",
+					"lifecycle::test::block_restores_default_only_without_registered_children",
+					"--nocapture",
+				])
+				.env(CHILD, "1")
+				.status()
+				.unwrap();
+			assert!(status.success(), "isolated lifecycle test exited with {status}");
+			return;
+		}
+		signals::install().unwrap();
+		signals::SIGNAL.store(0, SeqCst);
+
+		let path = std::env::temp_dir().join(format!("swole-lifecycle-test-{}", std::process::id()));
+		let file = std::fs::File::create(&path).unwrap();
+		assert!(signals::block(|| current_action(libc::SIGINT) == libc::SIG_DFL).unwrap());
+		assert_ne!(current_action(libc::SIGINT), libc::SIG_DFL);
+
+		signals::register(std::process::id() as i32);
+		assert!(!signals::block(|| current_action(libc::SIGINT) == libc::SIG_DFL).unwrap());
+		assert_ne!(current_action(libc::SIGINT), libc::SIG_DFL);
+		assert!(signals::lock(&file).is_ok());
+		signals::unregister(std::process::id() as i32);
+		assert!(signals::lock(&file).is_ok());
+		signals::finish().unwrap();
+		std::fs::remove_file(path).unwrap();
 	}
 }

@@ -190,12 +190,21 @@ impl Usage {
 	}
 
 	pub fn add_since(self, start: Self, total: &mut Self) {
-		total.user += self.user - start.user;
-		total.kernel += self.kernel - start.kernel;
-		total.cycles += self.cycles - start.cycles;
+		total.user = total
+			.user
+			.checked_add(self.user.saturating_sub(start.user))
+			.expect("user time total overflow");
+		total.kernel = total
+			.kernel
+			.checked_add(self.kernel.saturating_sub(start.kernel))
+			.expect("kernel time total overflow");
+		total.cycles = total
+			.cycles
+			.checked_add(self.cycles.saturating_sub(start.cycles))
+			.expect("cycle total overflow");
 		total.faults = total
 			.faults
-			.checked_add(self.faults.wrapping_sub(start.faults))
+			.checked_add(self.faults.saturating_sub(start.faults))
 			.expect("page fault total overflow");
 		total.peak = self.peak;
 	}
@@ -253,6 +262,31 @@ mod tests {
 		let _open = thread.as_handle().try_clone_to_owned().unwrap();
 		let id = thread.join().unwrap();
 		assert!(!snapshot().unwrap().contains(&id));
+	}
+
+	#[test]
+	fn non_monotonic_usage_does_not_underflow_since_totals() {
+		let start = Usage {
+			user: 20,
+			kernel: 30,
+			peak: 4,
+			faults: 40,
+			cycles: 50,
+		};
+		let end = Usage {
+			user: 10,
+			kernel: 20,
+			peak: 8,
+			faults: 30,
+			cycles: 40,
+		};
+		let mut total = Usage::default();
+		end.add_since(start, &mut total);
+		assert_eq!(total.user, 0);
+		assert_eq!(total.kernel, 0);
+		assert_eq!(total.faults, 0);
+		assert_eq!(total.cycles, 0);
+		assert_eq!(total.peak, 8);
 	}
 
 	#[test]

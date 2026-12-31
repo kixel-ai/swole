@@ -553,11 +553,19 @@ pub fn readings(
 	declared: &mut std::collections::BTreeMap<String, crate::metrics::Throughput>,
 ) -> Result<Vec<Reading>, String> {
 	let mut threads = std::collections::BTreeSet::new();
-	let mut libc = None;
+	let mut libc: Option<String> = None;
 	let mut readings = Vec::new();
 	for record in protocol::records(stdout) {
 		match record? {
-			Record::Libc(value) => libc = Some(value),
+			Record::Libc(value) => match &libc {
+				Some(previous) if previous != &value => {
+					return Err(format!(
+						"harness reported conflicting libc identities {previous} and {value}"
+					));
+				}
+				None => libc = Some(value),
+				Some(_) => {}
+			},
 			Record::Threaded(name) => {
 				threads.insert(name);
 			}
@@ -568,7 +576,7 @@ pub fn readings(
 					name: name.to_owned(),
 					values,
 					threaded: false,
-					libc: libc.clone(),
+					libc: None,
 				});
 			}
 			_ => {}
@@ -576,6 +584,7 @@ pub fn readings(
 	}
 	for reading in &mut readings {
 		reading.threaded = threads.contains(reading.name.as_str());
+		reading.libc = libc.clone();
 	}
 	// A threaded case may skip reading counters that cover only the calling thread.
 	for name in threads {

@@ -148,6 +148,15 @@ fn reads_what_a_harness_counted() {
 }
 
 #[test]
+fn libc_identity_is_order_independent_and_conflicts_fail_closed() {
+	let readings = |s: &str| readings(s.as_bytes(), 1, &mut Default::default());
+	let out = "swole counted 7 a.rs::f\nswole libc static\n";
+	assert_eq!(readings(out).unwrap()[0].libc.as_deref(), Some("static"));
+	let err = readings("swole libc static\nswole libc glibc 2.44 (build-id 133180439d23)\n").unwrap_err();
+	assert!(err.contains("conflicting libc"), "{err}");
+}
+
+#[test]
 fn a_count_holds_each_counter_a_call_and_instructions_a_cycle() {
 	let pmu = Pmu {
 		name: "cpu".to_owned(),
