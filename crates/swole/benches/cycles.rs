@@ -15,11 +15,12 @@ mod kernels {
 				let mut n: u64 = black_box($n);
 				// SAFETY: the body only touches the registers it declares.
 				unsafe {
-					asm!("mov eax, 7", "mov ecx, 3", "mov r8d, 5", "mov r9d, 9", "mov r10d, 11", "mov r11d, 13",
-						"vpxor xmm0, xmm0, xmm0", "vpxor xmm1, xmm1, xmm1", "vpxor xmm2, xmm2, xmm2", "vpxor xmm3, xmm3, xmm3",
-						"vpcmpeqd xmm15, xmm15, xmm15", "vpsrlw xmm15, xmm15, 14",
+					asm!("mov eax, 7", "mov ecx, 3", "mov r8d, 5", "mov r9d, 9", "mov r10d, 11", "mov r11d, 13", "mov edi, 17",
+						// Every lane 1.5, so no operation meets a subnormal.
+						"vpcmpeqd xmm15, xmm15, xmm15", "vpsllq xmm15, xmm15, 54", "vpsrlq xmm15, xmm15, 2",
+						"vmovdqa xmm0, xmm15", "vmovdqa xmm1, xmm15", "vmovdqa xmm2, xmm15", "vmovdqa xmm3, xmm15",
 						".p2align 6", "2:", $($body,)+ "dec {n}", "jnz 2b",
-						n = inout(reg) n, out("rax") _, out("rcx") _, out("rdx") _, out("r8") _, out("r9") _,
+						n = inout(reg) n, out("rax") _, out("rcx") _, out("rdx") _, out("rdi") _, out("r8") _, out("r9") _,
 						out("r10") _, out("r11") _, out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
 						out("xmm15") _, options(nomem, nostack));
 				}
@@ -29,8 +30,10 @@ mod kernels {
 	}
 
 	// Latency chains against the same operations made independent.
-	kernel!(add_chain, 8192, "add rax, 1", "add rax, 1", "add rax, 1", "add rax, 1");
-	kernel!(add_ilp, 8192, "add rax, 1", "add rcx, 1", "add r8, 1", "add r9, 1");
+	kernel!(add_chain, 8192, "add rax, rdi", "add rax, rdi", "add rax, rdi", "add rax, rdi");
+	kernel!(add_ilp, 8192, "add rax, rdi", "add rcx, rdi", "add r8, rdi", "add r9, rdi");
+	// Golden Cove and later fold immediate adds at rename, which the reference core does not.
+	kernel!(add_immediate, 8192, "add rax, 1", "add rax, 1", "add rax, 1", "add rax, 1");
 	kernel!(mul_chain, 8192, "imul rax, rax, 3", "imul rax, rax, 3");
 	kernel!(mul_ilp, 8192, "imul rax, rax, 3", "imul rcx, rcx, 3");
 	kernel!(div_chain, 4096, "xor edx, edx", "add rax, 0x12345678", "div rcx");
@@ -138,8 +141,8 @@ mod kernels {
 			.collect()
 	}
 
-	// 64 KiB of random words, too long a sequence for a predictor to learn.
-	#[bench(setup = || random(16384))]
+	// 1 MiB of random words, since Zen 5 learns a repeated sequence of 16 Ki.
+	#[bench(setup = || random(1 << 18))]
 	fn branch_random(words: &[u32]) -> u64 {
 		let (mut sum, mut i) = (0u64, words.len());
 		// SAFETY: `i` counts down from the slice's length.
@@ -150,7 +153,7 @@ mod kernels {
 		}
 		sum + i as u64
 	}
-	#[bench(setup = || random(16384))]
+	#[bench(setup = || random(1 << 18))]
 	fn branch_cmov(words: &[u32]) -> u64 {
 		let (mut sum, mut i) = (0u64, words.len());
 		// SAFETY: `i` counts down from the slice's length.
