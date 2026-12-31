@@ -15,23 +15,29 @@ fn plan_bytes(bytes: &[u8]) -> Vec<Planned> {
 
 fn try_plan(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	assert!(!i.is_invalid());
+	if i.is_invalid() {
+		return Err("invalid instruction");
+	}
 	let mut info = InstructionInfoFactory::new();
-	plan(&i, info.info(&i))
+	plan_with_features_and_prefix(&i, info.info(&i), true, true, super::has_effective_operand_size_16(bytes))
 }
 
 fn try_plan_without_avx512(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	assert!(!i.is_invalid());
+	if i.is_invalid() {
+		return Err("invalid instruction");
+	}
 	let mut info = InstructionInfoFactory::new();
-	plan_with_features(&i, info.info(&i), false, false)
+	plan_with_features_and_prefix(&i, info.info(&i), false, false, super::has_effective_operand_size_16(bytes))
 }
 
 fn try_plan_with_avx512f_without_bw(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	assert!(!i.is_invalid());
+	if i.is_invalid() {
+		return Err("invalid instruction");
+	}
 	let mut info = InstructionInfoFactory::new();
-	plan_with_features(&i, info.info(&i), true, false)
+	plan_with_features_and_prefix(&i, info.info(&i), true, false, super::has_effective_operand_size_16(bytes))
 }
 
 fn kinds(plan: &[Planned]) -> Vec<Kind> {
@@ -83,11 +89,128 @@ fn rep_string_operations_record_each_operand() {
 }
 
 #[test]
+fn string_codes_and_address_forms_are_classified_from_the_encoding() {
+	assert_eq!(kinds(&plan_bytes(&[0xf2, 0x0f, 0x10, 0x00])), [Kind::Read(8)]); // SSE2 movsd
+	assert_eq!(kinds(&plan_bytes(&[0xa4])), [Kind::Write(1), Kind::Read(1)]); // movsb
+	assert!(matches!(plan_bytes(&[0x67, 0x8b, 0x00])[0].kind, Kind::Read(4))); // 32-bit address size
+	assert!(matches!(plan_bytes(&[0x64, 0x48, 0x8b, 0x05, 0, 0, 0, 0])[0].kind, Kind::Read(8))); // fs:
+}
+
+#[test]
 fn rep_with_a_32_bit_address_size_fails() {
 	assert!(matches!(
 		try_plan(&[0x67, 0xf3, 0xa4]),
 		Err("REP string operation with a 32-bit address size")
 	));
+}
+
+#[test]
+fn legality_gate_rejects_16_bit_control_flow_and_deep_enter() {
+	for bytes in [
+		&[0x66, 0xff, 0xd0][..], // call ax
+		&[0x66, 0xff, 0xe1][..], // jmp cx
+		&[0x66, 0xff, 0x10][..], // call word ptr [rax]
+		&[0x66, 0xff, 0x20][..], // jmp word ptr [rax]
+		&[0x66, 0xc3][..],       // retw
+		&[0x66, 0xc2, 0, 0][..], // retw imm16
+		&[0x66, 0xe8, 0, 0][..], // call rel16
+		&[0x66, 0xe9, 0, 0][..], // jmp rel16
+		&[0xc8, 0, 0, 31][..],   // enter imm16, 31
+	] {
+		assert!(try_plan(bytes).is_err(), "accepted unsupported bytes {bytes:02x?}");
+	}
+}
+
+#[test]
+fn operand_size_prefix_rejects_only_16_bit_indirect_control_flow() {
+	for bytes in [
+		&[0x66, 0xff, 0xd0][..], // call ax
+		&[0x66, 0xff, 0xe1][..], // jmp cx
+		&[0x66, 0xff, 0x10][..], // call word ptr [rax]
+		&[0x66, 0xff, 0x20][..], // jmp word ptr [rax]
+		&[0x66, 0xc3][..],       // retw
+		&[0x66, 0xc2, 0, 0][..], // retw imm16
+	] {
+		assert!(try_plan(bytes).is_err(), "accepted unsupported bytes {bytes:02x?}");
+	}
+	for bytes in [
+		&[0x66, 0x48, 0xff, 0x15, 0, 0, 0, 0][..], // REX.W overrides 66
+		&[0x66, 0x74, 0][..],                         // jcc rel8
+		&[0x66, 0xeb, 0][..],                         // jmp rel8
+		&[0x66, 0xe3, 0][..],                         // jrcxz rel8
+		&[0x66, 0xe2, 0][..],                         // loop rel8
+	] {
+		assert!(try_plan(bytes).is_ok(), "rejected valid bytes {bytes:02x?}");
+	}
+}
+
+#[test]
+fn legality_gate_rejects_unvirtualized_fpu_and_xsave_state() {
+	for bytes in [
+		&[0xd9, 0x30][..],       // fstenv [rax]
+		&[0xdd, 0x30][..],       // fsave [rax]
+		&[0x0f, 0xae, 0x30][..], // xsaveopt [rax]
+		&[0x0f, 0xc7, 0x20][..], // xsavec [rax]
+	] {
+		assert!(try_plan(bytes).is_err(), "accepted unvirtualized state bytes {bytes:02x?}");
+	}
+}
+
+#[test]
+fn prefixed_short_counter_branches_target_after_the_short_jump() {
+	let mut guest = memmap2::MmapMut::map_anon(4096).unwrap();
+	let rip = guest.as_mut_ptr() as u64;
+	guest[..6].copy_from_slice(&[0x2e, 0x40, 0xe3, 0x00, 0xc3, 0xc3]);
+	let mut cache = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut jit = Jit::new(cache.as_mut_ptr() as u64);
+	let (code, _) = jit.translate(rip, rip, 1, &guest[..7], None).unwrap().unwrap();
+	let offset = usize::try_from(code - state::CODE).unwrap();
+	let mut decoder = Decoder::with_ip(64, &cache[offset..], code, DecoderOptions::NONE);
+	let mut found = false;
+	while decoder.can_decode() && decoder.ip() < jit.test_code_end(1) {
+		let i = decoder.decode();
+		if i.code().is_jcx_short() || i.code().is_loopcc() {
+			assert_eq!(i.near_branch_target(), i.next_ip() + 2, "short branch did not hop over the rel32 jump");
+			found = true;
+		}
+	}
+	assert!(found, "translated block did not contain the short counter branch");
+}
+
+#[test]
+fn rip_relocation_checks_both_ends_of_the_encoded_instruction() {
+	let mut instruction = Instruction::with2(
+		Code::Mov_r64_rm64,
+		Register::RAX,
+		MemoryOperand::with_base(Register::RIP),
+	)
+	.unwrap();
+	let base = 0x1000_0000_0000;
+	instruction.set_ip(base);
+	let mut emit = Emit {
+		entries: 0,
+		buf: Vec::new(),
+		base,
+	};
+	instruction.set_memory_displacement64(base + i32::MAX as u64 - 14);
+	instruction.set_memory_displ_size(4);
+	assert!(emit.relocated(instruction, &[]).is_none());
+	let mut far_emit = Emit {
+		entries: 0,
+		buf: Vec::new(),
+		base,
+	};
+	instruction.set_memory_displacement64(base + i32::MAX as u64 + 1);
+	assert!(far_emit.relocated(instruction, &[]).is_some());
+	instruction.set_memory_displacement64(base - i32::MAX as u64 + 14);
+	let mut lower_emit = Emit {
+		entries: 0,
+		buf: Vec::new(),
+		base,
+	};
+	assert!(lower_emit.relocated(instruction, &[]).is_none());
+	instruction.set_memory_displacement64(base - i32::MAX as u64 - 1);
+	assert!(lower_emit.relocated(instruction, &[]).is_some());
 }
 
 #[test]

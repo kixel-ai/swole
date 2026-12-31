@@ -301,7 +301,7 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 				Some(first) => {
 					let last = lanes.next_back().unwrap_or(first);
 					Record::Access(Access {
-						addr: e[0] + (first * size) as u64,
+						addr: e[0].wrapping_add((first * size) as u64),
 						size: ((last + 1 - first) * size) as u64,
 						rw,
 					})

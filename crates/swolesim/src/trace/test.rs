@@ -201,6 +201,23 @@ fn masked_access_covers_its_active_lanes() {
 }
 
 #[test]
+fn masked_access_wraps_near_u64_max() {
+	let kind = Kind::Masked {
+		size: 8,
+		rw: Rw::Read,
+		mask_bytes: 16,
+	};
+	assert_eq!(
+		records(&[kind], &[u64::MAX - 3, 0, 0x8000_0000_0000_0000]),
+		[Record::Access(Access {
+			addr: 4,
+			size: 8,
+			rw: Rw::Read,
+		})]
+	);
+}
+
+#[test]
 fn evex_masks_keep_sparse_lanes_and_broadcasts_exact() {
 	for (layout, expected) in [(Layout::Lanes, 0x4002), (Layout::Compact, 3), (Layout::Broadcast, 1)] {
 		let kind = Kind::EvexMasked {
@@ -314,11 +331,19 @@ impl CorpusRng {
 	}
 }
 
+fn property_address(rng: &mut CorpusRng) -> u64 {
+	if rng.range(8) == 0 {
+		u64::MAX - (rng.next() & 0x3f)
+	} else {
+		rng.next()
+	}
+}
+
 fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
-	match rng.range(8) {
+	match rng.range(10) {
 		0 => {
 			let size = (rng.next() as u32 % 64).max(1);
-			let addr = rng.next();
+			let addr = property_address(rng);
 			(
 				Kind::Read(size),
 				vec![addr],
@@ -331,7 +356,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 		}
 		1 => {
 			let size = (rng.next() as u32 % 64).max(1);
-			let addr = rng.next();
+			let addr = property_address(rng);
 			(
 				Kind::Write(size),
 				vec![addr],
@@ -405,7 +430,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 						0x80u64 << ((lane * usize::from(size) + usize::from(size) - 1) % 8 * 8);
 				}
 			}
-			let addr = rng.next();
+			let addr = property_address(rng);
 			let mut active = (0..(usize::from(mask_bytes) / usize::from(size))).filter(|&lane| {
 				(mask_words[(lane * usize::from(size)) / 8]
 					>> ((lane * usize::from(size) + usize::from(size) - 1) % 8 * 8))
@@ -416,7 +441,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 				Some(first) => {
 					let last = active.next_back().unwrap_or(first);
 					Record::Access(Access {
-						addr: addr + (first * usize::from(size)) as u64,
+						addr: addr.wrapping_add((first * usize::from(size)) as u64),
 						size: ((last + 1 - first) * usize::from(size)) as u64,
 						rw: Rw::Write,
 					})
@@ -432,10 +457,10 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 				Seen::Record(record),
 			)
 		}
-		_ => {
+		7 => {
 			let indices: [i32; 4] = std::array::from_fn(|_| rng.next() as i32);
 			let masks: [u32; 4] = std::array::from_fn(|_| if rng.next() & 1 == 0 { 0 } else { u32::MAX });
-			let base = rng.next();
+			let base = property_address(rng);
 			let mut entries = vec![base];
 			entries.extend(
 				indices
@@ -475,6 +500,67 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 					addrs,
 					active,
 					rw: Rw::Read,
+				}),
+			)
+		}
+		8 => {
+			let lanes = 4u8;
+			let indices: [i32; 4] = std::array::from_fn(|_| rng.next() as i32);
+			let base = property_address(rng);
+			let mask = rng.next() & 0xf;
+			let mut entries = vec![base];
+			entries.extend(
+				indices
+					.iter()
+					.flat_map(|v| v.to_le_bytes())
+					.collect::<Vec<_>>()
+					.chunks(8)
+					.map(|v| u64::from_le_bytes(v.try_into().unwrap())),
+			);
+			entries.push(mask);
+			let mut addrs = [0; 16];
+			let mut active = 0;
+			for (lane, index) in indices.into_iter().enumerate() {
+				if mask & (1 << lane) != 0 {
+					addrs[active] = base.wrapping_add((i64::from(index) as u64).wrapping_mul(4));
+					active += 1;
+				}
+			}
+			(
+				Kind::EvexGather {
+					size: 4,
+					rw: Rw::Read,
+					index: 4,
+					scale: 4,
+					index_bytes: 16,
+					lanes,
+				},
+				entries,
+				Seen::Record(Record::Gather {
+					size: 4,
+					addrs,
+					active,
+					rw: Rw::Read,
+				}),
+			)
+		}
+		_ => {
+			let lanes = 8u8;
+			let mask = rng.next() & 0xff;
+			let base = property_address(rng);
+			(
+				Kind::EvexMasked {
+					size: 8,
+					rw: Rw::Write,
+					lanes,
+					layout: Layout::Lanes,
+				},
+				vec![base, mask],
+				Seen::Record(Record::Masked {
+					base,
+					size: 8,
+					mask,
+					rw: Rw::Write,
 				}),
 			)
 		}

@@ -12,7 +12,7 @@ use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use memmap2::MmapMut;
 
 use super::*;
-use crate::jit::{plan_with_features, Jit, Planned};
+use crate::jit::{has_effective_operand_size_16, plan_with_features, plan_with_features_and_prefix, Jit, Planned};
 use crate::mem::Mem;
 use crate::trace::Kind;
 use super::oracle;
@@ -182,6 +182,32 @@ fn encode_rip(instruction: &mut Instruction, target: u64, ip: u64) -> Vec<u8> {
 	encode(*instruction, ip)
 }
 
+fn encoded_random_control_flow(rng: &mut Rng) -> Vec<u8> {
+	let mut bytes = Vec::new();
+	if rng.range(2) == 0 {
+		bytes.push(0x2e);
+	}
+	if rng.range(2) == 0 {
+		bytes.push(0x40 | rng.range(16) as u8);
+	}
+	if rng.range(4) == 0 {
+		bytes.push(0x66);
+	}
+	if rng.range(4) == 0 {
+		bytes.push(0x67);
+	}
+	match rng.range(7) {
+		0 => bytes.extend([0x74, 0, 0xc3]),
+		1 => bytes.extend([0xeb, 0, 0xc3]),
+		2 => bytes.extend([0xe3, 0, 0xc3]),
+		3 => bytes.extend([0xe2, 0, 0xc3]),
+		4 => bytes.extend([0xe1, 0, 0xc3]),
+		5 => bytes.extend([0xe0, 0, 0xc3]),
+		_ => bytes.extend([0xe8, 0, 0, 0, 0, 0xc3]),
+	}
+	bytes
+}
+
 fn encoded_bytes(rng: &mut Rng) -> Vec<u8> {
 	let mut bytes = Vec::new();
 	let index_registers = [
@@ -296,17 +322,49 @@ fn encoded_bytes(rng: &mut Rng) -> Vec<u8> {
 		};
 		bytes.extend(encode(instruction, at));
 	}
+	if rng.range(8) == 0 {
+		bytes.extend(encoded_random_control_flow(rng));
+		return bytes;
+	}
 	bytes.push(0xc3);
 	bytes
+}
+
+fn encoded_control_flow_prefix_corpus() -> Vec<Vec<u8>> {
+	[
+		vec![0xe8, 0, 0, 0, 0, 0xc3],               // call rel32
+		vec![0xe9, 0, 0, 0, 0, 0xc3],               // jmp rel32
+		vec![0xff, 0xd0, 0xc3],                     // call rax
+		vec![0xff, 0xe0, 0xc3],                     // jmp rax
+		vec![0x74, 0, 0xc3],                        // jcc rel8
+		vec![0x2e, 0x40, 0xe3, 0, 0xc3],            // prefixed jrcxz
+		vec![0x2e, 0xe2, 0, 0xc3],                  // prefixed loop
+		vec![0x67, 0xe3, 0, 0xc3],                  // prefixed jecxz
+		vec![0x66, 0x48, 0xff, 0x15, 0, 0, 0, 0, 0xc3], // REX.W call keeps 64-bit width
+		vec![0xc2, 8, 0, 0xc3],                     // ret imm16
+		vec![0xf3, 0xa4, 0xc3],                    // rep movsb
+		vec![0xc8, 0, 0, 0, 0xc3],                 // enter imm16, 0
+		vec![0x64, 0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xc3], // fs-relative RIP load
+		vec![0x67, 0x8b, 0x00, 0xc3],               // 32-bit address-size load
+	]
+	.into_iter()
+	.collect()
 }
 
 fn random_gpr(rng: &mut Rng) -> Register {
 	Register::RAX + rng.range(16) as u32
 }
 
-fn plan_instruction(instruction: &Instruction, avx512f: bool) -> Result<Vec<Planned>, &'static str> {
+fn plan_instruction(instruction: &Instruction, bytes: &[u8], avx512f: bool) -> Result<Vec<Planned>, &'static str> {
 	let mut factory = InstructionInfoFactory::new();
-	plan_with_features(instruction, factory.info(instruction), avx512f, std::is_x86_feature_detected!("avx512bw"))
+	let offset = usize::try_from(instruction.ip() - RIP).expect("generated instruction before corpus");
+	plan_with_features_and_prefix(
+		instruction,
+		factory.info(instruction),
+		avx512f,
+		std::is_x86_feature_detected!("avx512bw"),
+		has_effective_operand_size_16(&bytes[offset..]),
+	)
 }
 
 fn assert_plan_policy(instruction: &Instruction, plan: &[Planned]) {
@@ -315,16 +373,57 @@ fn assert_plan_policy(instruction: &Instruction, plan: &[Planned]) {
 	}
 }
 
-fn independently_unsupported(instruction: &Instruction, info: &iced_x86::InstructionInfo) -> bool {
+fn independently_unsupported(instruction: &Instruction, info: &iced_x86::InstructionInfo, bytes: &[u8], base: u64) -> bool {
+	let offset = usize::try_from(instruction.ip() - base).expect("generated instruction before corpus");
 	instruction.code().is_jmp_far()
 		|| instruction.code().is_call_far()
+		|| instruction.op0_kind() == iced_x86::OpKind::NearBranch16
 		|| matches!(
 			instruction.code(),
-			Code::Retfw_imm16 | Code::Retfd_imm16 | Code::Retfq_imm16 | Code::Retfw | Code::Retfd | Code::Retfq
+			Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq_imm16 | Code::Retnq
+		) && has_effective_operand_size_16(&bytes[offset..])
+		|| matches!(
+			instruction.code(),
+			Code::Call_rm16
+				| Code::Jmp_rm16
+				| Code::Retnw_imm16
+				| Code::Retnw
+				| Code::Retfw_imm16
+				| Code::Retfd_imm16
+				| Code::Retfq_imm16
+				| Code::Retfw
+				| Code::Retfd
+				| Code::Retfq
 		)
-		|| matches!(instruction.mnemonic(), iced_x86::Mnemonic::Ldtilecfg | iced_x86::Mnemonic::Sttilecfg | iced_x86::Mnemonic::Tilerelease)
-		|| info.used_registers().iter().any(|register| register.register().is_tmm())
-		|| info.used_memory().iter().any(|memory| memory.vsib_size() != 0 && memory.address_size() != CodeSize::Code64)
+		|| instruction.segment_prefix() == Register::GS
+		|| info.used_registers().iter().any(|r| r.register() == Register::GS || r.register().is_tmm())
+		|| matches!(
+			instruction.mnemonic(),
+			iced_x86::Mnemonic::Rdgsbase
+				| iced_x86::Mnemonic::Wrgsbase
+				| iced_x86::Mnemonic::Swapgs
+				| iced_x86::Mnemonic::Wrfsbase
+				| iced_x86::Mnemonic::Lfs
+				| iced_x86::Mnemonic::Lgs
+				| iced_x86::Mnemonic::Rdpmc
+				| iced_x86::Mnemonic::Rdpid
+				| iced_x86::Mnemonic::Xsetbv
+				| iced_x86::Mnemonic::Xsave
+				| iced_x86::Mnemonic::Xsave64
+				| iced_x86::Mnemonic::Fxsave
+				| iced_x86::Mnemonic::Fxsave64
+				| iced_x86::Mnemonic::Fnstenv
+				| iced_x86::Mnemonic::Fnsave
+				| iced_x86::Mnemonic::Fstenv
+				| iced_x86::Mnemonic::Fsave
+				| iced_x86::Mnemonic::Xsaveopt
+				| iced_x86::Mnemonic::Xsaveopt64
+				| iced_x86::Mnemonic::Xsavec
+				| iced_x86::Mnemonic::Xsavec64
+		)
+		|| instruction.is_privileged()
+		|| (instruction.mnemonic() == iced_x86::Mnemonic::Enter && instruction.immediate8_2nd() & 0x1f == 31)
+		|| info.used_memory().iter().any(|m| m.vsib_size() != 0 && m.address_size() != CodeSize::Code64)
 		|| (instruction.encoding() == EncodingKind::EVEX
 			&& instruction.has_op_mask()
 			&& matches!(instruction.code(), Code::EVEX_Vinserti32x4_zmm_k1z_zmm_xmmm128_imm8))
@@ -379,7 +478,10 @@ fn translate_and_check(bytes: &[u8]) -> bool {
 	if let Ok(Some(_)) = translated {
 		let instrs = jit.infos.first().map_or(0, |info| info.instrs as usize);
 		assert!(
-			!instructions.iter().take(instrs).any(|instruction| independently_unsupported(instruction, factory.info(instruction))),
+			!instructions
+				.iter()
+				.take(instrs)
+				.any(|instruction| independently_unsupported(instruction, factory.info(instruction), bytes, rip)),
 			"unsupported encoding was accepted: {instructions:?}"
 		);
 	}
@@ -393,7 +495,14 @@ fn translate_and_check(bytes: &[u8]) -> bool {
 	let info = &jit.infos[0];
 	let mut expected = vec![Kind::Block];
 	for instruction in instructions.iter().take(info.instrs as usize) {
-		let planned = plan_with_features(instruction, factory.info(instruction), std::is_x86_feature_detected!("avx512f"), std::is_x86_feature_detected!("avx512bw"))
+		let offset = usize::try_from(instruction.ip() - rip).expect("translated instruction before guest");
+		let planned = plan_with_features_and_prefix(
+			instruction,
+			factory.info(instruction),
+			std::is_x86_feature_detected!("avx512f"),
+			std::is_x86_feature_detected!("avx512bw"),
+			has_effective_operand_size_16(&bytes[offset..]),
+		)
 			.expect("translated instruction was not plannable");
 		expected.extend(planned.into_iter().map(|planned| planned.kind));
 	}
@@ -406,14 +515,42 @@ fn translate_and_check(bytes: &[u8]) -> bool {
 	for event in actual {
 		assert!(event.kind.entries() > 0, "zero-entry trace event for {bytes:02x?}");
 	}
+	let guest_instructions = &instructions[..info.instrs as usize];
+	let points: Vec<_> = jit.test_points().copied().collect();
+	assert!(points.len() >= guest_instructions.len(), "translator dropped a fault point");
 	let mut entries = 1u64;
-	for (point, instruction) in jit.test_points().zip(instructions.iter().take(info.instrs as usize)) {
+	let mut expected_points = std::collections::HashMap::new();
+	for instruction in guest_instructions {
 		let plan = plan_with_features(instruction, factory.info(instruction), std::is_x86_feature_detected!("avx512f"), std::is_x86_feature_detected!("avx512bw"))
 			.expect("translated instruction was not plannable");
 		let added = plan.iter().map(|planned| planned.kind.entries() as u64).sum::<u64>();
-		let expected_point = if plan.iter().any(|planned| matches!(planned.kind, Kind::Rep { .. })) { entries } else { entries + added };
-		assert_eq!(point.entries, expected_point, "trace entry delta drift for {instruction:?}");
+		let expected = if plan.iter().any(|planned| matches!(planned.kind, Kind::Rep { .. })) {
+			entries
+		} else {
+			entries + added
+		};
+		expected_points.insert(instruction.ip(), expected);
 		entries += added;
+	}
+	for point in &points {
+		let expected = expected_points
+			.get(&point.rip)
+			.unwrap_or_else(|| panic!("point has no decoded guest instruction: {:#x}", point.rip));
+		assert_eq!(point.entries, *expected, "trace entry delta drift at {:#x}", point.rip);
+	}
+	let cache_offset = usize::try_from(code - crate::state::CODE).expect("translated code below cache");
+	let mut emitted = Decoder::with_ip(64, &cache_bytes[cache_offset..], code, DecoderOptions::NONE);
+	while emitted.can_decode() && emitted.ip() < jit.test_code_end(1) {
+		let instruction = emitted.decode();
+		if instruction.is_invalid() {
+			break;
+		}
+		if matches!(instruction.flow_control(), iced_x86::FlowControl::ConditionalBranch | iced_x86::FlowControl::UnconditionalBranch)
+			&& matches!(instruction.op0_kind(), iced_x86::OpKind::NearBranch16 | iced_x86::OpKind::NearBranch32 | iced_x86::OpKind::NearBranch64)
+		{
+			let cache_start = crate::state::CODE + crate::state::CODE_SIZE / 2;
+			assert!((cache_start..jit.test_code_end(1)).contains(&instruction.near_branch_target()), "emitted branch escaped code cache: {instruction:?}");
+		}
 	}
 	true
 }
@@ -595,7 +732,7 @@ fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 		let instructions = decode(&bytes, RIP);
 		for instruction in &instructions {
 			let planned = catch_unwind(AssertUnwindSafe(|| {
-				plan_instruction(instruction, std::is_x86_feature_detected!("avx512f"))
+				plan_instruction(instruction, &bytes, std::is_x86_feature_detected!("avx512f"))
 			}))
 			.expect("planner panicked on a generated encoding");
 			if let Ok(ref plan) = planned {
@@ -613,9 +750,28 @@ fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 }
 
 #[test]
+fn encoded_control_flow_and_prefix_corpus_translates_without_truncating_points() {
+	for bytes in encoded_control_flow_prefix_corpus() {
+		assert!(translate_and_check(&bytes), "corpus did not translate: {bytes:02x?}");
+	}
+}
+
+#[test]
 fn unsupported_control_flow_is_rejected_independently() {
-	for bytes in [&[0xcb][..], &[0xff, 0x1b][..], &[0xff, 0x2b][..]] {
+	for bytes in [
+		&[0xcb][..],
+		&[0xff, 0x1b][..],
+		&[0xff, 0x2b][..],
+	] {
 		assert!(!translate_and_check(bytes), "unsupported control flow was translated: {bytes:02x?}");
+	}
+	for bytes in [
+		&[0x66, 0x74, 0, 0xc3][..],
+		&[0x66, 0xeb, 0, 0xc3][..],
+		&[0x66, 0xe3, 0, 0xc3][..],
+		&[0x66, 0xe2, 0, 0xc3][..],
+	] {
+		assert!(translate_and_check(bytes), "valid short control flow was rejected: {bytes:02x?}");
 	}
 }
 
@@ -672,7 +828,7 @@ fn seeded_encoder_sequences_have_stable_decode_and_translation() {
 		let has_evex = first.iter().any(|instruction| instruction.encoding() == iced_x86::EncodingKind::EVEX);
 		evex_blocks += usize::from(has_evex);
 		for instruction in &first {
-			if let Ok(plan) = plan_instruction(instruction, std::is_x86_feature_detected!("avx512f")) {
+			if let Ok(plan) = plan_instruction(instruction, &bytes, std::is_x86_feature_detected!("avx512f")) {
 				assert_plan_policy(instruction, &plan);
 			}
 		}

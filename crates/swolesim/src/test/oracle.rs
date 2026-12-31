@@ -29,6 +29,7 @@ const SNAPSHOT_ZMMS: u64 = SNAPSHOT_VECTORS + 16 * 32;
 const SNAPSHOT_MASKS: u64 = SNAPSHOT_ZMMS + 32 * 64;
 const SNAPSHOT_IR: u64 = SNAPSHOT_MASKS + 7 * 8;
 const SNAPSHOT_TRACE_HASH: u64 = SNAPSHOT_IR + 8;
+const SNAPSHOT_COSTS: u64 = SNAPSHOT_TRACE_HASH + 8;
 const MEMORY_BUFFER: u64 = 0xc00;
 pub(crate) const TEST_MEMORY_BASE: u64 = SHARED + MEMORY_BUFFER;
 pub(crate) const TEST_GUEST_BASE: u64 = GUEST;
@@ -37,6 +38,7 @@ const MEMORY_BYTES: usize = 128;
 const FAR_TARGET: u64 = GUEST + 0x7fff_ff00;
 const FAR_PAGE: u64 = FAR_TARGET & !(mem::PAGE - 1);
 const FAR_VALUE: u64 = 0xd00d_cafe_0123_4567;
+const ADDR32_TARGET: u64 = state::MAP32 + 0x100;
 type Registers = [u64; 16];
 type Vectors = [[u8; 32]; 16];
 type Zmms = [[u8; 64]; 32];
@@ -554,6 +556,10 @@ fn fault_block(signal: i32) -> (Vec<u8>, u64, u64) {
 		libc::SIGILL => bytes.extend([0x0f, 0x0b]), // ud2
 		_ => unreachable!("fault fixture signal {signal}"),
 	}
+	finish_fault_block(bytes, fault_rip)
+}
+
+fn finish_fault_block(mut bytes: Vec<u8>, fault_rip: u64) -> (Vec<u8>, u64, u64) {
 	let handler = GUEST + bytes.len() as u64;
 	let mut frame_slots = vec![16]; // RIP
 	frame_slots.extend(FAULT_GREG_INDICES);
@@ -569,7 +575,63 @@ fn fault_block(signal: i32) -> (Vec<u8>, u64, u64) {
 	(bytes, fault_rip, handler)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FaultPath {
+	Call,
+	IndirectCall,
+	Return,
+	IndirectJump,
+	Rep,
+}
+
+fn control_flow_fault_block(path: FaultPath) -> (Vec<u8>, u64, u64) {
+	let mut bytes = deterministic_prefix();
+	bytes.extend(seed_register(0, 0x1122_3344_5566_7788));
+	bytes.extend(seed_register(3, 0x8877_6655_4433_2211));
+	let fault_rip;
+	match path {
+		FaultPath::Call => {
+			bytes.extend(seed_register(4, state::STACK_TOP - state::STACK_SIZE));
+			let call = bytes.len();
+			bytes.extend([0xe8, 0, 0, 0, 0]);
+			fault_rip = GUEST + call as u64;
+			let displacement = i32::try_from(FAR_TARGET as i128 - (GUEST + call as u64 + 5) as i128).unwrap();
+			bytes[call + 1..call + 5].copy_from_slice(&displacement.to_le_bytes());
+		}
+		FaultPath::IndirectCall => {
+			bytes.extend(seed_register(4, state::STACK_TOP - state::STACK_SIZE));
+			bytes.extend(seed_register(0, FAR_TARGET));
+			fault_rip = GUEST + bytes.len() as u64;
+			bytes.extend([0xff, 0xd0]);
+		}
+		FaultPath::Return => {
+			bytes.extend(seed_register(4, state::STACK_TOP - 4));
+			fault_rip = GUEST + bytes.len() as u64;
+			bytes.push(0xc3);
+		}
+		FaultPath::IndirectJump => {
+			let jump = bytes.len();
+			bytes.extend([0xff, 0x25, 0, 0, 0, 0]);
+			fault_rip = GUEST + jump as u64;
+			let displacement = i32::try_from(FAR_TARGET as i128 - (GUEST + jump as u64 + 6) as i128).unwrap();
+			bytes[jump + 2..jump + 6].copy_from_slice(&displacement.to_le_bytes());
+		}
+		FaultPath::Rep => {
+			bytes.extend(seed_register(1, 4));
+			bytes.extend(seed_register(6, state::STACK_TOP - 2));
+			bytes.extend(seed_register(7, state::STACK_TOP - state::STACK_SIZE + mem::PAGE));
+			fault_rip = GUEST + bytes.len() as u64;
+			bytes.extend([0xf3, 0xa4]);
+		}
+	}
+	finish_fault_block(bytes, fault_rip)
+}
+
 fn translated_fault_execution(signal: i32) -> FaultState {
+	translated_fault_execution_with_block(signal, fault_block(signal))
+}
+
+fn translated_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
 	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
 	let shared = unsafe {
 		// SAFETY: this fixed page is reserved solely by this test and is unmapped before return.
@@ -585,7 +647,7 @@ fn translated_fault_execution(signal: i32) -> FaultState {
 	assert_ne!(shared, libc::MAP_FAILED, "map shared fault state");
 	// SAFETY: `shared` is the writable page mapped immediately above.
 	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
-	let (guest, fault_rip, handler) = fault_block(signal);
+	let (guest, fault_rip, handler) = block;
 	// SAFETY: this test forks before starting any child-only translator threads.
 	let pid = unsafe { libc::fork() };
 	assert!(pid >= 0, "fork fault corpus");
@@ -629,7 +691,7 @@ fn translated_fault_execution(signal: i32) -> FaultState {
 			);
 			d.mode = 1;
 			d.sim.detail = Some(Default::default());
-			d.sigactions[signal as usize - 1] = [handler, 0, 0, 0];
+			d.sigactions[signal as usize - 1] = [handler, libc::SA_ONSTACK as u64, 0, 0];
 			d.mem.insert(GUEST, GUEST + code_len, libc::PROT_READ | libc::PROT_EXEC, None);
 			d.mem.insert(stack, stack + state::STACK_SIZE, libc::PROT_READ | libc::PROT_WRITE, None);
 			d.mem.insert(SHARED, SHARED + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
@@ -637,6 +699,7 @@ fn translated_fault_execution(signal: i32) -> FaultState {
 			// SAFETY: `state::install` installed this worker's scratch as GS.
 			let s = unsafe { &mut *state::state() };
 			s.gpr[state::reg::RSP] = stack + state::STACK_SIZE - 8;
+			s.altstack = [stack, 0, mem::PAGE];
 			s.rflags = 0x202;
 			s.enter = state::swolesim_enter as *const () as u64;
 			s.tid = 4242;
@@ -695,6 +758,10 @@ extern "C" fn native_fault_capture(_signal: i32, _info: *mut libc::siginfo_t, co
 }
 
 fn native_fault_execution(signal: i32) -> FaultState {
+	native_fault_execution_with_block(signal, fault_block(signal))
+}
+
+fn native_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
 	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
 	let shared = unsafe {
 		// SAFETY: this fixed page is reserved solely by this test and unmapped before return.
@@ -710,7 +777,7 @@ fn native_fault_execution(signal: i32) -> FaultState {
 	assert_ne!(shared, libc::MAP_FAILED, "map shared native fault state");
 	// SAFETY: `shared` is the writable page mapped immediately above.
 	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
-	let (guest, ..) = fault_block(signal);
+	let (guest, ..) = block;
 	// SAFETY: this test forks before starting any child-only translator threads.
 	let pid = unsafe { libc::fork() };
 	assert!(pid >= 0, "fork native fault corpus");
@@ -742,9 +809,28 @@ fn native_fault_execution(signal: i32) -> FaultState {
 			0,
 		)
 		.unwrap();
+		let altstack = unsafe {
+			// SAFETY: the child owns this private alternate signal stack until it exits.
+			libc::mmap(
+				std::ptr::null_mut(),
+				64 * 1024,
+				libc::PROT_READ | libc::PROT_WRITE,
+				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+				-1,
+				0,
+			)
+		};
+		assert_ne!(altstack, libc::MAP_FAILED, "map native fault alternate stack");
+		let alternate = libc::stack_t {
+			ss_sp: altstack,
+			ss_flags: 0,
+			ss_size: 64 * 1024,
+		};
+		// SAFETY: `alternate` points at the private mapping owned by this child.
+		assert_eq!(unsafe { libc::sigaltstack(&alternate, std::ptr::null_mut()) }, 0, "install native fault alternate stack");
 		// SAFETY: a zeroed sigaction is the valid starting representation before setting its fields.
 		let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-		action.sa_flags = libc::SA_SIGINFO;
+		action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
 		action.sa_sigaction = native_fault_capture as *const () as usize;
 		// SAFETY: `action` is initialized, and its mask is valid storage for libc to fill.
 		assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
@@ -962,6 +1048,31 @@ fn control_flow_expected_ir(kind: u8) -> u64 {
 		}
 }
 
+fn prefixed_counter_branch_block(kind: u8) -> (Vec<u8>, u32) {
+	let (counter, opcode, address_size, expected, set_zero) = match kind {
+		0 => (0, 0xe3, false, 2, false), // prefixed jrcxz, taken
+		1 => (1, 0xe3, false, 1, false), // prefixed jrcxz, not taken
+		2 => (0, 0xe3, true, 2, false),  // prefixed jecxz, taken
+		3 => (2, 0xe2, false, 2, false), // prefixed loop, taken
+		4 => (2, 0xe1, false, 2, true),  // prefixed loope, taken with ZF set
+		5 => (2, 0xe0, false, 2, false), // prefixed loopne, taken with ZF clear
+		_ => unreachable!(),
+	};
+	let mut bytes = vec![0xb9, counter as u8, 0, 0, 0]; // ECX/RCX counter.
+	if set_zero {
+		bytes.extend([0x31, 0xc0]); // xor eax,eax sets ZF without changing the counter.
+	}
+	bytes.push(0x2e); // ignored segment prefix retained by the guest.
+	if address_size {
+		bytes.push(0x67);
+	}
+	bytes.extend([opcode, 7]);
+	bytes.extend([0xb8, 1, 0, 0, 0]);
+	bytes.extend([0xeb, 5]);
+	bytes.extend([0xb8, 2, 0, 0, 0, 0xc3]);
+	(bytes, expected)
+}
+
 /// Execute one arithmetic corpus through the real dispatcher in an isolated child. The child
 /// stores the translated register state in a shared page before the isolated guest exits, so the parent can compare the
 /// translated architectural result without allowing a guest exit to terminate the test runner.
@@ -978,12 +1089,18 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 }
 
 fn translated_execution_with_trace(bytes: &[u8], input: u64, flags: u64) -> (Snapshot, u64) {
-	translated_execution_with_protection_and_trace(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC)
+	let (snapshot, trace_hash, _) = translated_execution_with_protection_and_trace(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC);
+	(snapshot, trace_hash)
+}
+
+fn translated_execution_with_counts(bytes: &[u8], input: u64, flags: u64) -> (Snapshot, [u64; 4]) {
+	let (snapshot, _, counts) = translated_execution_with_protection_and_trace(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC);
+	(snapshot, counts)
 }
 
 fn translated_execution_with_protection_and_trace(
 	bytes: &[u8], input: u64, flags: u64, protection: i32,
-) -> (Snapshot, u64) {
+) -> (Snapshot, u64, [u64; 4]) {
 	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
 	let shared = unsafe {
 		// SAFETY: this fixed page is reserved solely by this test and is unmapped before return.
@@ -1013,6 +1130,18 @@ fn translated_execution_with_protection_and_trace(
 	assert_ne!(far, libc::MAP_FAILED, "map far relocation state");
 	// SAFETY: the far page is writable and contains the seeded relocation value.
 	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
+	let addr32 = unsafe {
+		// SAFETY: the low page is reserved solely by this serialized address-size oracle.
+		libc::mmap(
+			state::MAP32 as *mut _,
+			mem::PAGE as usize,
+			libc::PROT_READ | libc::PROT_WRITE,
+			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+			-1,
+			0,
+		)
+	};
+	assert_ne!(addr32, libc::MAP_FAILED, "map 32-bit address-size state");
 
 	let body_len = terminal_return_start(bytes, GUEST);
 	let mut return_decoder = Decoder::with_ip(64, &bytes[body_len..], GUEST + body_len as u64, DecoderOptions::NONE);
@@ -1082,6 +1211,7 @@ fn translated_execution_with_protection_and_trace(
 			d.mem
 				.insert(SHARED, SHARED + SHARED_BYTES as u64, libc::PROT_READ | libc::PROT_WRITE, None);
 			d.mem.insert(FAR_PAGE, FAR_PAGE + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
+			d.mem.insert(state::MAP32, state::MAP32 + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
 			let dbt = Box::into_raw(Box::new(d));
 			// SAFETY: `state::install` installed this worker's scratch as GS.
 			let s = unsafe { &mut *state::state() };
@@ -1108,10 +1238,24 @@ fn translated_execution_with_protection_and_trace(
 				.filter(|(index, _)| d.jit.infos[*index].pcs.iter().any(|&pc| (GUEST..snapshot_rip).contains(&pc)))
 				.map(|(_, costs)| costs.0[sim::IR])
 				.sum();
+			let mut counts = [0; 4];
+			for (_, costs) in d
+				.sim
+				.block_costs(&d.jit.infos)
+				.filter(|(index, _)| d.jit.infos[*index].pcs.iter().any(|&pc| (GUEST..snapshot_rip).contains(&pc)))
+			{
+				for (value, at) in counts.iter_mut().zip([sim::DR, sim::DW, sim::BC, sim::BI]) {
+					*value += costs.0[at];
+				}
+			}
 			// SAFETY: the shared page is writable and inherited from the parent.
 			unsafe { ((SHARED + SNAPSHOT_IR) as *mut u64).write(ir) };
 			// SAFETY: the shared page is writable and inherited from the parent.
 			unsafe { ((SHARED + SNAPSHOT_TRACE_HASH) as *mut u64).write(d.trace_hash) };
+			for (index, value) in counts.into_iter().enumerate() {
+				// SAFETY: the shared page contains four reserved count slots after the trace hash.
+				unsafe { ((SHARED + SNAPSHOT_COSTS + index as u64 * 8) as *mut u64).write(value) };
+			}
 			drop(scratch);
 		});
 		if let Err(payload) = worker.join() {
@@ -1147,6 +1291,11 @@ fn translated_execution_with_protection_and_trace(
 	let ir = unsafe { *((SHARED + SNAPSHOT_IR) as *const u64) };
 	// SAFETY: the child wrote the trace hash slot before exiting.
 	let trace_hash = unsafe { *((SHARED + SNAPSHOT_TRACE_HASH) as *const u64) };
+	let mut counts = [0; 4];
+	for (index, value) in counts.iter_mut().enumerate() {
+		// SAFETY: the child wrote each requested simulated count before exiting.
+		*value = unsafe { *((SHARED + SNAPSHOT_COSTS + index as u64 * 8) as *const u64) };
+	}
 	let mut vectors = [[0; 32]; 16];
 	for (index, vector) in vectors.iter_mut().enumerate() {
 		// SAFETY: the child wrote every vector slot before exiting.
@@ -1187,7 +1336,9 @@ fn translated_execution_with_protection_and_trace(
 	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
 	// SAFETY: `far` is the relocation target page mapped above.
 	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	((registers, flags, (vectors, zmms, masks), memory, ir, expected_ir), trace_hash)
+	// SAFETY: `addr32` is the low page mapped above for this serialized run.
+	assert_eq!(unsafe { libc::munmap(addr32, mem::PAGE as usize) }, 0);
+	((registers, flags, (vectors, zmms, masks), memory, ir, expected_ir), trace_hash, counts)
 }
 
 pub(crate) fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
@@ -1228,6 +1379,18 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 	assert_ne!(far, libc::MAP_FAILED, "map far native state");
 	// SAFETY: the far page is writable and contains the seeded relocation value.
 	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
+	let addr32 = unsafe {
+		// SAFETY: the low page is reserved solely by this serialized address-size oracle.
+		libc::mmap(
+			state::MAP32 as *mut _,
+			mem::PAGE as usize,
+			libc::PROT_READ | libc::PROT_WRITE,
+			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+			-1,
+			0,
+		)
+	};
+	assert_ne!(addr32, libc::MAP_FAILED, "map native 32-bit address-size state");
 
 	let body_len = terminal_return_start(bytes, GUEST);
 	let mut code = bytes[..body_len].to_vec();
@@ -1305,6 +1468,8 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
 	// SAFETY: this far mapping is owned by this serialized test invocation.
 	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
+	// SAFETY: `addr32` is the low page mapped above for this serialized run.
+	assert_eq!(unsafe { libc::munmap(addr32, mem::PAGE as usize) }, 0);
 	(registers, flags, (vectors, zmms, masks), memory, rsp_before, rsp_after)
 }
 
@@ -1761,6 +1926,121 @@ fn avx512_vector_family_block(rng: &mut Rng, rcx: u64) -> Vec<u8> {
 	bytes
 }
 
+fn avx512_layout_family_block() -> Vec<u8> {
+	let mut bytes = deterministic_prefix();
+	let source = SHARED + MEMORY_BUFFER;
+	for vector in 16..32u32 {
+		let register = Register::ZMM0 + vector;
+		bytes.extend(encode_at(
+			Instruction::with3(
+				Code::EVEX_Vpxord_zmm_k1z_zmm_zmmm512b32,
+				register,
+				register,
+				register,
+			)
+			.unwrap(),
+			0,
+		));
+	}
+	// Four packed index pairs are enough for the narrow XMM and YMM index forms. The values
+	// address distinct dwords in the source page and keep the native and translated gathers
+	// independent of any host register state.
+	for lane in 0..4u64 {
+		let pair = (lane * 4) | (((lane + 4) * 4) << 32);
+		bytes.extend(seed_register(0, pair));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + 512 + lane * 8, rip));
+	}
+	for lane in 0..16u64 {
+		bytes.extend(seed_register(0, 0x9000 + lane));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + 1024 + lane * 4, rip));
+	}
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	for mask in 2..=7 {
+		bytes.extend(seed_register(0, 0));
+		bytes.extend(encode_at(
+			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1 + mask - 1, Register::RAX).unwrap(),
+			0,
+		));
+	}
+	bytes.extend(seed_register(0, source + 512));
+	let mut high_ymm_load = Instruction::with2(
+		Code::EVEX_Vmovdqu32_ymm_k1z_ymmm256,
+		Register::YMM17,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	high_ymm_load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(high_ymm_load, 0));
+	bytes.extend(seed_register(0, source + 512));
+	let mut high_xmm_load = Instruction::with2(
+		Code::EVEX_Vmovdqu32_xmm_k1z_xmmm128,
+		Register::XMM17,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	high_xmm_load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(high_xmm_load, 0));
+	bytes.extend(seed_register(0, source));
+	let mut wide_gather = Instruction::with2(
+		Code::EVEX_Vpgatherdq_zmm_k1_vm32y,
+		Register::ZMM16,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::YMM17, 4),
+	)
+	.unwrap();
+	wide_gather.set_op_mask(Register::K1);
+	bytes.extend(encode_at(wide_gather, 0));
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut narrow_gather = Instruction::with2(
+		Code::EVEX_Vpgatherdq_xmm_k1_vm32x,
+		Register::XMM16,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::XMM17, 4),
+	)
+	.unwrap();
+	narrow_gather.set_op_mask(Register::K1);
+	bytes.extend(encode_at(narrow_gather, 0));
+	bytes.extend(seed_register(0, 0x5));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source + 1024));
+	let mut compress = Instruction::with2(
+		Code::EVEX_Vcompressps_zmmm512_k1z_zmm,
+		MemoryOperand::with_base(Register::RAX),
+		Register::ZMM16,
+	)
+	.unwrap();
+	compress.set_op_mask(Register::K1);
+	bytes.extend(encode_at(compress, 0));
+	bytes.extend(seed_register(0, 0x5));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source + 1024));
+	let mut expand = Instruction::with2(
+		Code::EVEX_Vexpandps_zmm_k1z_zmmm512,
+		Register::ZMM18,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	expand.set_op_mask(Register::K1);
+	bytes.extend(encode_at(expand, 0));
+	bytes.push(0xc3);
+	bytes
+}
+
 fn rip_byte(opcode: u8, target: u64, rip: u64) -> [u8; 6] {
 	let displacement = i64::try_from(target).unwrap() - i64::try_from(rip + 6).unwrap();
 	let displacement = i32::try_from(displacement).expect("RIP byte fixture is within rel32 reach");
@@ -1846,6 +2126,64 @@ fn far_rip_block() -> Vec<u8> {
 	let rip = GUEST + bytes.len() as u64;
 	bytes.extend(rip_qword_load_reg(3, FAR_TARGET, rip)); // mov rbx,[far]
 	bytes.push(0xc3);
+	bytes
+}
+
+fn address_size_32_block() -> Vec<u8> {
+	let mut bytes = deterministic_prefix();
+	bytes.extend(seed_register(3, ADDR32_TARGET));
+	bytes.extend([0x48, 0x89, 0x03]); // initialize the low mapped page through RBX
+	bytes.extend(seed_register(0, ADDR32_TARGET));
+	bytes.extend([0x67, 0x48, 0x8b, 0x00]); // mov rax, qword ptr [eax]
+	bytes.push(0xc3);
+	bytes
+}
+
+fn fs_relative_block() -> Vec<u8> {
+	const ARCH_SET_FS: u64 = 0x1002;
+	const ARCH_GET_FS: u64 = 0x1003;
+	const ARCH_PRCTL: u64 = 158;
+	let mut bytes = deterministic_prefix();
+	let base = SHARED + MEMORY_BUFFER;
+	let source = base + 0x10;
+	let old_fs = base + 0x20;
+	bytes.extend(seed_register(0, FAR_VALUE));
+	let rip = GUEST + bytes.len() as u64;
+	bytes.extend(store_rip(0, source, rip));
+	bytes.extend(seed_register(6, old_fs));
+	bytes.extend(seed_register(7, ARCH_GET_FS));
+	bytes.extend(seed_register(0, ARCH_PRCTL));
+	bytes.extend([0x0f, 0x05]);
+	bytes.extend(seed_register(6, base));
+	bytes.extend(seed_register(7, ARCH_SET_FS));
+	bytes.extend(seed_register(0, ARCH_PRCTL));
+	bytes.extend([0x0f, 0x05]);
+	bytes.extend([0x64, 0x48, 0x8b, 0x04, 0x25, 0x10, 0, 0, 0]); // mov rax, fs:[0x10]
+	bytes.extend([0x48, 0x89, 0xc3]); // keep the loaded value for the snapshot
+	bytes.extend([0x64, 0x48, 0x89, 0x04, 0x25, 0x18, 0, 0, 0]); // mov fs:[0x18], rax
+	bytes.extend(seed_register(6, old_fs));
+	bytes.extend([0x48, 0x8b, 0x36]);
+	bytes.extend(seed_register(7, ARCH_SET_FS));
+	bytes.extend(seed_register(0, ARCH_PRCTL));
+	bytes.extend([0x0f, 0x05]);
+	bytes.push(0xc3);
+	bytes
+}
+
+fn independent_count_block() -> Vec<u8> {
+	let mut bytes = Vec::new();
+	let source = SHARED + MEMORY_BUFFER + 0x300;
+	let destination = source + 8;
+	let rip = GUEST + bytes.len() as u64;
+	bytes.extend(rip_qword_load(source, rip)); // one data read
+	let rip = GUEST + bytes.len() as u64;
+	bytes.extend(store_rip(0, destination, rip)); // one data write
+	bytes.extend([0x83, 0xf8, 0]); // cmp eax, 0
+	bytes.extend([0x75, 0]); // a not-taken conditional branch
+	let helper = GUEST + bytes.len() as u64 + 10 + 3;
+	bytes.extend(seed_register(3, helper));
+	bytes.extend([0xff, 0xd3, 0xc3]); // one indirect call, then the normal return
+	bytes.extend([0xb8, 7, 0, 0, 0, 0xc3]); // helper
 	bytes
 }
 
@@ -2029,6 +2367,33 @@ fn avx512_masked_gather_scatter_family_matches_native() {
 }
 
 #[test]
+fn avx512_narrow_high_register_and_compact_forms_match_native() {
+	if !(std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw")) {
+		eprintln!("swole oracle: skipping AVX-512 narrow/compact corpus, host lacks avx512f or avx512bw");
+		return;
+	}
+	let bytes = avx512_layout_family_block();
+	let (native, native_flags, native_vectors, native_memory, rsp_before, _) = native_snapshot(&bytes, 0, 0x202);
+	let (translated, translated_flags, translated_vectors, translated_memory, translated_ir, expected_ir) = translated_execution(&bytes, 0, 0x202);
+	assert_eq!(translated_ir, expected_ir, "AVX-512 narrow/compact simulated Ir");
+	for register in 0..16 {
+		if register != state::reg::RSP {
+			assert_eq!(translated[register], native[register], "AVX-512 narrow/compact GPR {register}");
+		}
+	}
+	assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "AVX-512 narrow/compact");
+	assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "AVX-512 narrow/compact flags");
+	for (index, (translated_zmm, native_zmm)) in translated_vectors.1.iter().zip(native_vectors.1.iter()).enumerate() {
+		if translated_zmm != native_zmm {
+			eprintln!("ZMM{index} differs");
+			assert_eq!(translated_zmm, native_zmm, "AVX-512 narrow/compact ZMM{index}");
+		}
+	}
+	assert_eq!(translated_vectors.2, native_vectors.2, "AVX-512 narrow/compact K state");
+	assert_eq!(translated_memory, native_memory, "AVX-512 narrow/compact memory");
+}
+
+#[test]
 fn flag_readers_writers_and_high8_rip_accesses_match_native() {
 	let bytes = flag_and_high8_block();
 	for initial_flags in [0x202, 0x203] {
@@ -2072,6 +2437,58 @@ fn indirect_control_flow_and_ret_imm_match_native() {
 		assert_eq!(translated_vectors.0, native_vectors.0, "control flow {kind} vectors");
 		assert_eq!(translated_memory, native_memory, "control flow {kind} memory");
 	}
+}
+
+#[test]
+fn prefixed_counter_branches_match_native_and_translated_state() {
+	for kind in 0..6 {
+		let (bytes, expected) = prefixed_counter_branch_block(kind);
+		let native = native_snapshot(&bytes, 0, 0x202);
+		let translated = translated_execution(&bytes, 0, 0x202);
+		assert_eq!(translated.0[state::reg::RAX], native.0[state::reg::RAX], "counter branch {kind} RAX");
+		assert_eq!(native.0[state::reg::RAX], u64::from(expected), "counter branch {kind} fixture");
+		assert_eq!(translated.1 & ARCH_FLAGS, native.1 & ARCH_FLAGS, "counter branch {kind} flags");
+	}
+}
+
+#[test]
+fn address_size_and_fs_relative_memory_match_native_and_translated() {
+	for (name, bytes) in [("address-size-32", address_size_32_block()), ("fs-relative", fs_relative_block())] {
+		let (native, native_flags, native_vectors, native_memory, rsp_before, _) = native_snapshot(&bytes, 0, 0x202);
+		let (translated, translated_flags, translated_vectors, translated_memory, translated_ir, expected_ir) = translated_execution(&bytes, 0, 0x202);
+		assert_eq!(translated_ir, expected_ir, "{name} simulated Ir");
+		if name == "address-size-32" {
+			for register in 0..16 {
+				if register != state::reg::RSP {
+					assert_eq!(translated[register], native[register], "{name} GPR {register}");
+				}
+			}
+		} else {
+			assert_eq!(translated[state::reg::RBX], native[state::reg::RBX], "{name} loaded value");
+		}
+		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, name);
+		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "{name} flags");
+		assert_eq!(translated_vectors.0, native_vectors.0, "{name} vector state");
+		if name == "fs-relative" {
+			for (index, (&translated_byte, &native_byte)) in translated_memory.iter().zip(native_memory.iter()).enumerate() {
+				if (0x20..0x28).contains(&index) {
+					continue;
+				}
+				assert_eq!(translated_byte, native_byte, "{name} memory byte {index}");
+			}
+		} else {
+			assert_eq!(translated_memory, native_memory, "{name} memory");
+		}
+	}
+}
+
+#[test]
+fn translated_counts_check_data_and_branch_dimensions_independently() {
+	let (_, counts) = translated_execution_with_counts(&independent_count_block(), 0, 0x202);
+	assert_eq!(counts, [3, 2, 1, 1], "read/write/conditional/indirect counts");
+	let (_, control_counts) = translated_execution_with_counts(&control_flow_block(0), 0, 0x202);
+	assert_eq!(control_counts[0..3], [2, 1, 0], "indirect call stack read/write counts");
+	assert_eq!(control_counts[3], 1, "indirect call count");
 }
 
 #[test]
@@ -2169,6 +2586,18 @@ fn translated_real_guest_faults_recover_architectural_state() {
 		assert_eq!(recovered[1 + state::reg::RAX], 0x1122_3344_5566_7788, "recovered RAX for signal {signal}");
 		assert_eq!(recovered[1 + state::reg::RBX], 0x8877_6655_4433_2211, "recovered RBX for signal {signal}");
 		assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for signal {signal}");
+	}
+}
+
+#[test]
+fn translated_faults_recover_call_return_jump_and_rep_points() {
+	for path in [FaultPath::Call, FaultPath::IndirectCall, FaultPath::Return, FaultPath::IndirectJump, FaultPath::Rep] {
+		let block = control_flow_fault_block(path);
+		let native = native_fault_execution_with_block(libc::SIGSEGV, block.clone());
+		let recovered = translated_fault_execution_with_block(libc::SIGSEGV, block.clone());
+		assert_eq!(&recovered[..17], &native[..17], "recovered GPRs for {path:?}");
+		assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for {path:?}");
+		assert_eq!(recovered[0], block.1, "recovered RIP for {path:?}");
 	}
 }
 

@@ -64,7 +64,8 @@ pub const POLICY: &str = "host CPUID with pinned topology and random features, A
 pub(crate) fn loader_variable(name: &[u8]) -> bool {
 	name == b"GLIBC_TUNABLES"
 		|| name.starts_with(b"MALLOC_")
-		|| (name.starts_with(b"LD_") && !matches!(name, b"LD_FOR_BUILD" | b"LD_FOR_HOST" | b"LD_FOR_TARGET"))
+		|| (name.starts_with(b"LD_")
+			&& !matches!(name, b"LD_BIND_NOW" | b"LD_FOR_BUILD" | b"LD_FOR_HOST" | b"LD_FOR_TARGET"))
 }
 
 /// Names determine the slots of later environment strings, even if setup ignores their values.

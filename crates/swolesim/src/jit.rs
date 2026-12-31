@@ -21,6 +21,16 @@ const MAX_INSTRS: usize = 48;
 /// Trace entries one block may write at most, which sizes the flush budget.
 pub const MAX_ENTRIES: u64 = 64;
 
+// Scratch slots used while translating one guest instruction. Keeping names for these offsets
+// makes the emitter and fault-recovery metadata agree when a path borrows a register.
+const SCRATCH_S0: u64 = slot::S0;
+const SCRATCH_S1: u64 = slot::S0 + 1;
+const SCRATCH_S2: u64 = slot::S0 + 2;
+const SCRATCH_S3: u64 = slot::S0 + 3;
+const SCRATCH_S4: u64 = slot::S0 + 4;
+const SCRATCH_S5: u64 = slot::S0 + 5;
+const SCRATCH_S7: u64 = slot::S0 + 7;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Special {
 	Syscall,
@@ -139,7 +149,10 @@ impl Emit {
 			return None;
 		}
 		let address = i.ip_rel_memory_address();
-		if i.memory_base() == Register::EIP || i32::try_from(address as i64 - (self.ip() as i64 + 15)).is_ok() {
+		let ip = self.ip() as i128;
+		let address = address as i128;
+		let in_rel32 = |offset: i128| (i32::MIN as i128..=i32::MAX as i128).contains(&offset);
+		if i.memory_base() == Register::EIP || (in_rel32(address - ip) && in_rel32(address - (ip + 15))) {
 			self.ins(i);
 			return None;
 		}
@@ -159,9 +172,9 @@ impl Emit {
 				&& used.iter().all(|r| r.register().full_register() != *reg)
 		})
 		.unwrap_or_else(|| panic!("no register to relocate {:?} at {:#x}", i.code(), i.ip()));
-		let saved = slot::S0 + 4;
+		let saved = SCRATCH_S4;
 		self.store(saved, reg_num(reg));
-		self.ins(Instruction::with2(Code::Mov_r64_imm64, reg, address).unwrap());
+		self.ins(Instruction::with2(Code::Mov_r64_imm64, reg, address as i64).unwrap());
 		i.set_memory_base(reg);
 		i.set_memory_displacement64(0);
 		i.set_memory_displ_size(0);
@@ -223,7 +236,7 @@ impl Emit {
 	/// A slot is copied through rcx, so it follows any rcx source. Uses rax, spilled to S1; flags
 	/// untouched.
 	fn record(&mut self, srcs: &[Src]) {
-		self.store(slot::S0 + 1, state::reg::RAX);
+		self.store(SCRATCH_S1, state::reg::RAX);
 		self.load(state::reg::RAX, slot::TRACE_PTR);
 		let mut at = 0;
 		let mut rcx_clobbered = false;
@@ -275,7 +288,7 @@ impl Emit {
 		);
 		self.entries += at as u64 / 8;
 		self.store(slot::TRACE_PTR, state::reg::RAX);
-		self.load(state::reg::RAX, slot::S0 + 1);
+		self.load(state::reg::RAX, SCRATCH_S1);
 	}
 
 	/// Leaves `m`'s effective address in rcx (a gather's vector index left out), with the guest's
@@ -309,7 +322,7 @@ impl Emit {
 		}
 		if matches!(m.segment(), Register::FS | Register::GS) {
 			assert_eq!(m.segment(), Register::FS, "gs-relative guest access");
-			self.store(slot::S0 + 1, RAX);
+			self.store(SCRATCH_S1, RAX);
 			self.load(RAX, slot::FS);
 			self.ins(
 				Instruction::with2(
@@ -319,7 +332,7 @@ impl Emit {
 				)
 				.unwrap(),
 			);
-			self.load(RAX, slot::S0 + 1);
+			self.load(RAX, SCRATCH_S1);
 		}
 	}
 }
@@ -432,16 +445,6 @@ fn evex_elementwise(m: Mnemonic) -> bool {
 /// operand gives the lane count even for a narrowing store or a comparison into kN.
 fn evex_masked(i: &Instruction, rw: Rw) -> Result<Kind, &'static str> {
 	use Mnemonic::*;
-	if !evex_elementwise(i.mnemonic()) {
-		return Err("EVEX masked non-elementwise memory form");
-	}
-	if matches!(
-		i.mnemonic(),
-		Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad | Vpsraq
-	) && i.op2_kind() == OpKind::Memory
-	{
-		return Err("EVEX masked vector shift count");
-	}
 	let mut full = *i;
 	full.set_is_broadcast(false);
 	let mem = full.memory_size();
@@ -483,15 +486,153 @@ fn evex_masked(i: &Instruction, rw: Rw) -> Result<Kind, &'static str> {
 	})
 }
 
-/// What `i` records for its memory accesses, failing on any form whose addresses it cannot
-/// trace exactly.
-fn plan(i: &Instruction, info: &InstructionInfo) -> Result<Vec<Planned>, &'static str> {
-	plan_with_features(
-		i,
-		info,
-		std::is_x86_feature_detected!("avx512f"),
-		std::is_x86_feature_detected!("avx512bw"),
-	)
+/// The single fail-closed legality gate for guest instructions. Translation and the mechanical
+/// planner tests call this before emitting or interpreting any instruction-specific metadata.
+pub(crate) fn validate_instruction(
+	i: &Instruction,
+	info: &InstructionInfo,
+	avx512f: bool,
+	avx512bw: bool,
+) -> Result<(), &'static str> {
+	validate_instruction_with_prefix(i, info, avx512f, avx512bw, false)
+}
+
+fn validate_instruction_with_prefix(
+	i: &Instruction,
+	info: &InstructionInfo,
+	avx512f: bool,
+	avx512bw: bool,
+	operand_size_16: bool,
+) -> Result<(), &'static str> {
+	if i.code().is_jmp_far()
+		|| i.code().is_call_far()
+		|| matches!(
+			i.code(),
+			Code::Call_m1616
+				| Code::Call_m1632
+				| Code::Call_m1664
+				| Code::Jmp_m1616
+				| Code::Jmp_m1632
+				| Code::Jmp_m1664
+				| Code::Retfw_imm16
+				| Code::Retfd_imm16
+				| Code::Retfq_imm16
+				| Code::Retfw
+				| Code::Retfd
+				| Code::Retfq
+		)
+	{
+		return Err("far control flow");
+	}
+	if i.op0_kind() == OpKind::NearBranch16 {
+		return Err("16-bit near control flow");
+	}
+	if operand_size_16 && matches!(i.code(), Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq | Code::Retnq_imm16) {
+		return Err("16-bit near control flow");
+	}
+	if matches!(
+		i.code(),
+		Code::Call_rel16
+			| Code::Jmp_rel16
+			| Code::Call_rm16
+			| Code::Jmp_rm16
+			| Code::Retnw_imm16
+			| Code::Retnw
+			| Code::Jo_rel16
+			| Code::Jno_rel16
+			| Code::Jb_rel16
+			| Code::Jae_rel16
+			| Code::Je_rel16
+			| Code::Jne_rel16
+			| Code::Jbe_rel16
+			| Code::Ja_rel16
+			| Code::Js_rel16
+			| Code::Jns_rel16
+			| Code::Jp_rel16
+			| Code::Jnp_rel16
+			| Code::Jl_rel16
+			| Code::Jge_rel16
+			| Code::Jle_rel16
+			| Code::Jg_rel16
+	) {
+		return Err("16-bit near control flow");
+	}
+	if i.segment_prefix() == Register::GS
+		|| info.used_registers().iter().any(|r| r.register() == Register::GS)
+		|| matches!(
+			i.mnemonic(),
+			Mnemonic::Rdgsbase
+				| Mnemonic::Wrgsbase
+				| Mnemonic::Swapgs
+				| Mnemonic::Wrfsbase
+				| Mnemonic::Lfs
+				| Mnemonic::Lgs
+		) {
+		return Err("guest segment register access");
+	}
+	if i.is_privileged()
+		|| matches!(
+			i.mnemonic(),
+			Mnemonic::Rdpmc
+				| Mnemonic::Rdpid
+				| Mnemonic::Xsetbv
+				| Mnemonic::Xsave
+				| Mnemonic::Xsave64
+				| Mnemonic::Fxsave
+				| Mnemonic::Fxsave64
+				| Mnemonic::Fnstenv
+				| Mnemonic::Fnsave
+				| Mnemonic::Fstenv
+				| Mnemonic::Fsave
+				| Mnemonic::Xsaveopt
+				| Mnemonic::Xsaveopt64
+				| Mnemonic::Xsavec
+				| Mnemonic::Xsavec64
+		) {
+		return Err("unvirtualized processor state");
+	}
+	if i.mnemonic() == Mnemonic::Enter && i.immediate8_2nd() & 0x1f == 31 {
+		return Err("ENTER nesting depth exceeds trace budget");
+	}
+	if i.mnemonic() == Mnemonic::Xlatb {
+		return Err("XLAT with an 8-bit index is not traceable");
+	}
+	if (i.encoding() == EncodingKind::EVEX && !(avx512f && avx512bw))
+		|| (i.mnemonic() == Mnemonic::Kmovq && !avx512bw)
+	{
+		return Err("AVX-512 requires a host with AVX-512F and AVX-512BW");
+	}
+	if matches!(
+		i.mnemonic(),
+		Mnemonic::Ldtilecfg | Mnemonic::Sttilecfg | Mnemonic::Tilerelease
+	) || info.used_registers().iter().any(|r| r.register().is_tmm())
+	{
+		return Err("AMX tile state");
+	}
+	if info
+		.used_memory()
+		.iter()
+		.any(|m| m.vsib_size() != 0 && m.address_size() != CodeSize::Code64)
+	{
+		return Err("gather or scatter with a 32-bit address size");
+	}
+	if i.encoding() == EncodingKind::EVEX
+		&& i.has_op_mask()
+		&& info.used_memory().iter().any(|m| rw(m).is_some() && m.vsib_size() == 0)
+	{
+		if !evex_elementwise(i.mnemonic()) {
+			return Err("EVEX masked non-elementwise memory form");
+		}
+		if matches!(
+			i.mnemonic(),
+			Mnemonic::Vpsllw | Mnemonic::Vpslld | Mnemonic::Vpsllq | Mnemonic::Vpsrlw | Mnemonic::Vpsrld | Mnemonic::Vpsrlq
+				| Mnemonic::Vpsraw | Mnemonic::Vpsrad | Mnemonic::Vpsraq
+		) && i.op2_kind() == OpKind::Memory
+		{
+			return Err("EVEX masked vector shift count");
+		}
+	}
+	Ok(())
 }
 
 pub(crate) fn plan_with_features(
@@ -500,37 +641,25 @@ pub(crate) fn plan_with_features(
 	avx512f: bool,
 	avx512bw: bool,
 ) -> Result<Vec<Planned>, &'static str> {
-	if i.code().is_jmp_far()
-		|| i.code().is_call_far()
-		|| matches!(
-			i.code(),
-			Code::Call_m1616 | Code::Call_m1632 | Code::Call_m1664 | Code::Jmp_m1616 | Code::Jmp_m1632 | Code::Jmp_m1664
-				|
-			Code::Retfw_imm16 | Code::Retfd_imm16 | Code::Retfq_imm16 | Code::Retfw | Code::Retfd | Code::Retfq
-		)
-	{
-		return Err("far control flow");
-	}
-	if i.mnemonic() == Mnemonic::Xlatb {
-		return Err("XLAT with an 8-bit index is not traceable");
-	}
-	if (i.encoding() == EncodingKind::EVEX && !(avx512f && avx512bw)) || (i.mnemonic() == Mnemonic::Kmovq && !avx512bw) {
-		return Err("AVX-512 requires a host with AVX-512F and AVX-512BW");
+	plan_with_features_and_prefix(i, info, avx512f, avx512bw, false)
+}
+
+pub(crate) fn plan_with_features_and_prefix(
+	i: &Instruction,
+	info: &InstructionInfo,
+	avx512f: bool,
+	avx512bw: bool,
+	operand_size_16: bool,
+) -> Result<Vec<Planned>, &'static str> {
+	if operand_size_16 {
+		validate_instruction_with_prefix(i, info, avx512f, avx512bw, true)?;
+	} else {
+		validate_instruction(i, info, avx512f, avx512bw)?;
 	}
 	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
 	let byte = |n: usize| u8::try_from(n).unwrap();
-	if matches!(
-		i.mnemonic(),
-		Mnemonic::Ldtilecfg | Mnemonic::Sttilecfg | Mnemonic::Tilerelease
-	) || info.used_registers().iter().any(|r| r.register().is_tmm())
-	{
-		return Err("AMX tile state");
-	}
 	if let [m] = used.as_slice() {
 		if m.vsib_size() != 0 {
-			if m.address_size() != CodeSize::Code64 {
-				return Err("gather or scatter with a 32-bit address size");
-			}
 			let index = m.index();
 			let size = m.memory_size().size();
 			let index_size = m.vsib_size() as usize;
@@ -625,7 +754,7 @@ pub(crate) fn plan_with_features(
 	Ok(used
 		.into_iter()
 		.map(|m| {
-			// An access whose size iced leaves open, such as XSAVEC's, counts its first byte.
+			// An access whose size iced leaves open counts its first byte.
 			let size = (m.memory_size().size() as u32).max(1);
 			Planned {
 				kind: match rw(&m).unwrap() {
@@ -641,6 +770,20 @@ pub(crate) fn plan_with_features(
 
 fn reg_num(r: Register) -> usize {
 	r.full_register().number() - Register::RAX.number()
+}
+
+pub(crate) fn has_effective_operand_size_16(bytes: &[u8]) -> bool {
+	let mut operand_size = false;
+	let mut rex_w = false;
+	for &byte in bytes {
+		match byte {
+			0x66 => operand_size = true,
+			0x40..=0x4f => rex_w |= byte & 8 != 0,
+			0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x67 => {}
+			_ => break,
+		}
+	}
+	operand_size && !rex_w
 }
 
 impl Jit {
@@ -683,9 +826,9 @@ impl Jit {
 			buf: Vec::new(),
 			base: c.cursor,
 		};
-		let s1 = slot::S0 + 1;
-		let s2 = slot::S0 + 2;
-		let s3 = slot::S0 + 3;
+		let s1 = SCRATCH_S1;
+		let s2 = SCRATCH_S2;
+		let s3 = SCRATCH_S3;
 		c.ibl_record = e.ip();
 		if mode == 1 {
 			e.store(s1, RCX);
@@ -733,7 +876,7 @@ impl Jit {
 		miss.load(RCX, s1);
 		miss.load(RDX, s2);
 		miss.store(slot::IBL_TARGET, RAX);
-		miss.load(RAX, slot::S0);
+		miss.load(RAX, SCRATCH_S0);
 		miss.store_imm(slot::EXIT, 0);
 		miss.jmp_slot(slot::ENTER);
 		e.buf.extend([0xe3, miss.buf.len() as u8]);
@@ -744,7 +887,7 @@ impl Jit {
 		e.store(s3, RCX);
 		e.load(RCX, s1);
 		e.load(RDX, s2);
-		e.load(RAX, slot::S0);
+		e.load(RAX, SCRATCH_S0);
 		e.jmp_slot(s3);
 		Self::commit(c, e).expect("an empty cache fits its indirect branch lookup");
 	}
@@ -862,31 +1005,24 @@ impl Jit {
 			}
 			// Both modes trace accesses, including setup reads of the environment.
 			let info = self.info.info(&i);
-			let reason = if i.segment_prefix() == Register::GS
-				|| info.used_registers().iter().any(|r| r.register() == Register::GS)
-				|| matches!(
-					i.mnemonic(),
-					Mnemonic::Rdgsbase
-						| Mnemonic::Wrgsbase
-						| Mnemonic::Swapgs | Mnemonic::Wrfsbase
-						| Mnemonic::Lfs | Mnemonic::Lgs
-				) {
-				"guest segment register access"
-			} else if i.is_privileged()
-				|| matches!(
-					i.mnemonic(),
-					Mnemonic::Rdpmc
-						| Mnemonic::Rdpid | Mnemonic::Xsetbv
-						| Mnemonic::Xsave | Mnemonic::Xsave64
-						| Mnemonic::Fxsave | Mnemonic::Fxsave64
-						| Mnemonic::Fnstenv
-						| Mnemonic::Fnsave
-				) {
-				"unvirtualized processor state"
+			let offset = usize::try_from(i.ip() - rip).expect("decoded instruction before block");
+			let plan = if has_effective_operand_size_16(&bytes[offset..]) {
+				plan_with_features_and_prefix(
+					&i,
+					info,
+					std::is_x86_feature_detected!("avx512f"),
+					std::is_x86_feature_detected!("avx512bw"),
+					true,
+				)
 			} else {
-				""
-			};
-			let plan = if reason.is_empty() { plan(&i, info) } else { Err(reason) }.map_err(|reason| {
+				plan_with_features(
+					&i,
+					info,
+					std::is_x86_feature_detected!("avx512f"),
+					std::is_x86_feature_detected!("avx512bw"),
+				)
+			}
+			.map_err(|reason| {
 				(
 					i.ip(),
 					format!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip()),
@@ -972,7 +1108,7 @@ impl Jit {
 			} else {
 				if i.is_ip_rel_memory_operand() {
 					let saved = e.relocated(*i, self.info.info(i).used_registers());
-					point.undo.regs[0] = saved.map(|reg| (reg, slot::S0 + 4));
+					point.undo.regs[0] = saved.map(|reg| (reg, SCRATCH_S4));
 				} else {
 					// SAFETY: the decoder just read these bytes from the mapped guest code.
 					e.buf
@@ -1028,17 +1164,17 @@ impl Jit {
 			block,
 			instr,
 		});
-		e.store(slot::S0 + 2, state::reg::RCX);
+		e.store(SCRATCH_S2, state::reg::RCX);
 		e.ins(Instruction::with2(Code::Mov_r64_rm64, Register::RCX, Register::RSP).unwrap());
 		e.record(&[Src::Rcx]);
-		e.load(state::reg::RCX, slot::S0 + 2);
+		e.load(state::reg::RCX, SCRATCH_S2);
 	}
 
 	/// The instrumented block's prologue: flush the trace when its budget runs out, then record
 	/// the block.
 	fn emit_entry(&mut self, e: &mut Emit, block: u32, key: u64) {
 		use state::reg::*;
-		e.store(slot::S0, RCX);
+		e.store(SCRATCH_S0, RCX);
 		e.load(RCX, slot::BLOCKS_LEFT);
 		e.ins(
 			Instruction::with2(
@@ -1054,7 +1190,7 @@ impl Jit {
 			buf: Vec::new(),
 			base: 0,
 		};
-		flush.load(RCX, slot::S0);
+		flush.load(RCX, SCRATCH_S0);
 		let imm = flush.store_imm(slot::EXIT, 0);
 		flush.jmp_slot(slot::ENTER);
 		e.buf.extend([0xe3, 2, 0xeb, flush.buf.len() as u8]);
@@ -1065,7 +1201,7 @@ impl Jit {
 		// Patch the exit id into the store's imm32.
 		let imm = flush_at + imm;
 		e.buf[imm..imm + 4].copy_from_slice(&id.to_le_bytes());
-		e.load(RCX, slot::S0);
+		e.load(RCX, SCRATCH_S0);
 		let ev = self.new_event(Event {
 			kind: Kind::Block,
 			block,
@@ -1096,14 +1232,14 @@ impl Jit {
 			});
 			if let Kind::Rep { .. } = p.kind {
 				for (k, m) in p.mem.iter().enumerate() {
-					e.store(slot::S0, RCX);
+					e.store(SCRATCH_S0, RCX);
 					e.address(i, m);
-					e.store(slot::S0 + 5 + k as u64, RCX);
-					e.load(RCX, slot::S0);
+					e.store(SCRATCH_S5 + k as u64, RCX);
+					e.load(RCX, SCRATCH_S0);
 				}
 				continue;
 			}
-			e.store(slot::S0, RCX);
+			e.store(SCRATCH_S0, RCX);
 			e.address(i, &p.mem[0]);
 			let srcs: Vec<Src> = std::iter::once(Src::Rcx)
 				.chain(
@@ -1115,7 +1251,7 @@ impl Jit {
 			let before = e.entries;
 			e.record(&srcs);
 			debug_assert_eq!(e.entries - before, p.kind.entries() as u64);
-			e.load(RCX, slot::S0);
+			e.load(RCX, SCRATCH_S0);
 		}
 	}
 
@@ -1125,11 +1261,11 @@ impl Jit {
 		use state::reg::*;
 		for p in plan.iter().filter(|p| matches!(p.kind, Kind::Rep { .. })) {
 			for (k, m) in p.mem.iter().enumerate() {
-				e.store(slot::S0, RCX);
+				e.store(SCRATCH_S0, RCX);
 				e.address(i, m);
-				e.store(slot::S0 + 7, RCX);
-				e.record(&[Src::Slot(slot::S0 + 5 + k as u64), Src::Slot(slot::S0 + 7)]);
-				e.load(RCX, slot::S0);
+				e.store(SCRATCH_S7, RCX);
+				e.record(&[Src::Slot(SCRATCH_S5 + k as u64), Src::Slot(SCRATCH_S7)]);
+				e.load(RCX, SCRATCH_S0);
 			}
 		}
 	}
@@ -1165,8 +1301,15 @@ impl Jit {
 				if i.code().is_loopcc() || matches!(i.condition_code(), ConditionCode::None) {
 					// jrcxz/jecxz/loop*: rel8 only, so hop to a jmp rel32 just past a short jmp.
 					let mut j = *i;
-					j.set_near_branch64(e.ip() + i.len() as u64 + 2);
+					let start = e.ip();
+					// The encoder is allowed to discard redundant prefixes. Encode first, then
+					// patch the rel8 from the actual end of the emitted instruction.
+					j.set_near_branch64(start + 2);
 					e.ins(j);
+					let encoded_len = e.ip() - start;
+					assert!((2..=127).contains(&encoded_len));
+					let displacement = e.buf.len() - 1;
+					e.buf[displacement] = 2;
 					e.buf.extend([0xeb, 5, 0xe9, 0, 0, 0, 0]);
 				} else {
 					let mut j = *i;
@@ -1208,7 +1351,7 @@ impl Jit {
 					Point {
 						undo: Undo {
 							rsp: 8,
-							regs: [Some((RAX, slot::S0)), None],
+							regs: [Some((RAX, SCRATCH_S0)), None],
 						},
 						..point
 					},
@@ -1224,9 +1367,9 @@ impl Jit {
 			FlowControl::IndirectBranch | FlowControl::IndirectCall => {
 				let start = e.ip();
 				let mut load = point;
-				load.undo.regs[0] = Some((RAX, slot::S0));
+				load.undo.regs[0] = Some((RAX, SCRATCH_S0));
 				self.points.insert(start, load);
-				e.store(slot::S0, RAX);
+				e.store(SCRATCH_S0, RAX);
 				// mov rax, <operand>, evaluated before any push.
 				let mut m = *i;
 				match i.op0_kind() {
@@ -1243,7 +1386,7 @@ impl Jit {
 						m.set_op1_kind(OpKind::Memory);
 						m.set_has_repne_prefix(false);
 						if let Some(reg) = e.relocated(m, self.info.info(&m).used_registers()) {
-							load.undo.regs[1] = Some((reg, slot::S0 + 4));
+							load.undo.regs[1] = Some((reg, SCRATCH_S4));
 							self.points.insert(start, load);
 						}
 					}
@@ -1255,7 +1398,7 @@ impl Jit {
 						Point {
 							undo: Undo {
 								rsp: 8,
-								regs: [Some((RAX, slot::S0)), Some((RCX, slot::S0 + 1))],
+								regs: [Some((RAX, SCRATCH_S0)), Some((RCX, SCRATCH_S1))],
 							},
 							..point
 						},
@@ -1268,7 +1411,7 @@ impl Jit {
 						)
 						.unwrap(),
 					);
-					e.store(slot::S0 + 1, RCX);
+					e.store(SCRATCH_S1, RCX);
 					e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, i.next_ip()).unwrap());
 					e.ins(
 						Instruction::with2(
@@ -1278,7 +1421,7 @@ impl Jit {
 						)
 						.unwrap(),
 					);
-					e.load(RCX, slot::S0 + 1);
+					e.load(RCX, SCRATCH_S1);
 				}
 				if instrumented {
 					// Recorded here, before the indirect branch lookup records the target.
@@ -1296,9 +1439,9 @@ impl Jit {
 			}
 			FlowControl::Return => {
 				let mut load = point;
-				load.undo.regs[0] = Some((RAX, slot::S0));
+				load.undo.regs[0] = Some((RAX, SCRATCH_S0));
 				self.points.insert(e.ip(), load);
-				e.store(slot::S0, RAX);
+				e.store(SCRATCH_S0, RAX);
 				e.ins(
 					Instruction::with2(
 						Code::Mov_r64_rm64,
@@ -1337,7 +1480,7 @@ fn push_return(e: &mut Emit, ret: u64) {
 		)
 		.unwrap(),
 	);
-	e.store(slot::S0, RAX);
+	e.store(SCRATCH_S0, RAX);
 	e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RAX, ret).unwrap());
 	e.ins(
 		Instruction::with2(
@@ -1347,34 +1490,33 @@ fn push_return(e: &mut Emit, ret: u64) {
 		)
 		.unwrap(),
 	);
-	e.load(RAX, slot::S0);
+	e.load(RAX, SCRATCH_S0);
 }
 
 fn is_string(i: &Instruction) -> bool {
 	matches!(
-		i.mnemonic(),
-		Mnemonic::Movsb
-			| Mnemonic::Movsw
-			| Mnemonic::Movsd
-			| Mnemonic::Movsq
-			| Mnemonic::Stosb
-			| Mnemonic::Stosw
-			| Mnemonic::Stosd
-			| Mnemonic::Stosq
-			| Mnemonic::Lodsb
-			| Mnemonic::Lodsw
-			| Mnemonic::Lodsd
-			| Mnemonic::Lodsq
-			| Mnemonic::Cmpsb
-			| Mnemonic::Cmpsw
-			| Mnemonic::Cmpsd
-			| Mnemonic::Cmpsq
-			| Mnemonic::Scasb
-			| Mnemonic::Scasw
-			| Mnemonic::Scasd
-			| Mnemonic::Scasq
-	) && !(i.mnemonic() == Mnemonic::Movsd && i.op0_kind() == OpKind::Register)
-		&& !(i.mnemonic() == Mnemonic::Cmpsd && i.op0_kind() == OpKind::Register)
+		i.code(),
+		Code::Movsb_m8_m8
+			| Code::Movsw_m16_m16
+			| Code::Movsd_m32_m32
+			| Code::Movsq_m64_m64
+			| Code::Stosb_m8_AL
+			| Code::Stosw_m16_AX
+			| Code::Stosd_m32_EAX
+			| Code::Stosq_m64_RAX
+			| Code::Lodsb_AL_m8
+			| Code::Lodsw_AX_m16
+			| Code::Lodsd_EAX_m32
+			| Code::Lodsq_RAX_m64
+			| Code::Cmpsb_m8_m8
+			| Code::Cmpsw_m16_m16
+			| Code::Cmpsd_m32_m32
+			| Code::Cmpsq_m64_m64
+			| Code::Scasb_AL_m8
+			| Code::Scasw_AX_m16
+			| Code::Scasd_EAX_m32
+			| Code::Scasq_RAX_m64
+	)
 }
 
 pub fn special(i: &Instruction) -> Option<Special> {

@@ -24,7 +24,7 @@ pub struct HostFlags {
 /// How SwoleSim launches each counted process, which places its stack and mappings and so moves
 /// its counts. Change it whenever the launch changes, so counts from before and after never share
 /// a series.
-pub const LAUNCH: &str = "fixed guest mappings and stack, no vDSO";
+pub const LAUNCH: &str = "fixed guest mappings and stack, no vDSO, LD_BIND_NOW=1";
 
 /// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].

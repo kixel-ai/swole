@@ -486,7 +486,8 @@ purpose. So swole hashes what each benchmark reads:
 - at run time, each variable its processes look up through glibc's `getenv` or
   `secure_getenv`, set or not, by the hash of each value it had, which SwoleSim records as the
   lookup returns, and those glibc and its loader read before any lookup (`GLIBC_TUNABLES`,
-  `MALLOC_`, and `LD_` variables) by their values; a process that reads its environment array
+  `MALLOC_`, and `LD_` variables other than SwoleSim's forced `LD_BIND_NOW=1`) by their values. SwoleSim always
+  launches guests with `LD_BIND_NOW=1` and leaves that fixed value out of the inputs. A process that reads its environment array
   itself, or changes its environment, takes the whole environment as its input;
 - and at build time, each variable `env!` or `option_env!` read in any unit the build compiled,
   as rustc's dep-info records it, and each a build script reruns on
@@ -1063,7 +1064,7 @@ the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, eve
 CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
-counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
+counted process (fixed guest mappings and stack, no vDSO, LD_BIND_NOW=1), the CPUs it may run on and the memory it
 is shown, the default workspace and Cargo registry remap scheme (independent of the host's
 paths), and the rustflags the environment or Cargo's configuration gave the build. Repeats of
 the default remaps before any other remap are omitted when they leave the same paths in effect.

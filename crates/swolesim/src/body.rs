@@ -60,8 +60,9 @@ impl ReturnKind {
 				}
 				Mov if i.try_immediate(1).is_ok() => true,
 				Lea => rip_relative(&i),
-				Mov | Movzx | Movsx | Movsxd | Movss | Movsd | Movaps | Movups | Movdqa | Movdqu | Vmovss | Vmovsd
-				| Vmovaps | Vmovups | Vmovupd | Vmovdqa | Vmovdqu | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16
+				Mov | Movzx | Movsx | Movsxd | Movss | Movsd | Movaps | Movapd | Movups | Movupd | Movq | Movd
+				| Movdqa | Movdqu | Vmovss | Vmovsd | Vmovq | Vmovd | Vmovaps | Vmovapd | Vmovups | Vmovupd
+				| Vmovdqa | Vmovdqu | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16
 				| Vmovdqu32 | Vmovdqu64 => match i.op1_kind() {
 					OpKind::Memory => rip_relative(&i) && readonly(&i, mem),
 					// Legacy scalar register moves preserve the destination's upper lanes.

@@ -1,5 +1,7 @@
 //! Adapter between cargo-swole and the standalone SwoleSim worker.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,6 +48,26 @@ fn worker_command(helper: &Path, mbx: Option<&Path>) -> Command {
 	worker
 }
 
+fn guest_environment_map(command: &Command) -> BTreeMap<OsString, OsString> {
+	let mut environment = crate::launched(command);
+	// SwoleSim refuses unvirtualized XSAVE state. Bind every dynamic symbol before the guest
+	// starts so glibc cannot enter its XSAVEC PLT resolver during the measured call.
+	environment.insert("LD_BIND_NOW".into(), "1".into());
+	environment
+}
+
+fn guest_environment(command: &Command) -> Vec<Vec<u8>> {
+	guest_environment_map(command)
+		.iter()
+		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
+		.collect()
+}
+
+fn guest_layout(command: &Command) -> String {
+	let environment = guest_environment_map(command);
+	launch_layout(environment.keys().map(|name| name.as_os_str()))
+}
+
 /// The worker's command and the launch it reads: the runner's own `staged` launch with the
 /// directory its images report to, or none when only listing.
 fn launch(
@@ -64,10 +86,7 @@ fn launch(
 		.chain(command.get_args())
 		.map(|arg| arg.as_bytes().to_vec())
 		.collect();
-	let env = crate::launched(command)
-		.iter()
-		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
-		.collect();
+	let env = guest_environment(command);
 	// The guest may change directory before reporting or starting another image.
 	let reports = staged
 		.map(|(dir, _)| {
@@ -161,7 +180,7 @@ pub(crate) fn batch(
 		return Err("zygote requires one launch target".to_owned());
 	}
 	let mut command = first.command();
-	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
+	let layout = guest_layout(&command);
 	let mut cases = Vec::with_capacity(jobs.len());
 	for &(index, job) in jobs {
 		let name = job.expect.clone().ok_or("zygote requires watched jobs")?;
@@ -369,7 +388,7 @@ pub(crate) fn measure(
 	let results = dir.join("swolesim");
 	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
-	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
+	let layout = guest_layout(&command);
 	command.env(crate::protocol::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned)?;
 	let command = launch.command(&command);

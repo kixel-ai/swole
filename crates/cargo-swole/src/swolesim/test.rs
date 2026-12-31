@@ -63,3 +63,20 @@ fn mbx_worker_reserves_one_cpu() {
 		.collect();
 	assert_eq!(args, vec!["reserve", "--cpus", "1", "--", "/bin/swole", GRANTED]);
 }
+
+#[test]
+fn swolesim_binds_dynamic_symbols_before_guest_start() {
+	let mut command = Command::new("/bin/true");
+	command.env("LD_BIND_NOW", "0");
+	let env = guest_environment(&command);
+	assert!(env.iter().any(|value| value == b"LD_BIND_NOW=1"));
+	assert!(!env.iter().any(|value| value == b"LD_BIND_NOW=0"));
+}
+
+#[test]
+fn swolesim_launch_layout_includes_forced_bind_mode() {
+	let mut command = Command::new("/bin/true");
+	command.env_remove("LD_BIND_NOW");
+	let inherited = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
+	assert_ne!(guest_layout(&command), inherited);
+}
