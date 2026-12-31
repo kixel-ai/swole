@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::jit::{BlockInfo, Flow};
-use super::symbols::Place;
+use super::Place;
 use super::trace::{self, Event, Record, Rw};
+use super::trace::{BlockInfo, Flow};
 
 /// A set-associative LRU cache of 64-byte lines, as Cachegrind's `cachesim_setref_is_miss`.
 pub struct Cache {
@@ -92,8 +92,10 @@ impl Costs {
 /// One call on the shadow call stack.
 struct Frame {
 	/// The stack pointer just after the call pushed its return address, or for a tail call, that
-	/// of the call it replaced: the frame is live while the guest's stack pointer is at or below.
+	/// of the call it replaced.
 	rsp: u64,
+	/// AArch64's link register. x86-64 calls leave this absent and retain stack-only matching.
+	link: Option<u64>,
 	/// The benchmark itself has a frame for recursion and tail calls, but no counted caller.
 	caller: Option<u32>,
 	callee: u32,
@@ -140,6 +142,8 @@ pub struct Shadow {
 	prev: Option<u32>,
 	/// The guest's stack pointer at the last call, return, or indirect jump.
 	rsp: u64,
+	/// The link register paired with the most recent StackLink event.
+	link: Option<u64>,
 }
 
 impl Shadow {
@@ -181,6 +185,12 @@ pub struct Detail {
 	pub lines: HashMap<(u32, u16), [u64; 2]>,
 }
 
+impl Default for Sim {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl Sim {
 	pub fn new() -> Sim {
 		Sim {
@@ -219,7 +229,7 @@ impl Sim {
 
 	pub fn benchmark(&mut self, rsp: u64, function: u32) {
 		debug_assert!(self.shadow.frames.is_empty());
-		self.push(rsp, None, function);
+		self.push(rsp, None, None, function);
 	}
 
 	/// The outer ret has no next counted block to close tail calls. Only the initiating
@@ -234,13 +244,14 @@ impl Sim {
 		block
 	}
 
-	fn push(&mut self, rsp: u64, caller: Option<u32>, callee: u32) {
+	fn push(&mut self, rsp: u64, link: Option<u64>, caller: Option<u32>, callee: u32) {
 		if self.shadow.running.len() <= callee as usize {
 			self.shadow.running.resize(callee as usize + 1, 0);
 		}
 		self.shadow.running[callee as usize] += 1;
 		self.shadow.frames.push(Frame {
 			rsp,
+			link,
 			caller,
 			callee,
 			enter: self.shadow.total,
@@ -272,6 +283,16 @@ impl Sim {
 		while self.shadow.frames.last().is_some_and(|frame| frame.rsp < rsp) {
 			self.pop();
 		}
+		if let Some(link) = self.shadow.link.take() {
+			while self
+				.shadow
+				.frames
+				.last()
+				.is_some_and(|frame| frame.rsp == rsp && frame.link == Some(link))
+			{
+				self.pop();
+			}
+		}
 	}
 
 	/// Follows the control transfer into block `b` from the last block that had a function, as
@@ -286,7 +307,10 @@ impl Sim {
 		if let Some(prev) = self.shadow.prev {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
-				Flow::Call => self.push(self.shadow.rsp, Some(from), place.function),
+				Flow::Call => {
+					let link = self.shadow.link.take();
+					self.push(self.shadow.rsp, link, Some(from), place.function)
+				}
 				Flow::Return | Flow::IndirectJump => self.jump(self.shadow.rsp),
 				Flow::Other => {}
 			}
@@ -295,9 +319,9 @@ impl Sim {
 			if tail
 				&& place.entry
 				&& place.function != from
-				&& let Some(&Frame { rsp, .. }) = self.shadow.frames.last()
+				&& let Some(&Frame { rsp, link, .. }) = self.shadow.frames.last()
 			{
-				self.push(rsp, Some(from), place.function);
+				self.push(rsp, link, Some(from), place.function);
 			}
 		}
 		self.shadow.prev = Some(b);
@@ -395,7 +419,12 @@ impl Sim {
 					}
 				}
 			}
-			Record::Gather { size, addrs, active, rw } => {
+			Record::Gather {
+				size,
+				addrs,
+				active,
+				rw,
+			} => {
 				self.count(b, event, at(rw), active as u64);
 				for &addr in &addrs[..active] {
 					self.data(b, event, addr, size, rw);
@@ -527,6 +556,13 @@ impl trace::Visit for Walk<'_> {
 	#[inline(always)]
 	fn stack(&mut self, rsp: u64) {
 		self.sim.shadow.rsp = rsp;
+		self.sim.shadow.link = None;
+	}
+
+	#[inline(always)]
+	fn stack_link(&mut self, rsp: u64, link: u64) {
+		self.sim.shadow.rsp = rsp;
+		self.sim.shadow.link = Some(link);
 	}
 
 	fn record(&mut self, event: u32, record: Record) {

@@ -1,12 +1,41 @@
 //! The trace buffer's format: what each translated event appends, and the one decoder the
 //! simulator and the host-input observer both read it through, so neither can drift.
 
-use super::jit::BlockInfo;
+/// How a translated block leaves, which the simulator's shadow call stack follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+	/// A direct or indirect call.
+	Call,
+	/// A return.
+	Return,
+	/// An indirect jump or tail call.
+	IndirectJump,
+	/// A direct jump, conditional branch, fall-through, or dispatcher exit.
+	Other,
+}
+
+/// Static metadata shared by every same-ISA translator and the cache simulator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockInfo {
+	pub addr: u64,
+	pub instrs: u32,
+	pub reps: u32,
+	pub pcs: Vec<u64>,
+	pub flow: Flow,
+	pub lines: Vec<(u16, u64)>,
+	pub last: u64,
+	pub reads: u32,
+	pub writes: u32,
+	pub conds: u32,
+	pub indirects: u32,
+	pub events: u32,
+	pub first_event: u32,
+}
 
 /// What a translated block records, in order: an entry naming the block's BLOCK event, then
 /// [`Kind::entries`] for each of its later events. The events of a block are contiguous, so the
 /// decoder walks them without ids in the trace.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
 	pub kind: Kind,
 	pub block: u32,
@@ -67,6 +96,9 @@ pub enum Kind {
 	Indirect,
 	/// The guest's stack pointer after a call, return, or indirect jump; the entry is its value.
 	Stack,
+	/// The guest's stack pointer and link register after an AArch64 call/return transfer.
+	/// The second entry is x30, allowing a dispatcher to match the link with the shadow frame.
+	StackLink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +122,7 @@ impl Kind {
 	pub const fn entries(self) -> usize {
 		match self {
 			Kind::Block | Kind::Read(_) | Kind::Write(_) | Kind::Cond | Kind::Indirect | Kind::Stack => 1,
+			Kind::StackLink => 2,
 			Kind::Rep { second: None, .. } => 2,
 			Kind::Rep { second: Some(_), .. } => 4,
 			Kind::Gather {
@@ -322,6 +355,9 @@ pub trait Visit {
 	fn cond(&mut self, event: u32, taken: bool);
 	fn indirect(&mut self, event: u32, target: u64);
 	fn stack(&mut self, rsp: u64);
+	fn stack_link(&mut self, rsp: u64, link: u64) {
+		let _ = (rsp, link);
+	}
 	fn record(&mut self, event: u32, record: Record);
 }
 
@@ -358,6 +394,10 @@ pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl V
 				Kind::Cond => v.cond(id, e != 0),
 				Kind::Indirect => v.indirect(id, e),
 				Kind::Stack => v.stack(e),
+				Kind::StackLink => {
+					v.stack_link(e, trace[i + 1]);
+					i += 1;
+				}
 				Kind::Block => unreachable!("a block event inside a block"),
 				kind => {
 					let n = kind.entries();

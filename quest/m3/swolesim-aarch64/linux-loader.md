@@ -21,10 +21,6 @@ Follows the Linux ABI boundary in [docs/sim-aarch64.md](/docs/sim-aarch64.md):
    - Implement ARM64 guest signal frame recovery and `rt_sigreturn` handling in the dispatcher/undo path so translated faults (`SIGSEGV`, `SIGILL`, `SIGTRAP`) restore exact architectural guest state (`x0`–`x30`, `sp`, `pc`, `pstate`).
 4. **Verification:** Loader, syscall refusal, `MRS` pinning, signal-frame recovery, and glibc allocator hook tests on `aarch64-unknown-linux-gnu`; `just ci` passes on `aarch64` and `x86_64` Linux.
 
-## Required
-
-- [core](/quest/m3/swolesim-aarch64/core.md) - provides the shared ARM64 decoder, relocation, trace, and client-request core
-
 ## Hosts
 
 - linux

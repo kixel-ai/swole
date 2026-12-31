@@ -12,6 +12,10 @@ use iced_x86::{
 use super::state::{self, slot};
 use super::trace::{Event, Kind, Layout, Rw};
 
+// Keep the historical `jit::BlockInfo` and `jit::Flow` paths available while making the
+// metadata canonical for AArch64 and x86-64 alike.
+pub use super::trace::{BlockInfo, Flow};
+
 /// Instructions in a block at most.
 const MAX_INSTRS: usize = 48;
 /// Trace entries one block may write at most, which sizes the flush budget.
@@ -83,41 +87,6 @@ pub struct Point {
 	pub undo: Undo,
 	/// The trace entries its block wrote by the time this instruction can fault.
 	pub entries: u64,
-}
-
-/// How a block leaves, which the simulator's shadow call stack follows. Calls, returns, and
-/// indirect jumps end with a [`Kind::Stack`] event in the instrumented cache.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Flow {
-	/// A direct or indirect call.
-	Call,
-	Return,
-	/// An indirect jump, as a `longjmp` or a tail call through a pointer.
-	IndirectJump,
-	/// A direct jump, conditional branch, fall-through, or exit to the dispatcher.
-	Other,
-}
-
-pub struct BlockInfo {
-	pub addr: u64,
-	pub instrs: u32,
-	/// Its `REP` string instructions, whose instructions the trace counts per iteration.
-	pub reps: u32,
-	/// Each instruction's address.
-	pub pcs: Vec<u64>,
-	pub flow: Flow,
-	/// The instruction-cache lines each instruction touches first, in order.
-	pub lines: Vec<(u16, u64)>,
-	pub last: u64,
-	/// What each execution counts in the instrumented cache, the same every time (a `REP`
-	/// instruction's and a gather's accesses vary, so the trace counts them).
-	pub reads: u32,
-	pub writes: u32,
-	pub conds: u32,
-	pub indirects: u32,
-	/// Its events after the BLOCK one, which is `first_event`.
-	pub events: u32,
-	pub first_event: u32,
 }
 
 struct Cache {
@@ -1118,7 +1087,7 @@ impl Jit {
 				Kind::Masked { rw: Rw::Write, .. } => info.writes += 1,
 				Kind::Rep { .. } => info.reps += 1,
 				Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } => {}
-				Kind::Block | Kind::Cond | Kind::Indirect | Kind::Stack => unreachable!(),
+				Kind::Block | Kind::Cond | Kind::Indirect | Kind::Stack | Kind::StackLink => unreachable!(),
 			}
 			self.new_event(Event {
 				kind: p.kind,

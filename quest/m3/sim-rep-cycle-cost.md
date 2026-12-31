@@ -45,4 +45,3 @@ Implementation steps:
 
 - [docs/sim-cycle-model.md](/docs/sim-cycle-model.md)
 - [docs/reference.md](/docs/reference.md)
-- [quest/m3/swolesim-aarch64/core.md](/quest/m3/swolesim-aarch64/core.md)

@@ -345,6 +345,7 @@ impl Observations {
 			fn cond(&mut self, _: u32, _: bool) {}
 			fn indirect(&mut self, _: u32, _: u64) {}
 			fn stack(&mut self, _: u64) {}
+			fn stack_link(&mut self, _: u64, _: u64) {}
 			fn record(&mut self, event: u32, record: Record) {
 				match record {
 					Record::Access(a) => self.access(event, a),

@@ -26,15 +26,7 @@ impl Symbols {
 	}
 }
 
-/// Where a translated block lies: its function, as [`Symbolizer::function`] names it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Place {
-	pub function: u32,
-	/// Whether the block starts its function, so a jump to it is a tail call.
-	pub entry: bool,
-	/// Whether the block is a PLT stub, which belongs to no function of its own.
-	pub skip: bool,
-}
+pub use super::Place;
 
 #[derive(Default)]
 pub struct Symbolizer {

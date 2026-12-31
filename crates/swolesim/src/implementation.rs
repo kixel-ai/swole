@@ -28,12 +28,10 @@ mod process;
 pub use process::{Launch, Pin, Pipe};
 mod reactor;
 mod signal;
-mod sim;
 mod state;
 mod symbols;
 mod syscall;
 mod thread;
-mod trace;
 mod zygote;
 
 use std::ffi::{CString, OsStr};

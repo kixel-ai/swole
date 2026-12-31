@@ -1,6 +1,6 @@
 use super::super::trace::{Event, Kind, Rw};
 use super::*;
-use crate::jit::Flow;
+use crate::trace::Flow;
 
 /// One block of one instruction recording `kind`, run once with `entries` after its BLOCK one.
 fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
@@ -195,7 +195,13 @@ fn seeded_records_keep_process_costs_and_detail_in_sync() {
 					}
 				}
 				let mut entries = vec![rng.next()];
-				entries.extend(indices.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+				entries.extend(
+					indices
+						.as_chunks::<8>()
+						.0
+						.iter()
+						.map(|chunk| u64::from_le_bytes(*chunk)),
+				);
 				entries.extend(mask.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)));
 				one(
 					Kind::Gather {

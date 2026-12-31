@@ -730,7 +730,11 @@ impl Dbt {
 					Kind::Indirect => c[BI] += runs,
 					// A `REP` counts its instructions per iteration, in its detail.
 					Kind::Rep { .. } => c[IR] -= runs,
-					Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } | Kind::Stack => {}
+					Kind::Gather { .. }
+					| Kind::EvexGather { .. }
+					| Kind::EvexMasked { .. }
+					| Kind::Stack
+					| Kind::StackLink => {}
 					Kind::Block => unreachable!("a block event inside a block"),
 				}
 				if let Some(d) = detail.events.get(&(e as u32)) {

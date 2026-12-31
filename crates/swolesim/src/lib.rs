@@ -4,6 +4,20 @@
 
 mod frame;
 mod inputs;
+pub mod sim;
+pub mod trace;
+
+/// A block's function and entry metadata shared by every simulator backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+	pub function: u32,
+	pub entry: bool,
+	pub skip: bool,
+}
+
+/// The OS-independent AArch64 SwoleSim translator core.
+#[doc(hidden)]
+pub mod aarch64;
 
 /// The narrow helper surface used by `cargo-swole`.
 #[doc(hidden)]
