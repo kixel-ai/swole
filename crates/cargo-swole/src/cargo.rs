@@ -1021,7 +1021,7 @@ fn names_cpu_or_features(flags: &[String]) -> bool {
 /// What `rustc` makes of host-given `flags` that a count can depend on but the flags' text does
 /// not say: the target features it enables, which Cargo reports as it probed them, and, for
 /// `-C target-cpu=native`, the CPU it names. Both are read from the real CPU, which SwoleSim's CPUID
-/// (the fingerprint's `cpu`) only partly presents (no AVX-512, for one); `rustc` runs outside
+/// (the fingerprint's `cpu`) only partly presents (AMX and APX remain hidden); `rustc` runs outside
 /// SwoleSim, as the build does. With several targets, an entry says whose it is.
 fn resolved(
 	probed: &[Probed],

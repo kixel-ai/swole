@@ -4906,10 +4906,10 @@ fn unsupported() -> i64 {
 
 #[inline(never)]
 fn masked_load(data: &[u8; 64]) {
-	// SAFETY: the whole load is in bounds. This sim-only fixture must refuse the
-	// masked instruction during translation even on hosts without AVX-512.
+	// SAFETY: the whole load is in bounds. This fixture exercises the AVX-512
+	// masked-load path on hosts that expose AVX-512 to SwoleSim.
 	unsafe {
-		std::arch::asm!("vmovdqu32 zmm0 {{k1}}, [{data}]", data = in(reg) data,
+		std::arch::asm!("kmovq k1, rax", "vmovdqu32 zmm0 {{k1}}, [rdi]", in("rax") -1_i64, in("rdi") data,
 			out("zmm0") _, options(nostack, readonly));
 	}
 }
@@ -5445,7 +5445,7 @@ fn main() { swole::main(); }
 
 	// Batch independent passing benchmarks into one `swole sim` run, then repeat the
 	// exactness checks in one second run, instead of spawning Cargo and probe once per benchmark.
-	let passing = [
+	let mut passing = vec![
 		"leaf[42]",
 		"recursive[4]",
 		"tail[42]",
@@ -5471,6 +5471,9 @@ fn main() { swole::main(); }
 		"gather_three",
 		"gather_none",
 	];
+	if std::is_x86_feature_detected!("avx512f") {
+		passing.push("avx512");
+	}
 	let first = ok(&passing, true, "abc", false, "first");
 	let repeat = ok(
 		&[
@@ -5635,15 +5638,6 @@ fn main() { swole::main(); }
 				"its measured call read ",
 				"fixture.bin [syscall 0 (read)]",
 				"(called from e::measured_read",
-			],
-		),
-		(
-			"avx512",
-			&[
-				"AVX-512 masked memory access",
-				" in e::masked_load",
-				"check RUSTFLAGS",
-				"swole inspect --native",
 			],
 		),
 		(
@@ -6378,11 +6372,7 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		std::arch::is_x86_feature_detected!("rdrand"),
 		"{hidden:?}"
 	);
-	assert_eq!(
-		hidden.contains(&"avx512f"),
-		std::arch::is_x86_feature_detected!("avx512f"),
-		"{hidden:?}"
-	);
+	assert!(!hidden.contains(&"avx512f"), "{hidden:?}");
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
 		stderr.contains("SwoleSim hides this host's CPU features"),

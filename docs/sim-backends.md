@@ -207,11 +207,7 @@ What the prototype leaves out, each failing loud today unless noted.
   that runs none) and one access per element of each operand, in iteration order, from the
   addresses each operand stopped at, so `cmps` and `scas` that stop early and backward (`DF=1`)
   copies cost what ran.
-- **Gather and masked vector accesses** (closed for AVX2): an AVX2 gather reads each lane its mask
-  selects, as one access each, and an SSE2, AVX or AVX2 masked load or store (`maskmovdqu`,
-  `vmaskmov*`, `vpmaskmov*`) is one access, missing only on the lines of the lanes its mask selects. Guest CPUID hides
-  AVX-512, AVX10, AMX and APX, whose masked, scatter and tile accesses, and MMX's `maskmovq`, still
-  fail the translator.
+- **Gather and masked vector accesses** (closed for elementwise forms): AVX2 and AVX-512 gathers, scatters, masked loads, and masked stores count each active lane and its cache lines. EVEX shuffles, permutes, insert/extract forms, and other non-elementwise masked memory forms fail loudly because their source-to-memory lane mapping is not contiguous. AMX and APX remain hidden and tile instructions fail the translator.
 - **`execve`, `fork`, and `--program`.** A forked guest forks the translator, which starts with
   an empty private code cache, and `vfork` runs as `fork`. `execve` loads the new image in a fresh translator, which
   writes a report of its own beside the others, so `sim --program` follows every process its shell
@@ -240,7 +236,7 @@ What the prototype leaves out, each failing loud today unless noted.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **Guest CPUID cache leaves** (closed): `0x2`, `0x4`, `0x8000_0005`, `0x8000_0006` and
-  `0x8000_001d` describe the simulated caches (`POLICY` v3), the last level as an unshared L2 with
+  `0x8000_001d` describe the simulated caches (`POLICY` v4), the last level as an unshared L2 with
   no L3, so glibc's sizes and thresholds follow what is simulated rather than the host. glibc
   still takes its vendor's path through them, and the vendor stays in the fingerprint.
 

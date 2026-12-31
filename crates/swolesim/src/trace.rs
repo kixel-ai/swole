@@ -43,6 +43,24 @@ pub enum Kind {
 		rw: Rw,
 		mask_bytes: u8,
 	},
+	/// An EVEX gather or scatter. The base address, index vector, then the K-register's
+	/// low 64 bits are recorded before the instruction updates the mask.
+	EvexGather {
+		size: u8,
+		rw: Rw,
+		index: u8,
+		scale: u8,
+		index_bytes: u8,
+		lanes: u8,
+	},
+	/// An EVEX masked vector load or store. The base address and K-register are recorded before
+	/// the instruction. A broadcast repeats one memory element for every active lane.
+	EvexMasked {
+		size: u8,
+		rw: Rw,
+		lanes: u8,
+		layout: Layout,
+	},
 	/// A conditional branch; its entry is 1 when taken.
 	Cond,
 	/// An indirect jump or call; its entry is the target.
@@ -55,6 +73,16 @@ pub enum Kind {
 pub enum Rw {
 	Read,
 	Write,
+}
+
+/// How a writemask selects elements of a contiguous memory operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+	Lanes,
+	/// Broadcast one memory operand when any destination lane is enabled.
+	Broadcast,
+	/// Compress and expand transfer a dense prefix, regardless of which lanes are set.
+	Compact,
 }
 
 impl Kind {
@@ -70,6 +98,8 @@ impl Kind {
 				..
 			} => 1 + index_bytes as usize / 8 + mask_bytes as usize / 8,
 			Kind::Masked { mask_bytes, .. } => 1 + mask_bytes as usize / 8,
+			Kind::EvexGather { index_bytes, .. } => 2 + index_bytes as usize / 8,
+			Kind::EvexMasked { .. } => 2,
 		}
 	}
 }
@@ -122,8 +152,52 @@ pub enum Record {
 		first: RepOp,
 		second: Option<RepOp>,
 	},
-	/// A gather's active lanes, `addrs[..active]`, in lane order.
-	Gather { size: u64, addrs: [u64; 8], active: usize },
+	/// A gather or scatter's active addresses, in lane order.
+	Gather {
+		size: u64,
+		addrs: [u64; 16],
+		active: usize,
+		rw: Rw,
+	},
+	/// Bit n names a memory element at base + n * size.
+	Masked { base: u64, size: u64, mask: u64, rw: Rw },
+}
+
+/// Set bits in increasing order, including bit 63 of a byte mask.
+pub fn lanes(mut mask: u64) -> impl Iterator<Item = u64> {
+	std::iter::from_fn(move || {
+		if mask == 0 {
+			return None;
+		}
+		let lane = mask.trailing_zeros();
+		mask &= mask - 1;
+		Some(u64::from(lane))
+	})
+}
+
+fn low_bits(n: u32) -> u64 {
+	u64::MAX.checked_shr(64 - n).unwrap_or(0)
+}
+
+/// Each 64-bit trace entry holds two signed dword indices or one qword index.
+/// VSIB arithmetic wraps at the guest address width, including a negative index.
+fn indexed(e: &[u64], index: u8, scale: u8, size: u8, rw: Rw, mask: u64) -> Record {
+	let mut addrs = [0; 16];
+	for (slot, lane) in lanes(mask).enumerate() {
+		let lane = lane as usize;
+		let offset = if index == 4 {
+			(e[1 + lane / 2] >> (32 * (lane % 2))) as i32 as u64
+		} else {
+			e[1 + lane]
+		};
+		addrs[slot] = e[0].wrapping_add(offset.wrapping_mul(scale.into()));
+	}
+	Record::Gather {
+		size: size.into(),
+		addrs,
+		active: mask.count_ones() as usize,
+		rw,
+	}
 }
 
 /// The little-endian bytes of `entries`, as the translator stored a vector register.
@@ -178,30 +252,12 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 			index_bytes,
 			mask_bytes,
 		} => {
-			let (size, index) = (usize::from(size), usize::from(index));
-			let split = 1 + usize::from(index_bytes) / 8;
-			let (indices, mask) = (bytes(&e[1..split]), bytes(&e[split..]));
-			let lanes = (usize::from(index_bytes) / index).min(usize::from(mask_bytes) / size);
-			let mut addrs = [0; 8];
-			let mut n = 0;
-			for lane in 0..lanes {
-				if !active(&mask, lane, size) {
-					continue;
-				}
-				let at = lane * index;
-				let offset = if index == 4 {
-					i64::from(i32::from_le_bytes(indices[at..at + 4].try_into().unwrap()))
-				} else {
-					i64::from_le_bytes(indices[at..at + 8].try_into().unwrap())
-				};
-				addrs[n] = e[0].wrapping_add((offset as u64).wrapping_mul(scale.into()));
-				n += 1;
-			}
-			Record::Gather {
-				size: size as u64,
-				addrs,
-				active: n,
-			}
+			let mask = bytes(&e[1 + usize::from(index_bytes) / 8..]);
+			let count = (index_bytes / index).min(mask_bytes / size);
+			let bits = (0..count)
+				.filter(|&lane| active(&mask, lane.into(), size.into()))
+				.fold(0, |bits, lane| bits | (1 << lane));
+			indexed(e, index, scale, size, Rw::Read, bits)
 		}
 		Kind::Masked { size, rw, mask_bytes } => {
 			let size = usize::from(size);
@@ -217,6 +273,36 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 						rw,
 					})
 				}
+			}
+		}
+		Kind::EvexGather {
+			size,
+			rw,
+			index,
+			scale,
+			lanes,
+			..
+		} => {
+			let mask = e[e.len() - 1] & low_bits(lanes.into());
+			indexed(e, index, scale, size, rw, mask)
+		}
+		Kind::EvexMasked {
+			size,
+			rw,
+			lanes,
+			layout,
+		} => {
+			let bits = e[1] & low_bits(lanes.into());
+			let mask = match layout {
+				Layout::Lanes => bits,
+				Layout::Broadcast => u64::from(bits != 0),
+				Layout::Compact => low_bits(bits.count_ones()),
+			};
+			Record::Masked {
+				base: e[0],
+				size: size.into(),
+				rw,
+				mask,
 			}
 		}
 		_ => unreachable!("{kind:?} decoded inline"),

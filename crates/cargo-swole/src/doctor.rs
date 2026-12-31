@@ -738,9 +738,9 @@ mod tests {
 			assert!(text.ends_with("\n0 of 1 checks not available\n"), "{text}");
 		}
 		// Beside an ISA feature, as the table of features interleaves them, each is named apart.
-		let check = hidden(&["rdrand", "avx512f", "rdseed", "amx-tile", "apxf"]);
+		let check = hidden(&["rdrand", "rdseed", "amx-tile", "apxf"]);
 		assert_eq!(check.state, State::Unsupported);
-		assert!(check.detail.contains("hides avx512f, amx-tile, apxf, so"), "{check:?}");
+		assert!(check.detail.contains("hides amx-tile, apxf, so"), "{check:?}");
 		assert!(check.detail.contains("hides rdrand, rdseed by design"), "{check:?}");
 	}
 

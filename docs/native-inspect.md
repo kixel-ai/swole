@@ -2,7 +2,7 @@
 
 At the time of this spike, `swole inspect` profiled a benchmark under the `sim` Valgrind, since
 replaced by SwoleSim. Valgrind 3.27 has no AVX-512 and models a fixed cache and branch
-predictor, so it cannot show code that only runs on real hardware; SwoleSim hides AVX-512 too. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-512 IFMA kernel
+predictor, so it cannot show code that only runs on real hardware; SwoleSim exposes AVX-512 when the host supports it. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-512 IFMA kernel
 (`vg_rsa_private_crt_precomputed_ifma`), and Valgrind can never run that path. A measured spike
 (2026-12-04) asked whether `swole inspect --native` could map precise hardware samples (AMD IBS
 op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.

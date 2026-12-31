@@ -343,8 +343,14 @@ impl Observations {
 							}
 						}
 					}
-					Record::Gather { size, addrs, active } => {
+					Record::Gather { size, addrs, active, .. } => {
 						for &addr in &addrs[..active] {
+							self.span(event, addr..addr.saturating_add(size));
+						}
+					}
+					Record::Masked { base, size, mask, .. } => {
+						for lane in trace::lanes(mask) {
+							let addr = base.wrapping_add(lane * size);
 							self.span(event, addr..addr.saturating_add(size));
 						}
 					}

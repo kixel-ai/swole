@@ -93,6 +93,8 @@ pub struct Dbt {
 	spawned: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
+	#[cfg(test)]
+	pub trace_hash: u64,
 }
 
 #[derive(Default, Debug)]
@@ -200,6 +202,8 @@ impl Dbt {
 			spawned: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
+			#[cfg(test)]
+			trace_hash: 0,
 		}
 	}
 
@@ -478,6 +482,10 @@ impl Dbt {
 			let t = std::time::Instant::now();
 			// SAFETY: translated code wrote n entries from TRACE.
 			let trace = unsafe { std::slice::from_raw_parts(start as *const u64, n) };
+		#[cfg(test)]
+		for &entry in trace {
+			self.trace_hash = self.trace_hash.rotate_left(7) ^ entry.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		}
 			if let Err((end, pc, message)) =
 				self.observe
 					.accesses(trace, &self.jit.events, &self.jit.infos, self.mode == 1)
@@ -702,7 +710,7 @@ impl Dbt {
 					Kind::Indirect => c[BI] += runs,
 					// A `REP` counts its instructions per iteration, in its detail.
 					Kind::Rep { .. } => c[IR] -= runs,
-					Kind::Gather { .. } | Kind::Stack => {}
+					Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } | Kind::Stack => {}
 					Kind::Block => unreachable!("a block event inside a block"),
 				}
 				if let Some(d) = detail.events.get(&(e as u32)) {

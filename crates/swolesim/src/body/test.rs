@@ -1,6 +1,6 @@
 use super::Mem;
 use super::ReturnKind::{self, *};
-use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+use iced_x86::{Code, Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, Register};
 use libc::{PROT_READ, PROT_WRITE};
 
 fn classify(code: &[u8], instrs: u32) -> ReturnKind {
@@ -40,6 +40,17 @@ fn constant_returns_include_register_copies_and_addresses() {
 	assert_eq!(classify(&[0x31, 0xc0, 0xc3], 2), Constant); // xor eax,eax
 	assert_eq!(classify(&[0x31, 0xc0, 0x89, 0xc2, 0xc3], 3), Constant); // then mov edx,eax
 	assert_eq!(classify(&[0xc5, 0xf9, 0xef, 0xc0, 0xc3], 2), Constant); // vpxor xmm0,xmm0,xmm0
+	let mut encoder = Encoder::new(64);
+	encoder
+		.encode(
+			&Instruction::with3(Code::EVEX_Vpxord_zmm_k1z_zmm_zmmm512b32, Register::ZMM0, Register::ZMM0, Register::ZMM0)
+				.unwrap(),
+			0,
+		)
+		.unwrap();
+	let mut zmm = encoder.take_buffer();
+	zmm.push(0xc3);
+	assert_eq!(classify(&zmm, 2), Constant); // vpxord zmm0,zmm0,zmm0
 	// lea rax,[rip]; mov edx,1; ret
 	assert_eq!(
 		classify(&[0x48, 0x8d, 5, 0, 0, 0, 0, 0xba, 1, 0, 0, 0, 0xc3], 3),

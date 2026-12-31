@@ -395,10 +395,16 @@ impl Sim {
 					}
 				}
 			}
-			Record::Gather { size, addrs, active } => {
-				self.count(b, event, DR, active as u64);
+			Record::Gather { size, addrs, active, rw } => {
+				self.count(b, event, at(rw), active as u64);
 				for &addr in &addrs[..active] {
-					self.data(b, event, addr, size, Rw::Read);
+					self.data(b, event, addr, size, rw);
+				}
+			}
+			Record::Masked { base, size, mask, rw } => {
+				self.count(b, event, at(rw), mask.count_ones().into());
+				for lane in trace::lanes(mask) {
+					self.data(b, event, base.wrapping_add(lane * size), size, rw);
 				}
 			}
 		}

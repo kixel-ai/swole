@@ -48,20 +48,21 @@ impl ReturnKind {
 				Sub | Add if dst == Register::RSP && i.try_immediate(1).is_ok() => continue,
 				_ => {}
 			}
-			if !(dst.is_gpr() || dst.is_xmm() || dst.is_ymm())
+			if !(dst.is_gpr() || dst.is_xmm() || dst.is_ymm() || dst.is_zmm())
 				|| matches!(dst.full_register(), Register::RSP | Register::RBP)
 				|| i.has_op_mask()
 			{
 				return Self::Work;
 			}
 			let constant = match i.mnemonic() {
-				Xor | Sub | Pxor | Xorps | Xorpd | Vpxor | Vxorps | Vxorpd => {
+				Xor | Sub | Pxor | Xorps | Xorpd | Vpxor | Vpxord | Vpxorq | Vxorps | Vxorpd => {
 					(1..i.op_count()).all(|op| i.op_register(op) == dst)
 				}
 				Mov if i.try_immediate(1).is_ok() => true,
 				Lea => rip_relative(&i),
 				Mov | Movzx | Movsx | Movsxd | Movss | Movsd | Movaps | Movups | Movdqa | Movdqu | Vmovss | Vmovsd
-				| Vmovaps | Vmovups | Vmovdqa | Vmovdqu => match i.op1_kind() {
+				| Vmovaps | Vmovups | Vmovupd | Vmovdqa | Vmovdqu | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16
+				| Vmovdqu32 | Vmovdqu64 => match i.op1_kind() {
 					OpKind::Memory => rip_relative(&i) && readonly(&i, mem),
 					// Legacy scalar register moves preserve the destination's upper lanes.
 					OpKind::Register if !matches!(i.mnemonic(), Movzx | Movsx | Movsxd) => {

@@ -201,7 +201,7 @@ harness calls through its function pointer. SwoleSim starts the instruction, cac
 heap counts on entry to that function. It includes the outer return, matching the return
 address and stack depth on the calling thread, so recursive calls and tail calls count in full.
 The harness's call instruction, argument handling, result handling and client requests are
-outside that window. `DUMP_STATS_AT` gives the completed count its name. SwoleSim v5 starts
+outside that window. `DUMP_STATS_AT` gives the completed count its name. SwoleSim v6 starts
 a new [fingerprint](#fingerprints) series for this boundary.
 
 `sim` and `inspect` without `--native` name the benchmark and fail if its compiled body
@@ -264,7 +264,7 @@ SwoleSim fails a job loudly rather than count what it cannot run faithfully: a s
 does not handle (`unsupported syscall N (name)` when known), a file a measured call opens for writing, a kernel file
 other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
 SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), `mremap` of
-executable code, and an instruction it cannot trace, such as an AVX-512 masked access. Both W^X
+executable code, and an instruction it cannot trace, such as an AMX tile access. Both W^X
 and writable-executable (RWX) JIT or self-modifying code pages are supported: translated RWX pages
 stay read-only on the host so a guest store traps and drops their translations before retranslating
 (failing if a dropped page holds a hooked allocator or environment entry point).
@@ -580,11 +580,11 @@ the store change with each system generation.
 ## CPU features SwoleSim hides
 
 SwoleSim's guest CPUID is the host's with features hidden: RDRAND and RDSEED, whose randomness
-it [pins](#randomness-and-the-clock) through `getrandom` instead, and AVX-512, AVX10, AMX, and
-APX, whose masked, scatter, and tile memory accesses it cannot trace exactly. A `sim` run names
+it [pins](#randomness-and-the-clock) through `getrandom` instead, and AVX10, AMX, and APX,
+which remain unavailable to the guest. A `sim` run names
 the host's features it hides on stderr as it starts, as `swole doctor`'s `sim_cpu_features`
-check does, and code that picks a path by one, such as glibc's string functions or an RSA
-library's AVX-512 IFMA kernel, counts its fallback; code built to require one fails the run where
+check does, and code that picks a path by one, such as a tile-accelerated kernel, counts its
+fallback; code built to require one fails the run where
 it reaches an instruction SwoleSim cannot trace. A harness benchmark whose args check one lists
 natively and not under SwoleSim, so `sim` lists each harness target under SwoleSim too, and
 counts what that lists. A whole-workspace `sim` skips a benchmark only the host lists, naming it
@@ -839,7 +839,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens on x86_64 and aarch64 Linux with glibc. A VM without PMU passthrough reports `unsupported` once permissions allow the probe |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AVX-512, and `available` when only RDRAND and RDSEED, hidden on every host |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AMX, and `available` when only RDRAND and RDSEED, hidden on every host |
 | `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
@@ -994,7 +994,7 @@ files fails the run. Both forms of `inspect` disassemble x86_64 ELF code in proc
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
 
-SwoleSim never runs code paths that need the CPU features it hides, such as AVX-512, and it
+SwoleSim never runs code paths that need the CPU features it hides, such as AMX, and it
 models a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
 CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
@@ -1068,7 +1068,7 @@ paths), and the rustflags the environment or Cargo's configuration gave the buil
 the default remaps before any other remap are omitted when they leave the same paths in effect.
 Where the flags set a `target-cpu` or `target-feature`, swole also includes what `rustc` resolves
 them to (the CPU `native` names and the target features enabled), since `rustc` reads the real CPU
-where SwoleSim's CPUID hides some of it, AVX-512 for one. A build given no rustflags has the
+where SwoleSim's CPUID hides some of it, AMX for one. A build given no rustflags has the
 label of the host alone, as does a program built outside swole with `--build`, since swole
 never sees its flags.
 

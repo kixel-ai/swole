@@ -33,7 +33,7 @@ One small edit more than doubles the instruction count.
 ```
 
 `swole sim HEAD` compares the working tree with the last commit. In this run on x86_64 Linux,
-SwoleSim v5 counted from entry to `errors` through its return. Here are the key rows.
+SwoleSim v6 counted from entry to `errors` through its return. Here are the key rows.
 
 | benchmark | measure | base | head | change |
 |---|---|---:|---:|---:|

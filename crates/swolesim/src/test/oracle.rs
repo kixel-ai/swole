@@ -25,16 +25,22 @@ const SHARED: u64 = state::FILES + 0x40_0000;
 const SNAPSHOT_GPRS: u64 = 0;
 const SNAPSHOT_FLAGS: u64 = 16 * 8;
 const SNAPSHOT_VECTORS: u64 = SNAPSHOT_FLAGS + 8;
-const SNAPSHOT_IR: u64 = SNAPSHOT_VECTORS + 16 * 32;
-const MEMORY_BUFFER: u64 = 0x300;
+const SNAPSHOT_ZMMS: u64 = SNAPSHOT_VECTORS + 16 * 32;
+const SNAPSHOT_MASKS: u64 = SNAPSHOT_ZMMS + 32 * 64;
+const SNAPSHOT_IR: u64 = SNAPSHOT_MASKS + 7 * 8;
+const SNAPSHOT_TRACE_HASH: u64 = SNAPSHOT_IR + 8;
+const MEMORY_BUFFER: u64 = 0xc00;
+const SHARED_BYTES: usize = 0x2000;
 const MEMORY_BYTES: usize = 128;
 const FAR_TARGET: u64 = GUEST + 0x7fff_ff00;
 const FAR_PAGE: u64 = FAR_TARGET & !(mem::PAGE - 1);
 const FAR_VALUE: u64 = 0xd00d_cafe_0123_4567;
 type Registers = [u64; 16];
 type Vectors = [[u8; 32]; 16];
+type Zmms = [[u8; 64]; 32];
+type Masks = [u64; 7];
 type Memory = [u8; MEMORY_BYTES];
-type Snapshot = (Registers, u64, Vectors, Memory, u64, u64);
+type Snapshot = (Registers, u64, (Vectors, Zmms, Masks), Memory, u64, u64);
 type FaultState = [u64; 18];
 const FAULT_GREG_INDICES: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -854,6 +860,20 @@ fn store_vector_rip(vector: u8, target: u64, rip: u64) -> Vec<u8> {
 	encode_at(instruction, rip)
 }
 
+fn store_zmm_rip(vector: u8, target: u64, rip: u64) -> Vec<u8> {
+	let register = Register::ZMM0 + vector as u32;
+	let mut instruction = Instruction::with2(
+		Code::EVEX_Vmovdqu64_zmmm512_k1z_zmm,
+		MemoryOperand::with_base(Register::RIP),
+		register,
+	)
+	.unwrap();
+	instruction.set_memory_displacement64(target);
+	instruction.set_memory_displ_size(4);
+	instruction.set_ip(rip);
+	encode_at(instruction, rip)
+}
+
 fn seed_register(register: u8, value: u64) -> Vec<u8> {
 	let register = Register::RAX + register as u32;
 	encode_at(Instruction::with2(Code::Mov_r64_imm64, register, value).unwrap(), 0)
@@ -871,6 +891,32 @@ fn snapshot_suffix(start: u64) -> Vec<u8> {
 	for vector in 0..16 {
 		let rip = start + bytes.len() as u64;
 		bytes.extend(store_vector_rip(vector, SHARED + SNAPSHOT_VECTORS + vector as u64 * 32, rip));
+	}
+	if std::arch::is_x86_feature_detected!("avx512f") {
+		for mask in 1..=7 {
+			bytes.extend(encode_at(
+				Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1 + mask - 1).unwrap(),
+				start + bytes.len() as u64,
+			));
+			let rip = start + bytes.len() as u64;
+			bytes.extend(store_rip(0, SHARED + SNAPSHOT_MASKS + (mask - 1) as u64 * 8, rip));
+		}
+		// EVEX stores below use K1 as their explicit all-lanes mask. Save the guest value first.
+		bytes.extend(seed_register(0, u64::MAX));
+		bytes.extend(encode_at(
+			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+			start + bytes.len() as u64,
+		));
+		for vector in 0..32 {
+			let rip = start + bytes.len() as u64;
+			bytes.extend(store_zmm_rip(vector, SHARED + SNAPSHOT_ZMMS + vector as u64 * 64, rip));
+		}
+		let rip = start + bytes.len() as u64;
+		bytes.extend(rip_qword_load_reg(0, SHARED + SNAPSHOT_MASKS, rip));
+		bytes.extend(encode_at(
+			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+			start + bytes.len() as u64,
+		));
 	}
 	bytes
 }
@@ -926,12 +972,22 @@ fn translated_execution_writable_code(bytes: &[u8], input: u64, flags: u64) -> S
 }
 
 fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, protection: i32) -> Snapshot {
+	translated_execution_with_protection_and_trace(bytes, input, flags, protection).0
+}
+
+fn translated_execution_with_trace(bytes: &[u8], input: u64, flags: u64) -> (Snapshot, u64) {
+	translated_execution_with_protection_and_trace(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC)
+}
+
+fn translated_execution_with_protection_and_trace(
+	bytes: &[u8], input: u64, flags: u64, protection: i32,
+) -> (Snapshot, u64) {
 	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
 	let shared = unsafe {
 		// SAFETY: this fixed page is reserved solely by this test and is unmapped before return.
 		libc::mmap(
 			SHARED as *mut _,
-			mem::PAGE as usize,
+			SHARED_BYTES,
 			libc::PROT_READ | libc::PROT_WRITE,
 			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
 			-1,
@@ -940,7 +996,7 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 	};
 	assert_ne!(shared, libc::MAP_FAILED, "map shared translated state");
 	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
+	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, SHARED_BYTES) };
 	let far = unsafe {
 		// SAFETY: this serialized test reserves the far relocation target page.
 		libc::mmap(
@@ -1022,7 +1078,7 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 			d.mem
 				.insert(stack, stack + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
 			d.mem
-				.insert(SHARED, SHARED + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
+				.insert(SHARED, SHARED + SHARED_BYTES as u64, libc::PROT_READ | libc::PROT_WRITE, None);
 			d.mem.insert(FAR_PAGE, FAR_PAGE + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
 			let dbt = Box::into_raw(Box::new(d));
 			// SAFETY: `state::install` installed this worker's scratch as GS.
@@ -1052,6 +1108,8 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 				.sum();
 			// SAFETY: the shared page is writable and inherited from the parent.
 			unsafe { ((SHARED + SNAPSHOT_IR) as *mut u64).write(ir) };
+			// SAFETY: the shared page is writable and inherited from the parent.
+			unsafe { ((SHARED + SNAPSHOT_TRACE_HASH) as *mut u64).write(d.trace_hash) };
 			drop(scratch);
 		});
 		if let Err(payload) = worker.join() {
@@ -1085,6 +1143,8 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 	let flags = unsafe { *((SHARED + 16 * 8) as *const u64) };
 	// SAFETY: the child wrote the Ir slot before exiting.
 	let ir = unsafe { *((SHARED + SNAPSHOT_IR) as *const u64) };
+	// SAFETY: the child wrote the trace hash slot before exiting.
+	let trace_hash = unsafe { *((SHARED + SNAPSHOT_TRACE_HASH) as *const u64) };
 	let mut vectors = [[0; 32]; 16];
 	for (index, vector) in vectors.iter_mut().enumerate() {
 		// SAFETY: the child wrote every vector slot before exiting.
@@ -1096,6 +1156,22 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 			)
 		};
 	}
+	let mut zmms = [[0; 64]; 32];
+	for (index, zmm) in zmms.iter_mut().enumerate() {
+		// SAFETY: the child wrote each ZMM snapshot into the shared mapping before exiting.
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				(SHARED + SNAPSHOT_ZMMS + index as u64 * 64) as *const u8,
+				zmm.as_mut_ptr(),
+				zmm.len(),
+			)
+		};
+	}
+	let mut masks = [0; 7];
+	for (index, mask) in masks.iter_mut().enumerate() {
+		// SAFETY: the child wrote each K-register snapshot into the shared mapping before exiting.
+		*mask = unsafe { *((SHARED + SNAPSHOT_MASKS + index as u64 * 8) as *const u64) };
+	}
 	let mut memory = [0; MEMORY_BYTES];
 	// SAFETY: the child shared the target guest buffer with this parent.
 	unsafe {
@@ -1106,10 +1182,10 @@ fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, pr
 		)
 	};
 	// SAFETY: `shared` is the page mapped at the start of this function.
-	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
+	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
 	// SAFETY: `far` is the relocation target page mapped above.
 	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	(registers, flags, vectors, memory, ir, expected_ir)
+	((registers, flags, (vectors, zmms, masks), memory, ir, expected_ir), trace_hash)
 }
 
 fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
@@ -1126,7 +1202,7 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 		// SAFETY: this fixed page is reserved solely by this test and is unmapped below.
 		libc::mmap(
 			SHARED as *mut _,
-			mem::PAGE as usize,
+			SHARED_BYTES,
 			libc::PROT_READ | libc::PROT_WRITE,
 			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
 			-1,
@@ -1135,7 +1211,7 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 	};
 	assert_ne!(shared, libc::MAP_FAILED, "map native snapshot state");
 	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
+	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, SHARED_BYTES) };
 	let far = unsafe {
 		// SAFETY: this serialized test reserves the far relocation target page.
 		libc::mmap(
@@ -1196,6 +1272,22 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 			)
 		};
 	}
+	let mut zmms = [[0; 64]; 32];
+	for (index, zmm) in zmms.iter_mut().enumerate() {
+		// SAFETY: the generated snapshot wrote every ZMM slot in the shared mapping.
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				(SHARED + SNAPSHOT_ZMMS + index as u64 * 64) as *const u8,
+				zmm.as_mut_ptr(),
+				zmm.len(),
+			)
+		};
+	}
+	let mut masks = [0; 7];
+	for (index, mask) in masks.iter_mut().enumerate() {
+		// SAFETY: the generated snapshot wrote every K-register slot in the shared mapping.
+		*mask = unsafe { *((SHARED + SNAPSHOT_MASKS + index as u64 * 8) as *const u64) };
+	}
 	let mut memory = [0; MEMORY_BYTES];
 	// SAFETY: the generated block's target buffer is within the shared page.
 	unsafe {
@@ -1208,10 +1300,10 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 	// SAFETY: this executable mapping is owned by this serialized test invocation.
 	assert_eq!(unsafe { libc::munmap(executable, code_len as usize) }, 0);
 	// SAFETY: this shared mapping is owned by this serialized test invocation.
-	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
+	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
 	// SAFETY: this far mapping is owned by this serialized test invocation.
 	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	(registers, flags, vectors, memory, rsp_before, rsp_after)
+	(registers, flags, (vectors, zmms, masks), memory, rsp_before, rsp_after)
 }
 
 fn all_gpr_seeded_block(rng: &mut Rng) -> Vec<u8> {
@@ -1494,6 +1586,179 @@ fn vector_family_block(family: u8, rng: &mut Rng) -> Vec<u8> {
 	bytes
 }
 
+fn avx512_vector_family_block(rng: &mut Rng, rcx: u64) -> Vec<u8> {
+	let mut bytes = deterministic_prefix();
+	let source = SHARED + MEMORY_BUFFER;
+	let load_mask = rng.next() & 0xffff;
+	let gather_mask = rng.next() & 0xffff;
+	let scatter_mask = rng.next() & 0xffff;
+	let broadcast_mask = rng.next() & 0xffff;
+	let load_disp = (rng.range(4) as i64) * 64;
+	let mut indices = [0u32; 16];
+	for index in &mut indices {
+		*index = (rng.range(16) as u32) * 4;
+	}
+	bytes.extend(seed_register(1, rcx));
+	// Seed every architectural AVX-512 register so native and translated runs start from the same
+	// state. The snapshot suffix uses K1 as an all-lanes store mask.
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	for mask in 2..=7 {
+		bytes.extend(seed_register(0, 0));
+		bytes.extend(encode_at(
+			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1 + mask - 1, Register::RAX).unwrap(),
+			0,
+		));
+	}
+	for vector in 0..32 {
+		let register = Register::ZMM0 + vector as u32;
+		bytes.extend(encode_at(
+			Instruction::with3(
+				Code::EVEX_Vpxord_zmm_k1z_zmm_zmmm512b32,
+				register,
+				register,
+				register,
+			)
+			.unwrap(),
+			0,
+		));
+	}
+	for (lane, &index) in indices.iter().enumerate() {
+		bytes.extend(seed_register(0, u64::from(index)));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + lane as u64 * 4, rip));
+		bytes.extend(seed_register(0, 0x1000 + lane as u64));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + 64 + lane as u64 * 4, rip));
+		bytes.extend(seed_register(0, 0x2000 + lane as u64));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + 128 + lane as u64 * 4, rip));
+		bytes.extend(seed_register(0, 0x3000 + lane as u64));
+		let rip = GUEST + bytes.len() as u64;
+		bytes.extend(store_rip(0, source + 192 + lane as u64 * 4, rip));
+	}
+	bytes.extend(seed_register(0, source));
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut load = Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+			Register::ZMM1,
+			MemoryOperand::with_base(Register::RAX),
+		)
+	.unwrap();
+	load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(load, 0));
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source + 128));
+	let mut load = Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+			Register::ZMM2,
+			MemoryOperand::with_base(Register::RAX),
+		)
+	.unwrap();
+	load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(load, 0));
+	bytes.extend(seed_register(0, broadcast_mask));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source + 192));
+	let mut broadcast = Instruction::with3(
+		Code::EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er,
+		Register::ZMM3,
+		Register::ZMM3,
+		MemoryOperand::with_base_displ(Register::RAX, 192),
+	)
+	.unwrap();
+	broadcast.set_is_broadcast(true);
+	broadcast.set_op_mask(Register::K1);
+	bytes.extend(encode_at(broadcast, 0));
+	bytes.extend(seed_register(0, 0));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source + 192));
+	let mut zero_load = Instruction::with2(
+		Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+		Register::ZMM4,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	zero_load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(zero_load, 0));
+	bytes.extend(seed_register(0, load_mask));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut load = Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+			Register::ZMM0,
+			MemoryOperand::with_base_displ(Register::RAX, load_disp),
+		)
+	.unwrap();
+	load.set_op_mask(Register::K1);
+	bytes.extend(encode_at(load, 0));
+	bytes.extend(seed_register(0, gather_mask));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut gather = Instruction::with2(
+		Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
+		Register::ZMM2,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::ZMM1, 1),
+	)
+	.unwrap();
+	gather.set_op_mask(Register::K1);
+	bytes.extend(encode_at(gather, 0));
+	bytes.extend(seed_register(0, scatter_mask));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K3, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut scatter = Instruction::with2(
+		Code::EVEX_Vpscatterdd_vm32z_k1_zmm,
+		MemoryOperand::with_base_index_scale_displ_size(Register::RAX, Register::ZMM1, 1, 64, 1),
+		Register::ZMM2,
+	)
+	.unwrap();
+	scatter.set_op_mask(Register::K3);
+	bytes.extend(encode_at(scatter, 0));
+	bytes.extend(seed_register(0, u64::MAX));
+	bytes.extend(encode_at(
+		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		0,
+	));
+	bytes.extend(seed_register(0, source));
+	let mut store = Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmmm512_k1z_zmm,
+			MemoryOperand::with_base(Register::RAX),
+			Register::ZMM0,
+		)
+	.unwrap();
+	store.set_op_mask(Register::K1);
+	bytes.extend(encode_at(store, 0));
+	bytes.push(0xc3);
+	bytes
+}
+
 fn rip_byte(opcode: u8, target: u64, rip: u64) -> [u8; 6] {
 	let displacement = i64::try_from(target).unwrap() - i64::try_from(rip + 6).unwrap();
 	let displacement = i32::try_from(displacement).expect("RIP byte fixture is within rel32 reach");
@@ -1664,7 +1929,7 @@ fn seeded_full_architectural_state_matches_native_and_translated_execution() {
 		}
 		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "oracle");
 		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "RFLAGS seed {corpus_seed} iteration {n}");
-		assert_eq!(translated_vectors, native_vectors, "vector state seed {corpus_seed} iteration {n}");
+		assert_eq!(translated_vectors.0, native_vectors.0, "vector state seed {corpus_seed} iteration {n}");
 	}
 }
 
@@ -1689,7 +1954,7 @@ fn rep_string_families_match_native_memory_and_state() {
 		}
 		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, name);
 		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "{name} flags");
-		assert_eq!(translated_vectors, native_vectors, "{name} vectors");
+		assert_eq!(translated_vectors.0, native_vectors.0, "{name} vectors");
 		assert_eq!(translated_memory, native_memory, "{name} target memory");
 	}
 }
@@ -1713,9 +1978,52 @@ fn avx2_gather_and_masked_memory_families_match_native() {
 		}
 		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "oracle");
 		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "vector family {family} flags");
-		assert_eq!(translated_vectors, native_vectors, "vector family {family} vectors");
+		assert_eq!(translated_vectors.0, native_vectors.0, "vector family {family} vectors");
 		assert_eq!(translated_memory, native_memory, "vector family {family} memory");
 	}
+}
+
+#[test]
+fn avx512_masked_gather_scatter_family_matches_native() {
+	if !std::arch::is_x86_feature_detected!("avx512f") {
+		eprintln!("swole oracle: skipping AVX-512 family, host lacks avx512f");
+		return;
+	}
+	let corpus_seed = seed().wrapping_add(0x5000);
+	let mut rng = Rng(corpus_seed);
+	let bytes = avx512_vector_family_block(&mut rng, 0x1111_2222_3333_4444);
+	let (native, native_flags, native_vectors, native_memory, rsp_before, _rsp_after) =
+		native_snapshot(&bytes, 0, 0x202);
+	let ((translated, translated_flags, translated_vectors, translated_memory, translated_ir, _), trace_hash) =
+		translated_execution_with_trace(&bytes, 0, 0x202);
+	let mut alternate_rng = Rng(corpus_seed);
+	let alternate = avx512_vector_family_block(&mut alternate_rng, 0xaaaa_bbbb_cccc_dddd);
+	let (_, alternate_trace_hash) = translated_execution_with_trace(&alternate, 0, 0x202);
+	assert_ne!(trace_hash, 0, "AVX-512 oracle must capture a non-empty translated trace");
+	assert_eq!(trace_hash, alternate_trace_hash, "AVX-512 trace addresses must not depend on guest rcx");
+	assert_hardware_ir(&bytes, 0x202, translated_ir, "AVX-512 vector family");
+	for register in 0..16 {
+		if register != state::reg::RSP {
+			assert_eq!(translated[register], native[register], "AVX-512 GPR {register}");
+		}
+	}
+	assert_rsp_delta(
+		translated[state::reg::RSP],
+		native[state::reg::RSP],
+		rsp_before,
+		"AVX-512 vector family",
+	);
+	assert_eq!(
+		translated_flags & ARCH_FLAGS,
+		native_flags & ARCH_FLAGS,
+		"AVX-512 flags"
+	);
+	assert_eq!(translated_vectors.0, native_vectors.0, "AVX-512 vector state");
+	for (index, (translated_zmm, native_zmm)) in translated_vectors.1.iter().zip(native_vectors.1.iter()).enumerate() {
+		assert_eq!(translated_zmm, native_zmm, "AVX-512 ZMM{index}");
+	}
+	assert_eq!(translated_vectors.2, native_vectors.2, "AVX-512 K state");
+	assert_eq!(translated_memory, native_memory, "AVX-512 memory");
 }
 
 #[test]
@@ -1739,7 +2047,7 @@ fn flag_readers_writers_and_high8_rip_accesses_match_native() {
 		}
 		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "oracle");
 		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "flag/high8 flags {initial_flags:#x}");
-		assert_eq!(translated_vectors, native_vectors, "flag/high8 vectors {initial_flags:#x}");
+		assert_eq!(translated_vectors.0, native_vectors.0, "flag/high8 vectors {initial_flags:#x}");
 		assert_eq!(translated_memory, native_memory, "flag/high8 memory {initial_flags:#x}");
 	}
 }
@@ -1759,7 +2067,7 @@ fn indirect_control_flow_and_ret_imm_match_native() {
 		}
 		assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, &format!("control flow {kind}"));
 		assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "control flow {kind} flags");
-		assert_eq!(translated_vectors, native_vectors, "control flow {kind} vectors");
+		assert_eq!(translated_vectors.0, native_vectors.0, "control flow {kind} vectors");
 		assert_eq!(translated_memory, native_memory, "control flow {kind} memory");
 	}
 }
@@ -1779,7 +2087,7 @@ fn relocated_rip_access_executes_and_restores_borrowed_register() {
 	}
 	assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "far RIP");
 	assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "far RIP flags");
-	assert_eq!(translated_vectors, native_vectors, "far RIP vectors");
+	assert_eq!(translated_vectors.0, native_vectors.0, "far RIP vectors");
 	assert_eq!(translated_memory, native_memory, "far RIP memory");
 	assert_eq!(translated[state::reg::RBX], FAR_VALUE, "far RIP loaded value");
 }
@@ -1807,7 +2115,7 @@ fn self_modifying_code_crosses_the_wx_transition() {
 	}
 	assert_rsp_delta(translated[state::reg::RSP], native[state::reg::RSP], rsp_before, "SMC");
 	assert_eq!(translated_flags & ARCH_FLAGS, native_flags & ARCH_FLAGS, "SMC flags");
-	assert_eq!(translated_vectors, native_vectors, "SMC vectors");
+	assert_eq!(translated_vectors.0, native_vectors.0, "SMC vectors");
 	assert_eq!(translated_memory, native_memory, "SMC memory");
 	assert_eq!(translated[state::reg::RAX], 2, "SMC retranslated result");
 }

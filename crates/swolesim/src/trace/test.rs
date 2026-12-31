@@ -154,6 +154,7 @@ fn gather_reads_active_lanes_from_signed_indices() {
 			size: 4,
 			addrs,
 			active: 3,
+			rw: Rw::Read,
 		},
 	] = records(&[gather], &entries)[..]
 	else {
@@ -197,6 +198,75 @@ fn masked_access_covers_its_active_lanes() {
 		})]
 	);
 	assert_eq!(records(&[masked], &[0x100, 0, 0]), [Record::NoAccess]);
+}
+
+#[test]
+fn evex_masks_keep_sparse_lanes_and_broadcasts_exact() {
+	for (layout, expected) in [(Layout::Lanes, 0x4002), (Layout::Compact, 3), (Layout::Broadcast, 1)] {
+		let kind = Kind::EvexMasked {
+			size: 4,
+			rw: Rw::Read,
+			lanes: 16,
+			layout,
+		};
+		for (mask, wanted) in [(0, 0), (1 << 16, 0), (0x14002, expected)] {
+			assert_eq!(
+				records(&[kind], &[0x100, mask]),
+				[Record::Masked {
+					base: 0x100,
+					size: 4,
+					rw: Rw::Read,
+					mask: wanted,
+				}]
+			);
+		}
+	}
+	let kind = Kind::EvexMasked {
+		size: 1,
+		rw: Rw::Write,
+		lanes: 64,
+		layout: Layout::Lanes,
+	};
+	let [Record::Masked { mask, .. }] = records(&[kind], &[0, 1 << 63])[..] else {
+		panic!()
+	};
+	assert_eq!(lanes(mask).collect::<Vec<_>>(), [63]);
+}
+
+#[test]
+fn evex_gather_decodes_all_sixteen_masked_lanes() {
+	let gather = Kind::EvexGather {
+		size: 4,
+		rw: Rw::Write,
+		index: 4,
+		scale: 4,
+		index_bytes: 64,
+		lanes: 16,
+	};
+	let indices: [i32; 16] = std::array::from_fn(|lane| lane as i32 - 8);
+	let mut entries = vec![0x1000];
+	entries.extend(
+		indices
+			.iter()
+			.flat_map(|index| index.to_le_bytes())
+			.collect::<Vec<_>>()
+			.chunks(8)
+			.map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())),
+	);
+	entries.push(u16::MAX as u64);
+	let [
+		Record::Gather {
+			size: 4,
+			active: 16,
+			addrs,
+			rw: Rw::Write,
+		},
+	] = records(&[gather], &entries)[..]
+	else {
+		panic!()
+	};
+	assert_eq!(addrs[0], 0xfe0);
+	assert_eq!(addrs[15], 0x101c);
 }
 
 #[test]
@@ -383,7 +453,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 					.chunks(8)
 					.map(|v| u64::from_le_bytes(v.try_into().unwrap())),
 			);
-			let mut addrs = [0; 8];
+			let mut addrs = [0; 16];
 			let mut active = 0;
 			for lane in 0..4 {
 				if masks[lane] >> 31 != 0 {
@@ -400,7 +470,12 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 					mask_bytes: 16,
 				},
 				entries,
-				Seen::Record(Record::Gather { size: 4, addrs, active }),
+				Seen::Record(Record::Gather {
+					size: 4,
+					addrs,
+					active,
+					rw: Rw::Read,
+				}),
 			)
 		}
 	}

@@ -10,7 +10,7 @@ use iced_x86::{
 };
 
 use super::state::{self, slot};
-use super::trace::{Event, Kind, Rw};
+use super::trace::{Event, Kind, Layout, Rw};
 
 /// Instructions in a block at most.
 const MAX_INSTRS: usize = 48;
@@ -256,6 +256,20 @@ impl Emit {
 	fn record(&mut self, srcs: &[Src]) {
 		self.store(slot::S0 + 1, state::reg::RAX);
 		self.load(state::reg::RAX, slot::TRACE_PTR);
+		let uses_k1 = srcs
+			.iter()
+			.any(|src| matches!(src, Src::Vector(r) if r.size() >= 64 || r.number() >= 16));
+		if uses_k1 {
+			// EVEX extraction encodings use an implicit {k1}{z}. Preserve the guest mask
+			// while making those stores unconditional. Keep the effective address in
+			// S0+5 because rcx is also the temporary used by kmovq.
+			self.store(slot::S0 + 5, state::reg::RCX);
+			self.ins(Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RCX, Register::K1).unwrap());
+			self.store(slot::S0 + 4, state::reg::RCX);
+			self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, u64::MAX).unwrap());
+			self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
+			self.load(state::reg::RCX, slot::S0 + 5);
+		}
 		let mut at = 0;
 		let mut rcx_clobbered = false;
 		for &src in srcs {
@@ -266,18 +280,46 @@ impl Emit {
 					assert!(!rcx_clobbered, "rcx recorded after a slot");
 					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
 				}
+				Src::Mask(r) => {
+					if uses_k1 && r == Register::K1 {
+						// K1 is temporarily all ones for the implicit-mask extraction stores.
+						// The saved guest value is the one that belongs in the trace.
+						self.load(state::reg::RCX, slot::S0 + 4);
+					} else {
+						self.ins(Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RCX, r).unwrap());
+					}
+					rcx_clobbered = true;
+					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
+				}
 				Src::Slot(slot) => {
 					self.load(state::reg::RCX, slot);
 					rcx_clobbered = true;
 					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
 				}
 				Src::Vector(r) => {
-					let code = if r.is_ymm() {
-						Code::VEX_Vmovdqu_ymmm256_ymm
-					} else {
-						Code::VEX_Vmovdqu_xmmm128_xmm
+					// A high YMM can index a 512-bit gather even without AVX512VL.
+					let store = match (r.size(), r.number() >= 16) {
+						(16, false) => Instruction::with2(Code::VEX_Vmovdqu_xmmm128_xmm, to, r),
+						(32, false) => Instruction::with2(Code::VEX_Vmovdqu_ymmm256_ymm, to, r),
+						(16, true) => {
+							Instruction::with3(Code::EVEX_Vextracti32x4_xmmm128_k1z_zmm_imm8, to, r.full_register(), 0)
+						}
+						(32, true) => {
+							Instruction::with3(Code::EVEX_Vextracti64x4_ymmm256_k1z_zmm_imm8, to, r.full_register(), 0)
+						}
+						(64, _) => Instruction::with2(Code::EVEX_Vmovdqu64_zmmm512_k1z_zmm, to, r),
+						_ => unreachable!("non-vector source {r:?}"),
 					};
-					self.ins(Instruction::with2(code, to, r).unwrap());
+					if r.size() >= 64 || r.number() >= 16 {
+						self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, u64::MAX).unwrap());
+						self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
+					}
+					self.ins(store.unwrap());
+					if r.size() >= 64 || r.number() >= 16 {
+						self.load(state::reg::RCX, slot::S0 + 4);
+						self.ins(Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RCX).unwrap());
+						rcx_clobbered = true;
+					}
 					at += r.size() as i64 - 8;
 				}
 			}
@@ -347,6 +389,7 @@ impl Emit {
 enum Src {
 	Imm(u32),
 	Rcx,
+	Mask(Register),
 	Slot(u64),
 	Vector(Register),
 }
@@ -368,41 +411,210 @@ fn rw(m: &UsedMemory) -> Option<Rw> {
 	}
 }
 
+/// EVEX memory forms whose mask bit n selects memory element n. Keep this as an allowlist so a
+/// newly added instruction fails closed until its lane mapping is reviewed.
+fn evex_elementwise(m: Mnemonic) -> bool {
+	use Mnemonic::*;
+	matches!(
+		m,
+		Vaddpd | Vaddps | Vaddsd | Vaddss | Vaddph | Vaddsh | Vandnpd | Vandnps | Vandpd | Vandps
+			| Vsubpd | Vsubps | Vsubsd | Vsubss | Vsubph | Vsubsh | Vorpd | Vorps | Vxorpd | Vxorps
+			| Vdivpd | Vdivps | Vdivsd | Vdivss | Vdivph | Vdivsh | Vmulpd | Vmulps | Vmulsd | Vmulss
+			| Vmulph | Vmulsh | Vmaxpd | Vmaxps | Vmaxsd | Vmaxss | Vmaxph | Vmaxsh | Vminpd | Vminps
+			| Vminsd | Vminss | Vminph | Vminsh | Vsqrtpd | Vsqrtps | Vsqrtsd | Vsqrtss | Vsqrtph | Vsqrtsh
+			| Vrcp14pd | Vrcp14ps | Vrcp14sd | Vrcp14ss | Vrsqrt14pd | Vrsqrt14ps | Vrsqrt14sd | Vrsqrt14ss
+			| Vscalefpd | Vscalefps | Vscalefsd | Vscalefss | Vscalefph | Vscalefsh
+			| Vroundpd | Vroundps | Vroundsd | Vroundss | Vrndscalepd | Vrndscaleps | Vrndscalesd | Vrndscaless
+			| Vreducepd | Vreduceps | Vreducesd | Vreducess | Vreduceph | Vreducesh
+			| Vgetexppd | Vgetexpps | Vgetexpsd | Vgetexpss | Vgetexpph | Vgetexpsh
+			| Vgetmantpd | Vgetmantps | Vgetmantsd | Vgetmantss | Vgetmantph | Vgetmantsh
+			| Vexp2pd | Vexp2ps | Vfmadd132pd | Vfmadd132ps | Vfmadd132sd | Vfmadd132ss
+			| Vfmadd213pd | Vfmadd213ps | Vfmadd213sd | Vfmadd213ss | Vfmadd231pd | Vfmadd231ps
+			| Vfmadd231sd | Vfmadd231ss | Vfmaddpd | Vfmaddps | Vfmaddsd | Vfmaddss
+			| Vfmadd132ph | Vfmadd213ph | Vfmadd231ph | Vfmadd132sh | Vfmadd213sh | Vfmadd231sh
+			| Vfmaddsub132pd | Vfmaddsub132ps | Vfmaddsub213pd | Vfmaddsub213ps | Vfmaddsub231pd
+			| Vfmaddsub231ps | Vfmaddsubpd | Vfmaddsubps | Vfmaddsub132ph | Vfmaddsub213ph | Vfmaddsub231ph
+			| Vfmsubadd132ph | Vfmsubadd213ph | Vfmsubadd231ph
+			| Vfmsub132pd | Vfmsub132ps | Vfmsub132sd
+			| Vfmsub132ss | Vfmsub213pd | Vfmsub213ps | Vfmsub213sd | Vfmsub213ss | Vfmsub231pd
+			| Vfmsub231ps | Vfmsub231sd | Vfmsub231ss | Vfmsubpd | Vfmsubps | Vfmsubsd | Vfmsubss
+			| Vfmsub132ph | Vfmsub213ph | Vfmsub231ph | Vfmsub132sh | Vfmsub213sh | Vfmsub231sh
+			| Vfnmadd132pd | Vfnmadd132ps | Vfnmadd132sd | Vfnmadd132ss | Vfnmadd213pd | Vfnmadd213ps
+			| Vfnmadd213sd | Vfnmadd213ss | Vfnmadd231pd | Vfnmadd231ps | Vfnmadd231sd | Vfnmadd231ss
+			| Vfnmaddpd | Vfnmaddps | Vfnmaddsd | Vfnmaddss
+			| Vfnmadd132ph | Vfnmadd213ph | Vfnmadd231ph | Vfnmadd132sh | Vfnmadd213sh | Vfnmadd231sh
+			| Vfnmsub132ph | Vfnmsub213ph | Vfnmsub231ph | Vfnmsub132sh | Vfnmsub213sh | Vfnmsub231sh
+			| Vfnmsub132pd | Vfnmsub132ps | Vfnmsub132sd | Vfnmsub132ss
+			| Vfnmsub213pd | Vfnmsub213ps | Vfnmsub213sd | Vfnmsub213ss
+			| Vfnmsub231pd | Vfnmsub231ps | Vfnmsub231sd | Vfnmsub231ss | Vfnmsubpd | Vfnmsubps
+			| Vfnmsubsd | Vfnmsubss
+			| Vmovapd | Vmovaps | Vmovd | Vmovdqa | Vmovdqa32 | Vmovdqa64 | Vmovdqu | Vmovdqu8
+			| Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovq | Vmovsd | Vmovss | Vmovupd | Vmovups
+			| Vpaddb | Vpaddd | Vpaddq | Vpaddsb | Vpaddsw | Vpaddusb | Vpaddusw | Vpaddw
+			| Vpsubb | Vpsubd | Vpsubq | Vpsubsb | Vpsubsw | Vpsubusb | Vpsubusw | Vpsubw
+			| Vpmulld | Vpmullq | Vpmullw | Vpmuldq | Vpmuludq | Vpmulhrsw | Vpmulhuw | Vpmulhw
+			| Vpmovdb | Vpmovdw | Vpmovqb | Vpmovqd | Vpmovqw | Vpmovwb | Vpmovsdb | Vpmovsdw | Vpmovsqb
+			| Vpmovsqd | Vpmovsqw | Vpmovswb | Vpmovusdb | Vpmovusdw | Vpmovusqb | Vpmovusqd | Vpmovusqw
+			| Vpmovuswb | Vpmovzxbd | Vpmovzxbq | Vpmovzxbw | Vpmovzxdq | Vpmovzxwd | Vpmovzxwq
+			| Vpmaxsb | Vpmaxsd | Vpmaxsq | Vpmaxsw | Vpmaxub | Vpmaxud | Vpmaxuq | Vpmaxuw
+			| Vpminsb | Vpminsd | Vpminsq | Vpminsw | Vpminub | Vpminud | Vpminuq | Vpminuw
+			| Vpand | Vpandd | Vpandn | Vpandnd | Vpandnq | Vpandq | Vpor | Vpord | Vporq
+			| Vpxor | Vpxord | Vpxorq | Vpabsb | Vpabsd | Vpabsq | Vpabsw | Vpopcntb | Vpopcntd | Vpopcntq | Vpopcntw
+			| Vplzcntd | Vplzcntq | Vpsignb | Vpsignd | Vpsignw | Vpternlogd | Vpternlogq | Vpavgb | Vpavgw
+			| Vpmadd52luq | Vpmadd52huq
+			| Vprold | Vprolq | Vprolvd | Vprolvq | Vprord | Vprorq | Vprorvd | Vprorvq
+			| Vpshld | Vpshldd | Vpshldq | Vpshldvd | Vpshldvq | Vpshldvw | Vpshldw
+			| Vpshrdd | Vpshrdq | Vpshrdvd | Vpshrdvq | Vpshrdvw | Vpshrdw
+			| Vptestmb | Vptestmd | Vptestmq | Vptestmw | Vptestnmb | Vptestnmd | Vptestnmq | Vptestnmw
+			| Vpblendmb | Vpblendmd | Vpblendmq | Vpblendmw | Vblendmps | Vblendmpd
+			| Vpsllw | Vpslld | Vpsllq | Vpsllvw | Vpsllvd | Vpsllvq | Vpsrlw | Vpsrld | Vpsrlq
+			| Vpsrlvw | Vpsrlvd | Vpsrlvq | Vpsraw | Vpsrad | Vpsraq | Vpsravw | Vpsravd | Vpsravq
+			| Vcmppd | Vcmpps | Vcmpsd | Vcmpss | Vpcmpeqb | Vpcmpeqd | Vpcmpeqq | Vpcmpeqw
+			| Vpcmpb | Vpcmpd | Vpcmpq | Vpcmpub | Vpcmpud | Vpcmpuq | Vpcmpuw | Vpcmpw
+			| Vpcmpgtb | Vpcmpgtd | Vpcmpgtq | Vpcmpgtw | Vfpclasspd | Vfpclassps | Vfpclasssd | Vfpclassss
+			| Vcvtdq2pd | Vcvtdq2ps | Vcvtpd2dq | Vcvtpd2ps | Vcvtpd2qq | Vcvtpd2udq | Vcvtpd2uqq
+			| Vcvtps2dq | Vcvtps2pd | Vcvtps2qq | Vcvtps2udq | Vcvtps2uqq | Vcvtqq2pd | Vcvtqq2ps
+			| Vcvttpd2dq | Vcvttpd2qq | Vcvttpd2udq | Vcvttpd2uqq
+			| Vcvttps2dq | Vcvttps2qq | Vcvttps2udq | Vcvttps2uqq | Vcvtudq2pd | Vcvtudq2ps | Vcvtuqq2pd | Vcvtuqq2ps
+			| Vcvtph2ps | Vrangeps | Vrangesd | Vrangess | Vrangepd | Vfixupimmpd | Vfixupimmps | Vfixupimmsd | Vfixupimmss
+			| Vdpbf16ps
+			| Vpmovsxbw | Vpmovsxbq | Vpmovsxbd | Vpmovsxdq | Vpmovsxwd | Vpmovsxwq
+			| Vcompressps | Vcompresspd | Vpcompressb | Vpcompressw | Vpcompressd | Vpcompressq
+			| Vexpandps | Vexpandpd | Vpexpandb | Vpexpandw | Vpexpandd | Vpexpandq
+			| Vbroadcastf32x2 | Vbroadcastf32x4 | Vbroadcastf32x8 | Vbroadcastf64x2 | Vbroadcastf64x4
+			| Vbroadcasti32x2 | Vbroadcasti32x4 | Vbroadcasti32x8 | Vbroadcasti64x2 | Vbroadcasti64x4
+			| Vbroadcastsd | Vbroadcastss | Vpbroadcastb | Vpbroadcastw | Vpbroadcastd | Vpbroadcastq
+			| Vpmaddwd | Vpmaddubsw | Vpdpbusd | Vpdpbusds | Vpdpwssd | Vpdpwssds
+	)
+}
+
+/// iced has already scaled disp8 by the EVEX tuple size. The *unbroadcast* memory
+/// operand gives the lane count even for a narrowing store or a comparison into kN.
+fn evex_masked(i: &Instruction, rw: Rw) -> Result<Kind, &'static str> {
+	use Mnemonic::*;
+	if !evex_elementwise(i.mnemonic()) {
+		return Err("EVEX masked non-elementwise memory form");
+	}
+	if matches!(
+		i.mnemonic(),
+		Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad | Vpsraq
+	) && i.op2_kind() == OpKind::Memory
+	{
+		return Err("EVEX masked vector shift count");
+	}
+	let mut full = *i;
+	full.set_is_broadcast(false);
+	let mem = full.memory_size();
+	let width = mem.size();
+	let mut size = mem.element_size();
+	let mut layout = Layout::Lanes;
+	let mut bytes = width;
+	match i.mnemonic() {
+		Vcompressps | Vcompresspd | Vpcompressb | Vpcompressw | Vpcompressd | Vpcompressq | Vexpandps | Vexpandpd
+		| Vpexpandb | Vpexpandw | Vpexpandd | Vpexpandq => layout = Layout::Compact,
+		Vpbroadcastb | Vpbroadcastw | Vpbroadcastd | Vpbroadcastq | Vbroadcastss | Vbroadcastsd | Vbroadcastf32x2
+		| Vbroadcastf32x4 | Vbroadcastf32x8 | Vbroadcastf64x2 | Vbroadcastf64x4 | Vbroadcasti32x2 | Vbroadcasti32x4
+		| Vbroadcasti32x8 | Vbroadcasti64x2 | Vbroadcasti64x4 => {
+			bytes = i.op0_register().size();
+			layout = Layout::Broadcast;
+		}
+		// These instructions use one mask bit per group of input elements.
+		Vpmaddwd | Vpdpbusd | Vpdpbusds | Vpdpwssd | Vpdpwssds | Vdpbf16ps => size = 4,
+		Vpmaddubsw => size = 2,
+		Vpmuldq | Vpmuludq => size = 8,
+		_ => {}
+	}
+	if i.is_broadcast() {
+		size = i.memory_size().size();
+		layout = Layout::Broadcast;
+	}
+	if size == 0 || bytes == 0 {
+		return Err("unknown EVEX memory width");
+	}
+	Ok(Kind::EvexMasked {
+		size: if layout == Layout::Broadcast {
+			i.memory_size().size() as u8
+		} else {
+			size as u8
+		},
+		rw,
+		lanes: (bytes / size) as u8,
+		layout,
+	})
+}
+
 /// What `i` records for its memory accesses, failing on any form whose addresses it cannot
 /// trace exactly.
 fn plan(i: &Instruction, info: &InstructionInfo) -> Result<Vec<Planned>, &'static str> {
+	plan_with_avx512(i, info, std::is_x86_feature_detected!("avx512f"))
+}
+
+fn plan_with_avx512(i: &Instruction, info: &InstructionInfo, avx512: bool) -> Result<Vec<Planned>, &'static str> {
+	if i.encoding() == EncodingKind::EVEX && !avx512 {
+		return Err("AVX-512 requires a host with AVX-512F");
+	}
 	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
 	let byte = |n: usize| u8::try_from(n).unwrap();
-	if used.iter().any(|m| m.vsib_size() != 0) {
-		if i.encoding() != EncodingKind::VEX {
-			return Err("AVX-512 gather or scatter");
-		}
-		let [m] = used.as_slice() else {
-			return Err("gather with several memory operands");
-		};
-		if m.address_size() != CodeSize::Code64 {
-			return Err("gather with a 32-bit address size");
-		}
-		let size = match i.mnemonic() {
-			Mnemonic::Vgatherdps | Mnemonic::Vgatherqps | Mnemonic::Vpgatherdd | Mnemonic::Vpgatherqd => 4,
-			Mnemonic::Vgatherdpd | Mnemonic::Vgatherqpd | Mnemonic::Vpgatherdq | Mnemonic::Vpgatherqq => 8,
-			_ => return Err("unknown gather"),
-		};
-		let (index, mask) = (m.index(), i.op2_register());
-		return Ok(vec![Planned {
-			kind: Kind::Gather {
-				size,
-				index: byte(m.vsib_size() as usize),
-				scale: byte(m.scale() as usize),
-				index_bytes: byte(index.size()),
-				mask_bytes: byte(mask.size()),
-			},
-			mem: used.clone(),
-			regs: vec![index, mask],
-		}]);
+	if matches!(
+		i.mnemonic(),
+		Mnemonic::Ldtilecfg | Mnemonic::Sttilecfg | Mnemonic::Tilerelease
+	) || info.used_registers().iter().any(|r| r.register().is_tmm())
+	{
+		return Err("AMX tile state");
 	}
-	if !used.is_empty() && i.has_op_mask() {
-		return Err("AVX-512 masked memory access");
+	if let [m] = used.as_slice() {
+		if m.vsib_size() != 0 {
+			if m.address_size() != CodeSize::Code64 {
+				return Err("gather or scatter with a 32-bit address size");
+			}
+			let index = m.index();
+			let size = m.memory_size().size();
+			let index_size = m.vsib_size() as usize;
+			let (kind, mask) = if i.encoding() == EncodingKind::EVEX {
+				let mask = i.op_mask();
+				// The narrower vector can have unused elements (e.g. VPGATHERDQ xmm).
+				let data = if i.op0_kind() == OpKind::Memory {
+					i.op1_register()
+				} else {
+					i.op0_register()
+				};
+				(
+					Kind::EvexGather {
+					size: byte(size),
+					rw: rw(m).unwrap(),
+					index: byte(index_size),
+					scale: byte(m.scale() as usize),
+					index_bytes: byte(index.size()),
+					lanes: byte((index.size() / index_size).min(data.size() / size)),
+					},
+					mask,
+				)
+			} else {
+				let mask = i.op2_register();
+				(
+					Kind::Gather {
+					size: byte(size),
+					index: byte(index_size),
+					scale: byte(m.scale() as usize),
+					index_bytes: byte(index.size()),
+					mask_bytes: byte(mask.size()),
+					},
+					mask,
+				)
+			};
+			return Ok(vec![Planned {
+				kind,
+				mem: used,
+				regs: vec![index, mask],
+			}]);
+		}
+		if i.has_op_mask() {
+			return Ok(vec![Planned {
+				kind: evex_masked(i, rw(m).unwrap())?,
+				mem: used,
+				regs: vec![i.op_mask()],
+			}]);
+		}
 	}
 	let masked = match i.mnemonic() {
 		Mnemonic::Maskmovq => return Err("MMX masked store"),
@@ -711,6 +923,7 @@ impl Jit {
 				break;
 			}
 			entries += needed;
+			debug_assert!(entries <= MAX_ENTRIES);
 			instrs.push(i);
 			plans.push(plan);
 			if ends_block(&i) || rewritable {
@@ -898,7 +1111,7 @@ impl Jit {
 				Kind::Masked { rw: Rw::Read, .. } => info.reads += 1,
 				Kind::Masked { rw: Rw::Write, .. } => info.writes += 1,
 				Kind::Rep { .. } => info.reps += 1,
-				Kind::Gather { .. } => {}
+				Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } => {}
 				Kind::Block | Kind::Cond | Kind::Indirect | Kind::Stack => unreachable!(),
 			}
 			self.new_event(Event {
@@ -918,9 +1131,15 @@ impl Jit {
 			e.store(slot::S0, RCX);
 			e.address(i, &p.mem[0]);
 			let srcs: Vec<Src> = std::iter::once(Src::Rcx)
-				.chain(p.regs.iter().map(|&r| Src::Vector(r)))
+				.chain(
+					p.regs
+						.iter()
+						.map(|&r| if r.is_k() { Src::Mask(r) } else { Src::Vector(r) }),
+				)
 				.collect();
+			let before = e.entries;
 			e.record(&srcs);
+			debug_assert_eq!(e.entries - before, p.kind.entries() as u64);
 			e.load(RCX, slot::S0);
 		}
 	}

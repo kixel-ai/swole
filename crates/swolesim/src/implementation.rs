@@ -53,13 +53,13 @@ use serde::{Deserialize, Serialize};
 #[doc(hidden)]
 pub const WORKER: &str = "__swolesim";
 #[doc(hidden)]
-pub const BACKEND: &str = "SwoleSim v5";
+pub const BACKEND: &str = "SwoleSim v6";
 #[doc(hidden)]
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
-	 512-entry BTB, per-iteration REP and per-lane gather v2";
+	 512-entry BTB, per-iteration REP, per-lane gather, and EVEX masks v3";
 #[doc(hidden)]
-pub const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \
-	 hidden, cache leaves synthesized from the simulated caches v3";
+pub const POLICY: &str = "host CPUID with pinned topology and random features, AVX10, AMX and APX \
+	 hidden, cache leaves synthesized from the simulated caches v4";
 
 /// Variables libc and its loader consume directly, including before the first getenv hook.
 pub(crate) fn loader_variable(name: &[u8]) -> bool {
@@ -101,20 +101,10 @@ const CORE_LEAVES: &[u32] = &[
 	0x8000_0026,
 ];
 
-// EVEX, AMX and APX code uses masked and tile memory accesses the translator cannot trace exactly,
-// so hiding these keeps glibc's ifuncs and Rust's runtime feature detection on VEX and SSE paths
-// (code compiled with them enabled still reaches the translator's refusal). XCR0 and
-// leaf 0xd still report the state the hardware saves, since a guest's native XSAVEC writes it all.
-/// AVX512F, DQ, IFMA, PF, ER, CD, BW and VL.
-const AVX512_7_0_EBX: u32 = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 30 | 1 << 31;
-/// AVX512_VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ.
-const AVX512_7_0_ECX: u32 = 1 << 1 | 1 << 6 | 1 << 11 | 1 << 12 | 1 << 14;
-/// AVX512_4VNNIW, 4FMAPS, VP2INTERSECT and FP16.
-const AVX512_7_0_EDX: u32 = 1 << 2 | 1 << 3 | 1 << 8 | 1 << 23;
 /// AMX-BF16, AMX-TILE and AMX-INT8.
 const AMX_7_0_EDX: u32 = 1 << 22 | 1 << 24 | 1 << 25;
-/// AVX512_BF16 and AMX-FP16.
-const HIDDEN_7_1_EAX: u32 = 1 << 5 | 1 << 21;
+/// AMX-FP16.
+const HIDDEN_7_1_EAX: u32 = 1 << 21;
 /// AMX-COMPLEX, AVX10 and APX_F.
 const HIDDEN_7_1_EDX: u32 = 1 << 8 | 1 << 19 | 1 << 21;
 
@@ -196,9 +186,7 @@ pub fn pin_cpuid(leaf: u32, sub: u32, [mut eax, mut ebx, mut ecx, mut edx]: [u32
 		}
 		7 if sub == 0 => {
 			ebx &= !(1 << 18); // RDSEED
-			ebx &= !AVX512_7_0_EBX;
-			ecx &= !AVX512_7_0_ECX;
-			edx &= !(AVX512_7_0_EDX | AMX_7_0_EDX);
+			edx &= !AMX_7_0_EDX;
 		}
 		7 if sub == 1 => {
 			eax &= !HIDDEN_7_1_EAX;

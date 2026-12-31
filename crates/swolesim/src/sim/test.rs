@@ -114,6 +114,30 @@ fn gather_counts_its_active_lanes() {
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 2, 2));
 }
 
+#[test]
+fn evex_sparse_masks_count_only_active_lanes() {
+	let masked = Kind::EvexMasked {
+		size: 4,
+		rw: Rw::Read,
+		lanes: 16,
+		layout: trace::Layout::Lanes,
+	};
+	let c = one(masked, 0, &[0x1000, (1 << 1) | (1 << 14)]);
+	assert_eq!((c.0[IR], c.0[DR]), (1, 2));
+}
+
+#[test]
+fn evex_broadcast_reads_one_element() {
+	let masked = Kind::EvexMasked {
+		size: 8,
+		rw: Rw::Read,
+		lanes: 8,
+		layout: trace::Layout::Broadcast,
+	};
+	let c = one(masked, 0, &[0x2000, 0b10101]);
+	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 1, 1));
+}
+
 #[derive(Clone, Copy)]
 struct CorpusRng(u64);
 

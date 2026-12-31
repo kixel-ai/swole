@@ -20,6 +20,13 @@ fn try_plan(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
 	plan(&i, info.info(&i))
 }
 
+fn try_plan_without_avx512(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
+	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
+	assert!(!i.is_invalid());
+	let mut info = InstructionInfoFactory::new();
+	plan_with_avx512(&i, info.info(&i), false)
+}
+
 fn kinds(plan: &[Planned]) -> Vec<Kind> {
 	plan.iter().map(|p| p.kind).collect()
 }
@@ -120,6 +127,25 @@ fn avx2_gather_records_its_index_and_mask() {
 }
 
 #[test]
+fn evex_planning_refuses_without_avx512f() {
+	let mut e = Encoder::new(64);
+	e.encode(
+		&Instruction::with2(
+			Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+			Register::ZMM0,
+			MemoryOperand::with_base(Register::RAX),
+		)
+		.unwrap(),
+		0x1000,
+	)
+	.unwrap();
+	assert!(matches!(
+		try_plan_without_avx512(&e.take_buffer()),
+		Err("AVX-512 requires a host with AVX-512F")
+	));
+}
+
+#[test]
 fn masked_loads_and_stores_record_their_mask() {
 	let load = planned(
 		Instruction::with3(
@@ -172,6 +198,9 @@ fn masked_loads_and_stores_record_their_mask() {
 
 #[test]
 fn untraceable_vector_accesses_fail() {
+	if !std::arch::is_x86_feature_detected!("avx512f") {
+		return;
+	}
 	let mut i = Instruction::with2(
 		Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
 		Register::ZMM0,
@@ -181,9 +210,399 @@ fn untraceable_vector_accesses_fail() {
 	i.set_op_mask(Register::K1);
 	let mut e = Encoder::new(64);
 	e.encode(&i, 0x1000).unwrap();
-	assert!(matches!(try_plan(&e.take_buffer()), Err("AVX-512 gather or scatter")));
+	let gathered = try_plan(&e.take_buffer()).unwrap();
+	assert!(matches!(
+		gathered[0].kind,
+		Kind::EvexGather {
+			size: 4,
+			rw: Rw::Read,
+			index: 4,
+			scale: 4,
+			index_bytes: 64,
+			lanes: 16
+		}
+	));
+	let mut gather32 = Instruction::with2(
+		Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
+		Register::ZMM0,
+		MemoryOperand::with_base_index_scale(Register::EAX, Register::ZMM1, 4),
+	)
+	.unwrap();
+	gather32.set_op_mask(Register::K1);
+	let mut e = Encoder::new(64);
+	e.encode(&gather32, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("gather or scatter with a 32-bit address size")));
+	let tile = Instruction::with1(Code::VEX_Ldtilecfg_m512, MemoryOperand::with_base(Register::RAX)).unwrap();
+	let mut e = Encoder::new(64);
+	e.encode(&tile, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("AMX tile state")));
 	// maskmovq mm0, mm1.
 	assert!(matches!(try_plan(&[0x0f, 0xf7, 0xc1]), Err("MMX masked store")));
+	let mut insert = Instruction::with4(
+		Code::EVEX_Vinserti32x4_zmm_k1z_zmm_xmmm128_imm8,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+		2,
+	)
+	.unwrap();
+	insert.set_op_mask(Register::K1);
+	let mut e = Encoder::new(64);
+	e.encode(&insert, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	let mut scalar = Instruction::with3(
+		Code::EVEX_Vaddss_xmm_k1z_xmm_xmmm32_er,
+		Register::XMM0,
+		Register::XMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	scalar.set_op_mask(Register::K1);
+	let mut e = Encoder::new(64);
+	e.encode(&scalar, 0x1000).unwrap();
+	assert!(matches!(
+		try_plan(&e.take_buffer()).unwrap()[0].kind,
+		Kind::EvexMasked {
+			size: 4,
+			rw: Rw::Read,
+			lanes: 1,
+			layout: Layout::Lanes,
+		}
+	));
+	let mut compare = Instruction::with3(
+		Code::EVEX_Vpcmpeqb_kr_k1_ymm_ymmm256,
+		Register::K1,
+		Register::YMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	compare.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&compare, 0x1000).unwrap();
+	assert!(matches!(
+		try_plan(&e.take_buffer()).unwrap()[0].kind,
+		Kind::EvexMasked {
+			size: 1,
+			rw: Rw::Read,
+			lanes: 32,
+			layout: Layout::Lanes,
+		}
+	));
+	let mut broadcast = Instruction::with2(
+		Code::EVEX_Vbroadcastf32x4_zmm_k1z_m128,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	broadcast.set_op_mask(Register::K1);
+	let mut e = Encoder::new(64);
+	e.encode(&broadcast, 0x1000).unwrap();
+	assert!(matches!(
+		try_plan(&e.take_buffer()).unwrap()[0].kind,
+		Kind::EvexMasked {
+			size: 16,
+			rw: Rw::Read,
+			lanes: 16,
+			layout: Layout::Broadcast,
+		}
+	));
+	let mut permute = Instruction::with3(
+		Code::EVEX_Vpermq_zmm_k1z_zmmm512b64_imm8,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+		1,
+	)
+	.unwrap();
+	permute.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&permute, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	let mut shuffle = Instruction::with4(
+		Code::EVEX_Vshufi32x4_zmm_k1z_zmm_zmmm512b32_imm8,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+		1,
+	)
+	.unwrap();
+	shuffle.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&shuffle, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	let mut duplicate = Instruction::with2(
+		Code::EVEX_Vmovddup_zmm_k1z_zmmm512,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	duplicate.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&duplicate, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	let mut bit_shuffle = Instruction::with3(
+		Code::EVEX_Vpshufbitqmb_kr_k1_zmm_zmmm512,
+		Register::K1,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	bit_shuffle.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&bit_shuffle, 0x1000).unwrap();
+	assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	for instruction in [
+		Instruction::with3(
+			Code::EVEX_Vpermb_zmm_k1z_zmm_zmmm512,
+			Register::ZMM0,
+			Register::ZMM1,
+			MemoryOperand::with_base(Register::RAX),
+		),
+		Instruction::with3(
+			Code::EVEX_Vunpcklps_zmm_k1z_zmm_zmmm512b32,
+			Register::ZMM0,
+			Register::ZMM1,
+			MemoryOperand::with_base(Register::RAX),
+		),
+		Instruction::with2(
+			Code::EVEX_Vpconflictd_zmm_k1z_zmmm512b32,
+			Register::ZMM0,
+			MemoryOperand::with_base(Register::RAX),
+		),
+	] {
+		let mut instruction = instruction.unwrap();
+		instruction.set_op_mask(Register::K2);
+		let mut e = Encoder::new(64);
+		e.encode(&instruction, 0x1000).unwrap();
+		assert!(matches!(try_plan(&e.take_buffer()), Err("EVEX masked non-elementwise memory form")));
+	}
+	let mut vector_shift = Instruction::with3(
+		Code::EVEX_Vpsllvd_zmm_k1z_zmm_zmmm512b32,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	vector_shift.set_op_mask(Register::K2);
+	assert_eq!(
+		kinds(&planned(vector_shift)),
+		[Kind::EvexMasked {
+			size: 4,
+			rw: Rw::Read,
+			lanes: 16,
+			layout: Layout::Lanes,
+		}]
+	);
+	let mut count_shift = Instruction::with3(
+		Code::EVEX_Vpslld_zmm_k1z_zmm_xmmm128,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	count_shift.set_op_mask(Register::K2);
+	let mut e = Encoder::new(64);
+	e.encode(&count_shift, 0x1000).unwrap();
+	assert!(matches!(
+		try_plan(&e.take_buffer()),
+		Err("EVEX masked vector shift count")
+	));
+}
+
+#[test]
+fn evex_masked_memory_records_k_masks_and_zmm_lanes() {
+	if !std::arch::is_x86_feature_detected!("avx512f") {
+		return;
+	}
+	let mut load = Instruction::with2(
+		Code::EVEX_Vmovdqu32_zmm_k1z_zmmm512,
+		Register::ZMM0,
+		MemoryOperand::with_base_displ(Register::RAX, 0x200),
+	)
+	.unwrap();
+	load.set_op_mask(Register::K3);
+	let p = planned(load);
+	assert_eq!(
+		kinds(&p),
+		[Kind::EvexMasked {
+			size: 4,
+			rw: Rw::Read,
+			lanes: 16,
+			layout: Layout::Lanes,
+		}]
+	);
+	assert_eq!(p[0].regs, [Register::K3]);
+	assert_eq!(p[0].mem[0].displacement(), 0x200);
+
+	let mut store = Instruction::with2(
+		Code::EVEX_Vmovdqu64_zmmm512_k1z_zmm,
+		MemoryOperand::with_base(Register::RAX),
+		Register::ZMM1,
+	)
+	.unwrap();
+	store.set_op_mask(Register::K2);
+	let p = planned(store);
+	assert_eq!(
+		kinds(&p),
+		[Kind::EvexMasked {
+			size: 8,
+			rw: Rw::Write,
+			lanes: 8,
+			layout: Layout::Lanes,
+		}]
+	);
+	assert_eq!(p[0].regs, [Register::K2]);
+
+	let mut convert = Instruction::with2(
+		Code::EVEX_Vcvtpd2ps_ymm_k1z_zmmm512b64_er,
+		Register::YMM2,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	convert.set_is_broadcast(true);
+	convert.set_op_mask(Register::K4);
+	let p = planned(convert);
+	assert_eq!(
+		kinds(&p),
+		[Kind::EvexMasked {
+			size: 8,
+			rw: Rw::Read,
+			lanes: 8,
+			layout: Layout::Broadcast,
+		}]
+	);
+
+	let mut narrow = Instruction::with2(
+		Code::EVEX_Vpmovdb_xmmm128_k1z_zmm,
+		MemoryOperand::with_base(Register::RAX),
+		Register::ZMM3,
+	)
+	.unwrap();
+	narrow.set_op_mask(Register::K5);
+	let p = planned(narrow);
+	assert_eq!(
+		kinds(&p),
+		[Kind::EvexMasked {
+			size: 1,
+			rw: Rw::Write,
+			lanes: 16,
+			layout: Layout::Lanes,
+		}]
+	);
+
+	let mut widen = Instruction::with2(
+		Code::EVEX_Vpmovzxbd_zmm_k1z_xmmm128,
+		Register::ZMM4,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	widen.set_op_mask(Register::K6);
+	let p = planned(widen);
+	assert_eq!(
+		kinds(&p),
+		[Kind::EvexMasked {
+			size: 1,
+			rw: Rw::Read,
+			lanes: 16,
+			layout: Layout::Lanes,
+		}]
+	);
+
+	let mut gather = Instruction::with2(
+		Code::EVEX_Vpgatherqq_zmm_k1_vm64z,
+		Register::ZMM5,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::ZMM6, 8),
+	)
+	.unwrap();
+	gather.set_op_mask(Register::K2);
+	assert_eq!(
+		kinds(&planned(gather)),
+		[Kind::EvexGather {
+			size: 8,
+			rw: Rw::Read,
+			index: 8,
+			scale: 8,
+			index_bytes: 64,
+			lanes: 8,
+		}]
+	);
+
+	let mut scatter = Instruction::with2(
+		Code::EVEX_Vpscatterqq_vm64z_k1_zmm,
+		MemoryOperand::with_base_index_scale(Register::RAX, Register::ZMM6, 8),
+		Register::ZMM5,
+	)
+	.unwrap();
+	scatter.set_op_mask(Register::K3);
+	assert_eq!(
+		kinds(&planned(scatter)),
+		[Kind::EvexGather {
+			size: 8,
+			rw: Rw::Write,
+			index: 8,
+			scale: 8,
+			index_bytes: 64,
+			lanes: 8,
+		}]
+	);
+
+	let mut ifma = Instruction::with3(
+		Code::EVEX_Vpmadd52luq_zmm_k1z_zmm_zmmm512b64,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	ifma.set_op_mask(Register::K2);
+	assert!(matches!(planned(ifma)[0].kind, Kind::EvexMasked { size: 8, lanes: 8, .. }));
+
+	let mut test_mask = Instruction::with3(
+		Code::EVEX_Vptestmd_kr_k1_zmm_zmmm512b32,
+		Register::K1,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	test_mask.set_op_mask(Register::K2);
+	assert!(matches!(planned(test_mask)[0].kind, Kind::EvexMasked { size: 4, lanes: 16, .. }));
+
+	let mut blend = Instruction::with3(
+		Code::EVEX_Vpblendmd_zmm_k1z_zmm_zmmm512b32,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	blend.set_op_mask(Register::K2);
+	assert!(matches!(planned(blend)[0].kind, Kind::EvexMasked { size: 4, lanes: 16, .. }));
+
+	let mut sign_extend = Instruction::with2(
+		Code::EVEX_Vpmovsxbd_zmm_k1z_xmmm128,
+		Register::ZMM0,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	sign_extend.set_op_mask(Register::K2);
+	assert!(matches!(planned(sign_extend)[0].kind, Kind::EvexMasked { size: 1, lanes: 16, .. }));
+
+	let mut rotate = Instruction::with3(
+		Code::EVEX_Vprolvd_zmm_k1z_zmm_zmmm512b32,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	rotate.set_op_mask(Register::K2);
+	assert!(matches!(planned(rotate)[0].kind, Kind::EvexMasked { size: 4, lanes: 16, .. }));
+
+	let mut fp16_fma = Instruction::with3(
+		Code::EVEX_Vfmadd132ph_zmm_k1z_zmm_zmmm512b16_er,
+		Register::ZMM0,
+		Register::ZMM1,
+		MemoryOperand::with_base(Register::RAX),
+	)
+	.unwrap();
+	fp16_fma.set_op_mask(Register::K2);
+	assert!(matches!(planned(fp16_fma)[0].kind, Kind::EvexMasked { size: 2, lanes: 32, .. }));
 }
 
 #[test]
@@ -200,6 +619,20 @@ fn every_planned_event_fits_a_block() {
 			size: 1,
 			first: Rw::Read,
 			second: Some(Rw::Write),
+		},
+		Kind::EvexGather {
+			size: 8,
+			rw: Rw::Read,
+			index: 8,
+			scale: 8,
+			index_bytes: 64,
+			lanes: 8,
+		},
+		Kind::EvexMasked {
+			size: 4,
+			rw: Rw::Read,
+			lanes: 16,
+			layout: Layout::Lanes,
 		},
 	] {
 		assert!(2 + kind.entries() as u64 <= MAX_ENTRIES);
