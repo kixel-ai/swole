@@ -27,11 +27,11 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use super::cache::{Input, Key};
-use super::cache::{Roots, Store, observe, tree, unsettled, variable};
+use super::cache::{Roots, Store, observe, source, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v6";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v7";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";
@@ -103,6 +103,10 @@ fn builds(name: &str) -> bool {
 		return false;
 	}
 	NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn secret(name: &str) -> bool {
+	name.ends_with("_TOKEN") || name.ends_with("_SECRET") || name.contains("PASSWORD")
 }
 
 /// The toolchain files rustup reads from `dir` up that exist.
@@ -209,14 +213,17 @@ impl Request {
 		files.extend(toolchain_files(&cwd));
 		let configs: Vec<Value> = files
 			.iter()
-			.map(|path| {
+			.map(|path| -> Result<Value, String> {
 				let seen = match std::fs::read_to_string(path) {
 					Ok(text) => format!("file:{}", blake3::hash(roots.portable(&text).as_bytes()).to_hex()),
 					Err(_) => observe(path, false),
 				};
-				json!([roots.portable(&path.to_string_lossy()), seen])
+				let path = path
+					.to_str()
+					.ok_or_else(|| format!("configuration path {} is not UTF-8", path.display()))?;
+				Ok(json!([roots.portable(path), seen]))
 			})
-			.collect();
+			.collect::<Result<_, _>>()?;
 		let args: Vec<String> = args.iter().map(|arg| roots.portable(arg)).collect();
 		// mbx-cache takes a task's variables as strings.
 		let Value::Object(vars) = json!({
@@ -224,7 +231,7 @@ impl Request {
 			"args": blake3::hash(Value::from(args).to_string().as_bytes()).to_hex().to_string(),
 			"clippy": clippy.to_string(),
 			"configs": Value::from(configs).to_string(),
-			"cwd": roots.portable(&cwd.to_string_lossy()),
+			"cwd": roots.portable(cwd.to_str().ok_or("current directory is not UTF-8")?),
 			"toolchain": toolchain(&roots)?,
 			"warnings": warnings.to_string(),
 		}) else {
@@ -444,6 +451,7 @@ fn depinfo_paths(line: &str) -> Vec<String> {
 }
 
 /// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
+#[derive(Debug)]
 struct Unkeyed(String);
 
 /// Records the build `request` named, started at `since`, which `built` reports, in `store`,
@@ -462,7 +470,7 @@ pub(super) fn record(
 	if !roots.checkout().contains(&request.root) {
 		return Ok(());
 	}
-	let inputs = match inputs(roots, request, built, observe, |var| Ok(env(roots, var))) {
+	let inputs = match inputs(roots, request, built, source, |var| Ok(env(roots, var))) {
 		Ok(inputs) => inputs,
 		Err(Unkeyed(why)) => {
 			eprintln!(
@@ -472,7 +480,7 @@ pub(super) fn record(
 		}
 	};
 	// Cargo writes the lockfile itself as it resolves, which then holds what it built with.
-	let lockfile = name(roots, &request.root.join("Cargo.lock"));
+	let lockfile = Some(required_name(roots, &request.root.join("Cargo.lock")).map_err(|Unkeyed(why)| why)?);
 	let workspace: Vec<Input> = inputs
 		.workspace
 		.iter()
@@ -492,22 +500,16 @@ pub(super) fn record(
 		return Ok(());
 	}
 	let manifests = inputs.packages.keys();
-	let Some(target) = roots.target().first().and_then(|target| {
-		roots
-			.in_workspace(target)
-			.or_else(|| target.to_str().map(str::to_owned))
-	}) else {
+	let Some(target_path) = roots.target().first() else {
 		return Ok(());
 	};
+	let target = roots
+		.in_workspace(target_path)
+		.or_else(|| target_path.to_str().map(str::to_owned))
+		.ok_or_else(|| format!("cannot name target path {}", target_path.display()))?;
 	let mut names = Vec::new();
 	for manifest in manifests.clone() {
-		let Some(name) = roots
-			.relative(manifest)
-			.or_else(|| manifest.to_str().map(str::to_owned))
-		else {
-			return Ok(());
-		};
-		names.push(name);
+		names.push(required_name(roots, manifest).map_err(|Unkeyed(why)| why)?);
 	}
 	let plan = built.planned.as_ref().ok_or("missing cached test target plan")?;
 	let observations: Vec<_> = inputs
@@ -559,24 +561,59 @@ fn inputs(
 	request: &Request,
 	built: &Built,
 	observe: fn(&Path, bool) -> String,
-	environment: impl Fn(&str) -> Result<Input, Unkeyed>,
+	key_environment: impl Fn(&str) -> Result<Input, Unkeyed>,
 ) -> Result<Inputs, Unkeyed> {
-	let file = |path: &Path| -> Option<Input> {
-		Some(Input {
-			path: name(roots, path)?,
+	let environment = |name: &str| {
+		if secret(name) {
+			Err(Unkeyed(format!("build input names secret environment variable {name}")))
+		} else {
+			key_environment(name)
+		}
+	};
+	let file = |path: &Path| -> Result<Input, Unkeyed> {
+		Ok(Input {
+			path: required_name(roots, path)?,
 			seen: observe(path, false),
 		})
 	};
 	let root = &request.root;
 	let mut workspace: Vec<Input> = [root.join("Cargo.toml"), root.join("Cargo.lock")]
 		.iter()
-		.filter_map(|path| file(path))
-		.collect();
+		.map(|path| file(path))
+		.collect::<Result<_, _>>()?;
 	for dir in members(root)? {
-		workspace.extend(name(roots, &dir).map(|path| Input {
-			path,
+		workspace.push(Input {
+			path: required_name(roots, &dir)?,
 			seen: observe(&dir, true),
-		}));
+		});
+		if let Ok(entries) = std::fs::read_dir(&dir) {
+			for entry in entries {
+				let entry = entry.map_err(|e| Unkeyed(format!("cannot read {}: {e}", dir.display())))?;
+				// Cargo's default target directory may itself match a root-level member glob. It is
+				// generated state, never a package, and must not be named as `${target}` before the
+				// target root has been learned.
+				if dir == *root
+					&& (entry.file_name() == "target" || roots.target().iter().any(|target| entry.path() == *target))
+				{
+					continue;
+				}
+				let kind = entry
+					.file_type()
+					.map_err(|e| Unkeyed(format!("cannot inspect {}: {e}", entry.path().display())))?;
+				if kind.is_dir()
+					|| (kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()))
+				{
+					let manifest = entry.path().join("Cargo.toml");
+					workspace.push(Input {
+						path: roots
+							.in_workspace(&manifest)
+							.or_else(|| roots.relative(&manifest))
+							.ok_or_else(|| Unkeyed(format!("cannot name input path {}", manifest.display())))?,
+						seen: source(&manifest, false),
+					});
+				}
+			}
+		}
 	}
 	// A Nix shell links each binary with the checkout's `$out/lib`, which swole's build drops
 	// while it names nothing, so whether it does is the workspace's to key.
@@ -591,7 +628,7 @@ fn inputs(
 			if let Some(dir) = dir.map(Path::new)
 				&& roots.relative(dir).is_some()
 			{
-				workspace.extend(file(dir));
+				workspace.push(file(dir)?);
 			}
 		}
 	}
@@ -621,28 +658,48 @@ fn inputs(
 			let below = match listed.ends_with("src") {
 				true => Vec::new(),
 				false => std::fs::read_dir(&listed)
-					.into_iter()
-					.flatten()
-					.filter_map(|entry| entry.ok())
-					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-					.map(|entry| entry.path())
-					.collect(),
+					.map(|entries| {
+						entries
+							.map(|entry| entry.map_err(|e| Unkeyed(format!("cannot read {}: {e}", listed.display()))))
+							.filter_map(|entry| match entry {
+								Ok(entry)
+									if std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()) =>
+								{
+									Some(Ok(entry.path()))
+								}
+								Ok(_) => None,
+								Err(error) => Some(Err(error)),
+							})
+							.collect::<Result<Vec<_>, _>>()
+					})
+					.unwrap_or_else(|error| {
+						if error.kind() == std::io::ErrorKind::NotFound {
+							Ok(Vec::new())
+						} else {
+							Err(Unkeyed(format!("cannot read {}: {error}", listed.display())))
+						}
+					})?,
 			};
 			selection.extend(std::iter::once(listed).chain(below).map(|path| (path, true)));
 		}
 		if built.planned.is_none() {
-			inputs.extend(selection.into_iter().filter_map(|(path, listing)| {
-				Some(Input {
-					path: name(roots, &path)?,
-					seen: observe(&path, listing),
-				})
-			}));
+			inputs.extend(
+				selection
+					.into_iter()
+					.map(|(path, listing)| {
+						Ok(Input {
+							path: required_name(roots, &path)?,
+							seen: observe(&path, listing),
+						})
+					})
+					.collect::<Result<Vec<_>, Unkeyed>>()?,
+			);
 		} else {
 			for (path, listing) in selection {
 				let named = roots
 					.in_workspace(&path)
-					.or_else(|| path.to_str().map(str::to_owned))
-					.ok_or_else(|| Unkeyed(format!("cannot name plan input {}", path.display())))?;
+					.or_else(|| roots.relative(&path))
+					.ok_or_else(|| Unkeyed(format!("cannot name input path {}", path.display())))?;
 				workspace.push(Input {
 					path: named,
 					seen: observe(&path, listing),
@@ -670,6 +727,9 @@ fn inputs(
 		for line in text.lines() {
 			if let Some(dep) = line.strip_prefix("# env-dep:") {
 				let var = dep.split_once('=').map_or(dep, |(name, _)| name);
+				if secret(var) {
+					return Err(Unkeyed(format!("dep-info names secret environment variable {var}")));
+				}
 				// Cargo sets `CARGO_*` and `OUT_DIR` for each unit, from what the request keys.
 				let cargo = var.starts_with("CARGO") || var == "OUT_DIR";
 				if !cargo && !scripts.is_some_and(|runs| runs.values().all(|set| set.contains(var))) {
@@ -688,7 +748,7 @@ fn inputs(
 				if outputs.iter().any(|out| source.starts_with(out)) || pinned(&source) {
 					continue;
 				}
-				inputs.extend(file(&source));
+				inputs.insert(file(&source)?);
 			}
 		}
 	}
@@ -719,10 +779,10 @@ fn inputs(
 						true => &mut built_reruns,
 						false => &mut workspace,
 					};
-					under.extend(name(roots, path).map(|named| Input {
-						path: named,
+					under.push(Input {
+						path: required_name(roots, path)?,
 						seen: tree(path, false, roots),
-					}));
+					});
 				}
 			}
 			continue;
@@ -742,9 +802,7 @@ fn inputs(
 						path.display()
 					)));
 				}
-				let Some(named) = name(roots, &path) else {
-					continue;
-				};
+				let named = required_name(roots, &path)?;
 				inputs.insert(Input {
 					path: named,
 					seen: tree(&path, false, roots),
@@ -753,7 +811,8 @@ fn inputs(
 				inputs.insert(environment(var)?);
 			}
 		}
-		if !reruns && let Some(named) = name(roots, dir) {
+		if !reruns {
+			let named = required_name(roots, dir)?;
 			inputs.insert(Input {
 				path: named,
 				seen: tree(dir, true, roots),
@@ -791,6 +850,10 @@ fn env(roots: &Roots, name: &str) -> Input {
 /// `path` as an input names it: under a root's placeholder, or absolute outside every root.
 fn name(roots: &Roots, path: &Path) -> Option<String> {
 	roots.relative(path).or_else(|| path.to_str().map(str::to_owned))
+}
+
+fn required_name(roots: &Roots, path: &Path) -> Result<String, Unkeyed> {
+	name(roots, path).ok_or_else(|| Unkeyed(format!("cannot name input path {}", path.display())))
 }
 
 /// The directories whose entries decide which packages the root manifest's member globs match:
@@ -896,6 +959,122 @@ mod tests {
 	}
 
 	#[test]
+	fn member_globs_key_missing_manifests_and_follow_symlinked_target_directories() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		std::fs::create_dir_all(root.join("crates/wip")).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+		let roots = Roots::new(&root, None).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		let built = Built::default();
+		let before = inputs(&roots, &request, &built, source, |var| Ok(env(&roots, var)))
+			.expect("member glob inputs are keyable");
+		let manifest = roots.relative(&root.join("crates/wip/Cargo.toml")).unwrap();
+		let absent = before.workspace.iter().find(|input| input.path == manifest).unwrap();
+		assert_eq!(absent.seen, "missing");
+		std::fs::write(root.join("crates/wip/Cargo.toml"), "").unwrap();
+		assert_ne!(current(&roots, absent).as_deref(), Some(absent.seen.as_str()));
+
+		let package = root.join("app");
+		std::fs::create_dir_all(package.join("tests/real")).unwrap();
+		std::fs::write(package.join("Cargo.toml"), "").unwrap();
+		std::os::unix::fs::symlink("real", package.join("tests/link")).unwrap();
+		let mut built = Built::default();
+		built
+			.local
+			.insert("path+file:///ws/app#0.1.0".into(), package.join("Cargo.toml"));
+		let inputs = inputs(&roots, &request, &built, source, |var| Ok(env(&roots, var)))
+			.expect("symlinked target inputs are keyable");
+		assert!(
+			inputs.packages[&package.join("Cargo.toml")]
+				.iter()
+				.any(|input| input.path.ends_with("app/tests/link")),
+			"{:?}",
+			inputs.packages[&package.join("Cargo.toml")]
+		);
+	}
+
+	#[test]
+	fn root_member_globs_do_not_key_the_target_and_keep_workspace_names() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let target = root.join("target");
+		let app = root.join("app");
+		std::fs::create_dir_all(target.join("debug")).unwrap();
+		std::fs::create_dir_all(&app).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"*\"]\n").unwrap();
+		std::fs::write(app.join("Cargo.toml"), "").unwrap();
+		let roots = Roots::new(&root, None).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		let found = inputs(&roots, &request, &Built::default(), source, |var| Ok(env(&roots, var))).unwrap();
+		assert!(
+			found
+				.workspace
+				.iter()
+				.all(|input| !input.path.contains("target/Cargo.toml"))
+		);
+		assert!(
+			found
+				.workspace
+				.iter()
+				.any(|input| input.path == "${workspace}/app/Cargo.toml")
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn refuses_non_utf8_input_paths_instead_of_dropping_them() {
+		use std::os::unix::ffi::OsStringExt;
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		std::fs::create_dir_all(&root).unwrap();
+		let path = root.join(std::ffi::OsString::from_vec(b"bad-\xff.rs".to_vec()));
+		assert!(required_name(&Roots::new(&root, None).unwrap(), &path).is_err());
+	}
+
+	#[test]
+	fn refuses_secret_dep_info_environment_inputs() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let package = root.join("app");
+		let target = root.join("target");
+		std::fs::create_dir_all(package.join("src")).unwrap();
+		std::fs::create_dir_all(target.join("debug")).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+		std::fs::write(package.join("Cargo.toml"), "").unwrap();
+		let dep = target.join("debug/app.d");
+		let roots = Roots::new(&root, Some(&target)).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		for name in ["CARGO_REGISTRY_TOKEN", "THIRD_PARTY_SECRET", "DB_PASSWORD"] {
+			std::fs::write(&dep, format!("# env-dep:{name}=value\n")).unwrap();
+			let mut built = Built::default();
+			built
+				.local
+				.insert("path+file:///ws/app#0.1.0".into(), package.join("Cargo.toml"));
+			built.deps.push((package.join("Cargo.toml"), dep.clone()));
+			assert!(
+				inputs(&roots, &request, &built, source, |var| Ok(env(&roots, var))).is_err(),
+				"{name}"
+			);
+		}
+	}
+
+	#[test]
 	fn keys_a_dependency_scripts_reruns_under_the_target_with_each_package() {
 		let scratch = Scratch::create().unwrap();
 		let root = scratch.0.join("ws");
@@ -939,7 +1118,7 @@ mod tests {
 	}
 
 	#[test]
-	fn sim_keys_what_a_script_watches_with_its_umask_bits() {
+	fn record_keys_pure_sources_with_umask_invariant_modes() {
 		use std::os::unix::fs::PermissionsExt;
 		let scratch = Scratch::create().unwrap();
 		let root = scratch.0.join("ws");
@@ -984,6 +1163,7 @@ mod tests {
 			package.iter().find(|input| input.path == named).unwrap()
 		};
 		let (manifest_input, fixture_input) = (input(&manifest), input(&fixture));
+		// `record` calls this same `inputs(..., source, ...)` path for pure Cargo/rustc inputs.
 		assert!(manifest_input.seen.starts_with("source:"), "{}", manifest_input.seen);
 		assert!(fixture_input.seen.starts_with("file:"), "{}", fixture_input.seen);
 		// A umask's group-write bit misses only where the script, which can embed it, watches.
@@ -991,6 +1171,57 @@ mod tests {
 		mode(&fixture, 0o664);
 		assert_eq!(current(&roots, manifest_input).as_ref(), Some(&manifest_input.seen));
 		assert_ne!(current(&roots, fixture_input).as_ref(), Some(&fixture_input.seen));
+	}
+
+	#[test]
+	fn record_replays_pure_sources_after_umask_mode_changes() {
+		use std::os::unix::fs::PermissionsExt;
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let target = root.join("target");
+		let package = root.join("app");
+		let manifest = package.join("Cargo.toml");
+		let fixture = package.join("fixture");
+		let dep = target.join("debug/app.d");
+		std::fs::create_dir_all(package.join("src")).unwrap();
+		std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+		std::fs::write(root.join("Cargo.lock"), "version = 3\n").unwrap();
+		std::fs::write(&manifest, "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+		std::fs::write(package.join("src/lib.rs"), "pub fn app() {}\n").unwrap();
+		std::fs::write(&fixture, "fixture\n").unwrap();
+		std::fs::write(&dep, "target/debug/app: app/fixture\n").unwrap();
+		let roots = Roots::new(&root, Some(&target)).unwrap();
+		let mut store = Store::with(&scratch.0.join("store"), None, roots);
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		let id = "path+file:///ws/app#0.1.0";
+		let mut built = Built::default();
+		built.local.insert(id.into(), manifest.clone());
+		built.deps.push((manifest.clone(), dep));
+		built.planned = Some(Plan {
+			manifests: [manifest.clone()].into_iter().collect(),
+			targets: Vec::new(),
+		});
+		std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+		std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o644)).unwrap();
+		record(
+			&store,
+			&request,
+			&built,
+			&[],
+			SystemTime::now() + Duration::from_secs(60),
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert!(lookup(&mut store, &request).unwrap().is_some());
+		std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o664)).unwrap();
+		std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o664)).unwrap();
+		assert!(lookup(&mut store, &request).unwrap().is_some());
 	}
 
 	fn members_of(root: &Path) -> Result<Vec<PathBuf>, String> {

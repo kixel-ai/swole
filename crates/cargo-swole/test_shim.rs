@@ -272,6 +272,7 @@ unsafe fn unregister(real: super::Syscall, ring: c_long, index: u32) {
 /// - `F` records a path probe or exec lookup.
 /// - `O` records a content open. Like `F`, it can record failures that reached an existing path.
 /// - `M`: a call failed with `ENOENT` or `ENOTDIR`.
+/// - `P`: a `PATH` candidate was absent, keyed so an earlier executable invalidates the pass.
 /// - `D`: the directory was opened for listing.
 /// - `G`: a raw `getdents` listed the directory, which this module cannot sort.
 /// - `X`: an exec ran a program this library will not load into.
@@ -308,6 +309,9 @@ mod cache {
 	const AT_FDCWD: c_int = -100;
 	const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 	const AT_EMPTY_PATH: c_int = 0x1000;
+	/// Internal marker distinguishing no-follow path semantics from the overlapping open flag
+	/// `O_NOCTTY`.
+	const NOFOLLOW: c_int = 1 << 30;
 	const O_RDONLY: c_int = 0;
 	const O_CLOEXEC: c_int = 0o2000000;
 	const O_PATH: c_int = 0o10000000;
@@ -326,6 +330,11 @@ mod cache {
 	const MAP_PRIVATE_ANONYMOUS: c_int = 0x22;
 	const MREMAP_MAYMOVE: c_int = 1;
 	const PATH_MAX: usize = 4096;
+	/// Linux's `binfmt_script` reads this many bytes when recognizing a shebang.
+	const BINPRM_BUF_SIZE: usize = 256;
+	/// Linux permits four nested script interpreters. Refuse deeper chains before tracing can lose
+	/// the final interpreter.
+	const MAX_SHEBANG_DEPTH: u8 = 4;
 	#[cfg(target_arch = "x86_64")]
 	const ELF_MACHINE: u64 = 62;
 	#[cfg(target_arch = "aarch64")]
@@ -348,9 +357,11 @@ mod cache {
 		pub const STATX: c_long = 332;
 		pub const OPENAT2: c_long = 437;
 		pub const FACCESSAT2: c_long = 439;
-		pub const ALL: [c_long; 14] = [
+		pub const EXECVE: c_long = 59;
+		pub const EXECVEAT: c_long = 322;
+		pub const ALL: [c_long; 16] = [
 			OPEN, STAT, LSTAT, ACCESS, GETDENTS, READLINK, GETDENTS64, OPENAT, NEWFSTATAT, READLINKAT, FACCESSAT,
-			STATX, OPENAT2, FACCESSAT2,
+			STATX, OPENAT2, FACCESSAT2, EXECVE, EXECVEAT,
 		];
 	}
 
@@ -365,8 +376,10 @@ mod cache {
 		pub const STATX: c_long = 291;
 		pub const OPENAT2: c_long = 437;
 		pub const FACCESSAT2: c_long = 439;
-		pub const ALL: [c_long; 8] =
-			[FACCESSAT, OPENAT, GETDENTS64, READLINKAT, NEWFSTATAT, STATX, OPENAT2, FACCESSAT2];
+		pub const EXECVE: c_long = 221;
+		pub const EXECVEAT: c_long = 281;
+		pub const ALL: [c_long; 10] =
+			[FACCESSAT, OPENAT, GETDENTS64, READLINKAT, NEWFSTATAT, STATX, OPENAT2, FACCESSAT2, EXECVE, EXECVEAT];
 	}
 
 	pub(super) const SYSCALLS: &[c_long] = &sys::ALL;
@@ -547,6 +560,14 @@ mod cache {
 		len: usize,
 	}
 
+	#[repr(C)]
+	#[derive(Clone, Copy)]
+	struct OpenHow {
+		flags: u64,
+		_mode: u64,
+		_resolve: u64,
+	}
+
 	impl Record {
 		fn new(tag: u8) -> Self {
 			let mut record = Self { buf: [0; 2 * PATH_MAX + 2], len: 0 };
@@ -594,6 +615,92 @@ mod cache {
 			self.buf.get(1..self.len).unwrap_or_default()
 		}
 
+		/// Records the target reached through a temporary-directory symlink while it still exists.
+		/// Classification runs after the batch, so retaining this resolved spelling prevents a link
+		/// to a workspace file from disappearing from the key when the temporary directory is removed.
+		fn resolved_tmp(&mut self, trace: c_int, flags: c_int) {
+			let nofollow = flags & NOFOLLOW != 0;
+			// SAFETY: `TMPDIR` is an inherited NUL-terminated environment string.
+			let tmp = unsafe { getenv(c"TMPDIR".as_ptr()) };
+			if tmp.is_null() {
+				return;
+			}
+			// SAFETY: `tmp` is the non-null C string returned above.
+			let tmp = unsafe { CStr::from_ptr(tmp) }.to_bytes();
+			let tmp = tmp.strip_suffix(b"/").unwrap_or(tmp);
+			if self.len >= self.buf.len() {
+				return;
+			}
+			self.buf[self.len] = 0;
+			let path = self.path();
+			if !Self::below(path, tmp) {
+				return;
+			}
+			let realpath = real!("realpath": unsafe extern "C" fn(Path, *mut c_char) -> *mut c_char);
+			let mut resolved = [0u8; PATH_MAX];
+			if nofollow {
+				let Some(slash) = path.iter().rposition(|&byte| byte == b'/') else {
+					return;
+				};
+				let parent = path.get(..slash).unwrap_or_default();
+				let leaf = path.get(slash.saturating_add(1)..).unwrap_or_default();
+				let mut parent_path = [0u8; PATH_MAX];
+				let Some(_) = join(&mut parent_path, &[parent, &[0]]) else {
+					return;
+				};
+				// SAFETY: the parent is NUL-terminated and `resolved` is writable.
+				let out = unsafe { realpath(parent_path.as_ptr().cast(), resolved.as_mut_ptr().cast()) };
+				if out.is_null() && !matches!(errno(), ENOENT | ENOTDIR) {
+					return;
+				}
+				// GNU libc leaves the longest resolved prefix in the caller's buffer on ENOENT or
+				// ENOTDIR, which is enough to retain a missing parent through a deleted link.
+				// SAFETY: `realpath` wrote a NUL-terminated path into the zero-initialized buffer.
+				let parent = unsafe { CStr::from_ptr(resolved.as_ptr().cast()) }.to_bytes();
+				if parent.is_empty() {
+					return;
+				}
+				let mut target = Record::new(self.buf[0]);
+				target.push(parent);
+				if !parent.ends_with(b"/") && !leaf.is_empty() {
+					target.push(b"/");
+				}
+				target.push(leaf);
+				target.emit(trace);
+				return;
+			}
+			// SAFETY: the record now has a NUL-terminated absolute path, and `resolved` is writable.
+			let out = unsafe { realpath(self.buf.as_ptr().add(1).cast(), resolved.as_mut_ptr().cast()) };
+			if out.is_null() && !matches!(errno(), ENOENT | ENOTDIR) {
+				return;
+			}
+			// GNU libc leaves the longest resolved prefix in the caller's buffer on ENOENT or
+			// ENOTDIR, which is enough to retain a missing target through a deleted link.
+			// SAFETY: `realpath` wrote a NUL-terminated path into the zero-initialized buffer.
+			let resolved = unsafe { CStr::from_ptr(resolved.as_ptr().cast()) }.to_bytes();
+			if resolved.is_empty() {
+				return;
+			}
+			if Self::below(resolved, tmp) {
+				return;
+			}
+			let mut target = Record::new(self.buf[0]);
+			target.push(resolved);
+			target.emit(trace);
+		}
+
+		fn open_flags(flags: c_int) -> c_int {
+			flags | ((flags & O_NOFOLLOW != 0) as c_int * NOFOLLOW)
+		}
+
+		fn at_flags(flags: c_int) -> c_int {
+			flags | ((flags & AT_SYMLINK_NOFOLLOW != 0) as c_int * NOFOLLOW)
+		}
+
+		fn below(path: &[u8], root: &[u8]) -> bool {
+			path.starts_with(root) && path.get(root.len()).map_or(true, |byte| *byte == b'/')
+		}
+
 		fn emit(mut self, trace: c_int) {
 			self.push(&[0]);
 			// SAFETY: the record's bytes are initialized.
@@ -604,9 +711,10 @@ mod cache {
 	}
 
 	/// Records what descriptor `fd` names.
-	fn described(trace: c_int, tag: u8, fd: c_int) {
+	fn described(trace: c_int, tag: u8, fd: c_int, flags: c_int) {
 		let mut record = Record::new(tag);
 		if record.base(fd) {
+			record.resolved_tmp(trace, flags);
 			record.emit(trace);
 		}
 	}
@@ -652,7 +760,7 @@ mod cache {
 		let path = unsafe { CStr::from_ptr(path) }.to_bytes();
 		if path.is_empty() {
 			if ok && flags & AT_EMPTY_PATH != 0 {
-				described(trace, tag, dir);
+				described(trace, tag, dir, flags);
 			}
 			return;
 		}
@@ -680,6 +788,7 @@ mod cache {
 			resolved.emit(trace);
 			return;
 		}
+		record.resolved_tmp(trace, flags);
 		record.emit(trace);
 	}
 
@@ -726,36 +835,36 @@ mod cache {
 	type Path = *const c_char;
 
 	reads! {
-		open(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened, true;
-		open64(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened, true;
-		__open_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened, true;
-		__open64_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened, true;
-		openat(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened, true;
-		openat64(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened, true;
-		__openat_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened, true;
-		__openat64_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened, true;
+		open(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, Record::open_flags(flags), opened, true;
+		open64(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, Record::open_flags(flags), opened, true;
+		__open_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, Record::open_flags(flags), opened, true;
+		__open64_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, Record::open_flags(flags), opened, true;
+		openat(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, Record::open_flags(flags), opened, true;
+		openat64(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, Record::open_flags(flags), opened, true;
+		__openat_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, Record::open_flags(flags), opened, true;
+		__openat64_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, Record::open_flags(flags), opened, true;
 		fopen(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found, true;
 		fopen64(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found, true;
 		stat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
 		stat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		lstat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		lstat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		fstatat(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
-		fstatat64(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
-		statx(dir: c_int, path: Path, flags: c_int, mask: c_uint, buf: *mut c_void) -> c_int, dir, path, flags, zero, false;
+		lstat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, zero, false;
+		lstat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, zero, false;
+		fstatat(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, Record::at_flags(flags), zero, false;
+		fstatat64(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, Record::at_flags(flags), zero, false;
+		statx(dir: c_int, path: Path, flags: c_int, mask: c_uint, buf: *mut c_void) -> c_int, dir, path, Record::at_flags(flags), zero, false;
 		__xstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
 		__xstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		__lxstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		__lxstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
-		__fxstatat(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
-		__fxstatat64(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		__lxstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, zero, false;
+		__lxstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, zero, false;
+		__fxstatat(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, Record::at_flags(flags), zero, false;
+		__fxstatat64(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, Record::at_flags(flags), zero, false;
 		access(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
 		eaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
 		euidaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
-		faccessat(dir: c_int, path: Path, mode: c_int, flags: c_int) -> c_int, dir, path, flags, zero, false;
-		readlink(path: Path, buf: *mut c_char, size: usize) -> isize, AT_FDCWD, path, 0, linked, false;
+		faccessat(dir: c_int, path: Path, mode: c_int, flags: c_int) -> c_int, dir, path, Record::at_flags(flags), zero, false;
+		readlink(path: Path, buf: *mut c_char, size: usize) -> isize, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, linked, false;
 		// An empty path reads the link `dir` itself is open on.
-		readlinkat(dir: c_int, path: Path, buf: *mut c_char, size: usize) -> isize, dir, path, AT_EMPTY_PATH, linked, false;
+		readlinkat(dir: c_int, path: Path, buf: *mut c_char, size: usize) -> isize, dir, path, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | NOFOLLOW, linked, false;
 		// The pre-2.3 version refuses a null buffer.
 		realpath @ "GLIBC_2.3" (path: Path, resolved: *mut c_char) -> *mut c_char, AT_FDCWD, path, 0, found, false;
 		canonicalize_file_name(path: Path) -> *mut c_char, AT_FDCWD, path, 0, found, false;
@@ -776,34 +885,65 @@ mod cache {
 		e: c_long,
 		f: c_long,
 	) -> c_long {
+		let Some(trace) = trace() else {
+			// SAFETY: the caller's arguments, as it passed them.
+			return unsafe { real(n, a, b, c, d, e, f) };
+		};
+		if matches!(n, sys::EXECVE | sys::EXECVEAT) {
+			let err = errno();
+			// SAFETY: the syscall arguments are the caller's C strings and environment pointers.
+			unsafe {
+				match n {
+					sys::EXECVE => launching(trace, AT_FDCWD, a as Path, 0, c as Env),
+					sys::EXECVEAT => launching(trace, a as c_int, b as Path, e as c_int, d as Env),
+					_ => unreachable!(),
+				}
+			}
+			set_errno(err);
+		}
 		// SAFETY: the caller's arguments, as it passed them.
 		let out = unsafe { real(n, a, b, c, d, e, f) };
 		let err = errno();
-		let Some(trace) = trace() else { return out };
+		if matches!(n, sys::EXECVE | sys::EXECVEAT) {
+			set_errno(err);
+			return out;
+		}
 		let ok = out >= 0;
 		let (dir, path) = (a as c_int, b as Path);
 		// SAFETY: each call took a path where this reads one.
 		unsafe {
 			match n {
-				sys::OPENAT | sys::OPENAT2 => note(trace, dir, path, 0, ok, seen(ok, err), true),
+				sys::OPENAT | sys::OPENAT2 => {
+					let flags = if n == sys::OPENAT {
+						c as c_int
+					} else {
+						// SAFETY: the kernel accepted the same open_how pointer when the call succeeded.
+						super::copy_arg(c as *const OpenHow)
+							.and_then(|how| c_int::try_from(how.flags).ok())
+							.unwrap_or(0)
+					};
+						note(trace, dir, path, Record::open_flags(flags), ok, seen(ok, err), true)
+				}
 				sys::FACCESSAT => note(trace, dir, path, 0, ok, seen(ok, err), false),
-				sys::NEWFSTATAT | sys::FACCESSAT2 => note(trace, dir, path, d as c_int, ok, seen(ok, err), false),
-				sys::STATX => note(trace, dir, path, c as c_int, ok, seen(ok, err), false),
+					sys::NEWFSTATAT | sys::FACCESSAT2 => note(trace, dir, path, Record::at_flags(d as c_int), ok, seen(ok, err), false),
+					sys::STATX => note(trace, dir, path, Record::at_flags(c as c_int), ok, seen(ok, err), false),
 				sys::READLINKAT => {
 					let ok = linked(&(out as isize), err);
-					note(trace, dir, path, AT_EMPTY_PATH, ok, seen(ok, err), false);
+						note(trace, dir, path, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | NOFOLLOW, ok, seen(ok, err), false);
 				}
-				sys::GETDENTS64 if ok => described(trace, b'G', dir),
+				sys::GETDENTS64 if ok => described(trace, b'G', dir, 0),
 				#[cfg(target_arch = "x86_64")]
-				sys::GETDENTS if ok => described(trace, b'G', dir),
+				sys::GETDENTS if ok => described(trace, b'G', dir, 0),
 				#[cfg(target_arch = "x86_64")]
-				sys::OPEN => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), true),
+				sys::OPEN => note(trace, AT_FDCWD, a as Path, Record::open_flags(b as c_int), ok, seen(ok, err), true),
 				#[cfg(target_arch = "x86_64")]
-				sys::STAT | sys::LSTAT | sys::ACCESS => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), false),
+				sys::STAT | sys::ACCESS => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), false),
+				#[cfg(target_arch = "x86_64")]
+				sys::LSTAT => note(trace, AT_FDCWD, a as Path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, ok, seen(ok, err), false),
 				#[cfg(target_arch = "x86_64")]
 				sys::READLINK => {
 					let ok = linked(&(out as isize), err);
-					note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), false);
+					note(trace, AT_FDCWD, a as Path, AT_SYMLINK_NOFOLLOW | NOFOLLOW, ok, seen(ok, err), false);
 				}
 				_ => {}
 			}
@@ -822,7 +962,7 @@ mod cache {
 		if let Some(trace) = trace()
 			&& out >= 0
 		{
-			described(trace, b'G', fd);
+			described(trace, b'G', fd, 0);
 			set_errno(err);
 		}
 		out
@@ -838,6 +978,12 @@ mod cache {
 	///
 	/// `path` is a C string or null, and `env` a null-terminated array of C strings or null.
 	unsafe fn launching(trace: c_int, dir: c_int, path: Path, flags: c_int, env: Env) {
+		// SAFETY: this is the first level of an exec chain observed by the preload.
+		unsafe { launching_depth(trace, dir, path, flags, env, 0) };
+	}
+
+	/// As [`launching`], with the interpreter recursion depth carried through shebang scripts.
+	unsafe fn launching_depth(trace: c_int, dir: c_int, path: Path, flags: c_int, env: Env, depth: u8) {
 		if path.is_null() {
 			return;
 		}
@@ -858,7 +1004,9 @@ mod cache {
 		// SAFETY: as above.
 		unsafe { note(trace, dir, path, flags, true, Some(b'F'), false) };
 		// SAFETY: the caller hands an environment or null.
-		if !unsafe { inherits(env) } || unfollowed(probe) {
+		let unfollowed = unfollowed(trace, probe, env, depth);
+		// SAFETY: `env` is the null-terminated environment array supplied by the caller.
+		if !unsafe { inherits(env) } || unfollowed {
 			// SAFETY: as above.
 			unsafe { note(trace, dir, path, flags, true, Some(b'X'), false) };
 		}
@@ -899,9 +1047,9 @@ mod cache {
 	/// Whether the kernel runs the program open as `probe` without this library: set-ID or with
 	/// file capabilities, where the loader ignores `LD_PRELOAD`; or an ELF with no interpreter, or
 	/// for another machine.
-	fn unfollowed(probe: c_int) -> bool {
+	fn unfollowed(trace: c_int, probe: c_int, env: Env, depth: u8) -> bool {
 		let Some(node) = inode(probe, c"".as_ptr(), AT_EMPTY_PATH) else {
-			return false;
+			return true;
 		};
 		if node.mode & S_ISUID != 0 || node.mode & S_SETGID == S_SETGID {
 			return true;
@@ -919,9 +1067,11 @@ mod cache {
 		// SAFETY: a C string.
 		let file = unsafe { open(link.as_ptr().cast(), O_RDONLY | O_CLOEXEC, 0) };
 		if file < 0 {
-			return false;
+			// The inspection can race with permissions or sandbox policy. The kernel's exec
+			// decision is not available here, so every failed read must remain fail-closed.
+			return true;
 		}
-		let unfollowed = foreign_elf(file);
+		let unfollowed = foreign_elf(file, trace, env, depth);
 		// SAFETY: the descriptor opened above.
 		unsafe { close(file) };
 		unfollowed
@@ -930,28 +1080,66 @@ mod cache {
 	/// Whether `file` is an ELF executable this library cannot load into: one without
 	/// `PT_INTERP`, which no loader starts, or another machine's. Anything else, such as a
 	/// script, is not, and a malformed ELF fails the exec itself.
-	fn foreign_elf(file: c_int) -> bool {
-		let read = |buf: &mut [u8], at: u64| {
+	fn foreign_elf(file: c_int, trace: c_int, env: Env, depth: u8) -> bool {
+		let read = |buf: &mut [u8], at: u64| -> Result<usize, ()> {
 			// SAFETY: `buf` is writable for its length.
 			let len = unsafe { pread64(file, buf.as_mut_ptr().cast(), buf.len(), at as i64) };
-			len == buf.len() as isize
+			(len >= 0).then_some(len as usize).ok_or(())
 		};
-		let mut head = [0u8; 64];
-		if !read(&mut head, 0) || !head.starts_with(b"\x7fELF") {
+		let mut head = [0u8; BINPRM_BUF_SIZE];
+		let len = match read(&mut head, 0) {
+			Ok(len) if len >= 2 => len,
+			_ => return true,
+		};
+		let count = len.min(head.len());
+		let bytes = &head[..count];
+		if !bytes.starts_with(b"\x7fELF") {
+			if !bytes.starts_with(b"#!") {
+				return false;
+			}
+			let newline = bytes.iter().position(|&byte| byte == b'\n');
+			let line = &bytes[2..newline.unwrap_or(bytes.len())];
+			let line = line
+				.iter()
+				.position(|byte| !byte.is_ascii_whitespace())
+				.map(|start| &line[start..])
+				.unwrap_or_default();
+			let end = line.iter().position(|byte| byte.is_ascii_whitespace()).unwrap_or(line.len());
+			// A token that reaches the binfmt buffer may have been truncated. The kernel will
+			// reject the script or choose a different interpreter, so do not guess its input.
+			if end == 0 || end >= PATH_MAX || (newline.is_none() && len == BINPRM_BUF_SIZE && end == line.len()) {
+				return true;
+			}
+			let mut interpreter = [0u8; PATH_MAX];
+			interpreter[..end].copy_from_slice(&line[..end]);
+			interpreter[end] = 0;
+			// SAFETY: the path is a NUL-terminated shebang interpreter, and the inherited environment
+			// is the one the exec will use.
+			if depth >= MAX_SHEBANG_DEPTH {
+				return true;
+			}
+			// SAFETY: the interpreter buffer is NUL-terminated and remains live for the call.
+			unsafe { launching_depth(trace, AT_FDCWD, interpreter.as_ptr().cast(), 0, env, depth + 1) };
 			return false;
+		}
+		if count < 64 {
+			return true;
 		}
 		let le = |bytes: &[u8], at: usize, len: usize| {
 			bytes.get(at..at + len).map_or(0, |bytes| bytes.iter().rev().fold(0u64, |n, &byte| n << 8 | byte as u64))
 		};
 		// ELFCLASS64, ELFDATA2LSB.
-		if le(&head, 4, 1) != 2 || le(&head, 5, 1) != 1 || le(&head, 18, 2) != ELF_MACHINE {
+		if le(bytes, 4, 1) != 2 || le(bytes, 5, 1) != 1 || le(bytes, 18, 2) != ELF_MACHINE {
 			return true;
 		}
-		let (phoff, size, count) = (le(&head, 32, 8), le(&head, 54, 2), le(&head, 56, 2));
+		let (phoff, size, count) = (le(bytes, 32, 8), le(bytes, 54, 2), le(bytes, 56, 2));
 		for i in 0..count {
 			let mut kind = [0u8; 4];
-			if !read(&mut kind, phoff.saturating_add(i * size)) {
-				return false;
+			let Ok(read) = read(&mut kind, phoff.saturating_add(i * size)) else {
+				return true;
+			};
+			if read != kind.len() {
+				return true;
 			}
 			// PT_INTERP
 			if le(&kind, 0, 4) == 3 {
@@ -993,11 +1181,26 @@ mod cache {
 				continue;
 			}
 			let at = candidate.as_ptr().cast();
-			let regular = inode(AT_FDCWD, at, 0).is_some_and(|node| node.mode & S_IFMT == S_IFREG);
+			let node = inode(AT_FDCWD, at, 0);
+			let regular = node.as_ref().is_some_and(|node| node.mode & S_IFMT == S_IFREG);
+			if node.is_none() {
+				// A missed candidate is an input. Otherwise adding it earlier on PATH would replay
+				// the old executable without changing the cache key.
+				let err = errno();
+				if matches!(err, ENOENT | ENOTDIR) {
+					// SAFETY: `at` points to the NUL-terminated candidate assembled above.
+					unsafe { note(trace, AT_FDCWD, at, 0, false, Some(b'P'), false) };
+				}
+			}
 			// SAFETY: `candidate` is NUL-terminated.
 			if regular && unsafe { access(at, X_OK) } == 0 {
 				// SAFETY: as the caller's.
 				return unsafe { launching(trace, AT_FDCWD, at, 0, env) };
+			}
+			if regular {
+				let err = errno();
+				// SAFETY: `at` points to the NUL-terminated candidate assembled above.
+				unsafe { note(trace, AT_FDCWD, at, 0, false, seen(false, err), false) };
 			}
 		}
 	}
@@ -1317,7 +1520,7 @@ mod cache {
 		if let Some(trace) = trace()
 			&& !dir.is_null()
 		{
-			described(trace, b'D', fd);
+			described(trace, b'D', fd, 0);
 			let listing = list(dir);
 			TABLE.with(|table| table.insert(listing));
 			set_errno(err);

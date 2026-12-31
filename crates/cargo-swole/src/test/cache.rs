@@ -297,6 +297,11 @@ fn clean(path: &Path) -> PathBuf {
 	path.components().filter(|part| *part != Component::CurDir).collect()
 }
 
+fn parent_components_unresolved(path: &Path, resolved: &Path) -> bool {
+	path.components().any(|part| part == Component::ParentDir)
+		&& resolved.components().any(|part| part == Component::ParentDir)
+}
+
 /// The CPU's instruction-set features, as Linux reports them, sorted: a test can check one and
 /// pass vacuously where it is missing, so a pass counts only on a CPU with the same.
 pub(super) fn cpu() -> Result<String, String> {
@@ -1074,6 +1079,7 @@ pub(super) struct Trace {
 	pub(super) records: Vec<u8>,
 	/// The batch's own temporary directory, which nothing outside it sees.
 	pub(super) tmp: PathBuf,
+	pub(super) scratch: Option<crate::cargo::Scratch>,
 }
 
 /// What a passing batch observed and produced, ready to record.
@@ -1230,6 +1236,9 @@ impl Cache {
 		let mut paths: BTreeMap<String, bool> = BTreeMap::new();
 		let mut refused = Vec::new();
 		for trace in traces {
+			// Keep the batch scratch owned by the trace until every record has been classified and
+			// the cache entry has been written.
+			let _ = &trace.scratch;
 			for record in trace
 				.records
 				.split(|byte| *byte == 0)
@@ -1237,7 +1246,7 @@ impl Cache {
 			{
 				let (&tag, raw) = record.split_first().expect("the record is not empty");
 				let raw = Path::new(std::ffi::OsStr::from_bytes(raw));
-				match self.classify(tag, raw, &trace.tmp, host, &exe) {
+				match self.classify(tag, raw, &trace.tmp, trace.scratch.is_some(), host, &exe) {
 					Ok(Some((path, listing))) => *paths.entry(path).or_default() |= listing,
 					Ok(None) => {}
 					Err(why) => refused.push(why),
@@ -1280,6 +1289,7 @@ impl Cache {
 		tag: u8,
 		raw: &Path,
 		tmp: &Path,
+		tmp_alive: bool,
 		host: &[PathBuf],
 		exe: &Executable,
 	) -> Result<Option<(String, bool)>, String> {
@@ -1294,14 +1304,71 @@ impl Cache {
 				 environment without the preload's variables"
 			));
 		}
-		if path == Path::new(SYSGENID) && matches!(tag, b'F' | b'M' | b'O') {
+		// `/proc/self` and `/proc/thread-self` are intentionally matched by their lexical spelling.
+		// Resolving either in this process names swole itself, rather than the test process whose
+		// trace is being classified. Parent components and the root/cwd aliases escape that stable
+		// pseudo-filesystem view and cannot be allowed to bypass the host refusal.
+		let proc = ["/proc/self", "/proc/thread-self"]
+			.into_iter()
+			.find_map(|prefix| path.strip_prefix(prefix).ok());
+		if let Some(rest) = proc {
+			let task_escape = {
+				let mut components = rest.components();
+				let mut escaped = false;
+				while let Some(Component::Normal(part)) = components.next() {
+					if part == "task"
+						&& components.next().is_some()
+						&& matches!(components.next(), Some(Component::Normal(name)) if name == "root" || name == "cwd")
+					{
+						escaped = true;
+						break;
+					}
+				}
+				escaped
+			};
+			let escaped = rest.components().any(|part| part == Component::ParentDir)
+				|| rest == Path::new("root")
+				|| rest == Path::new("cwd")
+				|| rest.starts_with("root/")
+				|| rest.starts_with("cwd/")
+				|| task_escape;
+			if escaped {
+				return Err(format!(
+					"read {shown}, which escapes the test process pseudo-filesystem"
+				));
+			}
+		}
+		let resolved = proc.map_or_else(|| resolve(&path), Path::to_owned);
+		if parent_components_unresolved(&path, &resolved) {
+			return Err(format!("read {shown}, whose parent components could not be resolved"));
+		}
+		if tmp_alive && path.starts_with(tmp) && !tmp.exists() {
+			return Err(format!(
+				"read {shown}, but the test temporary path disappeared before it was classified"
+			));
+		}
+		if tag == b'P' {
+			let named = self
+				.store
+				.roots
+				.relative(&path)
+				.or_else(|| self.store.roots.relative(&resolved))
+				.or_else(|| path.to_str().map(str::to_owned))
+				.ok_or_else(|| format!("cannot key non-UTF-8 PATH miss {shown}"))?;
+			return Ok(Some((named, false)));
+		}
+		if resolved == Path::new(SYSGENID) && matches!(tag, b'F' | b'M' | b'O') {
 			return Ok(Some((SYSGENID.to_owned(), false)));
 		}
-		if path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev") {
-			if PSEUDO.iter().any(|allowed| path.starts_with(allowed)) {
+		let rooted = self.store.roots.relative(&path).is_some();
+		let pseudo_path = proc.as_ref().map_or(&resolved, |_| &path);
+		if !rooted
+			&& (pseudo_path.starts_with("/proc") || pseudo_path.starts_with("/sys") || pseudo_path.starts_with("/dev"))
+		{
+			if PSEUDO.iter().any(|allowed| pseudo_path.starts_with(allowed)) {
 				return Ok(None);
 			}
-			if path == Path::new("/dev/urandom") || path == Path::new("/dev/random") {
+			if resolved == Path::new("/dev/urandom") || resolved == Path::new("/dev/random") {
 				return Err(format!(
 					"read {shown}, which bypasses the preload's deterministic randomness: draw from getrandom, as std and rand do"
 				));
@@ -1310,21 +1377,25 @@ impl Cache {
 		}
 		// A shell or `git` looking for the directory it runs in stats each of the checkout's ancestors,
 		// which no two checkouts share and whose existence a test cannot depend on.
-		if self
-			.store
-			.roots
-			.workspace
-			.iter()
-			.any(|root| root.starts_with(&path) && *root != path)
+		if !rooted
+			&& tag != b'D'
+			&& tag != b'G'
+			&& self
+				.store
+				.roots
+				.workspace
+				.iter()
+				.any(|root| root.starts_with(&resolved) && *root != resolved)
 		{
 			return Ok(None);
 		}
 		// `proptest` probes each ancestor for the source file of the crate it finds a failure in.
-		if tag == b'M'
-			&& path
+		if !rooted
+			&& tag == b'M'
+			&& resolved
 				.file_name()
 				.is_some_and(|name| ANCESTOR_SOURCES.iter().any(|source| name == *source))
-			&& path.parent().is_some_and(|parent| {
+			&& resolved.parent().is_some_and(|parent| {
 				self.store
 					.roots
 					.workspace
@@ -1333,10 +1404,12 @@ impl Cache {
 			}) {
 			return Ok(None);
 		}
-		if path.starts_with(tmp) {
+		if resolved.starts_with(tmp) && (!rooted || path.starts_with(tmp)) {
 			return Ok(None);
 		}
-		let resolved = resolve(&path);
+		// Resolve ordinary `..` paths before applying any outside exemption. This keeps a workspace
+		// fixture such as `crate/../testdata/x` under its workspace key and prevents a temporary or
+		// system spelling from dropping through to an unrelated host path.
 		if tag == b'O' && (exe.matches(&self.store.roots, &path) || exe.matches(&self.store.roots, &resolved)) {
 			return Ok(Some((SELF_EXE.to_owned(), false)));
 		}
@@ -1345,13 +1418,20 @@ impl Cache {
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
 				|| host.iter().any(|dir| path.starts_with(dir))
 		};
+		let parent = path.components().any(|part| part == Component::ParentDir);
+		let exempt = |candidate: &Path| !parent && allowed(&path) || allowed(candidate);
+		let named_path = if path.components().any(|part| part == Component::ParentDir) {
+			&resolved
+		} else {
+			&path
+		};
 		let named = self
 			.store
 			.roots
-			.relative(&path)
+			.relative(named_path)
 			.or_else(|| self.store.roots.relative(&resolved));
 		let Some(named) = named else {
-			return match allowed(&path) || allowed(&resolved) {
+			return match exempt(&resolved) {
 				true => Ok(None),
 				false => Err(format!("read {shown}, a host file outside the workspace")),
 			};
@@ -1596,12 +1676,13 @@ fn held(path: &Path, listing: bool, bits: Bits) -> String {
 }
 
 /// Everything under the directory `path` as one digest: what it and each entry below it hold,
-/// with the entry's path, as [`observe`] says, never descending into the target directory or through a symlink.
+/// with the entry's path, as [`observe`] says, never descending into the target directory. Symlink
+/// targets are followed, with directory identity preventing cycles.
 /// As a `package`'s files, hidden entries and nested packages are left out, as Cargo leaves them
 /// out of what a build script with no `rerun-if-changed` reruns on. Anything but a directory is
 /// what [`observe`] says it is.
 pub(super) fn tree(path: &Path, package: bool, roots: &Roots) -> String {
-	let Ok(metadata) = std::fs::symlink_metadata(path) else {
+	let Ok(metadata) = std::fs::metadata(path) else {
 		return observe(path, false);
 	};
 	if !metadata.is_dir() {
@@ -1612,15 +1693,8 @@ pub(super) fn tree(path: &Path, package: bool, roots: &Roots) -> String {
 	let root = observe(path, false);
 	hash.update(&(root.len() as u64).to_le_bytes());
 	hash.update(root.as_bytes());
-	let walked = walk(path, package, roots, |rel, full, kind| {
-		let seen = if kind.is_symlink() {
-			match std::fs::read_link(full) {
-				Ok(link) => format!("link:{}", link.display()),
-				Err(_) => return false,
-			}
-		} else {
-			observe(full, false)
-		};
+	let walked = walk(path, package, roots, |rel, full, _kind| {
+		let seen = observe(full, false);
 		let rel = rel.as_os_str().as_bytes();
 		hash.update(&(rel.len() as u64).to_le_bytes());
 		hash.update(rel);
@@ -1646,8 +1720,17 @@ fn walk(
 	mut visit: impl FnMut(&Path, &Path, std::fs::FileType) -> bool,
 ) -> Result<(), ()> {
 	let mut pending = vec![PathBuf::new()];
+	let mut visited = std::collections::BTreeSet::new();
 	while let Some(below) = pending.pop() {
 		let dir = path.join(&below);
+		let metadata = std::fs::metadata(&dir).map_err(|_| ())?;
+		if !metadata.is_dir() {
+			continue;
+		}
+		let identity = (metadata.dev(), metadata.ino());
+		if !visited.insert(identity) {
+			continue;
+		}
 		let mut entries: Vec<_> = std::fs::read_dir(&dir)
 			.map_err(|_| ())?
 			.collect::<Result<_, _>>()
@@ -1665,11 +1748,13 @@ fn walk(
 				continue;
 			}
 			let kind = entry.file_type().map_err(|_| ())?;
-			if kind.is_dir() && package && full.join("Cargo.toml").exists() {
+			let target_dir = kind.is_dir()
+				|| (kind.is_symlink() && std::fs::metadata(&full).is_ok_and(|metadata| metadata.is_dir()));
+			if target_dir && package && full.join("Cargo.toml").exists() {
 				continue;
 			}
 			let rel = below.join(&name);
-			if kind.is_dir() {
+			if target_dir {
 				dirs.push(rel.clone());
 			}
 			if !visit(&rel, &full, kind) {
@@ -1738,6 +1823,7 @@ mod tests {
 		Trace {
 			records: bytes,
 			tmp: tmp.to_owned(),
+			scratch: None,
 		}
 	}
 
@@ -1977,9 +2063,19 @@ mod tests {
 		assert!(refused(b'F', Path::new("/proc/1/environ"), &[]).contains("outside the workspace"));
 		assert!(refused(b'X', Path::new("/usr/bin/sudo"), &[]).contains("without the test preload"));
 		assert!(refused(b'G', &root.join("fixtures"), &[]).contains("getdents64"));
+		assert!(
+			refused(b'D', scratch.0.as_path(), &[]).contains("outside the workspace"),
+			"ancestor listings must not be silently exempted"
+		);
 		// A workspace symlink that leads out of it reads the host.
 		std::os::unix::fs::symlink(&outside, root.join("fixtures/link")).unwrap();
 		assert!(refused(b'F', &root.join("fixtures/link"), &[]).contains("leads outside"));
+		std::os::unix::fs::symlink("/usr/bin/env", root.join("fixtures/system-link")).unwrap();
+		assert!(
+			cache
+				.inputs(&[trace(&[(b'F', &root.join("fixtures/system-link"))], &tmp)], &[], &exe)
+				.is_ok()
+		);
 		assert!(refused(b'F', Path::new("relative"), &[]).contains("relative"));
 		// The checkout's ancestors, which a shell stats finding its way, key nothing.
 		let ancestor = trace(&[(b'F', scratch.0.as_path()), (b'M', Path::new("/"))], &tmp);
@@ -1998,11 +2094,127 @@ mod tests {
 		assert!(refused(b'F', &scratch.0.join("lib.rs"), &[]).contains("outside the workspace"));
 		assert!(refused(b'M', &scratch.0.join("build.rs"), &[]).contains("outside the workspace"));
 		assert!(refused(b'M', &scratch.0.join("deep/lib.rs"), &[]).contains("outside the workspace"));
+		let path_miss = cache
+			.inputs(&[trace(&[(b'P', Path::new("/missing/path/tool"))], &tmp)], &[], &exe)
+			.unwrap();
+		assert_eq!(path_miss[0].path, "/missing/path/tool");
+		let workspace_tmp = root.join("tmp");
+		std::fs::create_dir(&workspace_tmp).unwrap();
+		std::fs::write(workspace_tmp.join("scratch"), "scratch").unwrap();
+		assert!(
+			cache
+				.inputs(
+					&[trace(&[(b'F', &workspace_tmp.join("scratch"))], &workspace_tmp)],
+					&[],
+					&exe,
+				)
+				.unwrap()
+				.is_empty()
+		);
+		let tmp_root = scratch.0.join("tmp-root");
+		let inner = tmp_root.join("inner");
+		std::fs::create_dir_all(&inner).unwrap();
+		let removed = inner.join("removed");
+		std::fs::write(&removed, "x").unwrap();
+		std::fs::remove_file(&removed).unwrap();
+		let live = scratch.0.join("live-scratch");
+		std::fs::create_dir(&live).unwrap();
+		let removed_trace = Trace {
+			records: (*b"O")
+				.into_iter()
+				.chain(removed.as_os_str().as_encoded_bytes().iter().copied())
+				.chain([0])
+				.collect(),
+			tmp: tmp_root.clone(),
+			scratch: Some(crate::cargo::Scratch(live.clone())),
+		};
+		assert!(cache.inputs(&[removed_trace], &[], &exe).unwrap().is_empty());
+		// A trace whose owned temporary directory disappeared before classification cannot be
+		// matched against a workspace target through a stale spelling.
+		let gone = scratch.0.join("gone-tmp");
+		std::fs::create_dir(&gone).unwrap();
+		std::fs::remove_dir(&gone).unwrap();
+		let missing = gone.join("missing");
+		let gone_trace = Trace {
+			records: (*b"O")
+				.into_iter()
+				.chain(missing.as_os_str().as_encoded_bytes().iter().copied())
+				.chain([0])
+				.collect(),
+			tmp: gone.clone(),
+			scratch: Some(crate::cargo::Scratch(gone)),
+		};
+		let gone = cache
+			.inputs(&[gone_trace], &[], &exe)
+			.expect_err("deleted TMPDIR must refuse");
+		assert!(gone.contains("temporary path disappeared"), "{gone}");
+		let link = inner.join("fixture-link");
+		std::os::unix::fs::symlink(root.join("fixtures/a"), &link).unwrap();
+		std::fs::remove_dir_all(&inner).unwrap();
+		let mut records = Vec::new();
+		for (tag, path) in [(b'O', link.as_path()), (b'O', root.join("fixtures/a").as_path())] {
+			records.push(tag);
+			records.extend(path.as_os_str().as_encoded_bytes());
+			records.push(0);
+		}
+		let linked_trace = Trace {
+			records,
+			tmp: tmp_root,
+			scratch: Some(crate::cargo::Scratch(live)),
+		};
+		let linked = cache.inputs(&[linked_trace], &[], &exe).unwrap();
+		assert!(linked.iter().any(|input| input.path.ends_with("fixtures/a")));
 		// A missing `lib.rs` inside the workspace is an input, which creating it changes.
 		let inside = cache
 			.inputs(&[trace(&[(b'M', &root.join("lib.rs"))], &tmp)], &[], &exe)
 			.unwrap();
 		assert_eq!(inside.len(), 1);
+		// Parent components are resolved before exemptions, while the process pseudo-filesystem
+		// keeps its traced lexical spelling and rejects root/cwd escapes.
+		let fixture = root.join("fixtures/a");
+		let parent = cache
+			.inputs(
+				&[trace(&[(b'F', &root.join("fixtures/../fixtures/a"))], &tmp)],
+				&[],
+				&exe,
+			)
+			.unwrap();
+		assert_eq!(parent[0].path, cache.roots().relative(&fixture).unwrap());
+		for path in [
+			"/proc/self/../1/status",
+			"/proc/self/root/etc/passwd",
+			"/proc/self/cwd/Cargo.toml",
+			"/proc/thread-self/../1/status",
+			"/usr/../dev/urandom",
+		] {
+			let why = refused(b'F', Path::new(path), &[]);
+			assert!(
+				why.contains("outside") || why.contains("escapes") || why.contains("deterministic"),
+				"{path}: {why}"
+			);
+		}
+		assert!(
+			cache
+				.inputs(
+					&[trace(
+						&[
+							(b'F', Path::new("/proc/self/cgroup")),
+							(b'F', Path::new("/etc/resolv.conf"))
+						],
+						&tmp,
+					)],
+					&[],
+					&exe,
+				)
+				.is_ok()
+		);
+		for tag in *b"DG" {
+			assert!(
+				cache
+					.inputs(&[trace(&[(tag, scratch.0.as_path())], &tmp)], &[], &exe)
+					.is_err()
+			);
+		}
 	}
 
 	#[test]
@@ -2114,6 +2326,25 @@ mod tests {
 		std::fs::write(&file, "b").unwrap();
 		assert_ne!(source(&file, false), seen[0]);
 		assert_eq!(source(&dir.join("absent"), false), "missing");
+	}
+
+	#[test]
+	fn tree_follows_symlinked_directories_without_looping() {
+		let (scratch, roots) = workspace();
+		let root = scratch.0.join("ws");
+		let target = scratch.0.join("target");
+		std::fs::create_dir_all(target.join("nested")).unwrap();
+		std::fs::write(target.join("nested/value"), "one").unwrap();
+		std::os::unix::fs::symlink(target.join("nested"), root.join("fixtures/linked")).unwrap();
+		std::os::unix::fs::symlink(".", target.join("nested/loop")).unwrap();
+		let before = tree(&root.join("fixtures"), false, &roots);
+		std::fs::write(target.join("nested/value"), "two").unwrap();
+		assert_ne!(tree(&root.join("fixtures"), false, &roots), before);
+		let root_link = root.join("fixtures-root");
+		std::os::unix::fs::symlink(&target, &root_link).unwrap();
+		let before = tree(&root_link, false, &roots);
+		std::fs::write(target.join("nested/value"), "three").unwrap();
+		assert_ne!(tree(&root_link, false, &roots), before);
 	}
 
 	#[test]

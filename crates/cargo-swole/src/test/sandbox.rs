@@ -293,12 +293,12 @@ fn filesystem(
 		.handle_access(all)?
 		.create()?;
 	let mut paths = vec![
-		workspace.to_path_buf(),
-		executable.to_path_buf(),
-		std::env::current_dir()?,
+		(workspace.to_path_buf(), false),
+		(executable.to_path_buf(), false),
+		(std::env::current_dir()?, false),
 	];
 	if !preload.is_empty() {
-		paths.push(preload.into());
+		paths.push((preload.into(), false));
 	}
 	for dir in [
 		"/lib",
@@ -321,33 +321,49 @@ fn filesystem(
 		"/proc/self/fd",
 	] {
 		let dir = Path::new(dir);
-		if dir.try_exists()? {
-			paths.push(dir.to_owned());
+		match dir.try_exists() {
+			Ok(true) => paths.push((dir.to_owned(), true)),
+			Ok(false) => {}
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+			Err(error) => return Err(error.into()),
 		}
 	}
 	if let Some(libraries) = libraries {
 		for dir in std::env::split_paths(libraries) {
-			if dir.is_absolute() && dir.try_exists()? {
-				paths.push(dir);
+			if dir.is_absolute() {
+				match dir.try_exists() {
+					Ok(true) => paths.push((dir, true)),
+					Ok(false) => {}
+					Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+					Err(error) => return Err(error.into()),
+				}
 			}
 		}
 	}
-	for path in paths {
+	for (path, optional) in paths {
 		let access = if path.is_dir() {
 			read
 		} else {
 			read & !landlock::BitFlags::from(AccessFs::ReadDir)
 		};
-		rules = rules.add_rule(PathBeneath::new(PathFd::new(&path)?, access))?;
+		let Some(fd) = optional_path_fd(&path, optional)? else {
+			continue;
+		};
+		rules = rules.add_rule(PathBeneath::new(fd, access))?;
 	}
 	// These character devices discard writes. They do not expose writable host files.
 	for device in ["/dev/null", "/dev/zero", "/dev/full"] {
 		let path = Path::new(device);
-		if path.try_exists()? {
-			rules = rules.add_rule(PathBeneath::new(
-				PathFd::new(path)?,
-				AccessFs::ReadFile | AccessFs::WriteFile,
-			))?;
+		match path.try_exists() {
+			Ok(true) => {
+				let Some(fd) = optional_path_fd(path, true)? else {
+					continue;
+				};
+				rules = rules.add_rule(PathBeneath::new(fd, AccessFs::ReadFile | AccessFs::WriteFile))?;
+			}
+			Ok(false) => {}
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+			Err(error) => return Err(error.into()),
 		}
 	}
 	let status = rules
@@ -357,4 +373,47 @@ fn filesystem(
 		return Err("Landlock did not enforce the full filesystem policy".into());
 	}
 	Ok(())
+}
+
+fn optional_path_permission_denied(error: &io::Error) -> bool {
+	error.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn optional_path_fd(path: &Path, optional: bool) -> Result<Option<PathFd>, landlock::PathFdError> {
+	match PathFd::new(path) {
+		Ok(fd) => Ok(Some(fd)),
+		Err(landlock::PathFdError::OpenCall { source, .. }) if optional && optional_path_permission_denied(&source) => {
+			Ok(None)
+		}
+		Err(error) => Err(error),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn optional_host_path_permission_denied_is_skipped() {
+		assert!(optional_path_permission_denied(&io::Error::from_raw_os_error(
+			libc::EACCES
+		)));
+		assert!(!optional_path_permission_denied(&io::Error::from_raw_os_error(
+			libc::ENOENT
+		)));
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn optional_mode_zero_host_path_is_skipped() {
+		use std::os::unix::fs::PermissionsExt;
+		let scratch = crate::cargo::Scratch::create().unwrap();
+		let parent = scratch.0.join("unreadable");
+		let child = parent.join("lib");
+		std::fs::create_dir_all(&parent).unwrap();
+		std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o0)).unwrap();
+		let result = optional_path_fd(&child, true);
+		std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+		assert!(result.as_ref().unwrap().is_none(), "{result:?}");
+	}
 }

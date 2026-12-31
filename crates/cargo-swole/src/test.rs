@@ -972,6 +972,7 @@ fn build(
 		linked,
 		..
 	} = build;
+	let baseline_env = without_mbx_session(env.clone())?;
 	let mut manifests = BTreeMap::new();
 	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
@@ -1086,7 +1087,7 @@ fn build(
 				) || name.starts_with("CARGO_PKG_")
 					|| name.starts_with("CARGO_BIN_EXE_")
 					|| configured_env.contains(name)
-					|| env.get(name) != Some(value)
+					|| baseline_env.get(name) != Some(value)
 			});
 			for name in [
 				"LD_PRELOAD",
@@ -1515,7 +1516,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 	if binary.shuffle {
 		args.extend(shuffle_args(run.options.shuffle.expect("shuffle has a seed")));
 	}
-	let (scratch, mut child) = run.spawn(binary, &args, true, trace)?;
+	let (mut scratch, mut child) = run.spawn(binary, &args, true, trace)?;
 	let start = Instant::now();
 	let timeout = run.options.timeout;
 	let mut parser = Parser::default();
@@ -1607,7 +1608,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 	if status.success() {
 		verify_preload(run, binary, scratch.as_ref())?;
 	}
-	let trace = match &scratch {
+	let trace = match scratch.take() {
 		Some(scratch) if trace => {
 			let dir = scratch
 				.0
@@ -1622,6 +1623,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<
 			Some(cache::Trace {
 				records,
 				tmp: dir.join("tmp"),
+				scratch: Some(scratch),
 			})
 		}
 		_ => None,
@@ -1965,17 +1967,7 @@ fn dispatch(
 	};
 	// The library and program directories the launch searches hold the host's toolchain, which a
 	// test reaches without naming it; a directory holding the checkout would let anything in.
-	let mut host = Vec::new();
-	let Launch::Native { env, .. } = &binary.launch;
-	for name in ["LD_LIBRARY_PATH", "PATH"] {
-		for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
-			if !dir.is_absolute() || cache.roots().checkout().iter().any(|root| root.starts_with(&dir)) {
-				continue;
-			}
-			host.extend(dir.canonicalize().ok());
-			host.push(dir);
-		}
-	}
+	let host = host_paths(cache.roots(), &binary.launch);
 	let pass = cache::Pass {
 		executable,
 		traces: &traces,
@@ -1999,6 +1991,24 @@ fn dispatch(
 		});
 	}
 	Ok(outcomes)
+}
+
+/// The immutable host directories a native launch may search for programs and libraries, in both
+/// the spelling traced by the preload and its resolved spelling.
+fn host_paths(roots: &cache::Roots, launch: &Launch) -> Vec<PathBuf> {
+	let Launch::Native { env, .. } = launch;
+	let mut host = Vec::new();
+	for name in ["LD_LIBRARY_PATH", "PATH"] {
+		for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
+			let resolved = crate::cargo::resolve(&dir);
+			if !dir.is_absolute() || roots.checkout().iter().any(|root| root.starts_with(&resolved)) {
+				continue;
+			}
+			host.push(dir);
+			host.push(resolved);
+		}
+	}
+	host
 }
 
 /// Runs a batch: `tests` of `binary`, its `index`, each `launch`ed in as many processes as
@@ -2214,6 +2224,32 @@ fn run_batch(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(unix)]
+	#[test]
+	fn path_entries_resolving_to_root_are_not_host_allowlists() {
+		let scratch = cargo::Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		std::fs::create_dir_all(&root).unwrap();
+		let alias = root.join("root-bin");
+		std::os::unix::fs::symlink("/", &alias).unwrap();
+		let library_alias = root.join("root-lib");
+		std::os::unix::fs::symlink("/", &library_alias).unwrap();
+		let roots = cache::Roots::new(&root, None).unwrap();
+		let launch = Launch::Native {
+			executable: root.join("target/test"),
+			triple: "x86_64-unknown-linux-gnu".into(),
+			manifest: root.join("Cargo.toml"),
+			local: true,
+			runner: Vec::new(),
+			dir: root.clone(),
+			env: BTreeMap::from([
+				(String::from("PATH"), alias.display().to_string()),
+				(String::from("LD_LIBRARY_PATH"), library_alias.display().to_string()),
+			]),
+		};
+		assert!(host_paths(&roots, &launch).is_empty());
+	}
 
 	#[test]
 	fn reads_the_environment_runner_for_a_dotted_target_triple() {

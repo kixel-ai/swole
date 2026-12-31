@@ -87,10 +87,8 @@
             yq-go
             tombi
           ];
-          # Only the static heap refusal fixture should link this libc.
-          shell.SWOLE_TEST_STATIC_LIBC = lib.optionalString (
-            system == "x86_64-linux"
-          ) "${pkgs.glibc.static}/lib";
+          # Only the static heap and exec refusal fixtures should link this libc.
+          shell.SWOLE_TEST_STATIC_LIBC = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.glibc.static}/lib";
           devShells.ci = pkgs.mkShell {
             packages = [
               ci-toolchain

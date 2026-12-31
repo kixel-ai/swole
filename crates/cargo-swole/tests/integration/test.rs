@@ -1092,6 +1092,193 @@ mod native {
 		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
 	}
 
+	// Renaming a multicall binary like Nix's coreutils changes what it runs. Build standalone
+	// tools so the fixture controls both the exit status and whether the preload can attach.
+	fn build_tool(path: &Path, source: &str, static_link: bool) {
+		let src = path.with_extension("rs");
+		std::fs::write(&src, source).unwrap();
+		let mut rustc = Command::new("rustc");
+		if static_link {
+			rustc.arg("-Ctarget-feature=+crt-static");
+			if let Ok(libc) = std::env::var("SWOLE_TEST_STATIC_LIBC") {
+				rustc.arg(format!("-Lnative={libc}"));
+			}
+		}
+		let out = rustc.arg(src).arg("-o").arg(path).output().unwrap();
+		assert!(out.status.success(), "{}", text(&out));
+	}
+
+	#[test]
+	fn refuses_static_shebang_and_raw_syscall_execs() {
+		let dir = fixture(
+			"swole-test-exec-tracing",
+			r#"
+#[cfg(test)]
+mod exec_trace {
+	#[test]
+	fn static_shebang() {
+		let script = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("static.sh");
+		assert!(std::process::Command::new(script).status().unwrap().success());
+	}
+
+	#[test]
+	fn raw_execve() {
+		unsafe extern "C" {
+			fn fork() -> i32;
+			fn syscall(number: i64, ...) -> i64;
+			fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+			fn _exit(status: i32) -> !;
+		}
+		#[cfg(target_arch = "x86_64")]
+		const EXECVE: i64 = 59;
+		#[cfg(target_arch = "aarch64")]
+		const EXECVE: i64 = 221;
+		let path = c"./static-tool";
+		let argv = [path.as_ptr(), std::ptr::null()];
+		// SAFETY: the child either execs or exits, and the argv strings remain live through syscall.
+		let pid = unsafe { fork() };
+		assert!(pid >= 0);
+		if pid == 0 {
+			// SAFETY: syscall receives the live C strings and null-terminated argv and environment.
+			unsafe {
+				syscall(EXECVE, path.as_ptr(), argv.as_ptr(), std::ptr::null::<*const i8>());
+				_exit(127);
+			}
+		}
+		let mut status = 0;
+		// SAFETY: status points to writable storage and pid is this test's child.
+		assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+		assert_eq!(status, 0);
+	}
+
+	#[test]
+	fn execute_only() {
+		let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+		let _ = std::process::Command::new(root.join("execute-only")).status();
+	}
+
+	#[test]
+	fn truncated_shebang() {
+		let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+		let _ = std::process::Command::new(root.join("truncated.sh")).status();
+	}
+
+	#[test]
+	fn shebang_depth_limit() {
+		let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+		let _ = std::process::Command::new(root.join("depth-0.sh")).status();
+	}
+}
+"#,
+		);
+		let tool = dir.join("static-tool");
+		build_tool(&tool, "fn main() {}", true);
+		std::fs::write(dir.join("static.sh"), format!("#!{}\n", tool.display())).unwrap();
+		std::fs::set_permissions(
+			dir.join("static.sh"),
+			std::os::unix::fs::PermissionsExt::from_mode(0o755),
+		)
+		.unwrap();
+		build_tool(&dir.join("execute-only"), "fn main() {}", false);
+		std::fs::set_permissions(
+			dir.join("execute-only"),
+			std::os::unix::fs::PermissionsExt::from_mode(0o111),
+		)
+		.unwrap();
+		let mut truncated = b"#!".to_vec();
+		truncated.resize(300, b'x');
+		std::fs::write(dir.join("truncated.sh"), truncated).unwrap();
+		std::fs::set_permissions(
+			dir.join("truncated.sh"),
+			std::os::unix::fs::PermissionsExt::from_mode(0o755),
+		)
+		.unwrap();
+		for index in 0..=5 {
+			let next = if index == 5 {
+				"/bin/sh".to_owned()
+			} else {
+				dir.join(format!("depth-{}.sh", index + 1)).display().to_string()
+			};
+			let path = dir.join(format!("depth-{index}.sh"));
+			std::fs::write(&path, format!("#!{next}\n")).unwrap();
+			std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+		}
+		for (filter, refused) in [
+			("exec_trace::static_shebang", tool.clone()),
+			("exec_trace::raw_execve", tool),
+			("exec_trace::execute_only", dir.join("execute-only")),
+			("exec_trace::truncated_shebang", dir.join("truncated.sh")),
+			("exec_trace::shebang_depth_limit", dir.join("depth-4.sh")),
+		] {
+			let out = strict(&dir, &["--no-clippy", filter]).output().unwrap();
+			let report = text(&out);
+			if report.contains("cannot set up the test namespaces")
+				|| report.contains("cannot restrict the test filesystem")
+			{
+				return;
+			}
+			let refused = refused.to_string_lossy();
+			let suffix = refused.rsplit_once('/').map_or(refused.as_ref(), |(_, name)| name);
+			assert!(
+				!out.status.success() && report.contains(&format!("/{suffix} without the test preload")),
+				"{filter}: {report}"
+			);
+		}
+	}
+
+	#[test]
+	fn path_shadowing_invalidates_an_execvp_cache_hit() {
+		let dir = fixture(
+			"swole-test-path-shadow",
+			r#"
+#[cfg(test)]
+mod path_shadow {
+	#[test]
+	fn finds_tool() {
+		assert!(std::process::Command::new("shadow-tool").status().unwrap().success());
+	}
+}
+"#,
+		);
+		let missing = dir.join("tools/missing");
+		let real = dir.join("tools/real");
+		std::fs::create_dir_all(&missing).unwrap();
+		std::fs::create_dir_all(&real).unwrap();
+		build_tool(&real.join("shadow-tool"), "fn main() {}", false);
+		let failure = dir.join("failure");
+		build_tool(&failure, "fn main() { std::process::exit(1) }", false);
+		let path = format!(
+			"{}:{}:{}",
+			missing.display(),
+			real.display(),
+			std::env::var("PATH").unwrap()
+		);
+		let run = |dir: &Path| {
+			strict(dir, &["--no-clippy", "path_shadow::"])
+				.env("PATH", &path)
+				.output()
+				.unwrap()
+		};
+		let first = run(&dir);
+		let first_report = text(&first);
+		if first_report.contains("cannot set up the test namespaces")
+			|| first_report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(first.status.success(), "{first_report}");
+		let cached = run(&dir);
+		let report = text(&cached);
+		assert!(cached.status.success() && report.contains(REPLAYED_ONE), "{report}");
+		std::fs::copy(failure, missing.join("shadow-tool")).unwrap();
+		let second = run(&dir);
+		let second_report = text(&second);
+		assert!(
+			!second.status.success() && !second_report.contains("replayed"),
+			"{second_report}"
+		);
+	}
+
 	/// A host that blocks unprivileged user namespaces, which the sandbox needs, still runs tests
 	/// through a configured runner, which needs none.
 	#[test]
@@ -1722,6 +1909,50 @@ mod cached {
 			assert!(passed && !report.contains("replayed"), "{args:?}: {report}");
 		}
 		assert_eq!(writes(), before);
+	}
+
+	#[test]
+	fn caches_a_workspace_target_reached_through_deleted_tmp_link() {
+		let dir = fixture(
+			"swole-test-cache-tmp-link",
+			r#"
+#[cfg(test)]
+mod tmp_link {
+	#[test]
+	fn reads_link() {
+		let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+		let inner = std::path::PathBuf::from(std::env::var("CARGO_TARGET_TMPDIR").unwrap()).join("inner");
+		std::fs::create_dir(&inner).unwrap();
+		std::os::unix::fs::symlink(root.join("fixtures/data"), inner.join("data")).unwrap();
+		assert_eq!(std::fs::read_to_string(inner.join("data")).unwrap(), "1");
+		std::os::unix::fs::symlink(root.join("fixtures"), inner.join("fixtures")).unwrap();
+		let _ = std::fs::symlink_metadata(inner.join("fixtures/lstat-appears"));
+		let _ = std::fs::read_to_string(inner.join("fixtures/appears"));
+		std::fs::remove_dir_all(inner).unwrap();
+	}
+}
+"#,
+		);
+		std::fs::create_dir_all(dir.join("fixtures")).unwrap();
+		std::fs::write(dir.join("fixtures/data"), "1").unwrap();
+		let first = strict(&dir, &["--no-clippy", "tmp_link::"]).output().unwrap();
+		let first_report = text(&first);
+		if first_report.contains("cannot set up the test namespaces")
+			|| first_report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			first.status.success() && !first_report.contains("replayed"),
+			"{first_report}"
+		);
+		std::fs::write(dir.join("fixtures/lstat-appears"), "2").unwrap();
+		let second = strict(&dir, &["--no-clippy", "tmp_link::"]).output().unwrap();
+		let second_report = text(&second);
+		assert!(
+			second.status.success() && !second_report.contains("replayed"),
+			"{second_report}"
+		);
 	}
 
 	#[test]

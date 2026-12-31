@@ -25,10 +25,6 @@ Non-goals: adding new CI platforms or changing JSON schema semantics beyond fixi
    - Update `bench_refuses_a_static_executable_in_the_heap_pass` (`run.rs:878-913`) to invoke `swole bench` end-to-end (testing `Allocs::Bypassed` vs refusal), and delete the dead `"avx512"` match arm at `run.rs:5779`.
    - Wrap `$HOME` dotfile tests (`run.rs:3448, 6753`) and raw `/tmp` / `/dev/shm` unit tests (`src/lib.rs`, `bench/report/test.rs`, `bench/process/test.rs`, `inspect/native.rs`, `cargo.rs`) in RAII drop guards so panics never leak files.
 
-## Related
-
-- [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md) - fixes sandbox/cache bugs exercised by the un-skipped tests
-
 ## Hosts
 
 - linux

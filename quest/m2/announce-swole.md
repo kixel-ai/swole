@@ -24,7 +24,7 @@ Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-anno
 
 Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
-Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate [publish-swolesim-initial](/quest/m2/publish-swolesim-initial.md) and announcement on the remaining memory-safety, zygote, and cache-poisoning quests ([swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md), [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md), and [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md)), after `swolesim-jit-soundness-and-oracle` lands and following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
+Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate [publish-swolesim-initial](/quest/m2/publish-swolesim-initial.md) and announcement on the remaining memory-safety, zygote, and cache-poisoning quests ([swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md), [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md), and test-cache-and-sandbox-soundness), after `swolesim-jit-soundness-and-oracle` lands and following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
 
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
@@ -50,7 +50,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 - [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - fix `#574` zygote `EINTR`/`SIGCHLD`/`dup2`/fd-0/hybrid-CPU bugs and stale ELF hook lifecycle before announcing
 - [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - eliminate guest-triggerable host SIGSEGVs, translator memory corruption, and `MADV_DONTFORK` desync before announcing
-- [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md) - close `swole test` cache-poisoning, allowlist-bypass, and secret-keying bugs before announcing
 
 ## Waiting
 

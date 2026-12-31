@@ -57,12 +57,32 @@ pub fn yield_to_interrupt() {
 
 /// The pipe the handler wakes the watcher through.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+fn ignored(signum: i32) -> Result<bool, String> {
+	let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+	// SAFETY: passing a null action pointer only queries the current disposition, and the output
+	// pointer points to valid uninitialized storage for the kernel to fill.
+	if unsafe { libc::sigaction(signum, std::ptr::null(), current.as_mut_ptr()) } != 0 {
+		return Err(format!(
+			"cannot read signal {signum}'s action: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	// SAFETY: sigaction returned zero, so it initialized `current`.
+	Ok(unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN)
+}
 
 /// Wakes the watcher with `signum`, the only thing a handler can safely do.
 extern "C" fn handle(signum: i32) {
 	let byte = signum as u8;
-	// SAFETY: write is async-signal-safe, and the buffer is one byte.
-	unsafe { write(WAKE.load(Ordering::SeqCst), &byte, 1) };
+	if SIGNAL
+		.compare_exchange(0, signum, Ordering::SeqCst, Ordering::SeqCst)
+		.is_ok()
+	{
+		// SAFETY: write is async-signal-safe, and the buffer is one byte.
+		unsafe { write(WAKE.load(Ordering::SeqCst), &byte, 1) };
+	}
 }
 
 /// Sends every running group `signal`.
@@ -100,6 +120,12 @@ fn watch_signals() -> Result<(), String> {
 		}
 	});
 	for signum in [SIGHUP, SIGINT, SIGTERM] {
+		// Preserve nohup and other callers that deliberately ignore this signal. Reading the
+		// disposition with sigaction avoids the temporary default action a signal() probe would
+		// expose to a concurrent signal.
+		if ignored(signum)? {
+			continue;
+		}
 		// SAFETY: the handler makes only an async-signal-safe call.
 		unsafe { signal(signum, handle as extern "C" fn(i32) as usize) };
 	}
@@ -469,6 +495,21 @@ fn signal_name(signal: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn detects_sig_ign_without_changing_the_disposition() {
+		let signum = libc::SIGURG;
+		let mut old = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+		// SAFETY: zero initializes the platform action structure before setting its handler.
+		let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+		action.sa_sigaction = libc::SIG_IGN;
+		// SAFETY: install SIG_IGN for a signal reserved for this test and save its previous action.
+		assert_eq!(unsafe { libc::sigaction(signum, &action, old.as_mut_ptr()) }, 0);
+		assert!(ignored(signum).unwrap());
+		// SAFETY: restore the action initialized by the preceding sigaction call.
+		let restored = unsafe { libc::sigaction(signum, old.as_ptr(), std::ptr::null_mut()) };
+		assert_eq!(restored, 0);
+	}
 
 	#[test]
 	fn judges_a_timeout_by_when_the_process_acted() {

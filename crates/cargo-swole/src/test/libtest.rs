@@ -49,8 +49,16 @@ pub struct Parser {
 	failures: bool,
 	/// The failed test whose captured output is being read.
 	section: Option<String>,
+	/// A `failures:` line in captured output is ambiguous until the following line identifies the
+	/// summary's indented failure list.
+	marker: bool,
+	/// A blank after a marker is held until the next line distinguishes captured output from the
+	/// summary's separator.
+	marker_blank: bool,
 	/// Each failed test's captured output, as libtest printed it after the tests.
 	pub captured: BTreeMap<String, String>,
+	/// Failed tests, including ones whose stdout was not captured.
+	failed: BTreeSet<String>,
 	/// Whether libtest is listing its failed tests' names, after their captured output.
 	listing: bool,
 	/// The tests the last libtest run to list its failures listed.
@@ -105,13 +113,48 @@ impl Parser {
 			}
 		}
 		if self.failures {
+			if self.marker {
+				if let Some(name) = line.strip_prefix("    ")
+					&& (self.captured.contains_key(name) || self.failed.contains(name))
+				{
+					// The list of names that ends the captured output. libtest prints its own last,
+					// just before its summary, so it replaces any a closed nested run printed.
+					self.marker = false;
+					self.failures = false;
+					self.section = None;
+					self.listing = true;
+					self.listed.clear();
+					self.listed.insert(name.to_owned());
+					return;
+				}
+				if line.is_empty() {
+					self.marker_blank = true;
+					return;
+				}
+				if self.marker_blank {
+					if let Some(name) = &self.section {
+						let kept = self.captured.get_mut(name).expect("a section has its entry");
+						if kept.len() < MAX_KEPT {
+							kept.push_str("failures:\n\n");
+						}
+					}
+					self.marker_blank = false;
+				} else if let Some(name) = &self.section {
+					let kept = self.captured.get_mut(name).expect("a section has its entry");
+					if kept.len() < MAX_KEPT {
+						kept.push_str("failures:\n");
+					}
+				}
+				self.marker = false;
+			}
 			if line == "failures:" {
-				// The list of names that ends the captured output. libtest prints its own last,
-				// just before its summary, so it replaces any a closed nested run printed.
-				self.failures = false;
-				self.section = None;
-				self.listing = true;
-				self.listed.clear();
+				self.marker = self.section.is_some();
+				self.marker_blank = false;
+				if self.section.is_none() {
+					self.failures = false;
+					self.listing = true;
+					self.listed.clear();
+				}
 			} else if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
 				self.section = Some(name.to_owned());
 				self.captured.insert(name.to_owned(), String::new());
@@ -143,12 +186,20 @@ impl Parser {
 				events.push(Event::Started(name.to_owned()));
 			}
 			match status(outcome) {
-				Some(status) => events.push(Event::Finished(name.to_owned(), status)),
+				Some(status) => {
+					if status == Status::Failed {
+						self.failed.insert(name.to_owned());
+					}
+					events.push(Event::Finished(name.to_owned(), status));
+				}
 				None => self.pending = Some(name.to_owned()),
 			}
 		} else if let Some(status) = status(line)
 			&& let Some(name) = self.pending.take()
 		{
+			if status == Status::Failed {
+				self.failed.insert(name.clone());
+			}
 			events.push(Event::Finished(name, status));
 		}
 	}
@@ -277,9 +328,9 @@ mod tests {
 	#[test]
 	fn keeps_each_failures_captured_output() {
 		let mut parser = Parser::default();
-		let out = "test a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nthread 'a' panicked\nboom\n\n---- b stdout ----\nbad\n\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n";
+		let out = "test a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nthread 'a' panicked\nfailures:\nboom\n\n---- b stdout ----\nbad\n\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n";
 		parser.feed(out.as_bytes());
-		assert_eq!(parser.captured["a"], "thread 'a' panicked\nboom\n\n");
+		assert_eq!(parser.captured["a"], "thread 'a' panicked\nfailures:\nboom\n\n");
 		assert_eq!(parser.captured["b"], "bad\n\n\n");
 		assert_eq!(parser.listed, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
 		// A later run's list, such as the outer harness's after a nested one's, replaces it.
@@ -311,6 +362,16 @@ mod tests {
 		parser.feed(format!("test a ... FAILED\n\nfailures:\n\n---- a stdout ----\nx\n{long}\n{long}\n").as_bytes());
 		let kept = &parser.captured["a"];
 		assert!(kept.len() <= MAX_KEPT && kept.len() > MAX_KEPT - 4, "{}", kept.len());
+	}
+
+	#[test]
+	fn lists_a_failed_test_without_captured_stdout_and_keeps_literal_markers() {
+		let mut parser = Parser::default();
+		parser.feed(
+			b"test silent ... FAILED\ntest noisy ... FAILED\n\nfailures:\n\n---- noisy stdout ----\nfailures:\nnoise\n\nfailures:\n    silent\n    noisy\n\ntest result: FAILED. 0 passed; 2 failed\n",
+		);
+		assert_eq!(parser.captured["noisy"], "failures:\nnoise\n\n");
+		assert_eq!(parser.listed, BTreeSet::from(["silent".to_owned(), "noisy".to_owned()]));
 	}
 
 	#[test]

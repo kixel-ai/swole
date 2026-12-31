@@ -20,7 +20,6 @@ Per [CONTRIBUTING.md](/CONTRIBUTING.md), crates.io Trusted Publishing cannot cre
 
 - [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - fix `#574` zygote `EINTR`/`SIGCHLD`/`dup2`/fd-0/hybrid-CPU bugs and stale ELF hook lifecycle before shipping `v0.5.0`
 - [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - eliminate guest-triggerable host SIGSEGVs, translator memory corruption, and `MADV_DONTFORK` desync before shipping `v0.5.0`
-- [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md) - close `swole test` cache-poisoning, allowlist-bypass, and secret-keying bugs before shipping `v0.5.0`
 
 ## Waiting
 
