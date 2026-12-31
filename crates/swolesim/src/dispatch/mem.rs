@@ -41,10 +41,10 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		"unsupported shared file mapping"
 	);
 	if !anon {
-		setup_only!(d, "its measured call mapped {}", observe::fd_path(fd).display());
+		setup_only!(d, "its measured call mapped {}", observe::launch_fd_path(d, fd).display());
 	};
 	if !anon {
-		let path = observe::fd_path(fd);
+		let path = observe::launch_fd_path(d, fd);
 		require!(
 			d,
 			d.file_fds.contains(&fd),
@@ -89,7 +89,7 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		return errno();
 	}
 	assert_eq!(got as u64, at, "mmap landed elsewhere");
-	let file = (!anon).then(|| (observe::fd_path(fd).to_string_lossy().into_owned(), off));
+	let file = (!anon).then(|| (observe::launch_fd_path(d, fd).to_string_lossy().into_owned(), off));
 	d.mem.insert(at, end, prot, file.clone());
 	d.drop_translations();
 	if let Some((path, off)) = &file {

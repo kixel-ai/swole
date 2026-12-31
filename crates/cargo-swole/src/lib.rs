@@ -125,10 +125,14 @@ mod usage;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -1554,7 +1558,28 @@ pub(crate) fn measure(
 		.jobs
 		.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
 	let work = work(dir)?;
-	let first = run(&jobs, &work.job("1"), parallel, counter)?;
+	let (mut first, zygote_served) = run(&jobs, &work.job("1"), parallel, counter, true)?;
+	// A zygote child is an excellent fast path for single-threaded rows. Threaded rows are
+	// scheduler-dependent, so their baseline and all repeats must come from fresh workers rather
+	// than mixing one forked sample with four fresh samples.
+	let threaded: Vec<(usize, &Job)> = first
+		.iter()
+		.enumerate()
+		.filter(|(index, found)| zygote_served.contains(index) && found.iter().any(|found| found.threaded))
+		.map(|(index, _)| (index, jobs[index]))
+		.collect();
+	if !threaded.is_empty() {
+		let (fresh, _) = run(
+			&threaded.iter().map(|(_, job)| *job).collect::<Vec<_>>(),
+			&work.job("1-threaded"),
+			parallel,
+			counter,
+			false,
+		)?;
+		for ((index, _), found) in threaded.into_iter().zip(fresh) {
+			first[index] = found;
+		}
+	}
 	let mut counts = Counts::none(counter);
 	counts.skipped = skipped.clone();
 	counts.foreign = foreign;
@@ -1614,7 +1639,7 @@ pub(crate) fn measure(
 		if repeated.is_empty() {
 			break;
 		}
-		let more = run(&repeated, &work.job((round + 1).to_string()), parallel, counter)?;
+		let (more, _) = run(&repeated, &work.job((round + 1).to_string()), parallel, counter, false)?;
 		// Each job counts again exactly what its first round did, so every median is of
 		// SAMPLES of one job's benchmark.
 		for ((job, expected), found) in again.iter().zip(&more) {
@@ -1947,15 +1972,259 @@ impl Drop for Jobs {
 	}
 }
 
+/// What zygotes and fresh workers share while a run has both. One lock covers it all, so a worker
+/// never misses the wake for work or a CPU returned between its check and its wait.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+struct Pool<'a> {
+	/// Jobs for fresh workers, including those a zygote returned.
+	fresh: VecDeque<(usize, &'a Job)>,
+	/// Zygote groups no CPU was free for yet.
+	waiting: VecDeque<Vec<(usize, &'a Job)>>,
+	cpus: Vec<usize>,
+	/// How many zygote threads still hold CPUs, and may still return jobs.
+	zygotes: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+impl<'a> Pool<'a> {
+	/// The next job for a fresh worker and the CPU to run it on, once both are free, or `None` when
+	/// no job can come or the run failed.
+	fn take(pool: &Mutex<Self>, wake: &Condvar, failed: &AtomicBool) -> Option<(usize, &'a Job, usize)> {
+		let mut pool = pool.lock().expect("job pool lock");
+		loop {
+			if failed.load(Ordering::Relaxed) || (pool.zygotes == 0 && pool.fresh.is_empty()) {
+				return None;
+			}
+			if !pool.fresh.is_empty()
+				&& let Some(cpu) = pool.cpus.pop()
+			{
+				let (index, job) = pool.fresh.pop_front().expect("checked above");
+				return Some((index, job, cpu));
+			}
+			pool = wake.wait(pool).expect("job pool lock");
+		}
+	}
+}
+
 /// Runs each job under SwoleSim, counted by `counter`, `parallel` at once, each in a directory of
-/// its own under `work`, and gathers what each measured, in the jobs' order.
-fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result<Vec<Vec<Found>>, String> {
+/// its own under `work`, and gathers what each measured, in the jobs' order. The returned set
+/// names rows that the zygote served in the first pass.
+fn run(
+	jobs: &[&Job],
+	work: &Work,
+	parallel: usize,
+	counter: &Counter,
+	_zygote: bool,
+) -> Result<(Vec<Vec<Found>>, BTreeSet<usize>), String> {
 	let total = jobs.len();
-	let queue = Mutex::new(jobs.iter().enumerate());
+	let mut results: Vec<(usize, Measured)> = Vec::new();
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
-	let mut results: Vec<(usize, Measured)> = std::thread::scope(|scope| {
-		let workers: Vec<_> = (0..parallel.min(total))
+	#[cfg_attr(
+		not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
+		allow(unused_mut, reason = "only zygote runs on x86-64 Linux")
+	)]
+	let mut served = BTreeSet::new();
+	let pending: Vec<(usize, &Job)> = jobs.iter().copied().enumerate().collect();
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	let pending = {
+		let mut pending = pending;
+		if _zygote {
+			let mut grouped = BTreeMap::<OsString, Vec<(usize, &Job)>>::new();
+			let mut leftover = Vec::new();
+			for &(index, job) in &pending {
+				if job.watched() {
+					grouped
+						.entry(job.command.get_program().to_owned())
+						.or_default()
+						.push((index, job));
+				} else {
+					leftover.push((index, job));
+				}
+			}
+			let mut groups = Vec::new();
+			let parallel = parallel.max(1);
+			for group in grouped.into_values() {
+				if group.len() >= 2 {
+					groups.push(group);
+				} else {
+					leftover.extend(group);
+				}
+			}
+			if groups.is_empty() {
+				// Keep the ordinary fresh-worker path, which lets the host scheduler choose CPUs.
+			} else {
+				// Give the largest launch targets the first slots. This keeps a large target from being
+				// held to the same narrow width as a collection of tiny targets, while still leaving
+				// slots for fresh jobs in the same scope.
+				groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
+				let mut cpus = crate::cores::performance()?;
+				let current = sim_cpu()?;
+				if let Some(position) = cpus.iter().position(|&cpu| cpu == current) {
+					cpus.rotate_left(position);
+				}
+				cpus.truncate(parallel.max(1));
+				let group_cases = groups.iter().map(Vec::len).sum::<usize>();
+				let total_cases = group_cases + leftover.len();
+				// Give slots to zygote groups in proportion to the work they carry. This prevents a
+				// large target from being squeezed onto one CPU just because a few single-case
+				// leftovers were queued beside it.
+				let minimum_group_slots = groups.len().min(parallel);
+				let group_slots = if total_cases == 0 {
+					0
+				} else {
+					group_cases
+						.saturating_mul(parallel)
+						.div_ceil(total_cases)
+						.max(minimum_group_slots)
+						.min(parallel)
+				};
+				let mut widths = vec![0; groups.len()];
+				let mut slots_left = group_slots;
+				for width in &mut widths {
+					if slots_left == 0 {
+						break;
+					}
+					*width = 1;
+					slots_left -= 1;
+				}
+				while slots_left > 0 {
+					let Some((_, width)) = widths
+						.iter_mut()
+						.enumerate()
+						.filter(|(index, width)| **width < groups[*index].len())
+						.max_by_key(|(index, width)| groups[*index].len() - **width)
+					else {
+						break;
+					};
+					*width += 1;
+					slots_left -= 1;
+				}
+				let mut group_tasks = Vec::new();
+				// Groups past the slots wait for a running one to hand over its CPUs.
+				let mut waiting = VecDeque::new();
+				for (group, width) in groups.into_iter().zip(widths) {
+					let width = width.min(cpus.len());
+					if width == 0 {
+						waiting.push_back(group);
+					} else {
+						let slots = cpus.drain(..width).collect::<Vec<_>>();
+						group_tasks.push((group, slots));
+					}
+				}
+				let task_results = Mutex::new(Vec::<(usize, Measured)>::new());
+				let zygote_served = Mutex::new(BTreeSet::new());
+				let pool = Mutex::new(Pool {
+					fresh: VecDeque::from(leftover),
+					waiting,
+					cpus,
+					zygotes: group_tasks.len(),
+				});
+				let wake = Condvar::new();
+				let done = &done;
+				std::thread::scope(|scope| {
+					for (group, slots) in group_tasks {
+						let task_results = &task_results;
+						let zygote_served = &zygote_served;
+						let pool = &pool;
+						let wake = &wake;
+						let failed = &failed;
+						scope.spawn(move || {
+							let mut next = Some(group);
+							while let Some(group) = next {
+								let mut local = Vec::new();
+								let mut fallback = Vec::new();
+								match swolesim::batch(&group, work, &slots, &counter.probe.cpu) {
+									Ok(batch) => {
+										eprintln!("swole: zygote served {} cases", batch.found.len());
+										for (index, found) in batch.found {
+											zygote_served.lock().expect("zygote results lock").insert(index);
+											let job = group
+												.iter()
+												.find(|(candidate, _)| *candidate == index)
+												.expect("zygote result belongs to its group")
+												.1;
+											let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+											eprintln!(
+												"swole: [{finished}/{total}] {}: {} benchmark(s), {} instructions",
+												job.label,
+												found.len(),
+												found.iter().map(|row| row.count).sum::<u64>()
+											);
+											local.push((index, Ok(found)));
+										}
+										fallback.extend(
+											group
+												.iter()
+												.filter(|(index, _)| batch.remaining.contains(index))
+												.copied(),
+										);
+									}
+									Err(error) if error == "zygote fallback" => fallback = group,
+									Err(error) => {
+										failed.store(true, Ordering::Relaxed);
+										local.push((group[0].0, Err(error)));
+									}
+								}
+								task_results.lock().expect("zygote results lock").extend(local);
+								let mut pool = pool.lock().expect("job pool lock");
+								pool.fresh.extend(fallback);
+								next = if failed.load(Ordering::Relaxed) {
+									None
+								} else {
+									pool.waiting.pop_front()
+								};
+								if next.is_none() {
+									pool.cpus.extend(&slots);
+									pool.zygotes -= 1;
+								}
+								wake.notify_all();
+							}
+						});
+					}
+					// Keep a full-width set of workers alive while groups are running. A group can
+					// return many fallback cases after the initial queue was drained, and those cases
+					// must not be serialized through the one leftover worker that happened to exist at
+					// setup time.
+					for _ in 0..parallel {
+						let task_results = &task_results;
+						let pool = &pool;
+						let wake = &wake;
+						let failed = &failed;
+						scope.spawn(move || {
+							while let Some((index, job, cpu)) = Pool::take(pool, wake, failed) {
+								let started = Instant::now();
+								let dir = work.job(index.to_string());
+								let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu);
+								let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+								match &result {
+									Ok(measured) => eprintln!(
+										"swole: [{finished}/{total}] {}: {} benchmark(s), {} instructions, {:.1}s",
+										job.label,
+										measured.len(),
+										measured.iter().map(|found| found.count).sum::<u64>(),
+										started.elapsed().as_secs_f64()
+									),
+									Err(_) => failed.store(true, Ordering::Relaxed),
+								}
+								task_results.lock().expect("zygote results lock").push((index, result));
+								pool.lock().expect("job pool lock").cpus.push(cpu);
+								wake.notify_all();
+							}
+						});
+					}
+				});
+				results.extend(task_results.into_inner().expect("zygote results lock"));
+				served.extend(zygote_served.into_inner().expect("zygote results lock"));
+				pending = pool.into_inner().expect("job pool lock").fresh.into_iter().collect();
+			}
+		}
+		pending
+	};
+	let workers_count = parallel.min(pending.len());
+	let queue = Mutex::new(pending.into_iter());
+	let fresh: Vec<(usize, Measured)> = std::thread::scope(|scope| {
+		let workers: Vec<_> = (0..workers_count)
 			.map(|_| {
 				scope.spawn(|| {
 					let mut results = Vec::new();
@@ -2007,6 +2276,7 @@ fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result
 			.flat_map(|worker| worker.join().expect("a job's thread panicked"))
 			.collect()
 	});
+	results.extend(fresh);
 	results.sort_by_key(|(index, _)| *index);
 	let mut found = Vec::new();
 	let mut errors = Vec::new();
@@ -2019,7 +2289,7 @@ fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result
 	if !errors.is_empty() {
 		return Err(errors.join("\n"));
 	}
-	Ok(found)
+	Ok((found, served))
 }
 
 #[cfg_attr(not(unix), allow(dead_code, reason = "only bench pads a launch, on Unix"))]

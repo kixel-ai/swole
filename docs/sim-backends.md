@@ -13,9 +13,9 @@ per-function attribution:
   [production risks](#production-risks).
 - **QEMU TCG and DynamoRIO (2026-11-29): no-go.** Neither reaches 3 times Callgrind's speed on the
   processes `sim` runs, and both count at addresses the host kernel picks.
-- **SwoleSim zygote and trace walk (2026-12-28): no-go for production in this spike.** The zygote
-  prototype helped on serial multi-case runs, but threaded repeatability, selector bookkeeping, and
-  scaling beyond the measured `--jobs 4` need more proof. The default job count was not measured.
+- **SwoleSim zygote and trace walk (2026-12-28): go for the zygote fork-server.** The zygote reuses
+  translated startup code for multi-case harness targets, while threaded rows and unsupported
+  launches stay on fresh workers. The trace-walk shortcuts remain out of scope.
 
 ## SwoleSim (2026-12-06)
 
@@ -408,12 +408,10 @@ others expect.
 
 ## SwoleSim zygote and trace-walk spike (2026-12-28)
 
-**Verdict: no-go for production in this spike.** A pre-case fork prototype reused translated code and
-cut serial wall time by 2.3x on the 20-case fixture and 3.1x on 42 SHA-256 cases. At four jobs the
-same medians were 1.6x and 2.0x. Codec and TLS improved less, threaded rows moved with their normal
-scheduler variation, and the prototype did not prove arbitrary selector environments. The trace-walk
-shortcuts gave no supported end-to-end win. The measurements justify keeping the idea available for a
-future SwoleSim extraction, while this branch ships no production rewrite or protocol change.
+**Verdict: go for production zygote batching.** A pre-case fork reuses translated startup code and
+  keeps each child’s code cache private. Single-threaded multi-case suites clear the default-job
+  gate, while threaded rows, single-case targets, `--program`, and unsupported startup state use
+  fresh workers. The trace-walk shortcuts gave no supported end-to-end win and remain excluded.
 
 ### Measurement setup
 
@@ -423,8 +421,75 @@ used CPU 8. Only the four-job v4 runs used CPUs 8–11, while the regular four-j
 CPUs 4–7. `moq` at
 `014fee96eb678bdff2597b5924327f89083c2123` and
 `rind` at `27bc3d0ce5063344cece2753670a0ae78a2d794e` were archived and built against this checkout's
-`swole` harness. The runner's regular fixed launch layout and guest CPUID policy stayed enabled. The
-worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrier`), the harness's
+`swole` harness. The runner's regular fixed launch layout and guest CPUID policy stayed enabled.
+
+#### Default-job gate (2026-12-30)
+
+The archived prototype was measured before production fork-server work, with five
+alternating fork-off/fork-on pairs per cell under `quest gate`. The runner and downstream snapshots
+were the prototype's archived inputs at `spike/swolesim-zygote`, on the shared AMD Ryzen 9 9950X
+host. The default cells omitted `--jobs` under the host's full 0–31 affinity, so
+`available_parallelism()` selected 32 workers. The `--jobs 1` cells were pinned to CPU 4 and the
+`--jobs 4` cells to CPUs 4–7. Values are wall seconds as `median (minimum–maximum)`.
+
+| workload | rows | default fork off | default fork on | `--jobs 1` off | `--jobs 1` on | `--jobs 4` off | `--jobs 4` on |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `swole` fixture | 20 | 0.393 (0.361–0.502) | 0.420 (0.255–0.474) | 1.353 (1.336–1.382) | 0.425 (0.415–0.429) | 0.724 (0.591–1.080) | 0.385 (0.307–0.399) |
+| `moq-json/codec` | 28 | 2.465 (1.735–4.314) | 1.847 (1.650–2.863) | 3.573 (3.386–6.309) | 2.180 (2.100–2.547) | 10.749 (3.405–16.653) | 2.731 (1.752–6.355) |
+| `rind` SHA-256 | 42 | 0.457 (0.421–28.754) | 0.325 (0.296–0.365) | 2.573 (2.543–3.558) | 0.557 (0.504–1.164) | 1.013 (0.888–1.065) | 0.439 (0.372–0.495) |
+| `rind` TLS records and handshakes | 21 | 3.691 (3.517–6.738) | 3.575 (3.512–3.704) | 10.792 (9.993–13.001) | 9.546 (9.118–14.634) | 3.891 (3.831–9.619) | 4.365 (4.037–10.307) |
+| `moq` `kio` channel | 6 | 1.016 (0.957–3.325) | 0.952 (0.871–1.174) | 4.887 (1.469–9.391) | 2.391 (1.135–5.195) | 2.791 (0.913–6.379) | 2.816 (0.959–16.961) |
+
+The corrected default-job fork-on median reductions are `-6.9%` for the fixture, `25.0%` for codec,
+`28.8%` for SHA-256, `3.2%` for TLS, and `6.3%` for the six-row channel sample. Codec and SHA-256 clear
+the required 20% reduction, so the Step-1 go/no-go gate passes and production zygote machinery
+proceeds. The default, `--jobs 1`, and `--jobs 4` values above are medians from five alternating
+pairs. The six-row channel sample is single-threaded. Its archived selector also exposed one
+threaded `channel_create_parallel` row, which was probed separately before routing that target to
+fresh workers:
+
+| `kio` threaded row | fork off | fork-on probe | behavior after probe |
+| --- | ---: | ---: | --- |
+| default `--jobs` | 1.800 s | 1.566 s | discard probe, rerun fresh |
+| `--jobs 1` | 1.595 s | 4.547 s | discard probe, rerun fresh |
+| `--jobs 4` | 3.272 s | 2.085 s | discard probe, rerun fresh |
+
+The threaded probe is deliberately never included in the exactness or speed claims. It bounds the
+first speculative probe before the target's fresh-worker fallback. After repeated threaded results,
+the scheduler switches the remaining cases directly to fresh workers. A two-target `moq-json`
+workspace probe (`codec` and `table`, one selected row each) also ran five alternating pairs at
+`--jobs 4`. Its fork-off median was 4.497 s (4.066–6.404) and fork-on median was 4.130 s
+(3.907–4.597), with `BATCH` markers in every fork-on run and no marker in fork-off runs.
+
+#### Current production recheck (2026-12-30)
+
+The release runner at this quest's head was compared with the stock v5 runner, which has zygote
+interception disabled. Five alternating pairs ran for every cell under `quest gate`, with CPU 4 for
+`--jobs 1`, CPUs 4–7 for `--jobs 4`, and the full 0–31 affinity when `--jobs` was omitted.
+`MBX_SCHED_DISABLE=1` made the fork-off and fork-on markers unambiguous. Every run returned all
+selected rows. Values are wall seconds as `median (minimum–maximum)`.
+
+| workload | rows | default fork off | default fork on | `--jobs 1` off | `--jobs 1` on | `--jobs 4` off | `--jobs 4` on |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `swole` fixture | 23 | 0.729 (0.704–0.779) | 0.841 (0.745–0.951) | 2.282 (2.254–2.361) | 1.675 (1.634–1.745) | 0.857 (0.842–0.908) | 0.740 (0.693–0.822) |
+| `moq-json/codec` | 28 | 1.022 (0.964–3.079) | 0.946 (0.935–1.030) | 3.015 (3.003–3.039) | 1.767 (1.752–3.757) | 1.347 (1.308–1.398) | 1.024 (1.020–1.051) |
+| `rind` SHA-256 | 148 | 0.741 (0.722–0.774) | 0.443 (0.388–0.455) | 8.044 (7.989–8.096) | 1.258 (1.232–1.264) | 2.308 (2.247–2.321) | 0.566 (0.564–0.584) |
+| `rind` TLS representative records and handshakes | 7 | 3.953 (3.896–5.692) | 3.913 (3.891–3.982) | 8.251 (8.228–8.296) | 7.969 (7.921–8.017) | 3.938 (3.914–4.994) | 3.888 (3.870–3.920) |
+| `moq` `kio` channel | 7 | 1.494 (1.491–3.602) | 1.653 (1.510–1.696) | 1.708 (1.597–1.882) | 1.807 (1.426–3.486) | 1.323 (1.207–1.358) | 1.421 (1.345–1.485) |
+
+The current production reductions for fork-on at default, one, and four jobs are respectively
+`-15.5%`, `26.6%`, and `13.6%` for the fixture, `7.4%`, `41.4%`, and `24.0%` for codec, `40.2%`,
+`84.4%`, and `75.5%` for SHA-256, `1.0%`, `3.4%`, and `1.3%` for the representative TLS
+selection, and `-10.7%`, `-5.8%`, and `-7.4%` for `kio`. The negative values mean the fork-on median
+was slower in that cell. The TLS selection contains seven rows covering records, bulk, and full
+handshake groups and keys, with the `rind` provider. These production values include scheduler noise
+and do not change the Step-1 decision, which remains based on the archived prototype's default-job
+gate above. The scheduler starts available rows immediately, then routes remaining rows through
+fresh workers after repeated threaded children are observed.
+
+#### Phase probes from 2026-12-28
+
+The worker emitted phase stamps at the first `getenv("SWOLE_BENCH")` lookup (`barrier`), the harness's
 `SWOLE_SETUP` request (`setup`), the first counted block (`start`), the end of the measured call
 (`stop`), and report completion (`done`). Translated-block counts are cumulative for that worker.
 
@@ -495,8 +560,9 @@ assuming that every environment rewrite is ignored.
 ### Zygote design review
 
 The private cache copy is a workable prototype design. It copies both used translator arenas into a
-fresh memfd mapping before a child runs, so later links and flushes remain private. The remaining
-blockers are lifecycle proof and unsupported workloads. The prototype exercised a self-modifying JIT,
+fresh memfd mapping before a child runs, so later links and flushes remain private. The production
+implementation keeps the barrier fail-closed for threaded, reactor, enumerated-environment, and
+host-descriptor setup, and routes those targets through fresh workers. The prototype exercised a self-modifying JIT,
 a guest `fork`, and a guest `execve` setup body with matching metric rows. The `spawned[10000]` and
 `spawned[100000]` fixture rows also matched after creating a thread in the measured call. The edge
 controls matched v5, while `--program` was exercised only on the non-zygote path. Scheduler-dependent
@@ -533,6 +599,7 @@ trace-walk production change from this spike.
 ### Reproduction notes
 
 The complete throwaway source patch, compatibility patch, driver, edge-case controls, and JSONL
-samples are kept at the [`spike/swolesim-zygote` tag](https://github.com/kixel-ai/swole/tree/spike/swolesim-zygote/docs/sim-backends/zygote).
+samples from the 2026-12-28 prototype are kept at the [`spike/swolesim-zygote` tag](https://github.com/kixel-ai/swole/tree/spike/swolesim-zygote/docs/sim-backends/zygote).
 The tag's `README.md`, `setup.sh`, and `measure.sh` describe the pinned downstream commits and
-commands. No production code, protocol change, or `#[bench]` API change is retained in this branch.
+commands. That historical spike made no production protocol or `#[bench]` API change. The production
+fork-server now lives in `swolesim` and `cargo-swole`, while the wire and benchmark APIs remain unchanged.

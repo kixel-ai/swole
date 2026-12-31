@@ -109,6 +109,7 @@ fn errno() -> i64 {
 /// Forks the guest with its translator. The child continues on `stack` if the guest gave one,
 /// with its own process id, report, and code cache, and stores its id at `child_tid`.
 pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
+	d.forked = true;
 	d.observe.started("fork");
 	d.drain(s);
 	// SAFETY: forks in the dispatcher; the child continues on this thread alone.

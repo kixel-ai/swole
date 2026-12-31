@@ -17,9 +17,18 @@ fn spin(n: u64) -> u64 {
 	sum
 }
 
+fn refuse_setup() -> bool {
+	std::env::var_os("SWOLE_TEST_REFUSE").is_some()
+}
+
 /// A thousand spins, each an item.
-#[bench(items = 1000)]
-fn alone() -> u64 {
+#[bench(items = 1000, setup = refuse_setup)]
+fn alone(refuse: &bool) -> u64 {
+	// Integration tests use this opt-in path beside a passing case to verify that a zygote child
+	// preserves the normal refusal diagnostic. Setup reads the flag outside the measured call.
+	if *refuse {
+		let _ = std::fs::read("/proc/cpuinfo");
+	}
 	spin(1000)
 }
 

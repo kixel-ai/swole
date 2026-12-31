@@ -63,6 +63,15 @@ pub fn fd_path(fd: i32) -> PathBuf {
 	std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_else(|_| format!("fd:{fd}").into())
 }
 
+/// The path behind `fd`, or `?` for a stream the worker launched with: the runner captures those
+/// with pipes for a fresh worker and per-case files for a zygote child, and neither is an input.
+pub fn launch_fd_path(d: &super::dispatch::Dbt, fd: i32) -> PathBuf {
+	if d.owns_launch_stream(fd) {
+		return PathBuf::from("?");
+	}
+	fd_path(fd)
+}
+
 pub fn pseudo(path: &Path) -> bool {
 	["/proc", "/sys", "/dev"].iter().any(|root| path.starts_with(root))
 }
@@ -120,7 +129,7 @@ impl Observations {
 			std::env::current_dir().expect("cannot resolve the guest working directory")
 		} else {
 			// A descriptor with no path, such as a pipe, is `?`.
-			Some(fd_path(dir))
+			Some(launch_fd_path(d, dir))
 				.filter(|path| path.is_absolute())
 				.unwrap_or_else(|| PathBuf::from("?"))
 		};
@@ -265,6 +274,12 @@ impl Observations {
 
 	pub fn watching(&self, target: u64) -> bool {
 		self.lookup.as_ref().is_some_and(|lookup| lookup.target == target)
+	}
+
+	/// Replaces an environment value in the launch snapshot after a zygote child selects its case.
+	pub(crate) fn launch_value(&mut self, slot: usize, value: &[u8]) {
+		assert_eq!(self.launch[slot].0, b"SWOLE_BENCH");
+		self.launch[slot].1 = crate::inputs::traced_hash(value);
 	}
 
 	pub fn returns_at(&self, target: u64, rsp: u64) -> bool {
@@ -428,16 +443,15 @@ impl Observations {
 		});
 	}
 
-	pub fn open(&mut self, call: &str, result: i64, flags: i32, path: &Path) {
+	pub fn open(&mut self, call: &str, result: i64, flags: i32, path: &Path, resolved: &Path) {
 		if result < 0 {
 			self.file(call, result, flags, path, Detail::None);
 			return;
 		}
-		let resolved = fd_path(result as i32);
 		// SAFETY: the guest still owns fd. This File borrows it without closing it.
 		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(result as i32) });
 		let stamp = match file.metadata() {
-			Ok(_) if pseudo(&resolved) => Stamp::Path,
+			Ok(_) if pseudo(resolved) => Stamp::Path,
 			// Setup's own unnamed file, or a fixture unlinked since the open found it.
 			Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 0 => Stamp::Unlinked,
 			Ok(meta) if meta.is_file() => Stamp::Regular(crate::inputs::stamp(&meta)),
@@ -450,7 +464,7 @@ impl Observations {
 			flags,
 			path,
 			Detail::Open {
-				resolved: resolved.into_os_string(),
+				resolved: resolved.as_os_str().to_owned(),
 				stamp,
 			},
 		);

@@ -149,7 +149,31 @@ pub(super) fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static s
 }
 
 pub(super) fn virtual_stat(file: &VirtualFile, output: u64, extended: bool) -> i64 {
-	let mode = libc::S_IFREG | 0o444;
+	fixed_stat(output, extended, libc::S_IFREG | 0o444, file.len as u64)
+}
+
+/// The one shape every stream the worker launched with shows the guest, whether the runner
+/// captured it with a pipe or a zygote child's file: an empty pipe.
+pub(super) fn stream_stat(output: u64, extended: bool) -> i64 {
+	fixed_stat(output, extended, libc::S_IFIFO | 0o600, 0)
+}
+
+/// [`stream_stat`]'s filesystem.
+pub(super) fn stream_statfs(output: u64) -> i64 {
+	// SAFETY: the guest provided the syscall's ABI output buffer, and zeroes are a valid `statfs`.
+	unsafe {
+		let mut stat: libc::statfs = std::mem::zeroed();
+		// `PIPEFS_MAGIC` in linux/magic.h, which libc does not name.
+		stat.f_type = 0x5049_5045;
+		stat.f_bsize = guest_mem::PAGE as i64;
+		stat.f_frsize = guest_mem::PAGE as i64;
+		stat.f_namelen = 255;
+		(output as *mut libc::statfs).write_unaligned(stat);
+	}
+	0
+}
+
+fn fixed_stat(output: u64, extended: bool, mode: u32, size: u64) -> i64 {
 	// SAFETY: the guest provided the syscall's ABI output buffer.
 	unsafe {
 		if extended {
@@ -157,14 +181,14 @@ pub(super) fn virtual_stat(file: &VirtualFile, output: u64, extended: bool) -> i
 			stat.stx_mask = libc::STATX_BASIC_STATS;
 			stat.stx_mode = mode as u16;
 			stat.stx_nlink = 1;
-			stat.stx_size = file.len as u64;
+			stat.stx_size = size;
 			stat.stx_blksize = guest_mem::PAGE as u32;
 			(output as *mut libc::statx).write_unaligned(stat);
 		} else {
 			let mut stat: libc::stat = std::mem::zeroed();
 			stat.st_mode = mode;
 			stat.st_nlink = 1;
-			stat.st_size = file.len as i64;
+			stat.st_size = size as i64;
 			stat.st_blksize = guest_mem::PAGE as i64;
 			(output as *mut libc::stat).write_unaligned(stat);
 		}

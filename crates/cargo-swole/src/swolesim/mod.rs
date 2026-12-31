@@ -4,6 +4,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use serde::{Deserialize, Serialize};
+
 pub(crate) use ::swolesim::{BACKEND, EVENTS, POLICY, WORKER, launch_layout};
 use ::swolesim::{Instr, Launch as SimLaunch, Name, Pin, Report, Request, ReturnKind, Scope};
 
@@ -121,6 +123,10 @@ fn run(
 	if crate::mbx::scheduler().is_none() {
 		crate::perf::pin_command(&mut worker, &[cpu]);
 	}
+	send(worker, request)
+}
+
+fn send(mut worker: Command, request: Request) -> Result<std::process::Output, String> {
 	let mut child = crate::lifecycle::Child::spawn_grouped(worker.stdout(Stdio::piped()).stderr(Stdio::piped()))
 		.map_err(|e| format!("cannot start SwoleSim: {e}"))?;
 	let mut input = child.inner.stdin.take().expect("worker's launch pipe");
@@ -131,6 +137,177 @@ fn run(
 		sent.map_err(|e| format!("cannot send the SwoleSim launch: {e}"))?;
 	}
 	Ok(output)
+}
+
+/// Run one launch target through a pre-case zygote. The parent is kept at the selector barrier,
+/// while children write the same per-job files the ordinary worker path produces.
+pub(crate) fn batch(
+	jobs: &[(usize, &crate::Job)],
+	work: &crate::Work,
+	cpus: &[usize],
+	policy: &str,
+) -> Result<BatchResult, String> {
+	debug_assert!(jobs.len() >= 2 && jobs.iter().all(|(_, job)| job.watched()));
+	// A reservation wrapper clears its environment when it re-enters the helper. Keep mbx runs on
+	// the existing fresh-worker path until the reservation protocol can carry a zygote descriptor.
+	if crate::mbx::scheduler().is_some() {
+		return Err("zygote fallback".to_owned());
+	}
+	let first = jobs[0].1;
+	if jobs
+		.iter()
+		.any(|(_, job)| job.command.get_program() != first.command.get_program())
+	{
+		return Err("zygote requires one launch target".to_owned());
+	}
+	let mut command = first.command();
+	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
+	let mut cases = Vec::with_capacity(jobs.len());
+	for &(index, job) in jobs {
+		let name = job.expect.clone().ok_or("zygote requires watched jobs")?;
+		cases.push((index, name));
+		std::fs::create_dir_all(work.join(index.to_string()).join("swolesim"))
+			.map_err(|e| format!("cannot create zygote job directory: {e}"))?;
+	}
+	command.env(crate::protocol::ONE_CPU, "1");
+	let stage = crate::Launch::new(&command, &first.owned)?;
+	let staged = stage.command(&command);
+	let (mut worker, mut request) = launch(&staged, Some((work, &stage)), policy, false)?;
+	if cpus.is_empty() {
+		return Err("zygote has no CPUs available".to_owned());
+	}
+	let spec = BatchSpec {
+		root: work.canonicalize().map_err(|e| e.to_string())?,
+		cutoff: work.join(format!("zygote-cutoff-{}", jobs[0].0)),
+		ready: work.join(format!("zygote-ready-{}", jobs[0].0)),
+		cases,
+		cpus: cpus.to_vec(),
+	};
+	let spec_path = work.join(format!("zygote-spec-{}", jobs[0].0));
+	let _ = std::fs::remove_file(&spec.ready);
+	std::fs::write(&spec_path, serde_json::to_vec(&spec).expect("zygote batch serializes"))
+		.map_err(|e| format!("cannot write SwoleSim zygote batch: {e}"))?;
+	worker.env("SWOLE_ZYGOTE_FILE", &spec_path);
+	crate::perf::pin_command(&mut worker, &[spec.cpus[0]]);
+	request.launch.reports = None;
+	let output = send(worker, request)?;
+	let _ = std::fs::remove_file(&spec_path);
+	if output.status.code() == Some(124) && String::from_utf8_lossy(&output.stderr).contains("SWOLE_ZYGOTE_FALLBACK") {
+		eprintln!(
+			"swole: zygote fallback: {}",
+			String::from_utf8_lossy(&output.stderr).trim()
+		);
+		return Err("zygote fallback".to_owned());
+	}
+	if !output.status.success() {
+		eprintln!("swole: zygote work kept at {}", work.kept());
+		return failed_batch(jobs, work, output, &layout, &stage);
+	}
+	if !spec.ready.exists() {
+		eprintln!("swole: zygote fallback: worker exited without reaching the SWOLE_BENCH barrier");
+		return Err("zygote fallback".to_owned());
+	}
+	let remaining = std::fs::read_to_string(&spec.cutoff)
+		.ok()
+		.map(|text| {
+			text.lines()
+				.filter_map(|line| line.parse::<usize>().ok())
+				.collect::<std::collections::BTreeSet<_>>()
+		})
+		.unwrap_or_default();
+	let found: Vec<(usize, Vec<crate::Found>)> = jobs
+		.iter()
+		.filter(|&&(index, _)| !remaining.contains(&index))
+		.map(|&(index, job)| -> Result<(usize, Vec<crate::Found>), String> {
+			let dir = work.job(index.to_string());
+			let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.kept()));
+			let status = child_status(&dir, output.status)?;
+			let child_output = std::process::Output {
+				status,
+				stdout: read("stdout")?,
+				stderr: read("stderr")?,
+			};
+			Ok((
+				index,
+				collect(job, &dir, dir.join("swolesim"), layout.clone(), child_output, &stage)?
+					.into_iter()
+					.map(|(found, ..)| found)
+					.collect(),
+			))
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	Ok(BatchResult {
+		found,
+		remaining: remaining.into_iter().collect(),
+	})
+}
+
+pub(crate) struct BatchResult {
+	pub found: Vec<(usize, Vec<crate::Found>)>,
+	pub remaining: Vec<usize>,
+}
+
+fn child_status(dir: &Path, fallback: std::process::ExitStatus) -> Result<std::process::ExitStatus, String> {
+	use std::os::unix::process::ExitStatusExt as _;
+	let path = dir.join("zygote-status");
+	match std::fs::read_to_string(&path) {
+		Ok(status) => status
+			.trim()
+			.parse::<i32>()
+			.map(std::process::ExitStatus::from_raw)
+			.map_err(|e| format!("cannot parse {}: {e}", path.display())),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(fallback),
+		Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+	}
+}
+
+fn failed_batch(
+	jobs: &[(usize, &crate::Job)],
+	work: &crate::Work,
+	output: std::process::Output,
+	layout: &str,
+	stage: &crate::Launch,
+) -> Result<BatchResult, String> {
+	let mut errors = Vec::new();
+	for &(index, job) in jobs {
+		let dir = work.job(index.to_string());
+		if !dir.join("zygote-status").exists() {
+			continue;
+		}
+		let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
+		let status = match child_status(&dir, output.status) {
+			Ok(status) => status,
+			Err(error) => {
+				errors.push(error);
+				continue;
+			}
+		};
+		let child_output = std::process::Output {
+			status,
+			stdout: read("stdout"),
+			stderr: read("stderr"),
+		};
+		if let Err(error) = collect(job, &dir, dir.join("swolesim"), layout.to_owned(), child_output, stage) {
+			errors.push(error);
+		}
+	}
+	let parent_output = String::from_utf8_lossy(&output.stderr);
+	let parent = parent_output.trim();
+	let detail = [parent, &errors.join("\n")]
+		.into_iter()
+		.filter(|text| !text.is_empty())
+		.collect::<Vec<_>>()
+		.join("\n");
+	Err(format!("zygote failed ({}): {detail}", output.status))
+}
+
+#[derive(Serialize, Deserialize)]
+struct BatchSpec {
+	root: PathBuf,
+	cutoff: PathBuf,
+	ready: PathBuf,
+	cases: Vec<(usize, String)>,
+	cpus: Vec<usize>,
 }
 
 /// Each report the images of a job's processes wrote to `dir`, in file name order.
@@ -189,7 +366,6 @@ pub(crate) fn measure(
 	policy: &str,
 	detail: bool,
 ) -> Result<Vec<Measurement>, String> {
-	let label = &job.label;
 	let results = dir.join("swolesim");
 	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
@@ -197,15 +373,32 @@ pub(crate) fn measure(
 	command.env(crate::protocol::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned)?;
 	let command = launch.command(&command);
-	let output = run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
+	let output =
+		run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{}: {e}", job.label))?;
+	collect(job, dir, results, layout, output, &launch)
+}
+
+fn collect(
+	job: &crate::Job,
+	dir: &crate::Work,
+	results: PathBuf,
+	layout: String,
+	output: std::process::Output,
+	launch: &crate::Launch,
+) -> Result<Vec<Measurement>, String> {
+	let label = &job.label;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	if !output.status.success() {
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		let failure = reports(&results).err().map(|error| format!("\n{error}"));
+		let failure = failure.filter(|failure| !stderr.contains(failure.trim()));
 		return Err(format!(
-			"{label}: SwoleSim failed ({}), its output kept in {}\n{}",
+			"{label}: SwoleSim failed ({}), its output kept in {}\n{}{}",
 			output.status,
 			dir.kept(),
-			String::from_utf8_lossy(&output.stderr).trim_end()
+			stderr.trim_end(),
+			failure.unwrap_or_default()
 		));
 	}
 	let images = reports(&results).map_err(|e| format!("{label}: {e}; its output is in {}", dir.kept()))?;

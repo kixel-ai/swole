@@ -289,8 +289,22 @@ pub fn map_new(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) ->
 /// Replace both views of the parent's shared cache without reading any more bytes
 /// from it. The parent may already be patching links to new translations.
 pub fn unshare_code(write: u64) -> Result<(), String> {
+	snapshot(write, [0; 2])
+}
+
+/// Copies the used portions of the parent cache into a private cache mapping. The zygote's
+/// children inherit the guest address space through `fork`, but each child must be free to link
+/// new blocks and flush self-modifying code without changing a sibling.
+pub fn snapshot(write: u64, used: [usize; 2]) -> Result<(), String> {
 	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::FileExt;
 	let file = code_file()?;
+	for (index, len) in used.into_iter().enumerate() {
+		let offset = index as u64 * (CODE_SIZE / 2);
+		// SAFETY: each cursor lies within its cache half, which is mapped writable for the child.
+		let bytes = unsafe { std::slice::from_raw_parts((write + offset) as *const u8, len) };
+		file.write_all_at(bytes, offset).map_err(|e| e.to_string())?;
+	}
 	for (at, prot) in [
 		(write, libc::PROT_READ | libc::PROT_WRITE),
 		(CODE, libc::PROT_READ | libc::PROT_EXEC),

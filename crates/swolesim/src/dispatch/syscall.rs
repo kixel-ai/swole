@@ -1,5 +1,5 @@
 use super::*;
-use super::vfile::{virtual_file, virtual_stat, GUEST_MEMORY_BYTES};
+use super::vfile::{stream_stat, stream_statfs, virtual_file, virtual_stat, GUEST_MEMORY_BYTES};
 
 pub(super) fn errno() -> i64 {
 	-(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL) as i64)
@@ -411,7 +411,12 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
 				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
 				if reads && !tmpfile {
-					d.observe.open(call, ret, flags, &path);
+						let resolved = if ret >= 0 {
+							observe::launch_fd_path(d, ret as i32)
+						} else {
+							observe::fd_path(ret as i32)
+						};
+						d.observe.open(call, ret, flags, &path, &resolved);
 				} else {
 					d.observe.file(call, ret, flags, &path, Detail::None);
 				}
@@ -443,7 +448,12 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				let path = d.observe.path(d, dir, name);
 				setup_only!(d, "its measured call called {call} on {}", path.display());
 				let ret = raw(nr, a);
-				d.observe.open(call, ret, flags, &path);
+				let resolved = if ret >= 0 {
+					observe::launch_fd_path(d, ret as i32)
+				} else {
+					observe::fd_path(ret as i32)
+				};
+				d.observe.open(call, ret, flags, &path, &resolved);
 				if ret >= 0 {
 					d.file_fds.insert(ret as i32);
 				}
@@ -484,8 +494,13 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			let a = reaching(a, at, real.as_ref());
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			let path = d.observe.path(d, dir, name);
+			let launch_stream = name.is_empty() && flags & libc::AT_EMPTY_PATH != 0 && d.owns_launch_stream(dir);
 			setup_only!(d, "its measured call called {call} on {}", path.display());
-			let ret = raw(nr, a);
+			let ret = if launch_stream {
+				stream_stat(output, call == "statx")
+			} else {
+				raw(nr, a)
+			};
 			let detail = if call == "statx" {
 				Detail::Mask(a[3] as i32)
 			} else {
@@ -514,7 +529,11 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			};
 			setup_only!(d, "its measured call called {call} on {}", path.display());
 			d.prepare_output(a[1], std::mem::size_of::<libc::statfs>() as u64)?;
-			let ret = raw(nr, reaching(a, 0, real.as_ref()));
+			let ret = if call == "fstatfs" && d.owns_launch_stream(a[0] as i32) {
+				stream_statfs(a[1])
+			} else {
+				raw(nr, reaching(a, 0, real.as_ref()))
+			};
 			d.observe.file(call, ret, 0, &path, Detail::None);
 			if ret == 0 {
 				d.observe.statfs_value(next, &path, a[1]);
@@ -549,7 +568,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		}
 		libc::SYS_getdents64 => {
 			let fd = a[0] as i32;
-			let path = observe::fd_path(fd);
+			let path = observe::launch_fd_path(d, fd);
 			setup_only!(d, "its measured call called getdents64 on {}", path.display());
 			require!(
 				d,
@@ -789,7 +808,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					setup_only!(d, "its measured call read {}", file.path);
 				};
 			} else {
-				let path = observe::fd_path(fd);
+				let path = observe::launch_fd_path(d, fd);
 				setup_only!(d, "its measured call read {}", path.display());
 				require!(
 					d,
@@ -914,7 +933,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		libc::SYS_write | libc::SYS_writev | libc::SYS_pwrite64 => written(d, nr, a)?,
 		libc::SYS_ftruncate => {
 			let fd = a[0] as i32;
-			let path = observe::fd_path(fd);
+			let path = observe::launch_fd_path(d, fd);
 			setup_only!(d, "its measured call truncated {}", path.display());
 			require!(
 				d,
@@ -939,7 +958,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					"unsupported sync of guest descriptor {fd}"
 				);
 				let ret = uninterrupted(nr, a);
-				require!(d, ret == 0, "setup's sync of {} failed", observe::fd_path(fd).display());
+					require!(d, ret == 0, "setup's sync of {} failed", observe::launch_fd_path(d, fd).display());
 				0
 			}
 		}
@@ -1043,6 +1062,8 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			setup_only!(d, "its measured call queried descriptor {}", a[0]);
 			let fd = a[0] as i32;
 			match a[1] as i32 {
+				// Whether the runner captures it with a pipe or a file, only how it opened shows.
+				libc::F_GETFL if d.owns_launch_stream(fd) => raw(nr, a) & i64::from(libc::O_ACCMODE),
 				// Close-on-exec decides only what an exec passes on, which the host applies as
 				// Linux would.
 				libc::F_GETFD | libc::F_SETFD | libc::F_GETFL => raw(nr, a),
@@ -1214,7 +1235,7 @@ fn uninterrupted(nr: u64, args: [u64; 6]) -> i64 {
 /// much a write took is no input the series names.
 fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> Result<i64, i64> {
 	let fd = a[0] as i32;
-	let path = observe::fd_path(fd);
+	let path = observe::launch_fd_path(d, fd);
 	setup_only!(d, "its measured call wrote {}", path.display());
 	require!(
 		d,

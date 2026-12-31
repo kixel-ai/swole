@@ -162,6 +162,7 @@ impl File {
 }
 
 impl Reactor {
+	pub(crate) fn is_empty(&self) -> bool { self.files.is_empty() && self.forked.is_empty() }
 	pub fn owns(&self, fd: i32) -> bool {
 		self.files.contains_key(&fd) || self.forked.contains_key(&fd)
 	}

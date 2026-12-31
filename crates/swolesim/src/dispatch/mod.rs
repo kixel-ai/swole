@@ -91,6 +91,8 @@ pub struct Dbt {
 	/// Whether the process started a thread since the last dump: one a setup started and joined
 	/// moved the setup's heap though none is live by the call.
 	spawned: bool,
+	/// Whether the guest forked before the current harness barrier.
+	pub(crate) forked: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
 	#[cfg(test)]
@@ -200,6 +202,7 @@ impl Dbt {
 			next_tid: 0,
 			threaded: false,
 			spawned: false,
+			forked: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
 			#[cfg(test)]
@@ -286,6 +289,23 @@ impl Dbt {
 	/// The guest's process id, the same every run.
 	pub fn vpid(&self) -> u64 {
 		self.launch.pid
+	}
+
+	/// Returns whether the guest has no host-backed descriptor state that a forked case could
+	/// share with a sibling. Standard streams are replaced per child, while every other descriptor
+	/// can carry an ordinary file offset or a virtual input across the fork.
+	pub(crate) fn file_descriptors_are_safe_for_zygote(&self) -> bool {
+		self.file_fds.iter().chain(&self.written_fds).chain(&self.socket_fds).all(|&fd| fd <= 2)
+			&& self.virtual_fds.is_empty()
+			&& self.launch.outputs.iter().all(|&fd| fd <= 2)
+	}
+
+	pub(crate) fn owns_launch_stream(&self, fd: i32) -> bool {
+		self.launch.outputs.contains(&fd)
+			&& !self.file_fds.contains(&fd)
+			&& !self.written_fds.contains(&fd)
+			&& !self.socket_fds.contains(&fd)
+			&& !self.virtual_fds.contains_key(&fd)
 	}
 
 	fn next_random(&mut self) -> u64 {
@@ -1188,6 +1208,13 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 		}
 		Special::Environment(call) => {
 			d.drain(s);
+			if matches!(call, observe::EnvCall::Getenv)
+				&& d.mem
+					.string(s.gpr[reg::RDI], 12, libc::EINVAL)
+					.is_ok_and(|name| name.to_bytes() == b"SWOLE_BENCH")
+			{
+				super::zygote::barrier(d, s);
+			}
 			let rsp = s.gpr[reg::RSP];
 			if matches!(call, observe::EnvCall::Getenv) {
 				if d.mem.access(rsp, 8, libc::PROT_READ).is_err() {

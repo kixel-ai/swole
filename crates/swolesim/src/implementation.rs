@@ -34,6 +34,7 @@ mod symbols;
 mod syscall;
 mod thread;
 mod trace;
+mod zygote;
 
 use std::ffi::{CString, OsStr};
 use std::io::Read as _;
@@ -337,6 +338,13 @@ struct Failed {
 	image: u32,
 }
 
+/// Installs the report destination for a zygote child before it resumes the guest. Keeping this
+/// in the worker module makes refusals from a child use the same `.failed` contract as a fresh
+/// worker.
+pub(crate) fn child_failed(reports: PathBuf, image: u32) {
+	let _ = FAILED.set(Failed { reports, image });
+}
+
 impl Failed {
 	/// The file this image, in the calling process, records its failure in.
 	fn path(&self) -> PathBuf {
@@ -451,7 +459,14 @@ pub fn worker() -> Result<(), String> {
 	let envp = strings(env)?;
 	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
 	let _ = IMAGE.set(program.clone());
-	if let Some(reports) = &launch.reports {
+	if let Some(path) = std::env::var_os("SWOLE_ZYGOTE_FILE") {
+		let spec = std::fs::read_to_string(&path)
+			.map_err(|error| format!("cannot read SwoleSim zygote batch {}: {error}", path.to_string_lossy()))?;
+		zygote::install(&spec, &envp)?;
+	}
+	if let Some(reports) = &launch.reports
+		&& std::env::var_os("SWOLE_ZYGOTE_FILE").is_none()
+	{
 		let _ = FAILED.set(Failed {
 			reports: reports.clone(),
 			image: launch.image,

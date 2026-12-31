@@ -843,6 +843,12 @@ impl Jit {
 		self.flush(std::iter::once(base));
 	}
 
+	/// Give a forked zygote child private aliases containing all translations made at the barrier.
+	pub fn isolate(&mut self) {
+		let used = self.caches.each_ref().map(|cache| (cache.cursor - cache.start) as usize);
+		super::mem::snapshot(self.caches[0].writable, used).unwrap_or_else(|err| panic!("{err}"));
+	}
+
 	pub fn link(&mut self, stub: u64, target_code: u64) {
 		let rel = i32::try_from(target_code as i64 - (stub as i64 + 5)).unwrap();
 		let c = &self.caches[usize::from(stub >= self.caches[1].start)];
