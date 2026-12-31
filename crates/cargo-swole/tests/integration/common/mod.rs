@@ -23,6 +23,75 @@ pub const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 /// the checkout. Names are unique across every test, so no test removes another's.
 pub struct Scratch(PathBuf);
 
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn user_namespaces_available() -> bool {
+	// Formatted before the fork, after which the child makes system calls alone.
+	// SAFETY: geteuid has no preconditions.
+	let uid = unsafe { libc::geteuid() };
+	let map = format!("{uid} {uid} 1");
+	let path = c"/proc/self/uid_map";
+	let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS;
+	// SAFETY: the child makes only async-signal-safe calls on memory allocated before fork.
+	unsafe {
+		let pid = libc::fork();
+		assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+		if pid == 0 {
+			if libc::unshare(flags) == -1 {
+				libc::_exit(1);
+			}
+			let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+			let written = fd >= 0 && libc::write(fd, map.as_ptr().cast(), map.len()) == map.len() as isize;
+			libc::_exit(if written { 0 } else { 1 });
+		}
+		let mut status = 0;
+		assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+		libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+	}
+}
+
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn sandbox_unavailable(report: &str) -> bool {
+	if report.contains("cannot set up the test namespaces") {
+		assert!(!user_namespaces_available(), "namespace probe succeeded: {report}");
+		return true;
+	}
+	if report.contains("cannot restrict the test filesystem") {
+		// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
+		// SAFETY: the probe passes a null pointer and the documented query arguments.
+		let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+		assert!(abi < 3, "Landlock ABI {abi} can restrict the filesystem: {report}");
+		return true;
+	}
+	false
+}
+
+/// A path whose cleanup is unconditional, including while the test is unwinding.
+#[cfg(unix)]
+pub struct TempPath(PathBuf);
+
+#[cfg(unix)]
+impl TempPath {
+	pub fn new(path: impl Into<PathBuf>) -> Self {
+		Self(path.into())
+	}
+}
+
+#[cfg(unix)]
+impl Drop for TempPath {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
 pub fn tmpdir() -> PathBuf {
 	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)

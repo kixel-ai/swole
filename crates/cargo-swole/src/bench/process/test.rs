@@ -5,10 +5,20 @@ use super::*;
 use crate::bench::fixtures::Fake;
 use crate::bench::{CallReason, CallReasons};
 
+struct TestPath(std::path::PathBuf);
+
+impl Drop for TestPath {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 #[cfg(unix)]
 #[test]
 fn equalizes_owned_library_paths_for_paired_launches() {
 	let root = std::env::temp_dir().join(format!("swole-library-path-{}", std::process::id()));
+	let _root_guard = TestPath(root.clone());
 	let owned = root.join("build");
 	let first = root.join("aaaaa");
 	let second = root.join("bbbbb");
@@ -33,7 +43,6 @@ fn equalizes_owned_library_paths_for_paired_launches() {
 	assert!(!first.join(".lib").exists());
 	assert_eq!(std::fs::read(first.join("stdout")).unwrap(), b"log");
 	assert!(owned.is_dir());
-	std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -45,6 +54,7 @@ fn keeps_a_benchmark_output_that_is_not_utf8() {
 	// A path, as Cargo gives every target, which each process runs a copy of: a script, since
 	// macOS runs no copy of its own shell.
 	let script = exe.with_file_name(format!("swole-bytes-{}.sh", std::process::id()));
+	let _script_guard = TestPath(script.clone());
 	std::fs::write(
 		&script,
 		"#!/bin/sh\nfirst=1\nwhile read n; do printf '\\377\\n'; if [ \"$first\" = 1 ]; then echo swole window sample; first=0; fi; echo swole sample $n; done\n",
@@ -65,8 +75,6 @@ fn keeps_a_benchmark_output_that_is_not_utf8() {
 	assert_eq!(process.sample(7).unwrap().nanos, 7);
 	process.finish().unwrap();
 	assert_eq!(std::fs::read(dir.join("stdout")).unwrap(), b"\xff\n\xff\n");
-	std::fs::remove_dir_all(&dir).unwrap();
-	std::fs::remove_file(&script).unwrap();
 }
 
 #[test]
@@ -124,6 +132,8 @@ fn process_requires_a_window_and_rejects_untimed_timer_records() {
 	let run_case = |suffix: &str, body: &str| {
 		let dir = Work::new(exe.with_file_name(format!("swole-win-{}-{suffix}", std::process::id())));
 		let script = exe.with_file_name(format!("swole-win-{}-{suffix}.sh", std::process::id()));
+		let _script_guard = TestPath(script.clone());
+		let _dir_guard = TestPath(dir.clone().to_path_buf());
 		std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
 		std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 		let job = Job {
@@ -135,14 +145,11 @@ fn process_requires_a_window_and_rejects_untimed_timer_records() {
 			scratch: Default::default(),
 			rustflags: Default::default(),
 		};
-		let result = Process::spawn(&job, None, None, &dir).map(|p| {
+		Process::spawn(&job, None, None, &dir).map(|p| {
 			let window = p.window();
 			p.finish().unwrap();
 			window
-		});
-		let _ = std::fs::remove_dir_all(&dir);
-		let _ = std::fs::remove_file(&script);
-		result
+		})
 	};
 
 	let missing = run_case("missing", "while read n; do echo swole sample $n; done").unwrap_err();

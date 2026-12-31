@@ -33,7 +33,11 @@ _lint-preloads:
     trap 'rm -rf "$out"' EXIT
     lint() {
         clippy-driver --edition=2024 --crate-type=cdylib -Cpanic=abort --emit=metadata --out-dir "$out" \
-            -A clippy::all -D clippy::undocumented_unsafe_blocks "$@"
+            -D warnings \
+            -D clippy::undocumented_unsafe_blocks \
+            -D clippy::allow_attributes_without_reason \
+            -D clippy::correctness \
+            -D clippy::suspicious "$@"
     }
     case "$(rustc -vV | awk '/^host:/ {print $2}')" in
         x86_64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;

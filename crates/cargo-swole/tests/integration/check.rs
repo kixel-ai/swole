@@ -178,7 +178,7 @@ fn shares_cached_tests_build_both_ways() {
 	let (ok, report) = run(&dir, "test", &[]);
 	assert!(!report.contains(COMPILING), "{report}");
 	// Only a test that ran in the sandbox records its build.
-	if report.contains("cannot set up the test namespaces") || report.contains("cannot restrict the test filesystem") {
+	if common::sandbox_unavailable(&report) {
 		return;
 	}
 	assert!(ok && report.contains("1 passed"), "{report}");

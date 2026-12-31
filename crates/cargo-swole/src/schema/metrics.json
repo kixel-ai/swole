@@ -1,0 +1,16 @@
+{
+  "samples": [
+    {
+      "metrics": {
+        "bench": {
+          "time (x86_64-0123456789ab)": {
+            "value": "number"
+          }
+        }
+      }
+    }
+  ],
+  "units": {
+    "time (x86_64-0123456789ab)": "string"
+  }
+}

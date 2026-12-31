@@ -183,11 +183,15 @@ fn attributes_the_first_run_separately_from_the_medians() {
 	head.details.get_mut("a").unwrap().pop();
 	crate::schema::assert_contract(&single, "sim-single", include_str!("../schema/sim-single.json"));
 	head.self_timed.clear();
+	base.fingerprint = "base-fingerprint".into();
+	base.host = "base-host\nbase-input".into();
 	base.counts.insert("scope".into(), 1);
 	head.counts.insert("scope".into(), 1);
 	base.self_timed.insert("scope".into());
 	let Report(doc) = report(&head, Some(&base), &counter, Some("abc"));
 	crate::schema::assert_contract(&doc, "sim", include_str!("../schema/sim.json"));
+	assert_eq!(doc["base_fingerprint"], "base-fingerprint");
+	assert_eq!(doc["base_host"], json!(["base-host", "base-input"]));
 	let row = &doc["benchmarks"]["a"];
 	assert_eq!(row["threaded"], false);
 	assert_eq!(row["first_run"], true);

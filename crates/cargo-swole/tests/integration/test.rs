@@ -1212,9 +1212,7 @@ mod exec_trace {
 		] {
 			let out = strict(&dir, &["--no-clippy", filter]).output().unwrap();
 			let report = text(&out);
-			if report.contains("cannot set up the test namespaces")
-				|| report.contains("cannot restrict the test filesystem")
-			{
+			if common::sandbox_unavailable(&report) {
 				return;
 			}
 			let refused = refused.to_string_lossy();
@@ -1261,9 +1259,7 @@ mod path_shadow {
 		};
 		let first = run(&dir);
 		let first_report = text(&first);
-		if first_report.contains("cannot set up the test namespaces")
-			|| first_report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&first_report) {
 			return;
 		}
 		assert!(first.status.success(), "{first_report}");
@@ -1546,6 +1542,44 @@ mod clock {
 		check_randomness_and_clock(&dir);
 	}
 
+	#[cfg(target_os = "linux")]
+	fn io_uring_unavailable() -> bool {
+		let read = |path: &str| std::fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
+		match read("/proc/sys/kernel/io_uring_disabled").as_deref() {
+			Some("2") => return true,
+			Some("1") => {
+				let Some(group) = read("/proc/sys/kernel/io_uring_group").and_then(|gid| gid.parse::<u32>().ok())
+				else {
+					return true;
+				};
+				// SAFETY: getgroups only writes the caller's supplementary group IDs into the allocated buffer.
+				let groups = unsafe {
+					let count = libc::getgroups(0, std::ptr::null_mut());
+					let mut groups = vec![0; count.max(0) as usize];
+					let count = libc::getgroups(count.max(0), groups.as_mut_ptr());
+					groups.truncate(count.max(0) as usize);
+					groups
+				};
+				// SAFETY: getegid only reads the process credentials.
+				if unsafe { libc::getegid() } != group && !groups.contains(&group) {
+					return true;
+				}
+			}
+			_ => {}
+		}
+		// SAFETY: io_uring_setup writes only within the documented params structure size.
+		unsafe {
+			let mut params = [0u8; 120];
+			let fd = libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr());
+			if fd < 0 {
+				true
+			} else {
+				libc::close(fd as libc::c_int);
+				false
+			}
+		}
+	}
+
 	#[test]
 	fn detects_an_expired_wait_that_also_submits_io() {
 		let dir = fixture("swole-test-ring", include_str!("test/ring.rs.in"));
@@ -1559,8 +1593,14 @@ mod clock {
 			.unwrap();
 		let report = text(&out);
 		if dir.join("ring-unavailable").exists() {
+			let reason = std::fs::read_to_string(dir.join("ring-unavailable")).unwrap();
+			assert!(
+				io_uring_unavailable() || reason.contains("extended arguments unavailable"),
+				"io_uring failed without a kernel or feature refusal: {reason}; {report}"
+			);
 			assert!(out.status.success() && report.contains("3 passed"), "{report}");
 		} else {
+			assert!(!io_uring_unavailable(), "io_uring unexpectedly failed: {report}");
 			assert!(
 				!out.status.success() && report.contains("2 passed, 1 failed"),
 				"{report}"
@@ -1619,17 +1659,8 @@ mod isolation {{
 		let report = text(&out);
 		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
 		// against an independent probe of the kernel, including UID mapping.
-		if report.contains("cannot set up the test namespaces") {
-			assert!(!user_namespaces_available(), "namespace probe succeeded: {report}");
+		if common::sandbox_unavailable(&report) {
 			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
-		} else if report.contains("cannot restrict the test filesystem") {
-			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
-			// SAFETY: the probe passes a null pointer and the documented query arguments.
-			let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
-			assert!(
-				abi < 3 && !out.status.success() && report.contains("--no-sandbox"),
-				"{report}"
-			);
 		} else {
 			assert!(out.status.success() && report.contains("2 passed"), "{report}");
 		}
@@ -1686,9 +1717,7 @@ mod diagnostics {
 			(out.status.success(), text(&out))
 		};
 		let (passed, report) = run(&[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(
@@ -1727,35 +1756,6 @@ mod diagnostics {
 				&& report.contains("logged straight to stderr"),
 			"{report}"
 		);
-	}
-
-	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a
-	/// batch runs in and map its user into them, the first steps of swole's own setup. AppArmor
-	/// grants user namespaces per executable, so `unshare` from the dev shell may succeed where an
-	/// executable without its own profile, as swole's binary and this one both are, is refused.
-	fn user_namespaces_available() -> bool {
-		// Formatted before the fork, after which the child makes system calls alone.
-		// SAFETY: geteuid has no preconditions.
-		let uid = unsafe { libc::geteuid() };
-		let map = format!("{uid} {uid} 1");
-		let path = c"/proc/self/uid_map";
-		let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS;
-		// SAFETY: the child makes only async-signal-safe calls on memory allocated before the fork.
-		unsafe {
-			let pid = libc::fork();
-			assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
-			if pid == 0 {
-				if libc::unshare(flags) == -1 {
-					libc::_exit(1);
-				}
-				let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-				let written = fd >= 0 && libc::write(fd, map.as_ptr().cast(), map.len()) == map.len() as isize;
-				libc::_exit(if written { 0 } else { 1 });
-			}
-			let mut status = 0;
-			assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
-			libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
-		}
 	}
 
 	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a
@@ -1830,9 +1830,7 @@ mod cached {
 		let run = |dir: &Path, args: &[&str]| run_jobs(dir, "1", args);
 		let results = || server.state.lock().unwrap().results("swole test");
 		let (passed, report) = run(&dir, &[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			// The sandbox's own test covers a host without it; nothing here runs cached.
 			return;
 		}
@@ -1937,9 +1935,7 @@ mod tmp_link {
 		std::fs::write(dir.join("fixtures/data"), "1").unwrap();
 		let first = strict(&dir, &["--no-clippy", "tmp_link::"]).output().unwrap();
 		let first_report = text(&first);
-		if first_report.contains("cannot set up the test namespaces")
-			|| first_report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&first_report) {
 			return;
 		}
 		assert!(
@@ -1968,9 +1964,7 @@ mod embeds {
 		);
 		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
 		let report = text(&out);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		let note = "fx holds the checkout's path";
@@ -2063,9 +2057,7 @@ mod embeds {
 		}
 		let run = || packages_run(&dir, &dir.join("cache"), &["--no-clippy"], &[]);
 		let (passed, report) = run();
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed, "{report}");
@@ -2123,9 +2115,7 @@ name = "gated"
 			)
 		};
 		let (passed, report) = run();
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed && !report.contains("changed while"), "{report}");
@@ -2167,9 +2157,7 @@ name = "gated"
 		std::fs::write(dir.join("src/lib.rs"), "").unwrap();
 		let run = |filter: &str| packages_run(&dir, &cache, &["--no-clippy", "--jobs", "2", filter], &[]);
 		let (passed, report) = run("passing_batch");
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed, "{report}");
@@ -2225,9 +2213,7 @@ fn reads_generated() {
 			let mut flags = vec!["--no-clippy", "--"];
 			flags.extend_from_slice(args);
 			let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
-			if report.contains("cannot set up the test namespaces")
-				|| report.contains("cannot restrict the test filesystem")
-			{
+			if common::sandbox_unavailable(&report) {
 				return;
 			}
 			assert!(
@@ -2261,9 +2247,7 @@ fn reads_schema() {
 		.unwrap();
 		let flags = ["--no-clippy", "--", "--target-dir", "custom"];
 		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed, "{report}");
@@ -2284,9 +2268,7 @@ fn reads_schema() {
 		let cache = dir.join("cache");
 		let run = |dir: &Path, args: &[&str]| packages_run(dir, &cache, args, &[]);
 		let (passed, report) = run(&dir, &["--no-clippy", "--allow-warnings"]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(
@@ -2365,9 +2347,7 @@ fn reads_schema() {
 	fn records_the_first_build_of_a_fresh_checkout() {
 		let probe = root_fixture("swole-test-first-probe", false);
 		let (passed, report) = packages_run(&probe, &probe.join("cache"), &["--no-clippy"], &[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed, "{report}");
@@ -2399,9 +2379,7 @@ fn reads_schema() {
 	fn leaves_a_missing_lockfile_to_a_locked_build() {
 		let dir = root_fixture("swole-test-first-locked", false);
 		let (passed, report) = packages_run(&dir, &dir.join("cache"), &["--no-clippy", "--", "--locked"], &[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(!passed && report.contains("--locked"), "{report}");
@@ -2415,9 +2393,7 @@ fn reads_schema() {
 		let dir = root_fixture("swole-test-first-flicker", true);
 		let cache = dir.join("cache");
 		let (passed, report) = packages_run(&dir, &cache, &["--no-clippy"], &[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed && report.contains("changed while this one built"), "{report}");
@@ -2487,9 +2463,7 @@ fn reads_schema() {
 			report.contains("Compiling ")
 		};
 		let (passed, report) = run(&[], &args);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(passed, "{report}");
@@ -2691,9 +2665,7 @@ fn spawns_child_opening_proc_self_exe() {
 		};
 
 		let (passed, report) = run(&[]);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(
@@ -2878,9 +2850,7 @@ fn spawns_child_opening_proc_self_exe() {
 		};
 
 		let (passed, report) = run("note-1", None);
-		if report.contains("cannot set up the test namespaces")
-			|| report.contains("cannot restrict the test filesystem")
-		{
+		if common::sandbox_unavailable(&report) {
 			return;
 		}
 		assert!(

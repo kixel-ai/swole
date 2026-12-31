@@ -794,7 +794,7 @@ impl Verdict {
 }
 
 /// One benchmark's times, with a change interval only from pairs that use the same timer.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Times {
 	Base(Time),
 	Head(Time),

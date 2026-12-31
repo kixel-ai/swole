@@ -1,0 +1,73 @@
+{
+  "base": "null",
+  "benchmark": "string",
+  "disassembly": [
+    {
+      "base": "null",
+      "entries": [
+        {
+          "base": "null",
+          "head": {
+            "address": "string",
+            "cycles": "integer",
+            "file": "string",
+            "instructions": "integer",
+            "line": "integer",
+            "text": "string"
+          }
+        }
+      ],
+      "function": "string",
+      "head": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instruction_count": "integer",
+        "instructions": "integer"
+      },
+      "kind": "string",
+      "object": "string",
+      "truncated": "boolean"
+    }
+  ],
+  "functions": [
+    {
+      "base": "null",
+      "delta": "null",
+      "function": "string",
+      "head": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "object": "string",
+      "status": "string"
+    }
+  ],
+  "head": {
+    "cycles": "integer",
+    "instructions": "integer",
+    "text_bytes": "integer",
+    "threaded": "boolean",
+    "unlocated": {
+      "cycles": "integer",
+      "instructions": "integer"
+    }
+  },
+  "lines": [
+    {
+      "base": "null",
+      "delta": "null",
+      "file": "string",
+      "head": {
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "line": "integer",
+      "source": "string"
+    }
+  ],
+  "mode": "sim",
+  "schema_version": 1
+}

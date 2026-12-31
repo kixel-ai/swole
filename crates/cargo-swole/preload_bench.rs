@@ -118,21 +118,21 @@ mod heap {
 				return unsafe { (*REAL.0.get()).as_ref() };
 			}
 			macro_rules! find {
-				($name:literal) => {
+				($name:literal, $ty:ty) => {
 					// SAFETY: glibc's function of this name has this type.
-					unsafe { core::mem::transmute(find(concat!($name, "\0").as_bytes())) }
+					unsafe { core::mem::transmute::<*mut core::ffi::c_void, $ty>(find(concat!($name, "\0").as_bytes())) }
 				};
 			}
 			let real = Real {
-				malloc: find!("malloc"),
-				free: find!("free"),
-				calloc: find!("calloc"),
-				realloc: find!("realloc"),
-				posix_memalign: find!("posix_memalign"),
-				aligned_alloc: find!("aligned_alloc"),
-				memalign: find!("memalign"),
-				valloc: find!("valloc"),
-				pvalloc: find!("pvalloc"),
+				malloc: find!("malloc", Malloc),
+				free: find!("free", Free),
+				calloc: find!("calloc", Calloc),
+				realloc: find!("realloc", Realloc),
+				posix_memalign: find!("posix_memalign", PosixMemalign),
+				aligned_alloc: find!("aligned_alloc", Aligned),
+				memalign: find!("memalign", Aligned),
+				valloc: find!("valloc", Malloc),
+				pvalloc: find!("pvalloc", Malloc),
 			};
 			// SAFETY: only this thread writes it, before STATE says FOUND.
 			unsafe { *REAL.0.get() = Some(real) };

@@ -1,0 +1,92 @@
+{
+  "base": {
+    "cycles": "integer",
+    "instructions": "integer",
+    "text_bytes": "integer",
+    "threaded": "boolean",
+    "unlocated": {
+      "cycles": "integer",
+      "instructions": "integer"
+    }
+  },
+  "base_dir": "string",
+  "benchmark": "string",
+  "disassembly": [
+    {
+      "base": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instruction_count": "integer",
+        "instructions": "integer"
+      },
+      "entries": [],
+      "function": "string",
+      "head": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instruction_count": "integer",
+        "instructions": "integer"
+      },
+      "kind": "string",
+      "object": "string",
+      "truncated": "boolean"
+    }
+  ],
+  "functions": [
+    {
+      "base": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "delta": {
+        "code_bytes": "integer",
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "function": "string",
+      "head": {
+        "code_bytes": "integer",
+        "copy": "integer",
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "object": "string",
+      "status": "string"
+    }
+  ],
+  "head": {
+    "cycles": "integer",
+    "instructions": "integer",
+    "text_bytes": "integer",
+    "threaded": "boolean",
+    "unlocated": {
+      "cycles": "integer",
+      "instructions": "integer"
+    }
+  },
+  "lines": [
+    {
+      "base": {
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "delta": {
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "file": "string",
+      "head": {
+        "cycles": "integer",
+        "instructions": "integer"
+      },
+      "line": "integer",
+      "source": "string"
+    }
+  ],
+  "mode": "sim",
+  "schema_version": 1
+}

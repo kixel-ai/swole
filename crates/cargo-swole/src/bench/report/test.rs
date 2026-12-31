@@ -2,6 +2,15 @@ use super::*;
 use crate::bench::fixtures::clock;
 use crate::bench::{CallReason, CallReasons};
 
+struct TestPath(std::path::PathBuf);
+
+impl Drop for TestPath {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 #[test]
 fn tables_and_writes_each_side() {
 	let wall = |nanos| Time {
@@ -130,6 +139,20 @@ fn tables_and_writes_each_side() {
 	assert!(json["samples"][0]["metrics"]["a"].get(allocs).is_none());
 	assert_eq!(json["samples"][1]["metrics"]["new|x"][measure]["value"], 12_346_000.0);
 	assert!(json["samples"][1]["metrics"].get("gone").is_none());
+	let snapshot = file(
+		&BTreeMap::from([("bench".to_owned(), Times::Head(wall(5.0)))]),
+		&Default::default(),
+		["x86_64-0123456789ab"; 2],
+		None,
+	)
+	.unwrap()
+	.json()
+	.unwrap();
+	crate::schema::assert_contract(
+		&serde_json::from_str(&snapshot).unwrap(),
+		"metrics",
+		include_str!("../../schema/metrics.json"),
+	);
 }
 
 #[test]
@@ -225,9 +248,31 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 	let host = native.label();
 	let sha = "a".repeat(40);
 	let mut details = details;
-	details[1].insert("added".into(), vec![Measure::new("major faults", 1.0, "faults")]);
+	// Paired reports never carry standalone findings. Keep this side's extra measure benign so
+	// the paired schema fixture cannot accidentally describe a findings-bearing row.
+	details[1].insert("added".into(), vec![Measure::new("user time", 1.0, "ns")]);
+	let mut schema_times = times.clone();
+	schema_times.insert(
+		"throughput".into(),
+		Times::Both {
+			base: mk(10_000.0, TimingWindow::Sample),
+			head: mk(11_000.0, TimingWindow::Sample),
+			ratio: big_ratio,
+			verdict: Verdict::Unresolved(UnresolvedReason::ThroughputChanged {
+				base: crate::metrics::Throughput::Items(1),
+				head: crate::metrics::Throughput::Bytes(1),
+			}),
+		},
+	);
+	schema_times.insert(
+		"timer_changed".into(),
+		Times::Unlike {
+			base: mk(10_000.0, TimingWindow::Sample),
+			head: mk(11_000.0, TimingWindow::Own),
+		},
+	);
 	let mut paired_report = report(
-		&times,
+		&schema_times,
 		&details,
 		&[
 			BTreeMap::from([("mixed".into(), 123)]),
@@ -237,7 +282,7 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 		BenchProfiles {
 			#[cfg(unix)]
 			executables: &BTreeMap::from([("mixed".into(), ["before".into(), "after".into()])]),
-			findings: &findings(&times, &details[1]),
+			findings: &findings(&schema_times, &details[1]),
 			clock: clock(APPLE_TICK_NS),
 		},
 		[("base", &native), (&host, &native)],
@@ -252,10 +297,10 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 		fix: vec!["grant".into()],
 	}]));
 	let dir = std::env::temp_dir().join(format!("swole-report-v6-{}", std::process::id()));
+	let _dir_guard = TestPath(dir.clone());
 	let path = dir.join("paired.json");
 	paired_report.write(Some(&path), false).unwrap();
 	let text = std::fs::read_to_string(&path).unwrap();
-	std::fs::remove_dir_all(&dir).unwrap();
 
 	#[derive(serde::Deserialize)]
 	struct ReportV6 {
@@ -272,19 +317,23 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 	#[derive(serde::Deserialize)]
 	#[serde(deny_unknown_fields)]
 	struct ChangeV6 {
-		value: f64,
-		lower: f64,
-		upper: f64,
-		unit: String,
+		value: Option<f64>,
+		lower: Option<f64>,
+		upper: Option<f64>,
+		unit: Option<String>,
 		verdict: String,
 		reason: Option<String>,
 	}
 
-	#[cfg(unix)]
+	let document = serde_json::from_str(&text).unwrap();
 	crate::schema::assert_contract(
-		&serde_json::from_str(&text).unwrap(),
+		&document,
 		"bench",
-		include_str!("../../schema/bench.json"),
+		if cfg!(windows) {
+			include_str!("../../schema/bench-windows.json")
+		} else {
+			include_str!("../../schema/bench.json")
+		},
 	);
 	let parsed: ReportV6 = serde_json::from_str(&text).unwrap();
 	assert_eq!(parsed.schema_version, 6);
@@ -297,10 +346,10 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 	let mixed_change = mixed_row.change.as_ref().unwrap();
 	assert_eq!(mixed_change.verdict, "unresolved");
 	assert_eq!(mixed_change.reason.as_deref(), Some("mixed_window"));
-	assert_eq!(mixed_change.unit, "head/base");
-	assert!((mixed_change.value - 1.35).abs() < 1e-6);
-	assert!((mixed_change.lower - 1.25).abs() < 1e-6);
-	assert!((mixed_change.upper - 1.45).abs() < 1e-6);
+	assert_eq!(mixed_change.unit.as_deref(), Some("head/base"));
+	assert!((mixed_change.value.unwrap() - 1.35).abs() < 1e-6);
+	assert!((mixed_change.lower.unwrap() - 1.25).abs() < 1e-6);
+	assert!((mixed_change.upper.unwrap() - 1.45).abs() < 1e-6);
 
 	let short_row = &parsed.benchmarks["short_call"];
 	assert_eq!(short_row.windows["base"], before);
@@ -318,4 +367,45 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 	assert_eq!(added_row.windows.len(), 1);
 	assert_eq!(added_row.windows["head"], drop_out);
 	assert!(added_row.change.is_none());
+
+	// Standalone reports have findings and no paired-only fields. Keep a separate golden contract
+	// so adding a paired row cannot accidentally make the standalone schema impossible.
+	let single_times = BTreeMap::from([("bench".to_owned(), Times::Head(mk(500.0, drop_out)))]);
+	let single_details: [BTreeMap<String, Vec<Measure>>; 2] = [
+		Default::default(),
+		BTreeMap::from([("bench".to_owned(), vec![Measure::new("major faults", 1.0, "faults")])]),
+	];
+	let mut standalone = report(
+		&single_times,
+		&single_details,
+		&[Default::default(), Default::default()],
+		&BTreeMap::new(),
+		BenchProfiles {
+			#[cfg(unix)]
+			executables: &BTreeMap::new(),
+			findings: &findings(&single_times, &single_details[1]),
+			clock: clock(APPLE_TICK_NS),
+		},
+		[(host.as_str(), &native), (host.as_str(), &native)],
+		None,
+	);
+	standalone.capabilities(Ok(vec![]));
+	let standalone_path = std::env::temp_dir().join(format!("swole-report-single-{}", std::process::id()));
+	let _standalone_guard = TestPath(standalone_path.clone());
+	standalone.write(Some(&standalone_path), false).unwrap();
+	let standalone_document =
+		serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&standalone_path).unwrap()).unwrap();
+	crate::schema::assert_contract(
+		&standalone_document,
+		"bench-single",
+		include_str!("../../schema/bench-single.json"),
+	);
+	standalone.capabilities(Err("capabilities unavailable".to_owned()));
+	standalone.write(Some(&standalone_path), false).unwrap();
+	let fallback =
+		serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&standalone_path).unwrap()).unwrap();
+	assert_eq!(
+		fallback["capabilities"],
+		serde_json::json!({"schema_version": 4, "error": "capabilities unavailable"})
+	);
 }

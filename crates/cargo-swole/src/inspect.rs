@@ -771,6 +771,7 @@ fn moved(base: Option<u64>, head: u64) -> String {
 }
 
 /// One hot symbol and, for a matched pair, its counterpart in the base.
+#[derive(Clone)]
 struct Assembly<'a> {
 	spot: &'a Spot<'a>,
 	insns: Vec<Insn>,
@@ -968,6 +969,7 @@ fn pairs<'a>(
 	Ok(pairs)
 }
 
+#[derive(Clone)]
 struct Row<'a> {
 	label: String,
 	was: Option<&'a Spot<'a>>,
@@ -1089,6 +1091,7 @@ fn function_table(out: &mut String, base: Option<&Side>, head: &Side, rows: &[Ro
 	);
 }
 
+#[derive(Clone)]
 struct Source {
 	file: String,
 	line: u64,
@@ -1176,6 +1179,7 @@ fn decode(_: &[u8], _: u64, _: &Rc<Names>) -> Result<Vec<Insn>, String> {
 }
 
 /// One instruction, its listing, and what a diff compares independently of that listing.
+#[derive(Clone)]
 struct Insn {
 	address: u64,
 	text: String,
@@ -1183,7 +1187,7 @@ struct Insn {
 	normal: Normal,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Normal {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	instruction: iced_x86::Instruction,
@@ -1594,8 +1598,93 @@ mod tests {
 				before: Some((&spots[1], disasm::decode(&[0xc3], 0x100, &Rc::default()).unwrap())),
 				unpaired: false,
 			};
-			let doc = json::document("b", Some(&side), &side, &[row], &[line], &[code], Some("base"));
+			let doc = json::document(
+				"b",
+				Some(&side),
+				&side,
+				std::slice::from_ref(&row),
+				std::slice::from_ref(&line),
+				std::slice::from_ref(&code),
+				Some("base"),
+			);
 			crate::schema::assert_contract(&doc, "inspect-sim", include_str!("schema/inspect-sim.json"));
+			let standalone = json::document(
+				"standalone",
+				None,
+				&side,
+				&[Row {
+					was: None,
+					..row.clone()
+				}],
+				&[Source {
+					base: None,
+					..line.clone()
+				}],
+				&[Assembly {
+					spot: &spots[0],
+					insns: code.insns.clone(),
+					before: None,
+					unpaired: false,
+				}],
+				None,
+			);
+			crate::schema::assert_contract(
+				&standalone,
+				"inspect-sim-single",
+				include_str!("schema/inspect-sim-single.json"),
+			);
+			for (name, base, unpaired, before) in [
+				("new", Some(&side), false, false),
+				("unpaired", Some(&side), true, false),
+				("too_large", Some(&side), false, true),
+			] {
+				let assembly = Assembly {
+					spot: &spots[0],
+					insns: if before {
+						vec![code.insns[0].clone(); 4001]
+					} else {
+						code.insns.clone()
+					},
+					before: before.then(|| (&spots[1], vec![code.insns[0].clone(); 4001])),
+					unpaired,
+				};
+				let document = json::document(
+					name,
+					base,
+					&side,
+					std::slice::from_ref(&row),
+					std::slice::from_ref(&line),
+					&[assembly],
+					Some("base"),
+				);
+				let schema = match name {
+					"too_large" => include_str!("schema/inspect-sim-too-large.json"),
+					_ => include_str!("schema/inspect-sim-new.json"),
+				};
+				crate::schema::assert_contract(&document, &format!("inspect-sim-{name}"), schema);
+				assert_eq!(document["disassembly"][0]["kind"], name);
+			}
+			let before = disasm::decode(&[0xeb, 0x01, 0x90, 0xc3], 0x100, &Rc::default()).unwrap();
+			let after = disasm::decode(&[0xeb, 0x00, 0x90, 0xc3], 0x100, &Rc::default()).unwrap();
+			let retargeted = json::document(
+				"retargeted",
+				Some(&side),
+				&side,
+				std::slice::from_ref(&row),
+				std::slice::from_ref(&line),
+				&[Assembly {
+					spot: &spots[0],
+					insns: after,
+					before: Some((&spots[1], before)),
+					unpaired: false,
+				}],
+				Some("base"),
+			);
+			crate::schema::assert_contract(
+				&retargeted,
+				"inspect-sim-retargeted",
+				include_str!("schema/inspect-sim-retargeted.json"),
+			);
 		}
 	}
 

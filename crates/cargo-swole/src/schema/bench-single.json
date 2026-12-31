@@ -1,0 +1,36 @@
+{
+  "benchmarks": {
+    "bench": {
+      "findings": [
+        {
+          "evidence": [
+            {
+              "direction": "string",
+              "measure": "string",
+              "threshold": "number",
+              "unit": "string",
+              "value": "integer"
+            }
+          ],
+          "impact": "integer",
+          "kind": "string",
+          "severity": "string",
+          "summary": "string"
+        }
+      ],
+      "head": {"major faults": {"unit": "string", "value": "integer"}, "time": {"unit": "string", "value": "integer"}},
+      "windows": {"head": {"reasons": ["string"], "window": "string"}}
+    }
+  },
+  "capabilities": {
+    "checks": [],
+    "degraded": [],
+    "schema_version": 4
+  },
+  "clock_overhead_ns": "integer",
+  "clock_resolution_ns": "number",
+  "fingerprint": "string",
+  "host": ["string"],
+  "mode": "bench",
+  "schema_version": 6
+}

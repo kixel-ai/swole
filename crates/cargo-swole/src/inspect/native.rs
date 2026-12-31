@@ -24,6 +24,16 @@ use crate::profile::Function;
 use crate::sampling::Site;
 use crate::{Options, cargo, perf};
 
+#[cfg(test)]
+struct TestPath(std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestPath {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// The PMU of AMD's instruction-based sampling.
 const IBS: &str = "ibs_op";
 
@@ -787,6 +797,7 @@ mod tests {
 	#[test]
 	fn refuses_every_host_but_intels_and_ibs_ones() {
 		let dir = std::env::temp_dir().join(format!("swole-native-pmus-{}", std::process::id()));
+		let _dir_guard = TestPath(dir.clone());
 		std::fs::create_dir_all(dir.join("cpu")).unwrap();
 		supported(&dir, Some(INTEL)).unwrap();
 		// Arm's PMU, among others, opens `cycles:pp` as imprecise cycles, as an AMD one with no IBS
@@ -803,7 +814,6 @@ mod tests {
 		// A host with IBS op weighs each sample by its op's latency.
 		std::fs::create_dir_all(dir.join(IBS)).unwrap();
 		supported(&dir, Some("AuthenticAMD")).unwrap();
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

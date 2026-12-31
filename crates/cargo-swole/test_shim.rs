@@ -698,7 +698,7 @@ mod cache {
 		}
 
 		fn below(path: &[u8], root: &[u8]) -> bool {
-			path.starts_with(root) && path.get(root.len()).map_or(true, |byte| *byte == b'/')
+			path.starts_with(root) && path.get(root.len()).is_none_or(|byte| *byte == b'/')
 		}
 
 		fn emit(mut self, trace: c_int) {

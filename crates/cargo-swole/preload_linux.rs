@@ -119,6 +119,9 @@ fn create() -> Create {
 }
 
 #[unsafe(no_mangle)]
+/// # Safety
+///
+/// This forwards the C ABI arguments to glibc's `pthread_create` unchanged.
 pub unsafe extern "C" fn pthread_create(
 	thread: *mut u64,
 	attr: *const c_void,
@@ -141,7 +144,7 @@ type ThrdCreate = unsafe extern "C" fn(*mut u64, extern "C" fn(*mut c_void) -> c
 fn thrd_create_real() -> Option<ThrdCreate> {
 	static FOUND: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 	// Sentinel indicating lookup already ran and found no symbol.
-	let missing = 1usize as *mut c_void;
+	let missing = core::ptr::dangling_mut::<c_void>();
 	let mut found = FOUND.load(Relaxed);
 	if found.is_null() {
 		// SAFETY: the name is NUL-terminated, and RTLD_NEXT is a handle dlsym takes.
@@ -158,6 +161,9 @@ fn thrd_create_real() -> Option<ThrdCreate> {
 }
 
 #[unsafe(no_mangle)]
+/// # Safety
+///
+/// This forwards the C ABI arguments to glibc's `thrd_create` unchanged.
 pub unsafe extern "C" fn thrd_create(
 	thr: *mut u64,
 	func: extern "C" fn(*mut c_void) -> c_int,

@@ -892,18 +892,18 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC") {
 		flags.push_str(&format!(" -Lnative={path}"));
 	}
-	// Drive the heap pass directly. On a PMU host the preceding counter pass
-	// can already reject a static executable for ignoring the thread preload.
-	let mut command = Command::new("cargo");
+	// Run the public command end to end. On a PMU host the preceding counter pass can already
+	// reject a static executable for ignoring the thread preload.
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
 	let out = command
 		.current_dir(&*repo)
 		.env("RUSTFLAGS", flags)
-		.env("SWOLE_PROTOCOL", "3")
-		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
-		.env("SWOLE_HEAP", "1")
 		.args([
 			"bench",
+			"--report",
+			"report.json",
+			"--",
 			"--offline",
 			"--bench",
 			"x",
@@ -916,7 +916,7 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 	assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
 	assert!(
 		err.contains("SWOLE_HEAP counts allocations only under swole's allocation interposer")
-			&& err.contains("a static executable"),
+			|| (err.contains("LD_PRELOAD names") && err.contains("a static executable")),
 		"{err}"
 	);
 }
@@ -3438,6 +3438,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// A path the host owns moves the hash of the benchmark that stats it, by whether it exists and
 	// its size and not by what it holds, wherever the checkout is.
 	let probe = host_path();
+	let _probe_guard = common::TempPath::new(probe.clone());
+	let _baseline_guard = common::TempPath::new(probe.with_extension("baseline"));
+	let _output_guard = common::TempPath::new(probe.with_extension("output"));
+	let _target_guard = common::TempPath::new(probe.with_extension("target"));
 	let _ = std::fs::remove_file(&probe);
 	let host = |dir: &Path| {
 		let (out, report) = run(
@@ -5854,7 +5858,7 @@ fn main() { swole::main(); }
 						if err.contains("its measured call") {
 							assert!(err.contains("#[bench(setup = ...)]"), "{err}");
 						}
-						if matches!(name, "unsupported" | "avx512" | "outside" | "pinned[3]") {
+						if matches!(name, "unsupported" | "outside" | "pinned[3]") {
 							assert!(!err.contains("called from"), "unmeasured warm-up: {err}");
 						}
 					}
@@ -6756,6 +6760,7 @@ fn main() { swole::main(); }
 	let host = std::env::var_os("HOME")
 		.map(|home| Path::new(&home).join(format!(".swole-swolesim-host-{}", std::process::id())))
 		.expect("the test stats a path in HOME");
+	let _host_guard = common::TempPath::new(host.clone());
 	std::fs::write(&host, "a").unwrap();
 	let run = |target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))

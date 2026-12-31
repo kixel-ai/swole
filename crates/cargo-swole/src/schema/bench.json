@@ -4,24 +4,8 @@
   "base_host": ["string"],
   "benchmarks": {
     "added": {
-      "findings": [
-        {
-          "evidence": [
-            {
-              "direction": "string",
-              "measure": "string",
-              "threshold": "number",
-              "unit": "string",
-              "value": "integer"
-            }
-          ],
-          "impact": "integer",
-          "kind": "string",
-          "severity": "string",
-          "summary": "string"
-        }
-      ],
-      "head": {"major faults": {"unit": "string", "value": "integer"}, "time": {"unit": "string", "value": "integer"}},
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}, "user time": {"unit": "string", "value": "integer"}},
       "windows": {"head": {"reasons": ["string"], "window": "string"}}
     },
     "mixed": {
@@ -61,6 +45,27 @@
       "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "windows": {"base": {"reasons": ["string"], "window": "string"}, "head": {"reasons": ["string"], "window": "string"}}
+    },
+    "throughput": {
+      "base": {"time": {"unit": "string", "value": "integer"}},
+      "change": {
+        "lower": "number",
+        "reason": "string",
+        "unit": "string",
+        "upper": "number",
+        "value": "number",
+        "verdict": "string"
+      },
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}},
+      "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
+    },
+    "timer_changed": {
+      "base": {"time": {"unit": "string", "value": "integer"}},
+      "change": {"reason": "string", "verdict": "string"},
+      "findings": [],
+      "head": {"time": {"unit": "string", "value": "integer"}},
+      "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
     }
   },
   "capabilities": {

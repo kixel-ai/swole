@@ -2784,7 +2784,8 @@ mod tests {
 	#[test]
 	#[cfg(unix)]
 	fn remaps_the_workspace_by_each_path_it_goes_by() {
-		let dir = std::env::temp_dir().join(format!("swole-remap-{}", std::process::id()));
+		let scratch = Scratch::create().unwrap();
+		let dir = scratch.0.clone();
 		let real = dir.join("a real dir");
 		std::fs::create_dir_all(&real).unwrap();
 		let link = dir.join("link");
@@ -2801,7 +2802,6 @@ mod tests {
 		);
 		let fresh = dir.join("not-yet-created");
 		assert_eq!(remap_to(&fresh, REGISTRY).unwrap(), [registry(&fresh)]);
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -3978,7 +3978,8 @@ mod tests {
 
 	#[test]
 	fn tells_a_workspace_under_resolver_1() {
-		let dir = std::env::temp_dir().join(format!("swole-resolver-{}", std::process::id()));
+		let scratch = Scratch::create().unwrap();
+		let dir = scratch.0.clone();
 		let member = dir.join("a");
 		std::fs::create_dir_all(member.join("src")).unwrap();
 		std::fs::write(member.join("src/lib.rs"), "").unwrap();
@@ -4003,7 +4004,6 @@ mod tests {
 		assert!(legacy(None, "edition = \"2018\"\n"));
 		assert!(!legacy(None, edition));
 		assert!(legacy(None, "edition = \"2021\"\nresolver = \"1\"\n"));
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -4027,7 +4027,8 @@ mod tests {
 
 	#[test]
 	fn reads_each_members_features_and_required_features() {
-		let dir = std::env::temp_dir().join(format!("swole-features-{}", std::process::id()));
+		let scratch = Scratch::create().unwrap();
+		let dir = scratch.0.clone();
 		super::fixture(&dir);
 
 		let members = members(&dir, &[]).unwrap();

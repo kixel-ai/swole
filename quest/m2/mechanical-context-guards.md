@@ -4,7 +4,6 @@
 
 Convert recurring agent mistakes found in the 2026-12-31 `AGENTS.md` and cross-host transcript audit into mechanical fail-fast guards—conventional-commit merge-queue enforcement, dev-shell/toolchain validation, cross-arch Linux metadata/preload lints, and `SKILL.md` schema-version sync tests—and delete the temporary conventional-commit prose from `AGENTS.md` once the queue guard is live.
 
-Non-goals: duplicating macOS/AArch64 native `check.yml` preload jobs, JSON schema contract snapshots, or Windows CI coverage already owned by [ci-preload-lints-schema-contracts-and-test-gates](/quest/m2/ci-preload-lints-schema-contracts-and-test-gates.md), or adding C cross-compilers / cross-linkers for `swolesim` (`blake3`'s `c/blake3_neon.c`) or `cargo-swole`'s host-specific cdylib builds.
 
 ## Plan
 
@@ -22,7 +21,6 @@ Non-goals: duplicating macOS/AArch64 native `check.yml` preload jobs, JSON schem
 
 ## Related
 
-- [ci-preload-lints-schema-contracts-and-test-gates](/quest/m2/ci-preload-lints-schema-contracts-and-test-gates.md) - tightens `_lint-preloads` flags and runs native macOS/AArch64 preload lints in `check.yml`
 - [kixel-ai/quest#3031](https://github.com/kixel-ai/quest/issues/3031) - upstream early conventional-commit PR title check in `quest start` / `quest pr land`
 
 ## Hosts

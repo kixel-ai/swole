@@ -12,6 +12,9 @@
 //! passes six fixed ones. macOS's test_interpose.rs shares the clock and stream in pinned.rs.
 
 #![no_std]
+#![allow(clippy::missing_safety_doc, reason = "These exported C ABI shims mirror libc declarations and cannot express Rust safety contracts to C callers.")]
+#![allow(clippy::too_many_arguments, reason = "The syscall ABI has six fixed argument slots and the shim must preserve that C ABI.")]
+#![allow(clippy::manual_contains, reason = "The byte-slice scan is part of the async-signal-safe preload path.")]
 
 use core::ffi::{c_long, c_uint};
 

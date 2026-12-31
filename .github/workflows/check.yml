@@ -56,7 +56,7 @@ jobs:
             target/debug
             target/release
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: nix develop .#ci --command just test-doc
+      - run: nix develop .#ci --command just _lint-preloads test-doc
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -91,6 +91,7 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
       - run: rustup toolchain install
       - run: cargo test --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' --tests --benches --examples
+      - run: cargo test --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' --doc
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

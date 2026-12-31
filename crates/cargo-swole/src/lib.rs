@@ -2525,6 +2525,23 @@ fn script(path: &Path, text: &str) {
 mod tests {
 	use super::*;
 
+	#[cfg(unix)]
+	struct TestDir(PathBuf);
+
+	#[cfg(unix)]
+	impl TestDir {
+		fn new(path: PathBuf) -> Self {
+			Self(path)
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for TestDir {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
 	#[test]
 	fn version_flags_are_commands() {
 		let run = |args: &[&str]| cli(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
@@ -2661,6 +2678,7 @@ mod tests {
 	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
+		let _root_guard = TestDir::new(root.clone());
 		let short = root.join("a");
 		let long = root.join("a/much/longer/checkout/target/release/deps");
 		std::fs::create_dir_all(&long).unwrap();
@@ -2707,7 +2725,6 @@ mod tests {
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
 		assert!(Launch::new(&missing, &BTreeMap::new()).is_err());
-		std::fs::remove_dir_all(&root).unwrap();
 	}
 
 	/// Each loader search entry under a directory the build owns becomes a link of one length to
@@ -2716,6 +2733,7 @@ mod tests {
 	#[cfg(unix)]
 	fn links_the_build_s_library_directories_at_one_length() {
 		let root = std::env::temp_dir().join(format!("swole-launch-libraries-{}", std::process::id()));
+		let _root_guard = TestDir::new(root.clone());
 		let mut paths = Vec::new();
 		let mut series = Vec::new();
 		for target in ["t", "a/much/longer/target/directory"] {
@@ -2779,7 +2797,6 @@ mod tests {
 		assert_eq!(series[0], series[2]);
 		assert_eq!(series[1], series[3]);
 		assert_ne!(series[0].1, series[1].1);
-		std::fs::remove_dir_all(&root).unwrap();
 	}
 
 	/// Copies made and run while other threads make and run theirs, as parallel `sim` jobs do:
@@ -2791,6 +2808,7 @@ mod tests {
 		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
 		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
 		let dir = Path::new("/dev/shm").join(format!("swole-launch-copy-{}", std::process::id()));
+		let _dir_guard = TestDir::new(dir.clone());
 		std::fs::create_dir_all(&dir).unwrap();
 		let shm = dir.join("true");
 		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
@@ -2812,7 +2830,6 @@ mod tests {
 				});
 			}
 		});
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -2846,12 +2863,12 @@ mod tests {
 		};
 		assert_eq!(err, "--benchmarks - may be given only once");
 		let empty = std::env::temp_dir().join(format!("swole-empty-benchmarks-{}", std::process::id()));
+		let _empty_guard = ScratchFile::new(&empty);
 		std::fs::write(&empty, "\n  \t\n").unwrap();
 		let err = match Options::parse(&args(&["--benchmarks", empty.to_str().unwrap()]), Mode::Sim) {
 			Err(err) => err,
 			Ok(_) => panic!("empty benchmark file was accepted"),
 		};
-		std::fs::remove_file(empty).unwrap();
 		assert!(err.contains("--benchmarks") && err.contains("is empty"), "{err}");
 		assert!(sim(&["--frobnicate"]).is_err());
 		assert!(sim(&["--allow-missing"]).is_err());

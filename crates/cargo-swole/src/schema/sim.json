@@ -1,5 +1,7 @@
 {
   "base": "string",
+  "base_fingerprint": "string",
+  "base_host": ["string"],
   "benchmarks": {
     "a": {
       "alloc_sites": {
