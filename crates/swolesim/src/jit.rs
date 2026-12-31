@@ -115,6 +115,8 @@ pub struct BlockInfo {
 	pub writes: u32,
 	pub conds: u32,
 	pub indirects: u32,
+	/// SPIKE: each instruction as the reference core schedules it.
+	pub ops: Vec<super::core::Op>,
 	/// Its events after the BLOCK one, which is `first_event`.
 	pub events: u32,
 	pub first_event: u32,
@@ -956,7 +958,13 @@ impl Jit {
 				_ => Flow::Other,
 			}
 		};
+		let mut ops = Vec::with_capacity(instrs.len());
+		for (k, i) in instrs.iter().enumerate() {
+			let previous = k.checked_sub(1).map(|k| &instrs[k]);
+			ops.push(super::core::describe(i, self.info.info(i), previous));
+		}
 		self.infos.push(BlockInfo {
+			ops,
 			addr: rip,
 			instrs: instrs.len() as u32,
 			reps: 0,

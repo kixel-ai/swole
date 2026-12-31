@@ -686,7 +686,7 @@ impl Dbt {
 			let info = &self.jit.infos[b];
 			let runs = self.sim.runs[b];
 			let function = self.sim.places[b].function;
-			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 13] {
+			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 14] {
 				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1.0
 			}
 			for k in 0..info.pcs.len() {

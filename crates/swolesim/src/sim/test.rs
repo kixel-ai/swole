@@ -17,6 +17,7 @@ fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 		},
 	];
 	let infos = vec![BlockInfo {
+		ops: Vec::new(),
 		addr: 0x1000,
 		instrs: 1,
 		reps,
@@ -271,6 +272,7 @@ fn run(blocks: &[Block], order: &[usize]) -> Sim {
 		.iter()
 		.enumerate()
 		.map(|(b, block)| BlockInfo {
+			ops: Vec::new(),
 			addr: 0x1000 * b as u64,
 			instrs: 1,
 			reps: 0,

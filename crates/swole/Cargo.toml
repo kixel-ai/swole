@@ -40,6 +40,11 @@ name = "hardware"
 harness = false
 name = "shapes"
 
+# SPIKE: kernels with one known bottleneck each, for the cycle model.
+[[bench]]
+harness = false
+name = "cycles"
+
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.

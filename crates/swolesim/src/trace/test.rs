@@ -11,6 +11,7 @@ fn block(kinds: &[Kind]) -> (Vec<Event>, Vec<BlockInfo>) {
 		})
 		.collect();
 	let info = BlockInfo {
+		ops: Vec::new(),
 		addr: 0x1000,
 		instrs: 1,
 		reps: 0,

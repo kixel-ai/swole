@@ -17,7 +17,7 @@ const MISPREDICT: u64 = 20;
 pub const CYCLES: &str = "Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)";
 
 /// Every event SwoleSim counts, by Callgrind's name, and the measure each reports as.
-pub const EVENTS: [(&str, &str); 13] = [
+pub const EVENTS: [(&str, &str); 14] = [
 	("Ir", "instructions"),
 	("Dr", "data reads"),
 	("Dw", "data writes"),
@@ -31,6 +31,7 @@ pub const EVENTS: [(&str, &str); 13] = [
 	("Bcm", "conditional mispredicts"),
 	("Bi", "indirect branches"),
 	("Bim", "indirect mispredicts"),
+	("Cy", "microarch cycles"),
 ];
 
 /// The measure estimated cycles report as.
@@ -163,7 +164,7 @@ mod tests {
 
 	#[test]
 	fn estimates_cycles_and_reports_every_event() {
-		let costs = Costs([1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+		let costs = Costs([1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 		assert_eq!(
 			costs.cycles(),
 			1000 + 10 * (4 + 5 + 6) + 100 * (7 + 8 + 9) + 20 * (11 + 13)

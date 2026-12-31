@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::core::Core;
 use super::jit::{BlockInfo, Flow};
 use super::symbols::Place;
 use super::trace::{self, Event, Record, Rw};
@@ -62,7 +63,7 @@ pub const L1: (u32, u32) = (32 << 10, 8);
 pub const LL: (u32, u32) = (8 << 20, 16);
 
 #[derive(Clone, Copy, Default)]
-pub struct Costs(pub [u64; 13]);
+pub struct Costs(pub [u64; 14]);
 
 pub const IR: usize = 0;
 pub const DR: usize = 1;
@@ -77,10 +78,12 @@ pub const BC: usize = 9;
 pub const BCM: usize = 10;
 pub const BI: usize = 11;
 pub const BIM: usize = 12;
+/// SPIKE: the reference core's cycles.
+pub const CY: usize = 13;
 
 impl Costs {
 	pub fn add(&mut self, o: &Costs) {
-		for i in 0..13 {
+		for i in 0..14 {
 			self.0[i] += o.0[i];
 		}
 	}
@@ -163,6 +166,7 @@ pub struct Sim {
 	history: u64,
 	btb: Vec<u64>,
 	pub events: u64,
+	core: Core,
 	/// Each instrumented block's function, which the dispatcher names as it translates it.
 	pub places: Vec<Place>,
 	pub shadow: Shadow,
@@ -193,6 +197,7 @@ impl Sim {
 			history: 0,
 			btb: vec![0; 512],
 			events: 0,
+			core: Core::new(),
 			places: Vec::new(),
 			shadow: Shadow::default(),
 			calls: HashMap::default(),
@@ -260,7 +265,7 @@ impl Sim {
 				.entry(u64::from(caller) << 32 | u64::from(frame.callee))
 				.or_default();
 			call.count += 1;
-			for i in 0..13 {
+			for i in 0..14 {
 				call.costs.0[i] += self.shadow.total.0[i] - frame.enter.0[i];
 			}
 		}
@@ -314,21 +319,21 @@ impl Sim {
 
 	/// Simulates one access of `size` (at least 1) bytes at `addr`.
 	#[inline(always)]
-	fn data(&mut self, block: usize, event: u32, addr: u64, size: u64, rw: Rw) {
+	fn data(&mut self, block: usize, event: u32, addr: u64, size: u64, rw: Rw) -> u8 {
 		let (first, last) = (addr >> 6, (addr + size - 1) >> 6);
 		if first == last {
 			if self.d1.miss(first) {
-				self.data_slow(block, event, first, None, rw);
+				return self.data_slow(block, event, first, None, rw);
 			}
-			return;
+			return 0;
 		}
-		self.data_slow(block, event, first, Some(last), rw);
+		self.data_slow(block, event, first, Some(last), rw)
 	}
 
 	/// The misses of an access: of `first` alone, which already missed D1, or of every line
 	/// through `last`.
 	#[inline(never)]
-	fn data_slow(&mut self, block: usize, event: u32, first: u64, last: Option<u64>, rw: Rw) {
+	fn data_slow(&mut self, block: usize, event: u32, first: u64, last: Option<u64>, rw: Rw) -> u8 {
 		let (mut l1, mut ll) = (false, false);
 		if last.is_none() {
 			l1 = true;
@@ -341,7 +346,7 @@ impl Sim {
 			}
 		}
 		if !l1 {
-			return;
+			return 0;
 		}
 		let (l1_at, ll_at) = match rw {
 			Rw::Write => (D1MW, DLMW),
@@ -349,6 +354,7 @@ impl Sim {
 		};
 		self.count(block, event, l1_at, 1);
 		self.count(block, event, ll_at, ll as u64);
+		1 + ll as u8
 	}
 
 	/// Adds `n` to one count of `block` beyond its static description, and to the running total.
@@ -366,16 +372,27 @@ impl Sim {
 			self.runs.resize(infos.len(), 0);
 		}
 		self.events += trace.len() as u64;
-		trace::walk(trace, events, infos, &mut Walk { sim: self, infos, b: 0 });
+		let mut walk = Walk {
+			sim: self,
+			infos,
+			events,
+			b: 0,
+			open: false,
+		};
+		trace::walk(trace, events, infos, &mut walk);
+		walk.schedule();
 	}
 
 	/// One iteration per instruction, and one for a REP that runs none; each accesses its
 	/// operands in order, as the hardware's loop would.
 	#[inline(never)]
-	fn record(&mut self, b: usize, event: u32, record: Record) {
+	fn record(&mut self, b: usize, event: u32, instr: u16, record: Record) {
 		let at = |rw| if rw == Rw::Write { DW } else { DR };
 		match record {
-			Record::Access(a) => self.data(b, event, a.addr, a.size, a.rw),
+			Record::Access(a) => {
+				let miss = self.data(b, event, a.addr, a.size, a.rw);
+				self.core.access(instr, a.addr, a.rw, miss);
+			}
 			Record::NoAccess => {}
 			Record::Rep {
 				count,
@@ -388,23 +405,34 @@ impl Sim {
 				if let Some(second) = second {
 					self.count(b, event, at(second.rw), count);
 				}
+				let mut misses = [0; 3];
 				for k in 0..count {
-					self.data(b, event, first.element(k), size, first.rw);
+					misses[self.data(b, event, first.element(k), size, first.rw) as usize] += 1;
 					if let Some(second) = second {
-						self.data(b, event, second.element(k), size, second.rw);
+						misses[self.data(b, event, second.element(k), size, second.rw) as usize] += 1;
 					}
 				}
+				// Only a scan or compare writes nothing.
+				let scan = first.rw == Rw::Read && second.is_none_or(|second| second.rw == Rw::Read);
+				self.core
+					.rep(instr, scan, count, count * size, misses[1] + misses[2], misses[2]);
 			}
 			Record::Gather { size, addrs, active, rw } => {
 				self.count(b, event, at(rw), active as u64);
 				for &addr in &addrs[..active] {
-					self.data(b, event, addr, size, rw);
+					let miss = self.data(b, event, addr, size, rw);
+					self.core.access(instr, addr, rw, miss);
 				}
 			}
 			Record::Masked { base, size, mask, rw } => {
 				self.count(b, event, at(rw), mask.count_ones().into());
+				// One access, however many lanes it enables.
+				let mut miss = 0;
 				for lane in trace::lanes(mask) {
-					self.data(b, event, base.wrapping_add(lane * size), size, rw);
+					miss = miss.max(self.data(b, event, base.wrapping_add(lane * size), size, rw));
+				}
+				if mask != 0 {
+					self.core.access(instr, base, rw, miss);
 				}
 			}
 		}
@@ -438,6 +466,7 @@ impl Sim {
 		self.cond = fresh.cond;
 		self.history = fresh.history;
 		self.btb = fresh.btb;
+		self.core = fresh.core;
 	}
 
 	/// Zeroes every count, keeping the call stack, whose open calls count from here, and the
@@ -457,12 +486,28 @@ impl Sim {
 struct Walk<'a> {
 	sim: &'a mut Sim,
 	infos: &'a [BlockInfo],
+	events: &'a [Event],
 	b: usize,
+	/// A block replayed that the core has not scheduled.
+	open: bool,
+}
+
+impl Walk<'_> {
+	#[inline(always)]
+	fn schedule(&mut self) {
+		if std::mem::take(&mut self.open) {
+			let cycles = self.sim.core.block(&self.infos[self.b].ops);
+			self.sim.costs[self.b].0[CY] += cycles;
+			self.sim.shadow.total.0[CY] += cycles;
+		}
+	}
 }
 
 impl trace::Visit for Walk<'_> {
 	#[inline(always)]
 	fn block(&mut self, block: u32) {
+		self.schedule();
+		self.open = true;
 		let (sim, b) = (&mut *self.sim, block as usize);
 		let info = &self.infos[b];
 		self.b = b;
@@ -478,6 +523,7 @@ impl trace::Visit for Walk<'_> {
 		for (n, &(_, line)) in info.lines.iter().enumerate() {
 			if sim.i1.miss(line) {
 				let ll = sim.ll.miss(line) as u64;
+				sim.core.fetch(ll != 0);
 				for c in [&mut sim.costs[b].0, &mut sim.shadow.total.0] {
 					c[I1MR] += 1;
 					c[ILMR] += ll;
@@ -493,7 +539,10 @@ impl trace::Visit for Walk<'_> {
 
 	#[inline(always)]
 	fn access(&mut self, event: u32, a: trace::Access) {
-		self.sim.data(self.b, event, a.addr, a.size, a.rw);
+		let miss = self.sim.data(self.b, event, a.addr, a.size, a.rw);
+		self.sim
+			.core
+			.access(self.events[event as usize].instr, a.addr, a.rw, miss);
 	}
 
 	#[inline(always)]
@@ -508,7 +557,11 @@ impl trace::Visit for Walk<'_> {
 			counter.saturating_sub(1)
 		};
 		sim.history = ((sim.history << 1) | taken as u64) & 0xfff;
+		if taken {
+			sim.core.taken();
+		}
 		if predicted != taken {
+			sim.core.mispredicted();
 			sim.mispredict(self.b, event, BCM);
 		}
 	}
@@ -520,6 +573,7 @@ impl trace::Visit for Walk<'_> {
 		let missed = *slot != target;
 		*slot = target;
 		if missed {
+			sim.core.mispredicted();
 			sim.mispredict(self.b, event, BIM);
 		}
 	}
@@ -530,7 +584,8 @@ impl trace::Visit for Walk<'_> {
 	}
 
 	fn record(&mut self, event: u32, record: Record) {
-		self.sim.record(self.b, event, record);
+		let instr = self.events[event as usize].instr;
+		self.sim.record(self.b, event, instr, record);
 	}
 }
 
