@@ -129,7 +129,11 @@ impl BuildConfig {
 		}
 		let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
 		for triple in &launched {
-			let runner = cargo::runner(dir, &self.cargo, &env, triple, rustc)
+			let flags = probed
+				.iter()
+				.find(|target| target.target == *triple)
+				.map_or(&[][..], |target| target.flags.as_slice());
+			let runner = cargo::runner(dir, &self.cargo, &env, triple, flags, rustc)
 				.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?;
 			runners.insert(triple.to_owned(), runner);
 		}

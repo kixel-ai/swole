@@ -130,7 +130,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		tree,
 	} = repo;
 	let mut both = options.clone();
-	both.cargo = rebase(&options.cargo, &real, &tree)?;
+	both.cargo = rebase(&options.cargo, &real, &tree, &prefix)?;
 	// Parsed before either side counts, so a selector compare cannot resolve fails first.
 	let args = parse(&both.cargo)?;
 	let dir = tree.join(&prefix);
@@ -275,8 +275,8 @@ impl Checkout {
 		Ok(Self {
 			base: base.to_owned(),
 			sha,
-			dir: tree.join(prefix),
-			options: base_options(options, &real, &tree)?,
+			dir: tree.join(&prefix),
+			options: base_options(options, &real, &tree, &prefix)?,
 			_lock: lock,
 		})
 	}
@@ -296,11 +296,11 @@ impl Checkout {
 
 /// Move the manifest into the base and keep its executables separate even when a Cargo
 /// config, CARGO_TARGET_DIR or --target-dir would put both builds at the same path.
-fn base_options(options: &Options, top: &Path, tree: &Path) -> Result<Options, String> {
+fn base_options(options: &Options, top: &Path, tree: &Path, prefix: &str) -> Result<Options, String> {
 	let mut moved = options.clone();
 	let target = tree.join("target");
 	let target = target.to_str().ok_or("the base's target path is not UTF-8")?;
-	moved.cargo = retarget(&rebase(&options.cargo, top, tree)?, target);
+	moved.cargo = retarget(&rebase(&options.cargo, top, tree, prefix)?, target);
 	Ok(moved)
 }
 
@@ -319,7 +319,7 @@ impl Sides {
 		std::fs::read_dir(dir).map_err(|e| format!("cannot read --base-dir {folder}: {e}"))?;
 		let dir = canonical(dir)?;
 		let top = canonical(Path::new("."))?;
-		let moved = base_options(options, &top, &dir)?;
+		let moved = base_options(options, &top, &dir, "")?;
 		// Cargo could walk up from an empty folder and silently build the head twice.
 		let manifest = dir.join(crate::cargo::manifest_path(&moved.cargo)?.unwrap_or("Cargo.toml"));
 		let path = manifest
@@ -1010,6 +1010,7 @@ fn tree(top: &Path, index: &Path) -> Result<String, String> {
 	}
 	let staged = |args: &[&str]| -> Result<String, String> {
 		let out = Command::new("git")
+			.args(["-c", "core.splitIndex=false"])
 			.args(args)
 			.current_dir(top)
 			.env("GIT_INDEX_FILE", index)
@@ -1214,7 +1215,7 @@ fn disposable(path: &Path, stale: bool) -> std::io::Result<bool> {
 /// `args` for compare's worktree: an absolute `--manifest-path` in the repository at `top`
 /// moves to the same file under `tree`, and one outside it, which would count the same
 /// workspace twice, is refused.
-fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, String> {
+fn rebase(args: &[String], top: &Path, tree: &Path, prefix: &str) -> Result<Vec<String>, String> {
 	crate::cargo::manifest_path(args)?;
 	let mut out = Vec::with_capacity(args.len());
 	let mut args = args.iter();
@@ -1253,24 +1254,48 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 				.ancestors()
 				.find(|dir| dir.exists())
 				.ok_or_else(|| format!("cannot locate --manifest-path {}", path.display()))?;
-			let canonical = canonical(existing)?.join(
-				path.strip_prefix(existing)
-					.expect("an ancestor prefixes its descendant"),
+			let canonical = normalize(
+				&canonical(existing)?.join(
+					path.strip_prefix(existing)
+						.expect("an ancestor prefixes its descendant"),
+				),
 			);
 			let path = path.display();
 			let relative = canonical.strip_prefix(top).map_err(|_| {
-				format!("--manifest-path {path} is outside the repository, so compare would count it twice")
+				format!(
+					"--manifest-path {path} is outside the repository (outside --base-dir), so compare would count it twice"
+				)
 			})?;
 			tree.join(relative)
 				.to_str()
 				.ok_or("the base's worktree path is not UTF-8")?
 				.to_owned()
 		} else {
+			let resolved = normalize(&top.join(prefix).join(manifest));
+			if !resolved.starts_with(top) {
+				return Err(format!(
+					"--manifest-path {path} is outside the repository (outside --base-dir), so compare would count it twice"
+				));
+			}
 			path.to_owned()
 		};
 		out.push(format!("{flag}{rebased}"));
 	}
 	Ok(out)
+}
+
+fn normalize(path: &Path) -> PathBuf {
+	let mut out = PathBuf::new();
+	for component in path.components() {
+		match component {
+			std::path::Component::CurDir => {}
+			std::path::Component::ParentDir => {
+				out.pop();
+			}
+			component => out.push(component.as_os_str()),
+		}
+	}
+	out
 }
 
 /// Checks `sha` out at `tree`, a detached worktree of the repository at `top` kept between
@@ -1286,13 +1311,21 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 		std::fs::remove_dir_all(tree).map_err(|e| format!("cannot remove {}: {e}", tree.display()))?;
 	}
 	if tree.join(".git").exists() {
+		// A killed Git process can leave the registration locked even though the worktree lock
+		// is available. The repository lock is held by the caller, so removing this stale lock is safe.
+		if let Ok(gitdir) = git(tree, &["rev-parse", "--git-dir"]) {
+			let gitdir = PathBuf::from(gitdir);
+			let gitdir = if gitdir.is_absolute() {
+				gitdir
+			} else {
+				tree.join(gitdir)
+			};
+			remove_git_locks(&gitdir);
+		}
 		git(tree, &["checkout", "--quiet", "--detach", "--force", sha])?;
 		// A lockfile the commit does not track is one an earlier side's build resolved, which
 		// would pin this side's dependencies to that side's.
-		git(
-			tree,
-			&["clean", "--quiet", "--force", "-x", "--", ":(glob)**/Cargo.lock"],
-		)?;
+		git(tree, &clean_args(tree).iter().map(String::as_str).collect::<Vec<_>>())?;
 	} else {
 		// Forget a worktree whose directory a cache cleanup removed, so it can be added again.
 		git(top, &["worktree", "prune"])?;
@@ -1304,9 +1337,62 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 		git(tree, &["sparse-checkout", "disable"])?;
 	}
 	if tree.join(".gitmodules").exists() {
-		git(tree, &["submodule", "update", "--quiet", "--init", "--recursive"])?;
+		git(
+			tree,
+			&["submodule", "update", "--quiet", "--init", "--recursive", "--force"],
+		)?;
+		git(
+			tree,
+			&[
+				"submodule",
+				"foreach",
+				"--recursive",
+				"git",
+				"clean",
+				"--quiet",
+				"--force",
+				"--force",
+				"-d",
+				"-x",
+				"-e",
+				"target/",
+			],
+		)?;
 	}
 	Ok(())
+}
+
+fn remove_git_locks(dir: &Path) {
+	let Ok(entries) = fs::read_dir(dir) else { return };
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if path.is_dir() {
+			remove_git_locks(&path);
+		} else if path
+			.file_name()
+			.is_some_and(|name| name == "index.lock" || name == "HEAD.lock")
+		{
+			let _ = fs::remove_file(path);
+		}
+	}
+}
+
+fn clean_args(tree: &Path) -> Vec<String> {
+	let mut args = ["clean", "--quiet", "--force", "--force", "-d", "-x", "-e", "target/"]
+		.into_iter()
+		.map(str::to_owned)
+		.collect::<Vec<_>>();
+	if let Some(path) = [".cargo/config", ".cargo/config.toml"]
+		.into_iter()
+		.map(|name| tree.join(name))
+		.find(|path| path.is_file())
+		.and_then(|path| fs::read_to_string(path).ok())
+		.and_then(|text| text.parse::<toml::Table>().ok())
+		.and_then(|table| table.get("build")?.get("target-dir")?.as_str().map(str::to_owned))
+	{
+		args.extend(["-e".to_owned(), format!("{path}/")]);
+	}
+	args
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
@@ -1494,7 +1580,10 @@ mod tests {
 			// What a build leaves stays for the next side of the same clone.
 			std::fs::write(tree.join("built"), text).unwrap();
 			checkout(&top, &tree, &sha).unwrap();
-			assert_eq!(std::fs::read_to_string(tree.join("built")).unwrap(), text);
+			assert!(
+				!tree.join("built").exists(),
+				"untracked files outside target are cleaned"
+			);
 		}
 	}
 
@@ -1516,6 +1605,7 @@ mod tests {
 			]),
 			&top,
 			tree,
+			"",
 		)
 		.unwrap();
 		assert_eq!(
@@ -1531,23 +1621,23 @@ mod tests {
 		);
 		let equals = format!("--manifest-path={manifest}");
 		assert_eq!(
-			rebase(&args(&[&equals]), &top, tree).unwrap(),
+			rebase(&args(&[&equals]), &top, tree, "").unwrap(),
 			args(&[&format!("--manifest-path={}", tree.join("Cargo.toml").display())])
 		);
 		assert_eq!(
-			rebase(&args(&["--manifest-path", "Cargo.toml"]), &top, tree).unwrap(),
+			rebase(&args(&["--manifest-path", "Cargo.toml"]), &top, tree, "").unwrap(),
 			args(&["--manifest-path", "Cargo.toml"])
 		);
 		// A manifest only the base has, gone from the working tree.
 		let gone = top.join("gone/Cargo.toml");
 		assert_eq!(
-			rebase(&args(&["--manifest-path", gone.to_str().unwrap()]), &top, tree).unwrap(),
+			rebase(&args(&["--manifest-path", gone.to_str().unwrap()]), &top, tree, "").unwrap(),
 			args(&[
 				"--manifest-path",
 				tree.join("gone").join("Cargo.toml").to_str().unwrap()
 			])
 		);
-		let err = rebase(&args(&["--manifest-path", manifest]), &top.join("src"), tree).unwrap_err();
+		let err = rebase(&args(&["--manifest-path", manifest]), &top.join("src"), tree, "").unwrap_err();
 		assert!(err.contains("outside the repository"), "{err}");
 	}
 

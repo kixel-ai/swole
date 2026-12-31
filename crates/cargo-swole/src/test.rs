@@ -2222,7 +2222,15 @@ mod tests {
 			"runner".to_owned(),
 		)]);
 		assert_eq!(
-			cargo::runner(Path::new("."), &[], &env, "thumbv8m.main-none-eabi", Path::new("rustc"),).unwrap(),
+			cargo::runner(
+				Path::new("."),
+				&[],
+				&env,
+				"thumbv8m.main-none-eabi",
+				&[],
+				Path::new("rustc"),
+			)
+			.unwrap(),
 			[OsString::from("runner")]
 		);
 	}

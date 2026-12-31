@@ -102,17 +102,31 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 		"env": env,
 		"target": target,
 	});
-	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
+	static NEXT_CAPTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 	use std::io::Write;
-	let mut options = std::fs::OpenOptions::new();
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	options
-		.write(true)
-		.create_new(true)
-		.open(&path)
-		.and_then(|mut file| file.write_all(launch.to_string().as_bytes()))
-		.map_err(|e| format!("cannot write {}: {e}", path.display()))
+	for _ in 0..64 {
+		let path = Path::new(&out).join(format!(
+			"{}-{}.json",
+			std::process::id(),
+			NEXT_CAPTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+		));
+		let mut options = std::fs::OpenOptions::new();
+		#[cfg(unix)]
+		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+		match options.write(true).create_new(true).open(&path) {
+			Ok(mut file) => {
+				return file
+					.write_all(launch.to_string().as_bytes())
+					.map_err(|e| format!("cannot write {}: {e}", path.display()));
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+			Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+		}
+	}
+	Err(format!(
+		"cannot write a unique capture in {}",
+		Path::new(&out).display()
+	))
 }
 
 /// A private directory, for the capturing runner's launches or a probe's crate, removed when
@@ -458,55 +472,54 @@ pub(crate) fn add_rustflags(
 	}
 	let config = config(dir, args, env)?;
 	let sources = || config.files.iter().chain(&config.cli);
-	let target = env
+	let configured = env
 		.keys()
 		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
-		|| sources().any(|source| sets_per(&source.table, "target", "rustflags"));
-	// The variable overrides every file's `build.rustflags`.
-	let build = match env.get("CARGO_BUILD_RUSTFLAGS") {
-		Some(_) => Some("the environment's CARGO_BUILD_RUSTFLAGS".to_owned()),
-		None => sources()
-			.filter(|source| {
-				source
-					.table
-					.get("build")
-					.is_some_and(|build| build.get("rustflags").is_some())
-			})
-			.map(|source| source.name.clone())
-			.next_back(),
-	};
-	if let Some(build) = &build {
-		if target {
-			return Err(format!(
-				"{build} sets build.rustflags and Cargo's configuration also sets a target's, so swole cannot tell which \
-				 a target builds with to add its path remap to: set one, or pass --no-cache"
-			));
-		}
-		if let Some(existing) = env.get("CARGO_BUILD_RUSTFLAGS") {
-			return set(split(existing, ' '));
-		}
-		if let Some(source) = sources().find(|source| {
+		|| sources().any(|source| sets_per(&source.table, "target", "rustflags"))
+		|| sources().any(|source| {
 			source
 				.table
 				.get("build")
-				.and_then(|build| build.get("rustflags"))
-				.is_some_and(toml::Value::is_str)
-		}) {
-			return Err(format!(
-				"{} sets build.rustflags as a string, which Cargo merges with no list such as swole's path remap: \
-				 write it as an array, or pass --no-cache",
-				source.name
-			));
+				.is_some_and(|build| build.get("rustflags").is_some())
+		});
+	if !configured && let Some(existing) = env.get("CARGO_BUILD_RUSTFLAGS") {
+		return set(split(existing, ' '));
+	}
+	if configured {
+		// Cargo is the oracle for merged config values, including string forms and cfg(all()).
+		// Capture its resulting flags before taking ownership with CARGO_ENCODED_RUSTFLAGS.
+		let probed = probe(dir, args, env)?;
+		if probed.windows(2).any(|pair| pair[0].flags != pair[1].flags) {
+			let arrays_only = sources().all(|source| {
+				source
+					.table
+					.get("target")
+					.and_then(toml::Value::as_table)
+					.into_iter()
+					.flatten()
+					.filter_map(|(_, value)| value.get("rustflags"))
+					.all(toml::Value::is_array)
+			});
+			let has_build_flags = env.contains_key("CARGO_BUILD_RUSTFLAGS")
+				|| sources().any(|source| {
+					source
+						.table
+						.get("build")
+						.is_some_and(|build| build.get("rustflags").is_some())
+				});
+			if arrays_only && !has_build_flags {
+				let list = toml::Value::Array(flags.iter().map(|flag| toml::Value::from(flag.as_str())).collect());
+				cargo
+					.arg("--config")
+					.arg(format!("target.'cfg(all())'.rustflags={list}"));
+				return Ok(None);
+			}
 		}
+		let existing = one_set(&probed)?;
+		return set(existing);
 	}
 	let list = toml::Value::Array(flags.iter().map(|flag| toml::Value::from(flag.as_str())).collect());
-	// Every target key that matches joins this one, where one would shadow `build.rustflags`.
-	let key = if target {
-		"target.'cfg(all())'.rustflags"
-	} else {
-		"build.rustflags"
-	};
-	cargo.arg("--config").arg(format!("{key}={list}"));
+	cargo.arg("--config").arg(format!("build.rustflags={list}"));
 	Ok(None)
 }
 
@@ -515,7 +528,7 @@ pub(crate) fn add_rustflags(
 pub(crate) struct Probed {
 	pub(crate) target: String,
 	/// `CARGO_ENCODED_RUSTFLAGS`: the rustflags Cargo gives rustc for the target.
-	flags: Vec<String>,
+	pub(crate) flags: Vec<String>,
 	/// `CARGO_CFG_TARGET_FEATURE`: the target features rustc enables for them.
 	features: Vec<String>,
 	/// `RUSTC`: the compiler Cargo builds with.
@@ -648,6 +661,7 @@ pub(crate) fn runner(
 	args: &[String],
 	env: &BTreeMap<String, String>,
 	triple: &str,
+	flags: &[String],
 	rustc: &Path,
 ) -> Result<Vec<OsString>, String> {
 	let key = runner_variable(triple);
@@ -655,9 +669,9 @@ pub(crate) fn runner(
 		return Ok(parse_runner(value, dir));
 	}
 	let config = config(dir, args, env)?;
-	let matching = matching_runners(&config, triple, &[], rustc, dir)?;
+	let matching = matching_runners(&config, triple, flags, rustc, dir)?;
 	let (cfgs, exact): (Vec<_>, Vec<_>) = matching.iter().partition(|one| one.is_cfg());
-	if cfgs.len() > 1 {
+	if exact.is_empty() && cfgs.len() > 1 {
 		return Err("several matching target cfg runners".to_owned());
 	}
 	let value = exact.last().or(cfgs.last()).map(|one| {
@@ -698,7 +712,7 @@ fn parse_runner(value: &str, base: &Path) -> Vec<OsString> {
 }
 
 fn resolve_runner(value: &str, base: &Path) -> OsString {
-	if value.contains(std::path::MAIN_SEPARATOR) {
+	if value.chars().any(std::path::is_separator) {
 		base.join(value).into_os_string()
 	} else {
 		OsString::from(value)
@@ -751,7 +765,17 @@ fn matching_runners<'a>(
 			matching.push(ConfiguredRunner { source, name, value });
 		}
 	}
-	Ok(matching)
+	let mut unique = Vec::with_capacity(matching.len());
+	for item in matching {
+		if let Some(index) = unique
+			.iter()
+			.position(|previous: &ConfiguredRunner<'_>| previous.name == item.name)
+		{
+			unique.remove(index);
+		}
+		unique.push(item);
+	}
+	Ok(unique)
 }
 
 fn rustc_cfg(rustc: &Path, triple: &str, rustflags: &[String], dir: &Path) -> Result<BTreeSet<String>, String> {
@@ -869,6 +893,7 @@ fn probe_with_env(
 		.current_dir(dir)
 		.env_clear()
 		.envs(env)
+		.env("PATH", std::env::var_os("PATH").unwrap_or_default())
 		.env("SWOLE_PROBE", &nonce)
 		.env("SWOLE_PROBE_ENV", names.join("\n"))
 		.stdin(Stdio::null())
@@ -2954,28 +2979,31 @@ mod tests {
 			added(&[]).unwrap(),
 			(vec!["--config".to_owned(), format!("build.rustflags={remap}")], None)
 		);
-		std::fs::write(&config, "[build]\nrustflags = [\"-a\"]\n").unwrap();
-		assert_eq!(added(&[]).unwrap().0[1], format!("build.rustflags={remap}"));
+		std::fs::write(&config, "[build]\nrustflags = [\"-Copt-level=1\"]\n").unwrap();
+		let (_, encoded) = added(&[]).unwrap();
+		assert!(encoded.unwrap().contains("-Copt-level=1"));
+		std::fs::write(&config, "[build]\nrustflags = [\"-Copt-level=1\"]\n").unwrap();
+		let (_, encoded) = added(&[("CARGO_BUILD_RUSTFLAGS", "-Cdebuginfo=0")]).unwrap();
+		let encoded = encoded.unwrap();
+		assert_eq!(
+			encoded,
+			"-Copt-level=1\x1f-Cdebuginfo=0\x1f--remap-path-prefix=/w=${workspace}"
+		);
+		std::fs::write(&config, "[target.'cfg(all())']\nrustflags = \"-Copt-level=1\"\n").unwrap();
+		let (_, encoded) = added(&[]).unwrap();
+		assert!(encoded.unwrap().contains("-Copt-level=1"));
 		// A target's own key would shadow `build.rustflags`; a `cfg` key that every target matches
 		// joins whichever target keys do.
-		std::fs::write(&config, "[target.'cfg(unix)']\nrustflags = [\"-a\"]\n").unwrap();
-		assert_eq!(
-			added(&[]).unwrap().0[1],
-			format!("target.'cfg(all())'.rustflags={remap}")
-		);
-		assert!(
-			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")])
-				.unwrap_err()
-				.contains("--no-cache")
-		);
-		// Which one a target reads, a string list, and both at once are refused.
-		for text in [
-			"[build]\nrustflags = \"-a\"\n",
-			"[build]\nrustflags = [\"-a\"]\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-b\"]\n",
-		] {
-			std::fs::write(&config, text).unwrap();
-			assert!(added(&[]).unwrap_err().contains("--no-cache"), "{text}");
-		}
+		std::fs::write(&config, "[target.'cfg(all())']\nrustflags = [\"-Copt-level=1\"]\n").unwrap();
+		let (_, encoded) = added(&[]).unwrap();
+		assert!(encoded.unwrap().contains("-Copt-level=1"));
+		std::fs::write(&config, "[build]\nrustflags = \"-Copt-level=1\"\n").unwrap();
+		let (_, encoded) = added(&[]).unwrap();
+		assert!(encoded.unwrap().contains("-Copt-level=1"));
+		let host = host_triple(Path::new("rustc")).unwrap();
+		std::fs::write(&config, format!("[target.{host}]\nrustflags = \"-Copt-level=2\"\n")).unwrap();
+		let (_, encoded) = added(&[]).unwrap();
+		assert!(encoded.unwrap().contains("-Copt-level=2"));
 		std::fs::remove_file(&config).unwrap();
 		assert_eq!(
 			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")]).unwrap().1.unwrap(),
@@ -3053,7 +3081,7 @@ mod tests {
 
 		// An include, in each of its forms, read relative to the including file.
 		let flags = root.join(".cargo/flags.toml");
-		std::fs::write(&flags, "[target.x]\nrunner = \"w\"\n").unwrap();
+		std::fs::write(&flags, "[target.x]\nrunner = \"./w\"\n").unwrap();
 		let flags = flags.canonicalize().unwrap();
 		for text in [
 			"include = \"flags.toml\"\n",
@@ -3064,6 +3092,12 @@ mod tests {
 			let found = source(&[], &env);
 			assert_eq!(found.as_deref(), Some(flags.to_str().unwrap()), "{text}");
 		}
+		std::fs::write(&config, "include = \"flags.toml\"\n").unwrap();
+		let resolved = runner(&inner, &[], &env, "x", &[], Path::new("rustc")).unwrap();
+		assert_eq!(
+			resolved.first().unwrap(),
+			&flags.parent().unwrap().parent().unwrap().join("./w").into_os_string()
+		);
 		std::fs::remove_file(&config).unwrap();
 
 		// A relative --config file is the build directory's, not the runner's.
@@ -3159,6 +3193,37 @@ mod tests {
 		let err = runner_for(&x, &[], &env).unwrap_err();
 		assert!(err.ends_with("includes itself"), "{err}");
 		std::fs::remove_file(&config).unwrap();
+	}
+
+	#[test]
+	fn resolves_cfg_runners_from_flags_and_precedence_layers() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		let dir = root.join("ws");
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		let config = dir.join(".cargo/config.toml");
+		let env = BTreeMap::new();
+		let triple = host_triple(Path::new("rustc")).unwrap();
+		let target = probed(&triple, &["--cfg=flagged"], &[], "rustc");
+		std::fs::write(&config, "[target.'cfg(flagged)']\nrunner = \"./old\"\n").unwrap();
+		let found = runner(&dir, &[], &env, &triple, &target.flags, Path::new("rustc")).unwrap();
+		assert!(Path::new(&found[0]).ends_with("old"), "{found:?}");
+		let args = ["--config".to_owned(), "target.'cfg(flagged)'.runner='./new'".to_owned()];
+		let found = runner(&dir, &args, &env, &triple, &target.flags, Path::new("rustc")).unwrap();
+		assert!(Path::new(&found[0]).ends_with("new"), "{found:?}");
+		std::fs::write(
+			&config,
+			format!("[target.'cfg(flagged)']\nrunner = \"./cfg\"\n[target.'cfg(all())']\nrunner = \"./all\"\n[target.{triple}]\nrunner = \"./exact\"\n"),
+		)
+		.unwrap();
+		let found = runner(&dir, &[], &env, &triple, &target.flags, Path::new("rustc")).unwrap();
+		assert!(Path::new(&found[0]).ends_with("exact"), "{found:?}");
+		std::fs::write(
+			&config,
+			"[target.'cfg(flagged)']\nrunner = \"./a\"\n[target.'cfg(all())']\nrunner = \"./b\"\n",
+		)
+		.unwrap();
+		assert!(runner(&dir, &[], &env, &triple, &target.flags, Path::new("rustc")).is_err());
 	}
 
 	/// No flags of swole's own around the host's.

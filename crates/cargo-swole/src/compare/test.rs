@@ -35,6 +35,28 @@ fn lifecycle_recovers_a_partially_added_worktree() {
 }
 
 #[test]
+fn lifecycle_removes_a_stale_worktree_index_lock() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let top = scratch.0.join("repo");
+	let tree = scratch.0.join("tree");
+	fs::create_dir(&top).unwrap();
+	git(&top, &["init", "--quiet"]).unwrap();
+	fs::write(top.join("file"), "complete").unwrap();
+	git(&top, &["add", "file"]).unwrap();
+	git(
+		&top,
+		&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"],
+	)
+	.unwrap();
+	let sha = git(&top, &["rev-parse", "HEAD"]).unwrap();
+	checkout(&top, &tree, &sha).unwrap();
+	let gitdir = PathBuf::from(git(&tree, &["rev-parse", "--git-dir"]).unwrap());
+	fs::File::create(gitdir.join("index.lock")).unwrap();
+	checkout(&top, &tree, &sha).unwrap();
+	assert!(!gitdir.join("index.lock").exists());
+}
+
+#[test]
 fn lifecycle_cleans_the_scratch_index_on_git_add_failure() {
 	let scratch = crate::cargo::Scratch::create().unwrap();
 	let top = scratch.0.join("repo");
@@ -52,6 +74,50 @@ fn lifecycle_cleans_the_scratch_index_on_git_add_failure() {
 	assert!(!index.exists());
 	assert!(!index.with_added_extension("lock").exists());
 	assert_eq!(fs::read(own).unwrap(), before);
+}
+
+#[test]
+fn snapshots_a_split_index_without_leaking_shared_indices() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let top = scratch.0.join("repo");
+	let index = scratch.0.join("scratch.index");
+	fs::create_dir(&top).unwrap();
+	git(&top, &["init", "--quiet"]).unwrap();
+	fs::write(top.join("file"), "tracked").unwrap();
+	git(&top, &["add", "file"]).unwrap();
+	git(
+		&top,
+		&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"],
+	)
+	.unwrap();
+	git(&top, &["config", "core.splitIndex", "true"]).unwrap();
+	git(&top, &["update-index", "--split-index"]).unwrap();
+	let shared_before = fs::read_dir(top.join(".git"))
+		.unwrap()
+		.flatten()
+		.filter_map(|entry| {
+			entry
+				.file_name()
+				.to_str()
+				.filter(|name| name.starts_with("sharedindex."))
+				.map(str::to_owned)
+		})
+		.collect::<std::collections::BTreeSet<_>>();
+	let tree = tree(&top, &index).unwrap();
+	assert!(!index.exists());
+	let shared_after = fs::read_dir(top.join(".git"))
+		.unwrap()
+		.flatten()
+		.filter_map(|entry| {
+			entry
+				.file_name()
+				.to_str()
+				.filter(|name| name.starts_with("sharedindex."))
+				.map(str::to_owned)
+		})
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(shared_after, shared_before);
+	assert!(!tree.is_empty());
 }
 
 #[test]
