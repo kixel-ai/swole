@@ -5,7 +5,9 @@
 //! the cache and branch outcomes the simulator found for them. Everything is integer arithmetic on
 //! the trace, so a count repeats wherever the trace does.
 //!
-//! The parameters were fixed before any comparison with hardware and are not fitted to it.
+//! The parameters come from published tables and are not fitted to hardware. Two omissions were
+//! corrected after a first comparison showed them: vector loads had every load unit, and each
+//! instruction line of straight-line code paid a whole miss, as if nothing prefetched it.
 
 use iced_x86::{
 	ConditionCode, FlowControl, Instruction, InstructionInfo, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
@@ -58,6 +60,8 @@ const FORWARD: u64 = 5;
 /// Added to the first-level latency, as the flat formula's weights.
 const L1_MISS: u64 = 10;
 const LL_MISS: u64 = 100;
+/// A sequential instruction line from the second level, at 32 bytes a cycle.
+const STREAMED: u64 = 2;
 /// From a mispredicted branch's resolution to its target's dispatch.
 const REDIRECT: u64 = 13;
 
@@ -451,6 +455,8 @@ pub struct Core {
 	reps: Vec<(u16, u64)>,
 	/// Front-end stall the current block's instruction misses cost.
 	stall: u64,
+	/// The last instruction line that missed.
+	fetched: u64,
 	mispredicted: bool,
 	branched: bool,
 }
@@ -473,14 +479,18 @@ impl Core {
 			touches: Vec::new(),
 			reps: Vec::new(),
 			stall: 0,
+			fetched: 0,
 			mispredicted: false,
 			branched: false,
 		}
 	}
 
-	/// An instruction line missed, in the last level too when `ll`.
-	pub fn fetch(&mut self, ll: bool) {
-		self.stall += L1_MISS + if ll { LL_MISS } else { 0 };
+	/// Instruction `line` missed, in the last level too when `ll`. The line after the last to
+	/// miss was already streaming in.
+	pub fn fetch(&mut self, line: u64, ll: bool) {
+		self.stall += if line == self.fetched.wrapping_add(1) { STREAMED } else { L1_MISS };
+		self.stall += if ll { LL_MISS } else { 0 };
+		self.fetched = line;
 	}
 
 	#[inline(always)]
@@ -589,7 +599,11 @@ impl Core {
 				if t.rw == Rw::Write || !op.load {
 					continue;
 				}
-				let at = self.reserve(Port::Load, addressed, 1);
+				let mut at = self.reserve(Port::Load, addressed, 1);
+				// Vector loads have half the load units.
+				if op.vector {
+					at = self.reserve(Port::Load, at, 1);
+				}
 				let mut done = at + L1_LATENCY;
 				if t.miss > 0 {
 					done = self.miss(done, t.miss);

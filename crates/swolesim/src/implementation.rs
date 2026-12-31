@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 #[doc(hidden)]
 pub const WORKER: &str = "__swolesim";
 #[doc(hidden)]
-pub const BACKEND: &str = "SwoleSim v6 + cycle-model spike 1";
+pub const BACKEND: &str = "SwoleSim v6 + cycle-model spike 2";
 #[doc(hidden)]
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP, per-lane gather, and EVEX masks v3";

@@ -74,3 +74,19 @@ fn prints_latencies() {
 		println!("LAT {} {:?} {} {}", u64::from(op.latency) + load, op.port, op.busy, op.uops);
 	}
 }
+
+#[test]
+fn vector_loads_have_half_the_units() {
+	let near = |got: f64, want: f64| assert!((got - want).abs() < 0.2, "{got} is not {want}");
+	// vmovdqu ymm0, [rcx] (x4): two loads a cycle, one on the narrow core.
+	near(cycles(&[0xc5, 0xfe, 0x6f, 0x01].repeat(4), 0), if P.width == 8 { 2.0 } else { 4.0 });
+}
+
+#[test]
+fn sequential_lines_stream() {
+	let mut core = Core::new();
+	core.fetch(100, false);
+	core.fetch(101, false);
+	core.fetch(300, true);
+	assert_eq!(core.stall, L1_MISS + STREAMED + L1_MISS + LL_MISS);
+}

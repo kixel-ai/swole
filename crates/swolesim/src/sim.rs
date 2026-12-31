@@ -523,7 +523,7 @@ impl trace::Visit for Walk<'_> {
 		for (n, &(_, line)) in info.lines.iter().enumerate() {
 			if sim.i1.miss(line) {
 				let ll = sim.ll.miss(line) as u64;
-				sim.core.fetch(ll != 0);
+				sim.core.fetch(line, ll != 0);
 				for c in [&mut sim.costs[b].0, &mut sim.shadow.total.0] {
 					c[I1MR] += 1;
 					c[ILMR] += ll;
