@@ -1,6 +1,7 @@
 use super::*;
 
 mod oracle;
+mod fuzz;
 
 #[test]
 fn worker_invariant_failures_keep_the_source_location() {

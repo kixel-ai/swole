@@ -30,6 +30,8 @@ const SNAPSHOT_MASKS: u64 = SNAPSHOT_ZMMS + 32 * 64;
 const SNAPSHOT_IR: u64 = SNAPSHOT_MASKS + 7 * 8;
 const SNAPSHOT_TRACE_HASH: u64 = SNAPSHOT_IR + 8;
 const MEMORY_BUFFER: u64 = 0xc00;
+pub(crate) const TEST_MEMORY_BASE: u64 = SHARED + MEMORY_BUFFER;
+pub(crate) const TEST_GUEST_BASE: u64 = GUEST;
 const SHARED_BYTES: usize = 0x2000;
 const MEMORY_BYTES: usize = 128;
 const FAR_TARGET: u64 = GUEST + 0x7fff_ff00;
@@ -963,7 +965,7 @@ fn control_flow_expected_ir(kind: u8) -> u64 {
 /// Execute one arithmetic corpus through the real dispatcher in an isolated child. The child
 /// stores the translated register state in a shared page before the isolated guest exits, so the parent can compare the
 /// translated architectural result without allowing a guest exit to terminate the test runner.
-fn translated_execution(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
+pub(crate) fn translated_execution(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
 	translated_execution_with_protection(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC)
 }
 
@@ -1188,7 +1190,7 @@ fn translated_execution_with_protection_and_trace(
 	((registers, flags, (vectors, zmms, masks), memory, ir, expected_ir), trace_hash)
 }
 
-fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
+pub(crate) fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
 	native_snapshot_with_protection(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC)
 }
 

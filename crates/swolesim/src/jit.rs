@@ -525,12 +525,26 @@ fn plan(i: &Instruction, info: &InstructionInfo) -> Result<Vec<Planned>, &'stati
 	)
 }
 
-fn plan_with_features(
+pub(crate) fn plan_with_features(
 	i: &Instruction,
 	info: &InstructionInfo,
 	avx512f: bool,
 	avx512bw: bool,
 ) -> Result<Vec<Planned>, &'static str> {
+	if i.code().is_jmp_far()
+		|| i.code().is_call_far()
+		|| matches!(
+			i.code(),
+			Code::Call_m1616 | Code::Call_m1632 | Code::Call_m1664 | Code::Jmp_m1616 | Code::Jmp_m1632 | Code::Jmp_m1664
+				|
+			Code::Retfw_imm16 | Code::Retfd_imm16 | Code::Retfq_imm16 | Code::Retfw | Code::Retfd | Code::Retfq
+		)
+	{
+		return Err("far control flow");
+	}
+	if i.mnemonic() == Mnemonic::Xlatb {
+		return Err("XLAT with an 8-bit index is not traceable");
+	}
 	if (i.encoding() == EncodingKind::EVEX && !(avx512f && avx512bw)) || (i.mnemonic() == Mnemonic::Kmovq && !avx512bw) {
 		return Err("AVX-512 requires a host with AVX-512F and AVX-512BW");
 	}
@@ -816,6 +830,11 @@ impl Jit {
 	#[cfg(test)]
 	pub(crate) fn test_points(&self) -> impl Iterator<Item = &Point> {
 		self.points.values()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn test_code_end(&self, mode: usize) -> u64 {
+		self.caches[mode].cursor
 	}
 
 	/// Start a forked child in a private, empty cache, including its indirect lookups.

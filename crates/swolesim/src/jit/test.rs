@@ -91,6 +91,11 @@ fn rep_with_a_32_bit_address_size_fails() {
 }
 
 #[test]
+fn xlatb_fails_closed_before_address_emission() {
+	assert!(matches!(try_plan(&[0xd7]), Err("XLAT with an 8-bit index is not traceable")));
+}
+
+#[test]
 fn avx2_gather_records_its_index_and_mask() {
 	let p = planned(
 		Instruction::with3(
