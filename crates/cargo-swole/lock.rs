@@ -23,18 +23,28 @@ impl<T> Locked<T> {
 
 	/// Runs `f` on the value, under the lock.
 	pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-		while self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-			core::hint::spin_loop();
-		}
+		self.prepare();
 		// SAFETY: the lock gives this thread the value alone.
 		let out = f(unsafe { &mut *self.value.get() });
-		self.held.store(false, Release);
+		self.parent();
 		out
 	}
 
-	/// Frees the lock in a child `fork` made, whose only thread holds nothing, though the thread
-	/// that held it in the parent may have.
-	pub fn forked(&self) {
+	/// Acquires the lock for an `atfork` prepare callback.
+	pub fn prepare(&self) {
+		while self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+			core::hint::spin_loop();
+		}
+	}
+
+	/// Releases the lock for an `atfork` parent callback.
+	pub fn parent(&self) {
+		self.held.store(false, Release);
+	}
+
+	/// Releases the lock for an `atfork` child callback. The child has only the thread that called
+	/// `fork`, so the lock's inherited state cannot be left held by another thread.
+	pub fn child(&self) {
 		self.held.store(false, Release);
 	}
 }

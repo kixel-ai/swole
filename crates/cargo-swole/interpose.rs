@@ -44,8 +44,8 @@ unsafe extern "C" {
 }
 
 extern "C" fn init() {
-	// SAFETY: the child callback lives as long as this process.
-	if unsafe { pthread_atfork(None, None, Some(allocs::forked)) } != 0 {
+	// SAFETY: the callbacks live as long as this process.
+	if unsafe { pthread_atfork(Some(allocs::prepare), Some(allocs::parent), Some(allocs::child)) } != 0 {
 		refuse(b"swole preload: cannot register fork handler\n\0");
 	}
 }
@@ -63,9 +63,10 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 /// Writes `line`, NUL-terminated, to stderr, then aborts the process, so the pass fails rather
 /// than report counts it could not keep.
 fn refuse(line: &[u8]) -> ! {
+	let line = line.strip_suffix(b"\0").unwrap_or(line);
 	// SAFETY: `line` holds its bytes, less the NUL, and stderr takes any.
 	unsafe {
-		write(2, line.as_ptr().cast(), line.len().saturating_sub(1));
+		write(2, line.as_ptr().cast(), line.len());
 		abort()
 	}
 }

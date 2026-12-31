@@ -281,7 +281,7 @@ mod cache {
 	use super::super::pinned::decimal;
 	use super::{c_char, c_int, c_long, c_void, close, fatal, getenv, write};
 	use core::ffi::{CStr, c_uint};
-	use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
+	use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
 
 	unsafe extern "C" {
 		static environ: *const *const c_char;
@@ -376,6 +376,8 @@ mod cache {
 
 	/// What [`TRACE`] holds until the environment is read.
 	const UNREAD: c_int = -2;
+	/// A thread is reading the environment and registering the fork handlers.
+	const FINDING: c_int = -3;
 
 	/// The trace's descriptor, or -1 in a process that traces nothing.
 	static TRACE: AtomicI32 = AtomicI32::new(UNREAD);
@@ -384,22 +386,30 @@ mod cache {
 	static FD_VALUE: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
 	static ID_VALUE: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
 	static PRELOAD_VALUE: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
+	static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 	/// The trace's descriptor while this process traces. Read on first use, as a library whose
 	/// constructor runs before this one's may already read paths.
 	pub(super) fn trace() -> Option<c_int> {
-		let mut fd = TRACE.load(Relaxed);
+		let mut fd = TRACE.load(Acquire);
 		if fd == UNREAD {
-			let err = errno();
-			fd = start();
-			set_errno(err);
+			if TRACE.compare_exchange(UNREAD, FINDING, Acquire, Relaxed).is_ok() {
+				let err = errno();
+				fd = start();
+				set_errno(err);
+				TRACE.store(fd, Release);
+			}
+			fd = TRACE.load(Acquire);
+		}
+		while fd == FINDING {
+			core::hint::spin_loop();
+			fd = TRACE.load(Acquire);
 		}
 		(fd >= 0).then_some(fd)
 	}
 
 	fn start() -> c_int {
 		let Some(fd) = var(c"SWOLE_TEST_TRACE_FD", &FD_VALUE) else {
-			TRACE.store(-1, Relaxed);
 			return -1;
 		};
 		let fd = decimal(fd).and_then(|fd| c_int::try_from(fd).ok());
@@ -418,8 +428,14 @@ mod cache {
 		}
 		// SAFETY: glibc's own registration, which pthread_atfork wraps; this library is never
 		// unloaded, so it names no DSO.
-		unsafe { __register_atfork(None, None, Some(forked), core::ptr::null_mut()) };
-		TRACE.store(fd, Relaxed);
+		if REGISTERED.compare_exchange(false, true, AcqRel, Acquire).is_ok() {
+			// SAFETY: glibc's registration persists for this never-unloaded library.
+			let failed = unsafe { __register_atfork(Some(prepare), Some(parent), Some(child), core::ptr::null_mut()) } != 0;
+			if failed {
+				REGISTERED.store(false, Release);
+				fatal(b"swole test: cannot register fork handler\n");
+			}
+		}
 		fd
 	}
 
@@ -428,7 +444,7 @@ mod cache {
 		// SAFETY: the name is a C string, and the process's initial environment strings are never
 		// freed, so the pointer stays valid even once the variable is changed.
 		let found = unsafe { getenv(name.as_ptr()) };
-		value.store(found.cast_mut(), Relaxed);
+		value.store(found.cast_mut(), Release);
 		// SAFETY: as above.
 		(!found.is_null()).then(|| unsafe { CStr::from_ptr(found) }.to_bytes())
 	}
@@ -857,7 +873,7 @@ mod cache {
 	/// `env` is a null-terminated array of C strings or null.
 	unsafe fn inherits(env: Env) -> bool {
 		let same = |name: &[u8], value: &AtomicPtr<c_char>| {
-			let ours = value.load(Relaxed);
+			let ours = value.load(Acquire);
 			// SAFETY: a value getenv returned, which stays valid.
 			let ours = (!ours.is_null()).then(|| unsafe { CStr::from_ptr(ours) }.to_bytes());
 			let mut theirs = None;
@@ -1244,9 +1260,24 @@ mod cache {
 
 	static TABLE: Locked<Table> = Locked::new(Table { slots: [Listing::EMPTY; SLOTS], high: 0 });
 
-	/// Frees the table's lock in a child `fork` made.
-	extern "C" fn forked() {
-		TABLE.forked();
+	/// Acquires the table lock before a `fork` snapshots it.
+	extern "C" fn prepare() {
+		TABLE.prepare();
+	}
+
+	/// Releases the table lock in the parent after a prepared `fork`.
+	extern "C" fn parent() {
+		TABLE.parent();
+	}
+
+	/// Releases the table lock in a child created by a prepared `fork`.
+	extern "C" fn child() {
+		// A child can inherit FINDING if another thread was initializing the trace at fork time.
+		// Re-read the environment in the child, where that initializer no longer exists.
+		if TRACE.load(Acquire) == FINDING {
+			TRACE.store(UNREAD, Release);
+		}
+		TABLE.child();
 	}
 
 	/// Runs `f` on the sorted listing of `dir`, or returns `None` for a stream this library did

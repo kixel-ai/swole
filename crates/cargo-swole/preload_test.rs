@@ -112,6 +112,10 @@ pub unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
 		set_errno(EIO);
 		return -1;
 	}
+	if buf.is_null() && len > 0 {
+		set_errno(EFAULT);
+		return -1;
+	}
 	// SAFETY: the caller hands `len` writable bytes.
 	unsafe { fill(buf.cast(), len) };
 	0

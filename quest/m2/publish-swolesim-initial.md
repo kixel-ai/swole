@@ -18,7 +18,6 @@ Per [CONTRIBUTING.md](/CONTRIBUTING.md), crates.io Trusted Publishing cannot cre
 
 ## Required
 
-- [preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md) - fix data-race UB, torn-table `fork()` UB, `Table::insert` corruption, and `bootstrap()` overflow in preloads before shipping `v0.5.0`
 - [swolesim-jit-soundness-and-oracle](/quest/m2/swolesim-jit-soundness-and-oracle.md) - fix x86-64 JIT miscompilation, panics, and XSAVE/FPU-env determinism leaks in `swolesim` before its initial publish
 - [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - fix `#574` zygote `EINTR`/`SIGCHLD`/`dup2`/fd-0/hybrid-CPU bugs and stale ELF hook lifecycle before shipping `v0.5.0`
 - [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - eliminate guest-triggerable host SIGSEGVs, translator memory corruption, and `MADV_DONTFORK` desync before shipping `v0.5.0`

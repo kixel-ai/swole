@@ -4,7 +4,7 @@
 
 Close all verified false-cache-hit, host-read allowlist bypass, exec-tracing bypass, signal-handling, and libtest-parser bugs in `swole test` and `swole check`, with adversarial tests proving every fix.
 
-Non-goals: adding new `swole test` or `swole check` features (both stay frozen at their shipped scope per [VISION.md](/VISION.md)) or modifying preload `atfork`/C-ABI init (tracked in [preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md)).
+Non-goals: adding new `swole test` or `swole check` features (both stay frozen at their shipped scope per [VISION.md](/VISION.md)) or modifying preload `atfork`/C-ABI init.
 
 ## Plan
 
@@ -32,7 +32,6 @@ Non-goals: adding new `swole test` or `swole check` features (both stay frozen a
 
 ## Related
 
-- [preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md) - fixes `test_shim.rs` `atfork`/`TRACE` init and `preload_test.rs` `getentropy` UB
 - [ci-preload-lints-schema-contracts-and-test-gates](/quest/m2/ci-preload-lints-schema-contracts-and-test-gates.md) - eliminates silent skips in the 16 sandbox/cache integration tests
 
 ## Hosts

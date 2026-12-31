@@ -873,6 +873,8 @@ mod clock {
 	fn random_clock() {
 		let mut bytes = [0_u8; 8];
 		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		assert_eq!(unsafe { libc::getentropy(std::ptr::null_mut(), 16) }, -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EFAULT));
 		let mut more = [0_u8; 8];
 		unsafe { libc::arc4random_buf(more.as_mut_ptr().cast(), more.len()) };
 		let words = unsafe { [libc::arc4random(), libc::arc4random_uniform(1000)] };
@@ -1167,6 +1169,8 @@ mod clock {
 	fn random_clock() {
 		let mut bytes = [0_u8; 8];
 		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		assert_eq!(unsafe { libc::getentropy(std::ptr::null_mut(), 16) }, -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EFAULT));
 		let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
 		assert_eq!(since.as_secs(), 1767225600);
 		let a = Instant::now();

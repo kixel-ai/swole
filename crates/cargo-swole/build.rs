@@ -13,6 +13,7 @@ fn main() {
 		"pinned.rs",
 		"preload_bench.rs",
 		"preload_linux.rs",
+		"preload_math.rs",
 		"preload_test.rs",
 		"test_interpose.rs",
 		"test_shim.rs",

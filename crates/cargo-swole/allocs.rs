@@ -35,7 +35,7 @@ struct Table {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
 	/// The block's address, or [`EMPTY`] or [`REMOVED`].
 	at: usize,
@@ -49,9 +49,19 @@ const REMOVED: usize = 1;
 
 static TABLE: Locked<Table> = Locked::new(Table::new());
 
-/// Releases the table lock in a child created while another parent thread held it.
-pub extern "C" fn forked() {
-	TABLE.forked();
+/// Acquires the table lock before a `fork` snapshots it.
+pub extern "C" fn prepare() {
+	TABLE.prepare();
+}
+
+/// Releases the table lock in the parent after a prepared `fork`.
+pub extern "C" fn parent() {
+	TABLE.parent();
+}
+
+/// Releases the table lock in a child created by a prepared `fork`.
+pub extern "C" fn child() {
+	TABLE.child();
 }
 
 #[cfg(unix)]
@@ -86,7 +96,11 @@ fn map(len: usize) -> *mut c_void {
 			-1,
 			0,
 		);
-		if pages == MAP_FAILED { core::ptr::null_mut() } else { pages }
+		if pages == MAP_FAILED {
+			core::ptr::null_mut()
+		} else {
+			pages
+		}
 	}
 }
 
@@ -138,13 +152,32 @@ impl Table {
 			self.grow();
 		}
 		let mut i = self.index(at);
+		let mut removed = None;
 		// A block the table holds already the allocator handed out again, which it never does
 		// for a live one, unless it was freed past this library: it is the new one.
-		while !matches!(self.slot(i).at, EMPTY | REMOVED) && self.slot(i).at != at {
+		loop {
+			match self.slot(i).at {
+				EMPTY => {
+					i = removed.unwrap_or(i);
+					break;
+				}
+				REMOVED => {
+					removed.get_or_insert(i);
+				}
+				found if found == at => break,
+				_ => {}
+			}
 			i += 1;
 		}
+		let was = self.slot(i).at;
+		if was == at {
+			let old = *self.slot(i);
+			if self.owns(&old) {
+				self.live -= old.size;
+				self.retained -= old.size as i64;
+			}
+		}
 		let slot = self.slot(i);
-		let was = slot.at;
 		*slot = block;
 		if was == REMOVED {
 			self.removed -= 1;
@@ -329,4 +362,209 @@ pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_retained() -> i64 {
 	TABLE.with(|table| table.retained)
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+	use std::collections::HashMap;
+
+	#[derive(Default)]
+	struct Expected {
+		blocks: HashMap<usize, Slot>,
+		active: HashMap<usize, ()>,
+		counting: bool,
+		generation: u64,
+		count: u64,
+		bytes: u64,
+		live: u64,
+		peak: u64,
+		retained: i64,
+	}
+
+	impl Expected {
+		fn track(&mut self, at: usize, size: usize) {
+			let size = size as u64;
+			if let Some(old) = self.blocks.insert(
+				at,
+				Slot {
+					at,
+					size,
+					generation: self.generation,
+				},
+			) && self.counting
+				&& old.generation == self.generation
+			{
+				self.live -= old.size;
+				self.retained -= old.size as i64;
+			}
+			if self.counting {
+				self.count += 1;
+				self.bytes += size;
+				self.live += size;
+				self.peak = self.peak.max(self.live);
+				self.retained += size as i64;
+			}
+		}
+
+		fn remove(&mut self, at: usize) {
+			if let Some(block) = self.blocks.remove(&at) {
+				if self.counting && block.generation == self.generation {
+					self.live -= block.size;
+				}
+				if self.counting {
+					self.retained -= block.size as i64;
+				}
+			}
+		}
+
+		fn bypass_free(&mut self, at: usize) {
+			self.active.remove(&at);
+		}
+
+		fn assert_matches(&self, table: &mut Table) {
+			assert_eq!(table.len, self.blocks.len());
+			assert_eq!(table.counting, self.counting);
+			assert_eq!(table.generation, self.generation);
+			assert_eq!(
+				[table.count, table.bytes, table.live, table.peak],
+				[self.count, self.bytes, self.live, self.peak]
+			);
+			assert_eq!(table.retained, self.retained);
+			let mut found = HashMap::new();
+			for i in 0..table.capacity {
+				// SAFETY: the table's mapping holds `capacity` slots.
+				let slot = unsafe { *table.slots.add(i) };
+				if slot.at > REMOVED {
+					assert!(found.insert(slot.at, slot).is_none(), "duplicate key {:#x}", slot.at);
+				}
+			}
+			assert_eq!(found, self.blocks);
+		}
+	}
+
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			self.0 ^= self.0 << 7;
+			self.0 ^= self.0 >> 9;
+			self.0
+		}
+
+		fn index(&mut self, len: usize) -> usize {
+			(self.next() as usize) % len
+		}
+	}
+
+	#[test]
+	fn table_randomized_lifecycle_matches_reference() {
+		let mut table = Table::new();
+		let mut expected = Expected::default();
+		let addresses: Vec<_> = (0..256).map(|i| 0x1000 + i * 16).collect();
+		let mut rng = Rng(0x5eed_cafe_d15e_a5e5);
+
+		for _ in 0..20_000 {
+			let at = addresses[rng.index(addresses.len())];
+			match rng.next() % 100 {
+				0..=34 => {
+					let size = rng.index(4096);
+					table.track(at as *mut c_void, size);
+					expected.track(at, size);
+					expected.active.insert(at, ());
+				}
+				35..=54 => {
+					if let Some(block) = table.remove(at) {
+						table.release(&block);
+					}
+					expected.remove(at);
+					expected.active.remove(&at);
+				}
+				55..=69 => expected.bypass_free(at),
+				70..=84 => {
+					if expected.active.contains_key(&at) {
+						let result = if rng.next().is_multiple_of(3) {
+							at
+						} else {
+							let mut result = addresses[rng.index(addresses.len())];
+							while result != at && expected.active.contains_key(&result) {
+								result = addresses[rng.index(addresses.len())];
+							}
+							result
+						};
+						let size = rng.index(4096);
+						let old = table.remove(at);
+						let old_expected = expected.blocks.remove(&at);
+						assert_eq!(old.map(|block| block.at), old_expected.map(|block| block.at));
+						let released = rng.next().is_multiple_of(2);
+						if let Some(block) = old {
+							if released {
+								table.release(&block);
+								if expected.counting && block.generation == expected.generation {
+									expected.live -= block.size;
+								}
+								if expected.counting {
+									expected.retained -= block.size as i64;
+								}
+							} else {
+								table.insert(block);
+								expected.blocks.insert(at, block);
+							}
+						}
+						table.track(result as *mut c_void, size);
+						expected.track(result, size);
+						expected.active.remove(&at);
+						expected.active.insert(result, ());
+					}
+				}
+				85..=92 => {
+					table.generation += 1;
+					table.counting = true;
+					table.count = 0;
+					table.bytes = 0;
+					table.live = 0;
+					table.peak = 0;
+					table.retained = 0;
+					expected.generation += 1;
+					expected.counting = true;
+					expected.count = 0;
+					expected.bytes = 0;
+					expected.live = 0;
+					expected.peak = 0;
+					expected.retained = 0;
+				}
+				_ => {
+					table.counting = false;
+					expected.counting = false;
+				}
+			}
+			expected.assert_matches(&mut table);
+		}
+	}
+
+	#[test]
+	fn tombstone_reinsert_does_not_duplicate_a_colliding_key() {
+		let mut table = Table::new();
+		table.track(0x1000 as *mut c_void, 11);
+		let first = 0x1000;
+		let home = table.index(first);
+		let second = (0x1010..0x1000 + 16 * 1_000_000)
+			.step_by(16)
+			.find(|&at| table.index(at) == home)
+			.expect("a colliding address");
+		table.track(second as *mut c_void, 22);
+		let removed = table.remove(first).unwrap();
+		table.release(&removed);
+		table.track(second as *mut c_void, 33);
+
+		let mut found = 0;
+		for i in 0..table.capacity {
+			// SAFETY: the table's mapping holds `capacity` slots.
+			if unsafe { (*table.slots.add(i)).at } == second {
+				found += 1;
+			}
+		}
+		assert_eq!(found, 1);
+		assert_eq!(table.len, 1);
+	}
 }

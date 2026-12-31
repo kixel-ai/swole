@@ -13,10 +13,8 @@ extern "C" fn init() {
 	let _ = thrd_create_real();
 	#[cfg(heap)]
 	{
-		// SAFETY: glibc's registration behind pthread_atfork. This preload is never unloaded.
-		if unsafe { __register_atfork(None, None, Some(allocs::forked), core::ptr::null_mut()) } != 0 {
-			refuse(b"swole preload: cannot register fork handler\n\0");
-		}
+		// Resolve every allocator entry point before another thread can call an aligned hook.
+		heap::eager();
 	}
 }
 
@@ -28,9 +26,12 @@ static INIT: extern "C" fn() = init;
 mod allocs;
 #[cfg(heap)]
 mod lock;
+#[cfg(heap)]
+mod preload_math;
 
 #[cfg(heap)]
 mod heap {
+	use super::preload_math::HEADER;
 	use core::cell::UnsafeCell;
 	use core::ffi::{c_int, c_void};
 	use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
@@ -61,6 +62,7 @@ mod heap {
 
 	/// Whether [`REAL`] is unfound, being found, or found.
 	static STATE: AtomicU8 = AtomicU8::new(0);
+	static REGISTERED: AtomicU8 = AtomicU8::new(0);
 	const UNFOUND: u8 = 0;
 	const FINDING: u8 = 1;
 	const FOUND: u8 = 2;
@@ -83,8 +85,28 @@ mod heap {
 		found
 	}
 
+	fn register_atfork() {
+		if REGISTERED.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+			// SAFETY: glibc's registration behind pthread_atfork. This preload is never unloaded.
+			if unsafe {
+				super::__register_atfork(
+					Some(super::allocs::prepare),
+					Some(super::allocs::parent),
+					Some(super::allocs::child),
+					core::ptr::null_mut(),
+				)
+			} != 0 {
+				refuse(b"swole preload: cannot register fork handler\n\0");
+			}
+		}
+	}
+
 	/// The allocator's functions, or `None` while they are being found: `dlsym` may allocate,
 	/// which [`bootstrap`] then serves.
+	pub(super) fn eager() {
+		let _ = real();
+	}
+
 	fn real() -> Option<&'static Real> {
 		if STATE.load(Acquire) != FOUND {
 			if STATE.compare_exchange(UNFOUND, FINDING, Acquire, Acquire).is_err() {
@@ -92,6 +114,8 @@ mod heap {
 				if STATE.load(Acquire) != FOUND {
 					return None;
 				}
+				// SAFETY: STATE's Acquire load observes the one-time REAL write before FOUND.
+				return unsafe { (*REAL.0.get()).as_ref() };
 			}
 			macro_rules! find {
 				($name:literal) => {
@@ -112,6 +136,7 @@ mod heap {
 			};
 			// SAFETY: only this thread writes it, before STATE says FOUND.
 			unsafe { *REAL.0.get() = Some(real) };
+			register_atfork();
 			STATE.store(FOUND, Release);
 		}
 		// SAFETY: written once, before STATE turned FOUND.
@@ -122,8 +147,6 @@ mod heap {
 	// block after a header holding its size, for a `realloc` that moves it out.
 
 	const ARENA: usize = 64 * 1024;
-	const HEADER: usize = 16;
-
 	#[repr(align(16))]
 	struct Arena([u8; ARENA]);
 
@@ -131,10 +154,18 @@ mod heap {
 	static BOOTED: AtomicUsize = AtomicUsize::new(0);
 
 	fn bootstrap(size: usize) -> *mut c_void {
-		let need = HEADER + size.div_ceil(HEADER) * HEADER;
-		let at = BOOTED.fetch_add(need, Relaxed);
-		if at + need > ARENA {
-			refuse(b"swole preload: the allocator's lookup allocated more than its bootstrap arena holds\n\0");
+		let need = super::preload_math::bootstrap_need(size)
+			.unwrap_or_else(|| refuse(b"swole preload: the allocator's lookup allocation is too large\n\0"));
+		let mut at = BOOTED.load(Relaxed);
+		loop {
+			let end = at
+				.checked_add(need)
+				.filter(|&end| end <= ARENA)
+				.unwrap_or_else(|| refuse(b"swole preload: the allocator's lookup allocated more than its bootstrap arena holds\n\0"));
+			match BOOTED.compare_exchange_weak(at, end, Relaxed, Relaxed) {
+				Ok(_) => break,
+				Err(next) => at = next,
+			}
 		}
 		// SAFETY: `at..at + need` is this call's own range of the arena, which starts zeroed.
 		unsafe {

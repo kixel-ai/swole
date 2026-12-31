@@ -27,7 +27,6 @@ Non-goals: adding new CI platforms or changing JSON schema semantics beyond fixi
 
 ## Related
 
-- [preload-heap-and-atfork-soundness](/quest/m2/preload-heap-and-atfork-soundness.md) - fixes preload UB/safety bugs checked by `_lint-preloads`
 - [inspect-sampling-and-sim-reporting-fixes](/quest/m2/inspect-sampling-and-sim-reporting-fixes.md) - adds `base_fingerprint`/`base_host` to `sim` comparison reports
 - [test-cache-and-sandbox-soundness](/quest/m2/test-cache-and-sandbox-soundness.md) - fixes sandbox/cache bugs exercised by the un-skipped tests
 
