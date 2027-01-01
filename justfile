@@ -21,8 +21,8 @@ _lint-env:
         exit 1
     }
     [[ -n "${IN_NIX_SHELL:-}" ]] || fail "just ci must run inside the Nix development shell"
-    if [[ $(uname -sm) == 'Linux x86_64' && -z ${SWOLE_TEST_STATIC_LIBC:-} ]]; then
-        fail "SWOLE_TEST_STATIC_LIBC is missing from the x86_64 Linux development shell"
+    if [[ $(uname -s) == Linux && -z ${SWOLE_TEST_STATIC_LIBC:-} ]]; then
+        fail "SWOLE_TEST_STATIC_LIBC is missing from the Linux development shell"
     fi
     channel=$(yq -er '.toolchain.channel' rust-toolchain.toml) || fail "cannot read the Rust toolchain pin"
     version=$(rustc --version) || fail "cannot run rustc"

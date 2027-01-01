@@ -1100,7 +1100,9 @@ mod native {
 		let mut rustc = Command::new("rustc");
 		if static_link {
 			rustc.arg("-Ctarget-feature=+crt-static");
-			if let Ok(libc) = std::env::var("SWOLE_TEST_STATIC_LIBC") {
+			if let Ok(libc) = std::env::var("SWOLE_TEST_STATIC_LIBC")
+				&& !libc.is_empty()
+			{
 				rustc.arg(format!("-Lnative={libc}"));
 			}
 		}

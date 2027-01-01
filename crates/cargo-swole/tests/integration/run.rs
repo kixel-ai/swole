@@ -908,7 +908,9 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 	let repo = scratch("static-heap");
 	checkout(&repo, repo.name());
 	let mut flags = "-Ctarget-feature=+crt-static".to_owned();
-	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC") {
+	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC")
+		&& !path.is_empty()
+	{
 		flags.push_str(&format!(" -Lnative={path}"));
 	}
 	// Run the public command end to end. On a PMU host the preceding counter pass can already
@@ -5550,6 +5552,7 @@ fn main() { swole::main(); }
 			};
 			if tag == "static-zygote"
 				&& let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC")
+				&& !path.is_empty()
 			{
 				flags.push_str(&format!(" -Lnative={path}"));
 			}

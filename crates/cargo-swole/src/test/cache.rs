@@ -284,6 +284,35 @@ impl Executable {
 	}
 }
 
+/// A trace's temporary directory, as the test spells it and as it resolves.
+struct Tmp {
+	spelled: PathBuf,
+	resolved: PathBuf,
+	/// Whether the trace still owns it, so it must exist.
+	alive: bool,
+}
+
+impl Tmp {
+	fn new(trace: &Trace) -> Self {
+		let spelled = clean(&trace.tmp);
+		Self {
+			resolved: resolve(&spelled),
+			spelled,
+			alive: trace.scratch.is_some(),
+		}
+	}
+
+	/// Whether `path` is spelled under it, wherever a symlink there leads.
+	fn names(&self, path: &Path) -> bool {
+		path.starts_with(&self.spelled) || path.starts_with(&self.resolved)
+	}
+
+	/// Whether the `resolved` path is in it.
+	fn holds(&self, resolved: &Path) -> bool {
+		resolved.starts_with(&self.resolved)
+	}
+}
+
 /// A path as it is spelled and as it resolves, once each.
 fn spellings(spelled: PathBuf, resolved: PathBuf) -> Vec<PathBuf> {
 	let mut all = vec![spelled, resolved];
@@ -1239,6 +1268,7 @@ impl Cache {
 			// Keep the batch scratch owned by the trace until every record has been classified and
 			// the cache entry has been written.
 			let _ = &trace.scratch;
+			let tmp = Tmp::new(trace);
 			for record in trace
 				.records
 				.split(|byte| *byte == 0)
@@ -1246,7 +1276,7 @@ impl Cache {
 			{
 				let (&tag, raw) = record.split_first().expect("the record is not empty");
 				let raw = Path::new(std::ffi::OsStr::from_bytes(raw));
-				match self.classify(tag, raw, &trace.tmp, trace.scratch.is_some(), host, &exe) {
+				match self.classify(tag, raw, &tmp, host, &exe) {
 					Ok(Some((path, listing))) => *paths.entry(path).or_default() |= listing,
 					Ok(None) => {}
 					Err(why) => refused.push(why),
@@ -1288,8 +1318,7 @@ impl Cache {
 		&self,
 		tag: u8,
 		raw: &Path,
-		tmp: &Path,
-		tmp_alive: bool,
+		tmp: &Tmp,
 		host: &[PathBuf],
 		exe: &Executable,
 	) -> Result<Option<(String, bool)>, String> {
@@ -1342,7 +1371,7 @@ impl Cache {
 		if parent_components_unresolved(&path, &resolved) {
 			return Err(format!("read {shown}, whose parent components could not be resolved"));
 		}
-		if tmp_alive && path.starts_with(tmp) && !tmp.exists() {
+		if tmp.alive && tmp.names(&path) && !tmp.spelled.exists() {
 			return Err(format!(
 				"read {shown}, but the test temporary path disappeared before it was classified"
 			));
@@ -1404,7 +1433,7 @@ impl Cache {
 			}) {
 			return Ok(None);
 		}
-		if resolved.starts_with(tmp) && (!rooted || path.starts_with(tmp)) {
+		if tmp.holds(&resolved) && (!rooted || tmp.names(&path)) {
 			return Ok(None);
 		}
 		// Resolve ordinary `..` paths before applying any outside exemption. This keeps a workspace
@@ -1414,7 +1443,7 @@ impl Cache {
 			return Ok(Some((SELF_EXE.to_owned(), false)));
 		}
 		let allowed = |path: &Path| {
-			path.starts_with(tmp)
+			tmp.names(path)
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
 				|| host.iter().any(|dir| path.starts_with(dir))
 		};
@@ -2214,6 +2243,57 @@ mod tests {
 					.inputs(&[trace(&[(tag, scratch.0.as_path())], &tmp)], &[], &exe)
 					.is_err()
 			);
+		}
+	}
+
+	/// A run resolves its temporary directory first, but a caller can pass any spelling, such as
+	/// one under macOS's `/var`, a symlink to `/private/var`.
+	#[test]
+	fn ignores_only_what_stays_in_a_tmp_under_a_symlinked_ancestor() {
+		use std::os::unix::fs::symlink;
+
+		let scratch = Scratch::create().unwrap();
+		let real = scratch.0.join("real");
+		std::fs::create_dir_all(real.join("ws/tmp")).unwrap();
+		std::fs::write(real.join("ws/tmp/scratch"), "scratch").unwrap();
+		std::fs::write(real.join("ws/source"), "source").unwrap();
+		std::fs::write(real.join("outside"), "host").unwrap();
+		let link = scratch.0.join("link");
+		symlink(&real, &link).unwrap();
+		symlink("../source", real.join("ws/tmp/to-source")).unwrap();
+		symlink("../../outside", real.join("ws/tmp/to-outside")).unwrap();
+		symlink("tmp/scratch", real.join("ws/into-tmp")).unwrap();
+
+		let real = real.canonicalize().unwrap();
+		let (exe, store) = (link.join("ws/target/debug/deps/fx-000"), scratch.0.join("store"));
+		let rooted = Cache::with(&store, None, Roots::new(&link.join("ws"), None).unwrap());
+		// The trace holds the symlinked spelling, and a record can name either.
+		let tmp = link.join("ws/tmp");
+		for base in [&link, &real] {
+			let inputs = |path: &str| rooted.inputs(&[trace(&[(b'F', &base.join(path))], &tmp)], &[], &exe);
+			assert!(inputs("ws/tmp/scratch").unwrap().is_empty());
+			assert_eq!(inputs("ws/tmp/to-source").unwrap().len(), 1);
+			assert!(inputs("ws/tmp/to-outside").unwrap_err().contains("leads outside"));
+			let into = inputs("ws/into-tmp").unwrap();
+			assert_eq!(into.len(), 1);
+			assert!(into[0].path.ends_with("/into-tmp"), "{}", into[0].path);
+		}
+
+		// The same holds of a temporary directory outside the workspace.
+		std::fs::create_dir(real.join("other")).unwrap();
+		symlink("../ws/tmp/scratch", real.join("other/into-tmp")).unwrap();
+		symlink("../../other", real.join("ws/tmp/to-other")).unwrap();
+		let cache = Cache::with(&store, None, Roots::new(&link.join("other"), None).unwrap());
+		for base in [&link, &real] {
+			let inputs = |path: &str| cache.inputs(&[trace(&[(b'F', &base.join(path))], &tmp)], &[], &exe);
+			assert!(inputs("ws/tmp/scratch").unwrap().is_empty());
+			assert_eq!(inputs("ws/tmp/to-other").unwrap().len(), 1);
+			assert!(inputs("other/../ws/tmp/scratch").unwrap().is_empty());
+			// Only naming a link here reads nothing outside: the preload records a followed one's
+			// target by itself, which is refused.
+			assert!(inputs("ws/tmp/to-outside").unwrap().is_empty());
+			assert!(inputs("outside").unwrap_err().contains("outside the workspace"));
+			assert_eq!(inputs("other/into-tmp").unwrap().len(), 1);
 		}
 	}
 

@@ -69,6 +69,10 @@
             profile = "minimal";
             components = [ "clippy" ];
           };
+          # Only tests that build static executables should link this libc.
+          static-libc = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            SWOLE_TEST_STATIC_LIBC = "${pkgs.glibc.static}/lib";
+          };
         in
         {
           # Every host times; only x86_64 Linux's counts, which the fingerprint reads CPUID for.
@@ -79,26 +83,30 @@
           };
           # Keep the original check name as an alias for external tooling.
           checks.quest-tree = self.checks.${system}.quest;
-          shell.packages = with pkgs; [
-            cargo-shear
-            cargo-deny
-            cargo-semver-checks
-            release-plz
-            yq-go
-            tombi
-          ];
-          # Keep the pinned compiler ahead of host rustup shims. Quest adds its Cargo shim last.
-          shell.shellHook = ''
-            export PATH="${toolchain}/bin:$PATH"
-          '';
-          # Only the static heap and exec refusal fixtures should link this libc.
-          shell.SWOLE_TEST_STATIC_LIBC = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.glibc.static}/lib";
-          devShells.ci = pkgs.mkShell {
-            packages = [
-              ci-toolchain
-              pkgs.just
+          shell = {
+            packages = with pkgs; [
+              cargo-shear
+              cargo-deny
+              cargo-semver-checks
+              release-plz
+              yq-go
+              tombi
             ];
-          };
+            # Keep the pinned compiler ahead of host rustup shims. Quest adds its Cargo shim last.
+            shellHook = ''
+              export PATH="${toolchain}/bin:$PATH"
+            '';
+          }
+          // static-libc;
+          devShells.ci = pkgs.mkShell (
+            {
+              packages = [
+                ci-toolchain
+                pkgs.just
+              ];
+            }
+            // static-libc
+          );
         };
     };
 }
