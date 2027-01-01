@@ -1,0 +1,14 @@
+[workspace]
+[package]
+name="apple-spike"
+version="0.0.0"
+edition="2024"
+publish=false
+[dependencies]
+swole={path="../../crates/swole"}
+swolesim={path="../../crates/swolesim"}
+moq-net={path="../../.tmp/moq/rs/moq-net",features=["_fuzz"]}
+rind={path="../../.tmp/rind/rind"}
+libc="0.2"
+[build-dependencies]
+cc="1"

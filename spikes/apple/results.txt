@@ -1,0 +1,774 @@
+audited 4962
+path 0 6007 Counter({'b.ne': 1000})
+path 1 194 Counter({'cbz': 10, 'b.gt': 9, 'b.eq': 6, 'b.ne': 4, 'b.hs': 3, 'tbnz': 1, 'b.ls': 1, 'cbnz': 1})
+path 3 43 Counter({'b.hi': 2, 'br': 2, 'cbz': 1})
+negative 0 110
+negative 1 110
+hooks 0 499500
+native malloc=0 free=0 zone_malloc=0
+native malloc=0 free=0 zone_malloc=1
+
+hooks 1 1
+native malloc=0 free=0 zone_malloc=0
+native malloc=0 free=0 zone_malloc=1
+
+hooks 2 245
+native malloc=0 free=0 zone_malloc=0
+native malloc=0 free=0 zone_malloc=1
+
+hooks 3 17
+native malloc=1 free=1 zone_malloc=0
+native malloc=1 free=1 zone_malloc=1
+
+pmu 0 retired 1206755 602297782
+retired 1206340 19912621
+retired 1206340 43206340
+retired 1206340 28673312
+
+pmu 1 retired 1206530 602178913
+retired 1206365 19906365
+retired 1206390 43226328
+retired 1206365 28659455
+
+pmu 2 retired 1206630 602032931
+retired 1206515 19906515
+retired 1206515 43219074
+retired 1206489 28700021
+
+pmu 3 retired 1206630 601585747
+retired 1206465 19906515
+retired 1206540 43224086
+retired 1206540 28673875
+
+pmu 4 retired 1206730 601743501
+retired 1206440 19906440
+retired 1206465 43206465
+retired 1206465 28672854
+
+pmu 5 retired 1206580 602116198
+retired 1206490 19906490
+retired 1206440 43224872
+retired 1206464 28672804
+
+pmu 6 retired 1206730 601997574
+retired 1206465 19906465
+retired 1206465 43206490
+retired 1206415 28672259
+
+original
+0
+jit=0x104c00000 input=0x10542eb40 wire=0x10542ecb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104ab9e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104ab0000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104b50000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104b58000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=104b5c000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4ab0000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10542eb40 zone=0x207ea8000 direct=0x10542eb70 zone=0x207ea8000 default=0x207ea8000
+ region=104c00000+100000 prot=7 max=7
+ region=104c00000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b5570e0 pthread=0x16b557000
+
+original
+1
+jit=0x102a6c000 input=0x103252b40 wire=0x103252cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102925e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=10291c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1029bc000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1029c4000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1029c8000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=291c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x103252b40 zone=0x207ea8000 direct=0x103252b70 zone=0x207ea8000 default=0x207ea8000
+ region=102a6c000+100000 prot=7 max=7
+ region=102a6c000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d6eb0e0 pthread=0x16d6eb000
+
+original
+2
+jit=0x104428000 input=0x104cdeb40 wire=0x104cdecb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x1042e1e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=1042d8000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104378000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104380000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=104384000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=42d8000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x104cdeb40 zone=0x207ea8000 direct=0x104cdeb70 zone=0x207ea8000 default=0x207ea8000
+ region=104428000+100000 prot=7 max=7
+ region=104428000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16bd2f0e0 pthread=0x16bd2f000
+
+original
+3
+jit=0x1027f0000 input=0x102fd2b40 wire=0x102fd2cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x1026a9e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=1026a0000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102740000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102748000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=10274c000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=26a0000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102fd2b40 zone=0x207ea8000 direct=0x102fd2b70 zone=0x207ea8000 default=0x207ea8000
+ region=1027f0000+100000 prot=7 max=7
+ region=1027f0000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d9670e0 pthread=0x16d967000
+
+original
+4
+jit=0x1006b0000 input=0x100df6b40 wire=0x100df6cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100569e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100560000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=100600000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=100608000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=10060c000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=560000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x100df6b40 zone=0x207ea8000 direct=0x100df6b70 zone=0x207ea8000 default=0x207ea8000
+ region=1006b0000+100000 prot=7 max=7
+ region=1006b0000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16faa70e0 pthread=0x16faa7000
+
+original
+5
+jit=0x10299c000 input=0x102f96b40 wire=0x102f96cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102855e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=10284c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1028ec000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1028f4000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1028f8000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=284c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102f96b40 zone=0x207ea8000 direct=0x102f96b70 zone=0x207ea8000 default=0x207ea8000
+ region=10299c000+100000 prot=7 max=7
+ region=10299c000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d7bb0e0 pthread=0x16d7bb000
+
+original
+6
+jit=0x102dac000 input=0x1034eeb40 wire=0x1034eecb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102c65e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102c5c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102cfc000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102d04000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102d08000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2c5c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1034eeb40 zone=0x207ea8000 direct=0x1034eeb70 zone=0x207ea8000 default=0x207ea8000
+ region=102dac000+100000 prot=7 max=7
+ region=102dac000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d3ab0e0 pthread=0x16d3ab000
+
+original
+7
+jit=0x1091f0000 input=0x1048a2b40 wire=0x1048a2cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104769e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104760000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104800000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104808000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=10480c000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4760000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1048a2b40 zone=0x207ea8000 direct=0x1048a2b70 zone=0x207ea8000 default=0x207ea8000
+ region=1091f0000+100000 prot=7 max=7
+ region=1091f0000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b8a70e0 pthread=0x16b8a7000
+
+original
+8
+jit=0x104ffc000 input=0x105856b40 wire=0x105856cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104eb5e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104eac000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104f4c000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104f54000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=104f58000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4eac000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x105856b40 zone=0x207ea8000 direct=0x105856b70 zone=0x207ea8000 default=0x207ea8000
+ region=104ffc000+100000 prot=7 max=7
+ region=104ffc000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b15b0e0 pthread=0x16b15b000
+
+original
+9
+jit=0x10567c000 input=0x100d06b40 wire=0x100d06cb0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100bcde94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100bc4000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=100c64000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=100c6c000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=100c70000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=bc4000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x100d06b40 zone=0x207ea8000 direct=0x100d06b70 zone=0x207ea8000 default=0x207ea8000
+ region=10567c000+100000 prot=7 max=7
+ region=10567c000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16f4430e0 pthread=0x16f443000
+
+repeat original 10 1 Counter({'848148d25dd929abe99277deb904ebaf08cc97b1ac6f3ec29619a7c7adcb7819': 10})
+short
+0
+jit=0x100f60000 input=0x101652b00 wire=0x101652cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100e19694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100e10000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=100eb0000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=100eb8000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=100ebc000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=e10000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x101652b00 zone=0x207ea8000 direct=0x101652b30 zone=0x207ea8000 default=0x207ea8000
+ region=100f60000+100000 prot=7 max=7
+ region=100f60000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16f1f70e0 pthread=0x16f1f7000
+
+short
+1
+jit=0x102a88000 input=0x1031aab00 wire=0x1031aacf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102941694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102938000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1029d8000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1029e0000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1029e4000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2938000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1031aab00 zone=0x207ea8000 direct=0x1031aab30 zone=0x207ea8000 default=0x207ea8000
+ region=102a88000+100000 prot=7 max=7
+ region=102a88000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d6cf0e0 pthread=0x16d6cf000
+
+short
+2
+jit=0x1079f4000 input=0x10304eb00 wire=0x10304ecf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102f15694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102f0c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102fac000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102fb4000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102fb8000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2f0c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10304eb00 zone=0x207ea8000 direct=0x10304eb30 zone=0x207ea8000 default=0x207ea8000
+ region=1079f4000+100000 prot=7 max=7
+ region=1079f4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d0fb0e0 pthread=0x16d0fb000
+
+short
+3
+jit=0x100398000 input=0x100bd6b00 wire=0x100bd6cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100251694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100248000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1002e8000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1002f0000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1002f4000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=248000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x100bd6b00 zone=0x207ea8000 direct=0x100bd6b30 zone=0x207ea8000 default=0x207ea8000
+ region=100398000+100000 prot=7 max=7
+ region=100398000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16fdbf0e0 pthread=0x16fdbf000
+
+short
+4
+jit=0x1077f4000 input=0x10337eb00 wire=0x10337ecf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102cb5694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102cac000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102d4c000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102d54000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102d58000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2cac000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10337eb00 zone=0x207ea8000 direct=0x10337eb30 zone=0x207ea8000 default=0x207ea8000
+ region=1077f4000+100000 prot=7 max=7
+ region=1077f4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d35b0e0 pthread=0x16d35b000
+
+short
+5
+jit=0x100620000 input=0x100f0ab00 wire=0x100f0acf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x1004d9694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=1004d0000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=100570000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=100578000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=10057c000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4d0000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x100f0ab00 zone=0x207ea8000 direct=0x100f0ab30 zone=0x207ea8000 default=0x207ea8000
+ region=100620000+100000 prot=7 max=7
+ region=100620000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16fb370e0 pthread=0x16fb37000
+
+short
+6
+jit=0x102ffc000 input=0x10372ab00 wire=0x10372acf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102eb5694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102eac000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102f4c000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102f54000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102f58000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2eac000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10372ab00 zone=0x207ea8000 direct=0x10372ab30 zone=0x207ea8000 default=0x207ea8000
+ region=102ffc000+100000 prot=7 max=7
+ region=102ffc000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d15b0e0 pthread=0x16d15b000
+
+short
+7
+jit=0x102694000 input=0x102eaab00 wire=0x102eaacf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x10254d694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102544000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1025e4000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1025ec000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1025f0000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2544000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102eaab00 zone=0x207ea8000 direct=0x102eaab30 zone=0x207ea8000 default=0x207ea8000
+ region=102694000+100000 prot=7 max=7
+ region=102694000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16dac30e0 pthread=0x16dac3000
+
+short
+8
+jit=0x104c44000 input=0x10537ab00 wire=0x10537acf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104afd694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104af4000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104b94000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104b9c000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=104ba0000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4af4000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10537ab00 zone=0x207ea8000 direct=0x10537ab30 zone=0x207ea8000 default=0x207ea8000
+ region=104c44000+100000 prot=7 max=7
+ region=104c44000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b5130e0 pthread=0x16b513000
+
+short
+9
+jit=0x101060000 input=0x10177eb00 wire=0x10177ecf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100f19694: unsupported system register, offset 0x9694
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 8, 2, 2, 8, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100f10000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=100fb0000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=100fb8000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=100fbc000 private=0x100000ac000 bytes=252880 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=f10000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10177eb00 zone=0x207ea8000 direct=0x10177eb30 zone=0x207ea8000 default=0x207ea8000
+ region=101060000+100000 prot=7 max=7
+ region=101060000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16f0f70e0 pthread=0x16f0f7000
+
+repeat short 10 1 Counter({'81855e18dbbc1b404afde79aae64e94271e170dc4963f1ead793572dde90d217': 10})
+long
+0
+jit=0x1010c4000 input=0x101762b00 wire=0x101762cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100f79684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100f70000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=101014000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=10101c000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=101020000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=f70000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x101762cf0 zone=0x207ea8000 direct=0x101762d20 zone=0x207ea8000 default=0x207ea8000
+ region=1010c4000+100000 prot=7 max=7
+ region=1010c4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16f0970e0 pthread=0x16f097000
+
+long
+1
+jit=0x108e18000 input=0x1049a2b00 wire=0x1049a2cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x1043a5684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=10439c000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=104440000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=104448000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=10444c000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=439c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1049a2cf0 zone=0x207ea8000 direct=0x1049a2d20 zone=0x207ea8000 default=0x207ea8000
+ region=108e18000+100000 prot=7 max=7
+ region=108e18000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16bc6b0e0 pthread=0x16bc6b000
+
+long
+2
+jit=0x1002e4000 input=0x100a26b00 wire=0x100a26cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100199684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100190000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=100234000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=10023c000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=100240000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=190000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x100a26cf0 zone=0x207ea8000 direct=0x100a26d20 zone=0x207ea8000 default=0x207ea8000
+ region=1002e4000+100000 prot=7 max=7
+ region=1002e4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16fe770e0 pthread=0x16fe77000
+
+long
+3
+jit=0x1076e4000 input=0x10326eb00 wire=0x10326ecf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102c55684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102c4c000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=102cf0000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=102cf8000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=102cfc000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2c4c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10326ecf0 zone=0x207ea8000 direct=0x10326ed20 zone=0x207ea8000 default=0x207ea8000
+ region=1076e4000+100000 prot=7 max=7
+ region=1076e4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d3bb0e0 pthread=0x16d3bb000
+
+long
+4
+jit=0x1010d0000 input=0x101826b00 wire=0x101826cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x100f85684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=100f7c000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=101020000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=101028000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=10102c000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=f7c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x101826cf0 zone=0x207ea8000 direct=0x101826d20 zone=0x207ea8000 default=0x207ea8000
+ region=1010d0000+100000 prot=7 max=7
+ region=1010d0000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16f08b0e0 pthread=0x16f08b000
+
+long
+5
+jit=0x1026e8000 input=0x102fc6b00 wire=0x102fc6cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x10259d684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102594000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=102638000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=102640000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=102644000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2594000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102fc6cf0 zone=0x207ea8000 direct=0x102fc6d20 zone=0x207ea8000 default=0x207ea8000
+ region=1026e8000+100000 prot=7 max=7
+ region=1026e8000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16da730e0 pthread=0x16da73000
+
+long
+6
+jit=0x107238000 input=0x102dc2b00 wire=0x102dc2cf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x1026ad684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=1026a4000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=102748000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=102750000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=102754000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=26a4000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102dc2cf0 zone=0x207ea8000 direct=0x102dc2d20 zone=0x207ea8000 default=0x207ea8000
+ region=107238000+100000 prot=7 max=7
+ region=107238000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d9630e0 pthread=0x16d963000
+
+long
+7
+jit=0x1049c8000 input=0x10502ab00 wire=0x10502acf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x10487d684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104874000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=104918000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=104920000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=104924000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4874000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10502acf0 zone=0x207ea8000 direct=0x10502ad20 zone=0x207ea8000 default=0x207ea8000
+ region=1049c8000+100000 prot=7 max=7
+ region=1049c8000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b7930e0 pthread=0x16b793000
+
+long
+8
+jit=0x107264000 input=0x1028bab00 wire=0x1028bacf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x10277d684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102774000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=102818000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=102820000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=102824000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2774000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1028bacf0 zone=0x207ea8000 direct=0x1028bad20 zone=0x207ea8000 default=0x207ea8000
+ region=107264000+100000 prot=7 max=7
+ region=107264000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d8930e0 pthread=0x16d893000
+
+long
+9
+jit=0x104d78000 input=0x1055ceb00 wire=0x1055cecf0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 29, 4, 9, 29, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104c2d684: unsupported system register, offset 0x9684
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=104c24000 private=0x10000000000 bytes=671744 unequal_words=0
+__DATA_CONST live=104cc8000 private=0x100000a4000 bytes=32768 unequal_words=1199
+__DATA live=104cd0000 private=0x100000ac000 bytes=16384 unequal_words=57
+__LINKEDIT live=104cd4000 private=0x100000b0000 bytes=252960 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4c24000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x1055cecf0 zone=0x207ea8000 direct=0x1055ced20 zone=0x207ea8000 default=0x207ea8000
+ region=104d78000+100000 prot=7 max=7
+ region=104d78000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b3e30e0 pthread=0x16b3e3000
+
+repeat long 10 1 Counter({'44300e8b8176fcaa245b25b45e53acf566eb0dee64cd7dfbf38e908c53805713': 10})
+stack 16 jit=0x102f4c000 input=0x10372eb40 wire=0x10372ecb0 stack=102000ffff0
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x102e05e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102dfc000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102e9c000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=102ea4000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102ea8000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2dfc000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x10372eb40 zone=0x207ea8000 direct=0x10372eb70 zone=0x207ea8000 default=0x207ea8000
+ region=102f4c000+100000 prot=7 max=7
+ region=102f4c000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16d20b0e0 pthread=0x16d20b000
+
+stack 32 jit=0x104fac000 input=0x105626b40 wire=0x105626cb0 stack=102000fffe0
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 10, 28, 4, 10, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104e65e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 3, 9, 2, 3, 3, 0, 2, 2, 43]
+__TEXT live=104e5c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=104efc000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=104f04000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=104f08000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=4e5c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x105626b40 zone=0x207ea8000 direct=0x105626b70 zone=0x207ea8000 default=0x207ea8000
+ region=104fac000+100000 prot=7 max=7
+ region=104fac000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16b1ab0e0 pthread=0x16b1ab000
+
+stack 48 jit=0x10455c000 input=0x104dbeb40 wire=0x104dbecb0 stack=102000fffd0
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 10, 28, 4, 10, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x104415e94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 3, 9, 2, 3, 3, 0, 2, 2, 43]
+__TEXT live=10440c000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=1044ac000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=1044b4000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=1044b8000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=440c000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x104dbeb40 zone=0x207ea8000 direct=0x104dbeb70 zone=0x207ea8000 default=0x207ea8000
+ region=10455c000+100000 prot=7 max=7
+ region=10455c000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16bbfb0e0 pthread=0x16bbfb000
+
+wire jit=0x1022b4000 input=0x102aaab40 wire=0x102aab3e0 stack=10200100000
+case 0 value=499500 alloc=0 free=0 events=4006 costs=[6007, 1001, 1001, 2, 0, 1, 2, 0, 1, 1000, 14, 0, 0, 6007]
+case 1 value=1 alloc=0 free=0 events=171 costs=[194, 35, 35, 28, 4, 9, 28, 4, 9, 35, 13, 0, 0, 194]
+refusal 2 native=245 unsupported AArch64 instruction in body at 0x10216de94: unsupported system register, offset 0x9e94
+case 3 value=17 alloc=1 free=1 events=41 costs=[43, 7, 5, 9, 2, 2, 9, 2, 2, 3, 0, 2, 2, 43]
+__TEXT live=102164000 private=0x10000000000 bytes=655360 unequal_words=0
+__DATA_CONST live=102204000 private=0x100000a0000 bytes=32768 unequal_words=1199
+__DATA live=10220c000 private=0x100000a8000 bytes=16384 unequal_words=57
+__LINKEDIT live=102210000 private=0x100000ac000 bytes=253008 unequal_words=0
+fixups bytes=2232 version=0 imports=109
+cache=0x1993d8000+1cbb28000 uuid=C208F2EB-29B0-3D9E-BA56-45FD90E37B16 malloc=0x19b251ce8 collision=3 slide=2164000
+ region=10100000000+4000 prot=1 max=7
+ region=10100004000+4000 prot=3 max=7
+malloc=0x102aaab40 zone=0x207ea8000 direct=0x102aaab70 zone=0x207ea8000 default=0x207ea8000
+ region=1022b4000+100000 prot=7 max=7
+ region=1022b4000+100000 prot=7 max=7
+tp=206c0d3e0 pthread=0x206c0d300
+tp=16dea30e0 pthread=0x16dea3000
+
+time toggle 100000 25.12875 23.975 25.36125 [25.36125, 24.02625, 23.975, 25.165, 25.13292, 25.10875, 25.12875]
+time native[0] 10000 1762.0458 1636.1791 1980.5375 [1761.7458, 1638.5333, 1636.1791, 1762.0458, 1980.5375, 1944.8583, 1811.2542]
+time translated[0] 10000 7128.4834 6957.1791 7349.1542 [6957.1791, 7005.1666, 7280.5875, 7128.4834, 7349.1542, 7131.9417, 7061.7291]
+time native[1] 100000 8.21542 7.99542 9.65417 [9.65417, 9.61291, 8.47875, 8.21542, 7.99542, 8.06916, 8.11]
+time translated[1] 100000 1390.72292 1280.24208 1695.84208 [1374.0225, 1477.82625, 1451.565, 1330.715, 1280.24208, 1695.84208, 1390.72292]
+time native[2] 100000 36.36292 34.85916 37.84625 [34.85916, 37.84625, 37.01375, 36.36292, 36.10916, 36.23459, 36.68125]
+time native[3] 100000 10.88666 10.74541 12.32125 [12.32125, 10.86875, 10.88292, 10.74541, 10.88666, 11.45041, 10.90292]
+time translated[3] 100000 450.22458 392.735 515.07917 [515.07917, 402.50125, 392.735, 425.81833, 450.22458, 484.22708, 452.29375]
