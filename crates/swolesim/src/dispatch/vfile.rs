@@ -189,7 +189,7 @@ fn fixed_stat(output: u64, extended: bool, mode: u32, size: u64) -> i64 {
 			stat.st_mode = mode;
 			stat.st_nlink = 1;
 			stat.st_size = size as i64;
-			stat.st_blksize = guest_mem::PAGE as i64;
+			stat.st_blksize = guest_mem::PAGE as _;
 			(output as *mut libc::stat).write_unaligned(stat);
 		}
 	}

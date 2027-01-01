@@ -176,19 +176,20 @@ fn allocation_resuming_in_another_window_is_live_but_not_charged() {
 		let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 		let ret = 0x4000u64;
 		s.gpr[reg::RSP] = (&raw const ret).addr() as u64;
+	d.mem.insert(s.sp(),s.sp()+8,libc::PROT_READ,None);
 		s.gpr[reg::RDI] = 42;
-		d.heap.enter(Fn::Malloc, &s.gpr, None);
+		d.heap.enter(Fn::Malloc, s.call(&d.mem).unwrap(), None);
 		s.gpr[reg::RSP] += 8;
 		s.gpr[reg::RAX] = 0x7000;
-		d.heap.returned(ret, &s.gpr);
+		d.heap.returned(ret, s.sp(), s.result(), &d.mem).unwrap();
 		s.gpr[reg::RSP] -= 8;
 		if measuring {
 			d.heap.start();
 			s.gpr[reg::RDI] = 0x7000;
 			s.gpr[reg::RSI] = 84;
-			d.heap.enter(Fn::Realloc, &s.gpr, Some(vec![0]));
+			d.heap.enter(Fn::Realloc, s.call(&d.mem).unwrap(), Some(vec![0]));
 		} else {
-			d.heap.enter(Fn::Malloc, &s.gpr, None);
+			d.heap.enter(Fn::Malloc, s.call(&d.mem).unwrap(), None);
 		}
 		d.park(s, None);
 		if measuring {
@@ -198,7 +199,7 @@ fn allocation_resuming_in_another_window_is_live_but_not_charged() {
 		d.unpark(s);
 		s.gpr[reg::RSP] += 8;
 		s.gpr[reg::RAX] = 0x8000;
-		d.heap.returned(ret, &s.gpr);
+		d.heap.returned(ret, s.sp(), s.result(), &d.mem).unwrap();
 		assert!(d.heap.contains(0x8000));
 		assert_eq!(d.heap.contains(0x7000), !measuring);
 		assert_eq!(d.heap.counts.allocs, 0);
@@ -897,20 +898,21 @@ fn reallocarray_updates_live_allocation_tracking() {
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
 	let ret = 0x4000u64;
 	s.gpr[reg::RSP] = (&raw const ret).addr() as u64;
+	d.mem.insert(s.sp(),s.sp()+8,libc::PROT_READ,None);
 	s.gpr[reg::RDI] = 0;
-	d.heap.enter(Fn::ReallocArray, &s.gpr, None);
+	d.heap.enter(Fn::ReallocArray, s.call(&d.mem).unwrap(), None);
 	s.gpr[reg::RSP] += 8;
 	s.gpr[reg::RAX] = 0x7000;
-	d.heap.returned(ret, &s.gpr);
+	d.heap.returned(ret, s.sp(), s.result(), &d.mem).unwrap();
 	assert!(d.heap.contains(0x7000));
 	s.gpr[reg::RSP] -= 8;
 	s.gpr[reg::RDI] = 0x7000;
 	s.gpr[reg::RSI] = 3;
 	s.gpr[reg::RDX] = 7;
-	d.heap.enter(Fn::ReallocArray, &s.gpr, None);
+	d.heap.enter(Fn::ReallocArray, s.call(&d.mem).unwrap(), None);
 	s.gpr[reg::RSP] += 8;
 	s.gpr[reg::RAX] = 0x8000;
-	d.heap.returned(ret, &s.gpr);
+	d.heap.returned(ret, s.sp(), s.result(), &d.mem).unwrap();
 	assert!(!d.heap.contains(0x7000));
 	assert!(d.heap.contains(0x8000));
 }

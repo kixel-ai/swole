@@ -1,5 +1,6 @@
 //! Recognize leaf benchmarks reduced to a return, using the mappings live at that return.
 
+#[cfg(target_arch = "x86_64")]
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic::*, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ pub enum ReturnKind {
 	Constant,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl ReturnKind {
 	/// Only called for a single executed block. Decode up to the readable boundary so a
 	/// return at the last byte of a mapping needs no readable padding after it.
@@ -62,8 +64,7 @@ impl ReturnKind {
 				Lea => rip_relative(&i),
 				Mov | Movzx | Movsx | Movsxd | Movss | Movsd | Movaps | Movapd | Movups | Movupd | Movq | Movd
 				| Movdqa | Movdqu | Vmovss | Vmovsd | Vmovq | Vmovd | Vmovaps | Vmovapd | Vmovups | Vmovupd
-				| Vmovdqa | Vmovdqu | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16
-				| Vmovdqu32 | Vmovdqu64 => match i.op1_kind() {
+				| Vmovdqa | Vmovdqu | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 => match i.op1_kind() {
 					OpKind::Memory => rip_relative(&i) && readonly(&i, mem),
 					// Legacy scalar register moves preserve the destination's upper lanes.
 					OpKind::Register if !matches!(i.mnemonic(), Movzx | Movsx | Movsxd) => {
@@ -88,17 +89,21 @@ impl ReturnKind {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 fn rip_relative(i: &Instruction) -> bool {
 	i.memory_base() == Register::RIP && i.memory_index() == Register::None
 }
 
+#[cfg(target_arch = "x86_64")]
 fn readonly(i: &Instruction, mem: &Mem) -> bool {
 	// FS/GS add a thread-local base to the nominal RIP-relative address.
 	if matches!(i.memory_segment(), Register::FS | Register::GS) {
 		return false;
 	}
-	let mut at = i.ip_rel_memory_address();
-	let size = i.memory_size().size() as u64;
+	readonly_range(mem, i.ip_rel_memory_address(), i.memory_size().size() as u64)
+}
+
+fn readonly_range(mem: &Mem, mut at: u64, size: u64) -> bool {
 	let Some(end) = at.checked_add(size) else { return false };
 	while at < end {
 		let Some((_, map)) = mem.find(at) else { return false };
@@ -110,5 +115,85 @@ fn readonly(i: &Instruction, mem: &Mem) -> bool {
 	size != 0
 }
 
+#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;
+
+#[cfg(target_arch = "aarch64")]
+impl ReturnKind {
+	pub fn classify(mem: &Mem, addr: u64, instrs: u32) -> Self {
+		let Ok(bytes) = mem.read_guest(addr, u64::from(instrs) * 4) else {
+			return Self::Work;
+		};
+		let Some((ret, body)) = bytes.as_chunks::<4>().0.split_last() else {
+			return Self::Work;
+		};
+		if u32::from_le_bytes(*ret) != 0xd65f_03c0 {
+			return Self::Work;
+		}
+		let mut kind = Self::Empty;
+		use crate::aarch64::{InstructionKind as Op, MemoryAccess, decode_one};
+		let mut known = 1u32 << 31; // XZR, not SP in memory operands.
+		// Retain the actual address only for PC-relative materializations.
+		let mut addresses = [None; 32];
+		for (index, word) in body.iter().enumerate() {
+			let w = u32::from_le_bytes(*word);
+			let src = ((w >> 5) & 31) as usize;
+			let dst = (w & 31) as usize;
+			if matches!(w, 0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df) {
+				continue;
+			}
+			let Ok(i) = decode_one(w, addr + index as u64 * 4, "leaf") else {
+				return Self::Work;
+			};
+			let mut address = None;
+			let writes_gpr = match i.kind {
+				Op::Adr { target, .. } => {
+					address = Some(target);
+					true
+				}
+				Op::LiteralLoad { target, vector, .. } if readonly_range(mem, target, i.memory_size.into()) => !vector,
+				// LDR (unsigned offset), including scalar FP and Q registers.
+				Op::IntegerLoadStore | Op::NeonLoadStore
+					if w & 0x3b00_0000 == 0x3900_0000 && i.memory == MemoryAccess::Read && src != 31 =>
+				{
+					let size = u64::from(i.memory_size);
+					let offset = u64::from((w >> 10) & 4095) * size;
+					if !addresses[src].is_some_and(|base: u64| {
+						base.checked_add(offset).is_some_and(|at| readonly_range(mem, at, size))
+					}) {
+						return Self::Work;
+					}
+					w & (1 << 26) == 0
+				}
+				// MOVZ/MOVN and MOVK applied to a known value.
+				_ if w & 0x1f80_0000 == 0x1280_0000 && (w & 0x6000_0000 != 0x6000_0000 || known & (1 << dst) != 0) => {
+					true
+				}
+				// ORR immediate from XZR/WZR and MOV register.
+				_ if w & 0x7f80_03e0 == 0x3200_03e0 => true,
+				_ if w & 0x7fe0_ffe0 == 0x2a00_03e0 && known & (1 << ((w >> 16) & 31)) != 0 => true,
+				_ if w & 0x7f80_0000 == 0x1100_0000 && src != 31 && dst != 31 && known & (1 << src) != 0 => {
+					let offset = u64::from((w >> 10) & 4095) << (12 * ((w >> 22) & 1));
+					if w >> 31 != 0 {
+						address = addresses[src].and_then(|base| base.checked_add(offset));
+					}
+					true
+				}
+				// FMOV scalar immediate, or a known W/X register to S/D.
+				_ if w & 0xffa0_1fe0 == 0x1e20_1000 => false,
+				_ if matches!(w & 0xffff_fc00, 0x1e27_0000 | 0x9e67_0000) && known & (1 << src) != 0 => false,
+				// AdvSIMD modified immediate. Odd cmode below 12 is
+				// ORR/BIC, which reads the old destination.
+				_ if w & 0x9ff8_0c00 == 0x0f00_0400 && (w & 0x1000 == 0 || w & 0xc000 == 0xc000) => false,
+				_ => return Self::Work,
+			};
+			if writes_gpr && dst != 31 {
+				known |= 1 << dst;
+				addresses[dst] = address;
+			}
+			kind = Self::Constant;
+		}
+		kind
+	}
+}

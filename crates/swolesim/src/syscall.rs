@@ -3,7 +3,8 @@
 
 pub fn describe(nr: u64) -> String {
 	let (names, index) = match nr {
-		0..=336 => (LOW, nr),
+		#[cfg(target_arch = "x86_64")]
+0..=336 => (LOW, nr),
 		424..=472 => (HIGH, nr - 424),
 		_ => return nr.to_string(),
 	};
@@ -13,6 +14,7 @@ pub fn describe(nr: u64) -> String {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 const LOW: &str = "
 read write open close stat fstat lstat poll lseek mmap
 mprotect munmap brk rt_sigaction rt_sigprocmask rt_sigreturn ioctl pread64 pwrite64 readv
@@ -58,5 +60,6 @@ futex_wake futex_wait futex_requeue statmount listmount lsm_get_self_attr lsm_se
 getxattrat listxattrat removexattrat open_tree_attr file_getattr file_setattr listns rseq_slice_yield fchroot
 ";
 
+#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;

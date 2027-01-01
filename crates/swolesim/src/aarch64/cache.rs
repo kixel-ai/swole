@@ -55,6 +55,10 @@ impl CodeCache {
 	pub fn base(&self) -> u64 {
 		self.base as u64
 	}
+	#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+	pub(crate) fn clear(&mut self) {
+		self.cursor = 0;
+	}
 	pub fn cursor(&self) -> usize {
 		self.cursor
 	}

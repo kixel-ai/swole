@@ -580,20 +580,11 @@ impl Batch {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use crate::{Cpuid, process::Launch, reactor::Reactor, state};
-
-	fn dbt(code: &mut [u8]) -> Dbt {
-		Dbt::new(
-			Cpuid::default(),
-			Launch::new(None, None, String::new(), false),
-			code.as_mut_ptr() as u64,
-		)
-	}
+	use crate::reactor::Reactor;
 
 	#[test]
 	fn tcp_rebind_with_reuseaddr_ignores_a_connected_socket() {
-		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-		let mut d = dbt(&mut code);
+		let (_code, mut d) = crate::dispatch::test_dbt();
 		let listener_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
 		let listener_file = Reactor::get(&d, listener_fd as i32).unwrap().file.clone();
 		let Kind::Inet(listener) = &listener_file.kind else { unreachable!() };

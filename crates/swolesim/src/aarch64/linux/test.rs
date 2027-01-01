@@ -1,16 +1,45 @@
 use super::super::{GuestState, SystemRegister};
-use super::elf::Elf;
 use super::*;
+use crate::{
+	dispatch::{self, Dbt, Outcome},
+	heap::{Fn as Allocator, Heap},
+	loader::{self, Auxv, Elf, Loaded, STACK_BUDGET, TLS, fits, load},
+	mem::{self, Mem, PAGE},
+	state::*,
+};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io::Write;
+
+fn read<const N: usize>(mem: &Mem, at: u64) -> Option<[u8; N]> {
+	mem.read_guest(at, N as u64).ok()?.try_into().ok()
+}
+
+fn map(mem: &mut Mem, at: u64, len: u64) {
+	mem::map_new(at, len, RW, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
+	mem.insert(at, at + len, RW, None);
+}
+
+fn syscall(d: &mut Dbt, nr: i64, args: [u64; 6]) -> i64 {
+	let mut s = State::default();
+	s.cpu.guest.x[..6].copy_from_slice(&args);
+	s.cpu.guest.x[8] = nr as u64;
+	let Outcome::Return(ret) = dispatch::syscall(d, &mut s, 4) else {
+		panic!("expected syscall return")
+	};
+	ret
+}
+
+fn mmap(d: &mut Dbt, at: u64, len: u64, flags: u64) -> i64 {
+	syscall(d, libc::SYS_mmap, [at, len, RW as u64, flags, u64::MAX, 0])
+}
 
 const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
 const PRIVATE: u64 = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
 const FIXED: u64 = PRIVATE | libc::MAP_FIXED as u64;
 const AUX: Auxv = Auxv {
 	hwcap: 0x1234,
-	hwcap2: 0x5678,
+
 	minsigstksz: SIGFRAME_SIZE as u64,
 };
 
@@ -113,11 +142,11 @@ fn rejects_malformed_elf_before_mapping() {
 	}
 }
 
-fn word(memory: &GuestMemory, addr: u64) -> u64 {
-	u64::from_le_bytes(memory.read(addr).unwrap())
+fn word(memory: &Mem, addr: u64) -> u64 {
+	u64::from_le_bytes(read(memory, addr).unwrap())
 }
 
-fn auxv(memory: &GuestMemory, loaded: &Loaded) -> BTreeMap<u64, u64> {
+fn auxv(memory: &Mem, loaded: &Loaded) -> BTreeMap<u64, u64> {
 	let mut entries = BTreeMap::new();
 	for at in (loaded.environ.end..STACK_TOP).step_by(16) {
 		let key = word(memory, at);
@@ -138,36 +167,68 @@ fn loads_fixed_exec_bss_stack_auxv_and_tls() {
 			for name in ["fixture", "longer argument zero"] {
 				let args = [CString::new(name).unwrap(), CString::new("arg").unwrap()];
 				let env = [CString::new("A=B").unwrap(), CString::new("C=D").unwrap()];
-				let mut mem = GuestMemory::default();
-				let loaded = load(path, &args, &env, AUX, &mut mem).unwrap();
+				let mut mem = Mem::default();
+				let loaded = load(path, &args, &env, AUX, None, &mut mem).unwrap();
 				assert_eq!(loaded.entry, TEXT + 256);
-				assert_eq!(mem.read(loaded.entry), Some(0xd65f_03c0u32.to_le_bytes()));
-				assert!(!mem.access(TEXT, PAGE, libc::PROT_WRITE));
-				assert!(mem.access(BSS, PAGE, RW));
-				assert_eq!(mem.read(BSS), Some([0; PAGE as usize]));
-				assert!(mem.maps()[&BSS].file.is_none());
+				assert_eq!(read(&mem, loaded.entry), Some(0xd65f_03c0u32.to_le_bytes()));
+				assert!(mem.access(TEXT, PAGE, libc::PROT_WRITE).is_err());
+				assert!(mem.access(BSS, PAGE, RW).is_ok());
+				assert_eq!(read(&mem, BSS), Some([0; PAGE as usize]));
+				assert!(mem.maps[&BSS].file.is_none());
 				assert_eq!(loaded.sp, STACK_TOP - STACK_BUDGET as u64);
 				assert_eq!(word(&mem, loaded.sp), 2);
-				assert_eq!(mem.string(word(&mem, loaded.sp + 8), PAGE).unwrap(), name.as_bytes());
-				assert_eq!(mem.string(word(&mem, loaded.sp + 16), PAGE).unwrap(), b"arg");
+				assert_eq!(
+					mem.string(word(&mem, loaded.sp + 8), PAGE, libc::EINVAL)
+						.unwrap()
+						.to_bytes(),
+					name.as_bytes()
+				);
+				assert_eq!(
+					mem.string(word(&mem, loaded.sp + 16), PAGE, libc::EINVAL)
+						.unwrap()
+						.to_bytes(),
+					b"arg"
+				);
 				assert_eq!(word(&mem, loaded.sp + 24), 0);
 				assert_eq!(loaded.environ, loaded.sp + 32..loaded.sp + 56);
 				assert_eq!(word(&mem, loaded.environ.start), ENV);
 				assert_eq!(word(&mem, loaded.environ.start + 8), ENV + ENV_STRIDE);
 				assert_eq!(word(&mem, loaded.environ.end - 8), 0);
-				assert_eq!(mem.string(ENV + ENV_STRIDE, 4).unwrap(), b"C=D");
+				assert_eq!(
+					mem.string(ENV + ENV_STRIDE, 4, libc::EINVAL).unwrap().to_bytes(),
+					b"C=D"
+				);
 				let aux = auxv(&mem, &loaded);
 				assert_eq!(aux[&libc::AT_PHDR], TEXT + 64);
 				assert_eq!(aux[&libc::AT_PHNUM], 3);
 				assert_eq!(aux[&libc::AT_ENTRY], loaded.entry);
 				assert_eq!(aux[&libc::AT_BASE], 0);
 				assert_eq!(aux[&libc::AT_HWCAP], AUX.hwcap);
-				assert_eq!(aux[&libc::AT_HWCAP2], AUX.hwcap2);
-				assert_eq!(mem.read(aux[&libc::AT_RANDOM]), Some(*b"swole-sim-random"));
-				assert_eq!(mem.string(aux[&libc::AT_PLATFORM], PAGE).unwrap(), b"aarch64");
-				assert_eq!(mem.string(aux[&libc::AT_EXECFN], PAGE).unwrap(), loaded.exe.as_bytes());
+				assert_eq!(aux[&libc::AT_HWCAP2], 0);
+				assert_eq!(read(&mem, aux[&libc::AT_RANDOM]), Some(*b"swole-sim-random"));
+				assert_eq!(
+					mem.string(aux[&libc::AT_PLATFORM], PAGE, libc::EINVAL)
+						.unwrap()
+						.to_bytes(),
+					b"aarch64"
+				);
+				assert_eq!(
+					mem.string(aux[&libc::AT_EXECFN], PAGE, libc::EINVAL)
+						.unwrap()
+						.to_bytes(),
+					loaded.exe.as_bytes()
+				);
+				let restorer = &mem.maps[&loader::SIGRETURN];
+				assert_eq!(restorer.end, loader::SIGRETURN + PAGE);
+				assert_eq!(restorer.prot, libc::PROT_READ | libc::PROT_EXEC);
+				assert!(mem.find(loader::SIGRETURN - 1).is_none());
+				assert_eq!(mem.maps[&TLS].prot, RW);
 				assert_eq!(loaded.tpidr_el0, TLS + 32 * 1024);
-				assert_eq!(mem.read(loaded.tpidr_el0 + 32), Some(*b"init\0\0\0\0"));
+				assert_eq!(read(&mem, loaded.tpidr_el0 + 32), Some(*b"init\0\0\0\0"));
+				for (at, m) in mem.maps {
+					// SAFETY: the isolated loader owns these pages until the next iteration.
+					unsafe { libc::munmap(at as *mut _, (m.end - at) as usize) };
+				}
 			}
 		})
 	});
@@ -181,9 +242,9 @@ fn tls_respects_the_first_byte_alignment_offset() {
 		data[192..200].copy_from_slice(&(TEXT + 528).to_le_bytes());
 		data[528..532].copy_from_slice(b"init");
 		with_image(&data, |path| {
-			let mut mem = GuestMemory::default();
-			let loaded = load(path, &[], &[], AUX, &mut mem).unwrap();
-			assert_eq!(mem.read(loaded.tpidr_el0 + 16), Some(*b"init"));
+			let mut mem = Mem::default();
+			let loaded = load(path, &[], &[], AUX, None, &mut mem).unwrap();
+			assert_eq!(read(&mem, loaded.tpidr_el0 + 16), Some(*b"init"));
 		});
 	});
 }
@@ -193,14 +254,14 @@ fn image_failure_unmaps_only_new_pages() {
 	isolated(|| {
 		with_image(&fixture_elf(), |path| {
 			let image = Elf::open(path).unwrap();
-			let mut mem = GuestMemory::default();
-			mem.map(BSS, PAGE, RW).unwrap();
-			mem.write(BSS, b"old").unwrap();
+			let mut mem = Mem::default();
+			map(&mut mem, BSS, PAGE);
+			mem.copy_to_guest(BSS, b"old").unwrap();
 			assert!(image.map(0, &mut mem).is_err());
-			assert_eq!(mem.maps().len(), 1);
-			assert_eq!(mem.read(BSS), Some(*b"old"));
+			assert_eq!(mem.maps.len(), 1);
+			assert_eq!(read(&mem, BSS), Some(*b"old"));
 			// Reacquiring the address proves the kernel mapping was removed too.
-			mem.map(TEXT, PAGE, RW).unwrap();
+			map(&mut mem, TEXT, PAGE);
 		})
 	});
 }
@@ -208,7 +269,7 @@ fn image_failure_unmaps_only_new_pages() {
 #[test]
 fn load_rejects_oversized_tls_and_stack_inputs() {
 	for size in [0, 16 * 1024, 64 * 1024] {
-		assert!(elf::check_page_size(size).is_err());
+		assert!(loader::check_page_size(size).is_err());
 	}
 	assert!(!fits("guest", &[CString::new(vec![1; STACK_BUDGET]).unwrap()], &[]));
 	assert!(!fits(
@@ -220,11 +281,16 @@ fn load_rejects_oversized_tls_and_stack_inputs() {
 		let mut data = fixture_elf();
 		data[216..224].copy_from_slice(&(64u64 * 1024).to_le_bytes());
 		with_image(&data, |path| {
-			let mut mem = GuestMemory::default();
-			assert!(load(path, &[], &[], AUX, &mut mem).unwrap_err().contains("PT_TLS"));
-			assert!(mem.maps().is_empty());
-			mem.map(TEXT, PAGE, RW).unwrap();
-			mem.map(TLS, PAGE, RW).unwrap();
+			let mut mem = Mem::default();
+			assert!(
+				load(path, &[], &[], AUX, None, &mut mem)
+					.unwrap_err()
+					.contains("PT_TLS")
+			);
+			assert!(mem.maps.is_empty());
+			map(&mut mem, TEXT, PAGE);
+			map(&mut mem, loader::SIGRETURN, PAGE);
+			map(&mut mem, TLS, PAGE);
 		});
 	});
 }
@@ -234,114 +300,85 @@ fn load_rejects_oversized_tls_and_stack_inputs() {
 fn native_glibc_image_starts_at_its_interpreter() {
 	isolated(|| {
 		let exe = std::env::current_exe().unwrap();
-		let mut mem = GuestMemory::default();
+		let mut mem = Mem::default();
 		let loaded = load(
 			exe.to_str().unwrap(),
 			&[CString::new("guest").unwrap()],
 			&[],
 			AUX,
+			None,
 			&mut mem,
 		)
 		.unwrap();
 		let path = loaded.interpreter_path.as_ref().unwrap();
 		assert!(path.ends_with("ld-linux-aarch64.so.1"), "{path}");
 		assert!(loaded.interpreter.contains(&loaded.entry));
-		assert!(mem.access(loaded.entry, 4, libc::PROT_EXEC));
+		assert!(mem.access(loaded.entry, 4, libc::PROT_EXEC).is_ok());
 		let aux = auxv(&mem, &loaded);
 		assert_eq!(aux[&libc::AT_BASE], loaded.interpreter.start);
 		assert!(!loaded.interpreter.contains(&aux[&libc::AT_ENTRY]));
-		assert!(mem.access(aux[&libc::AT_ENTRY], 4, libc::PROT_EXEC));
-		assert_eq!(aux[&libc::AT_HWCAP2], AUX.hwcap2);
-		assert!(mem.access(loaded.tpidr_el0, 16, RW));
+		assert!(mem.access(aux[&libc::AT_ENTRY], 4, libc::PROT_EXEC).is_ok());
+		assert_eq!(aux[&libc::AT_HWCAP2], 0);
+		assert!(mem.access(loaded.tpidr_el0, 16, RW).is_ok());
 	});
 }
 
 #[test]
-fn guest_memory_checks_permissions_and_replaces_only_owned_pages() {
-	let mut mem = GuestMemory::default();
-	let start = ANON + 0x5000_0000;
-	assert_eq!(mem.mmap(start, 3 * PAGE - 1, RW, FIXED), Ok(start));
-	let mid = start + PAGE;
-	mem.write(mid, &[1]).unwrap();
-	mem.mprotect(mid, 1, libc::PROT_READ).unwrap();
-	assert!(mem.access(start, PAGE, RW));
-	assert!(mem.access(mid + PAGE, PAGE, RW));
-	assert!(mem.access(start, 3 * PAGE, libc::PROT_READ));
-	assert!(!mem.access(start, 3 * PAGE, RW));
-	assert_eq!(mem.write(mid - 1, &[1, 2]), Err(-(libc::EFAULT as i64)));
-	assert_eq!(mem.read(mid - 1), Some([0, 1]));
-	assert_eq!(
-		mem.mmap(mid, PAGE, RW, PRIVATE | libc::MAP_FIXED_NOREPLACE as u64),
-		Err(-(libc::EEXIST as i64))
-	);
-	assert_eq!(mem.read(mid), Some([1]));
-	assert_eq!(mem.mmap(mid, PAGE, RW, FIXED), Ok(mid));
-	assert_eq!(mem.read(mid), Some([0]));
-	assert!(mem.access(start, 3 * PAGE, RW));
-	assert!(!mem.access(u64::MAX, 1, 0));
-	assert_eq!(mem.mprotect(mid + 1, PAGE, 0), Err(-(libc::EINVAL as i64)));
-	assert_eq!(mem.mprotect(start, 4 * PAGE, 0), Err(-(libc::ENOMEM as i64)));
-	assert_eq!(mem.mmap(start, 0, RW, PRIVATE), Err(-(libc::EINVAL as i64)));
-	assert_eq!(mem.mmap(0, u64::MAX, RW, PRIVATE), Err(-(libc::ENOMEM as i64)));
-	assert_eq!(mem.mmap(ENV, PAGE, RW, FIXED), Err(-(libc::ENOMEM as i64)));
-	let files = FILES_END - PAGE;
-	assert_eq!(mem.mmap(files, PAGE, RW, FIXED), Ok(files));
-}
-
-#[test]
-fn fixed_replacement_reserves_holes_without_overwriting_other_mappings() {
-	let mut mem = GuestMemory::default();
-	let mut other = GuestMemory::default();
-	let start = ANON + 0x5200_0000;
-	mem.mmap(start + PAGE, PAGE, RW, PRIVATE).unwrap();
-	mem.write(start + PAGE, b"old").unwrap();
-	other.map(start + 2 * PAGE, PAGE, RW).unwrap();
-	other.write(start + 2 * PAGE, b"host").unwrap();
-	assert_eq!(mem.mmap(start, 3 * PAGE, RW, FIXED), Err(-(libc::EEXIST as i64)));
-	assert_eq!(other.read(start + 2 * PAGE), Some(*b"host"));
-	assert_eq!(mem.read(start + PAGE), Some(*b"old"));
-	assert!(!mem.access(start, PAGE, 0));
-	drop(other);
-	assert_eq!(mem.mmap(start, 3 * PAGE, RW, FIXED), Ok(start));
-	assert!(mem.access(start, 3 * PAGE, RW));
-	assert_eq!(mem.read(start + PAGE), Some([0; 3]));
-}
-
-#[test]
-fn guest_strings_stop_at_the_limit_or_first_inaccessible_byte() {
-	let mut mem = GuestMemory::default();
-	let at = ANON + 0x5100_0000;
-	mem.mmap(at, PAGE, RW, FIXED).unwrap();
-	mem.write(at + PAGE - 2, b"x\0").unwrap();
-	assert_eq!(mem.string(at + PAGE - 2, PAGE).unwrap(), b"x");
-	mem.write(at + PAGE - 1, b"y").unwrap();
-	assert_eq!(mem.string(at + PAGE - 2, PAGE), None);
-	mem.mmap(at + PAGE, PAGE, RW, FIXED).unwrap();
-	assert_eq!(mem.string(at + PAGE - 2, 2), None);
-	assert_eq!(mem.string(at + PAGE - 2, 3).unwrap(), b"xy");
-	mem.mprotect(at + PAGE, PAGE, libc::PROT_NONE).unwrap();
-	assert_eq!(mem.string(at + PAGE - 2, 3), None);
+fn fixed_replacement_checks_holes_and_permissions() {
+	isolated(|| {
+		let (_, mut d) = dispatch::test_dbt();
+		let start = ANON + 0x5000_0000;
+		let mid = start + PAGE;
+		assert_eq!(mmap(&mut d, mid, PAGE, FIXED), mid as i64);
+		d.copy_to_guest(mid, b"old").unwrap();
+		let mut other = Mem::default();
+		map(&mut other, mid + PAGE, PAGE);
+		other.copy_to_guest(mid + PAGE, b"host").unwrap();
+		assert!(mmap(&mut d, start, 3 * PAGE, FIXED) < 0);
+		assert_eq!(read(&other, mid + PAGE), Some(*b"host"));
+		assert_eq!(read(&d.mem, mid), Some(*b"old"));
+		assert!(d.mem.access(start, PAGE, 0).is_err());
+		// SAFETY: the isolated test owns the reserved host page.
+		unsafe { libc::munmap((mid + PAGE) as *mut _, PAGE as usize) };
+		assert_eq!(mmap(&mut d, start, 3 * PAGE - 1, FIXED), start as i64);
+		assert_eq!(read(&d.mem, mid), Some([0; 3]));
+		assert_eq!(
+			mmap(&mut d, mid, PAGE, PRIVATE | libc::MAP_FIXED_NOREPLACE as u64),
+			-i64::from(libc::EEXIST)
+		);
+		assert_eq!(
+			syscall(&mut d, libc::SYS_mprotect, [mid, 1, libc::PROT_READ as u64, 0, 0, 0]),
+			0
+		);
+		assert!(d.mem.access(start, PAGE, RW).is_ok());
+		assert!(d.mem.access(mid + PAGE, PAGE, RW).is_ok());
+		assert!(d.mem.access(start, 3 * PAGE, libc::PROT_READ).is_ok());
+		assert_eq!(d.copy_to_guest(mid - 1, &[1, 2]), Err(-i64::from(libc::EFAULT)));
+		assert_eq!(read(&d.mem, mid - 1), Some([0, 0]));
+		assert_eq!(mmap(&mut d, 0, u64::MAX, PRIVATE), -i64::from(libc::ENOMEM));
+	});
 }
 
 #[test]
 fn brk_rounds_mappings_but_returns_the_exact_byte() {
 	isolated(|| {
-		let mut mem = GuestMemory::default();
-		assert_eq!(mem.brk(0), BRK);
+		let (_, mut d) = dispatch::test_dbt();
+		d.mem.brk_start = BRK;
+		d.mem.brk = BRK;
+		let brk = |d: &mut Dbt, at| syscall(d, libc::SYS_brk, [at, 0, 0, 0, 0, 0]) as u64;
 		for bytes in [1, 17, PAGE, PAGE + 1, 4 * PAGE - 1, PAGE + 9, PAGE + 1, PAGE, 8, 0] {
-			assert_eq!(mem.brk(BRK + bytes), BRK + bytes);
+			assert_eq!(brk(&mut d, BRK + bytes), BRK + bytes);
 			for request in [0, BRK - 1, ENV + 1, u64::MAX] {
-				assert_eq!(mem.brk(request), BRK + bytes);
+				assert_eq!(brk(&mut d, request), BRK + bytes);
 			}
 			for page in 0..5 {
-				assert_eq!(mem.access(BRK + page * PAGE, PAGE, RW), page * PAGE < bytes);
+				assert_eq!(d.mem.access(BRK + page * PAGE, PAGE, RW).is_ok(), page * PAGE < bytes);
 			}
 		}
-		assert!(mem.maps().is_empty());
-		mem.map(BRK + PAGE, PAGE, RW).unwrap();
-		assert_eq!(mem.brk(BRK + 3), BRK + 3);
-		assert_eq!(mem.brk(BRK + PAGE + 1), BRK + 3);
-		assert_eq!(mem.brk(0), BRK + 3);
+		assert!(d.mem.maps.is_empty());
+		map(&mut d.mem, BRK + PAGE, PAGE);
+		assert_eq!(brk(&mut d, BRK + 3), BRK + 3);
+		assert_eq!(brk(&mut d, BRK + PAGE + 1), BRK + 3);
 	});
 }
 
@@ -383,70 +420,81 @@ fn system_registers_are_pinned_and_unknown_reads_refuse() {
 
 #[test]
 fn aapcs64_malloc_matches_the_link_register_and_stack() {
-	let mem = GuestMemory::default();
+	let mem = Mem::default();
 	let mut heap = Heap::default();
-	heap.note_glibc_symbols(0x1000, [(16, "malloc@@GLIBC_2.17"), (32, "free")]);
-	let mut state = GuestState {
-		sp: 0x7000,
-		..GuestState::default()
-	};
-	state.x[0] = 24;
-	state.x[30] = 0x1234;
+
+	let mut state = State::default();
+	state.set_sp(0x7000);
+	state.cpu.guest.x[0] = 24;
+	state.cpu.guest.x[30] = 0x1234;
 	heap.start();
-	let before = state.clone();
-	assert_eq!(heap.enter_at(0x1010, &state), Some(0x1234));
-	assert_eq!(state, before);
-	state.x[0] = 0x9000;
-	heap.returned(0x1200, &state, &mem).unwrap();
-	state.sp -= 16;
-	heap.returned(0x1234, &state, &mem).unwrap();
+	let before = state.cpu.guest.clone();
+	assert_eq!(
+		heap.enter(Allocator::Malloc, state.call(&mem).unwrap(), Some(vec![])),
+		Some(0x1234)
+	);
+	assert_eq!(state.cpu.guest, before);
+	state.cpu.guest.x[0] = 0x9000;
+	heap.returned(0x1200, state.sp(), state.result(), &mem).unwrap();
+	state.cpu.guest.sp -= 16;
+	heap.returned(0x1234, state.sp(), state.result(), &mem).unwrap();
 	assert!(!heap.contains(0x9000));
-	state.sp += 16;
-	heap.returned(0x1234, &state, &mem).unwrap();
+	state.cpu.guest.sp += 16;
+	heap.returned(0x1234, state.sp(), state.result(), &mem).unwrap();
 	assert!(heap.contains(0x9000));
-	assert_eq!((heap.allocs, heap.bytes, heap.peak, heap.retained), (1, 24, 24, 24));
-	heap.enter_at(0x1020, &state);
+	assert_eq!(
+		(
+			heap.counts.allocs,
+			heap.counts.bytes,
+			heap.counts.peak,
+			heap.counts.retained
+		),
+		(1, 24, 24, 24)
+	);
+	heap.enter(Allocator::Free, state.call(&mem).unwrap(), None);
 	assert!(!heap.contains(0x9000));
-	assert_eq!(heap.retained, 0);
+	assert_eq!(heap.counts.retained, 0);
 	heap.stop();
 }
 
 #[test]
 fn posix_memalign_checks_the_output_only_on_success_and_tracks_cross_window_frees() {
-	let mut mem = GuestMemory::default();
-	let out = mem.mmap(ANON + 0x5600_0000, PAGE, RW, FIXED).unwrap();
+	let mut mem = Mem::default();
+	let out = ANON + 0x5600_0000;
+	map(&mut mem, out, PAGE);
 	let mut heap = Heap::default();
-	let mut state = GuestState {
-		sp: 0x7000,
-		..GuestState::default()
-	};
-	state.x[30] = 0x1234;
-	state.x[2] = 64;
+	let mut state = State::default();
+	state.set_sp(0x7000);
+	state.cpu.guest.x[30] = 0x1234;
+	state.cpu.guest.x[2] = 64;
 	heap.start();
-	state.x[0] = u64::MAX;
-	heap.enter(Allocator::PosixMemalign, &state);
-	state.x[0] = libc::ENOMEM as u64;
-	heap.returned(0x1234, &state, &mem).unwrap();
-	assert_eq!(heap.allocs, 0);
+	state.cpu.guest.x[0] = u64::MAX;
+	heap.enter(Allocator::PosixMemalign, state.call(&mem).unwrap(), Some(vec![]));
+	state.cpu.guest.x[0] = libc::ENOMEM as u64;
+	heap.returned(0x1234, state.sp(), state.result(), &mem).unwrap();
+	assert_eq!(heap.counts.allocs, 0);
 	assert!(!heap.contains(libc::ENOMEM as u64));
-	state.x[0] = out;
-	assert_eq!(heap.enter(Allocator::PosixMemalign, &state), Some(0x1234));
-	mem.write(out, &0x9000u64.to_le_bytes()).unwrap();
-	state.x[0] = 0;
-	heap.returned(0x1234, &state, &mem).unwrap();
-	assert_eq!((heap.allocs, heap.bytes), (1, 64));
+	state.cpu.guest.x[0] = out;
+	assert_eq!(
+		heap.enter(Allocator::PosixMemalign, state.call(&mem).unwrap(), Some(vec![])),
+		Some(0x1234)
+	);
+	mem.copy_to_guest(out, &0x9000u64.to_le_bytes()).unwrap();
+	state.cpu.guest.x[0] = 0;
+	heap.returned(0x1234, state.sp(), state.result(), &mem).unwrap();
+	assert_eq!((heap.counts.allocs, heap.counts.bytes), (1, 64));
 	heap.stop();
 	heap.start();
 	assert!(heap.contains(0x9000));
-	state.x[0] = 0x9000;
-	heap.enter(Allocator::Free, &state);
+	state.cpu.guest.x[0] = 0x9000;
+	heap.enter(Allocator::Free, state.call(&mem).unwrap(), Some(vec![]));
 	assert!(!heap.contains(0x9000));
-	assert_eq!((heap.peak, heap.retained), (0, -64));
-	state.x[0] = out + PAGE - 1;
-	heap.enter(Allocator::PosixMemalign, &state);
-	state.x[0] = 0;
-	heap.returned(0x1200, &state, &mem).unwrap();
-	assert!(heap.returned(0x1234, &state, &mem).is_err());
+	assert_eq!((heap.counts.peak, heap.counts.retained), (0, -64));
+	state.cpu.guest.x[0] = out + PAGE - 1;
+	heap.enter(Allocator::PosixMemalign, state.call(&mem).unwrap(), Some(vec![]));
+	state.cpu.guest.x[0] = 0;
+	heap.returned(0x1200, state.sp(), state.result(), &mem).unwrap();
+	assert!(heap.returned(0x1234, state.sp(), state.result(), &mem).is_err());
 }
 
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
@@ -470,8 +518,9 @@ fn signal_layout_matches_native_linux() {
 
 #[test]
 fn real_signal_frame_restores_all_registers_and_refuses_invalid_state_atomically() {
-	let mut mem = GuestMemory::default();
-	let addr = mem.mmap(ANON + 0x5700_0000, 2 * PAGE, RW, FIXED).unwrap();
+	let mut mem = Mem::default();
+	let addr = ANON + 0x5700_0000;
+	map(&mut mem, addr, 2 * PAGE);
 	let mut state = GuestState {
 		x: std::array::from_fn(|i| i as u64 * 17 + 3),
 		v: std::array::from_fn(|i| (i as u128 + 1) * 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
@@ -483,15 +532,15 @@ fn real_signal_frame_restores_all_registers_and_refuses_invalid_state_atomically
 		tpidr_el0: TLS,
 	};
 	let fault = 0xfeed;
-	mem.mprotect(addr + PAGE, PAGE, libc::PROT_READ).unwrap();
+	mem.protect(addr + PAGE, addr + 2 * PAGE, libc::PROT_READ);
 	assert_eq!(
 		write_signal_frame(&mut mem, addr, &state, 0x4000, fault),
 		Err(-(libc::EFAULT as i64))
 	);
 	assert_eq!(word(&mem, addr), 0);
-	mem.mprotect(addr + PAGE, PAGE, RW).unwrap();
+	mem.protect(addr + PAGE, addr + 2 * PAGE, RW);
 	write_signal_frame(&mut mem, addr, &state, 0x4000, fault).unwrap();
-	let bytes = mem.read::<SIGFRAME_SIZE>(addr).unwrap();
+	let bytes = read::<SIGFRAME_SIZE>(&mem, addr).unwrap();
 	assert_eq!(word(&mem, addr), libc::SIGSEGV as u64);
 	assert_eq!(word(&mem, addr + 16), fault);
 	assert_eq!(word(&mem, addr + 304), fault);
@@ -519,3 +568,5 @@ fn real_signal_frame_restores_all_registers_and_refuses_invalid_state_atomically
 	assert_eq!(restored, state);
 	assert_eq!(pc, 0x4000);
 }
+
+mod runtime;

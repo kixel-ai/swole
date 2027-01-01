@@ -7,8 +7,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::dispatch::Dbt;
+#[cfg(target_arch = "x86_64")]
 use super::jit;
-use super::state::{self, Fault, State, reg};
+#[cfg(target_arch = "x86_64")]
+use super::state::{self, reg};
+use super::state::{Fault, State};
 
 /// Interrupts a host thread blocked for its guest thread when another sends it a signal.
 pub const WAKE: i32 = 64;
@@ -18,25 +21,37 @@ const FAULTS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGIL
 const SA_RESTORER: u64 = 0x0400_0000;
 const SS_AUTODISARM: u64 = 1 << 31;
 const SI_TKILL: i32 = -6;
+#[cfg(target_arch = "x86_64")]
 const SI_KERNEL: i32 = 0x80;
+#[cfg(target_arch = "x86_64")]
 const ILL_ILLOPN: i32 = 2;
 /// A fault on a page mapped without the access it tried.
 const SEGV_ACCERR: i32 = 2;
 /// Linux's `struct ucontext`, `struct siginfo`, and where `uc_stack` and `uc_mcontext` start.
+#[cfg(target_arch = "x86_64")]
 const UC_SIZE: u64 = 304;
+#[cfg(target_arch = "x86_64")]
 const UC_STACK: u64 = 16;
+#[cfg(target_arch = "x86_64")]
 const UC_MCONTEXT: u64 = 40;
+#[cfg(target_arch = "x86_64")]
 const UC_SIGMASK: u64 = UC_MCONTEXT + 256;
+#[cfg(target_arch = "x86_64")]
 const INFO_SIZE: u64 = 128;
 /// The red zone below a guest's stack pointer, which a frame skips.
+#[cfg(target_arch = "x86_64")]
 const RED_ZONE: u64 = 128;
 /// XSAVE component for the tile registers, which require ARCH_REQ_XCOMP_PERM.
+#[cfg(target_arch = "x86_64")]
 const XTILEDATA: u32 = 18;
 /// The general registers of a `sigcontext`, and of glibc's `gregs`, in their order.
+#[cfg(target_arch = "x86_64")]
 const SIGCONTEXT: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
 /// The flags `rt_sigreturn` restores: CF, PF, AF, ZF, SF, DF, OF and AC.
+#[cfg(target_arch = "x86_64")]
 const RESTORED_FLAGS: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x400 | 0x800 | 0x4_0000;
 /// The flags a handler starts with clear: TF, DF and RF.
+#[cfg(target_arch = "x86_64")]
 const HANDLER_CLEARS: u64 = 0x100 | 0x400 | 0x1_0000;
 
 /// Signals the host caught for the guest, not yet taken by a guest thread.
@@ -119,6 +134,9 @@ pub fn host_thread() -> AltStack {
 }
 
 // The host's handlers return through this, as glibc's do through its own.
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(".globl swolesim_restore", "swolesim_restore:", "mov x8, 139", "svc 0");
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(".globl swolesim_restore", "swolesim_restore:", "mov eax, 15", "syscall");
 
 unsafe extern "C" {
@@ -190,7 +208,7 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 	let [handler, flags, ..] = action;
 	require!(
 		d,
-		handler <= 1 || flags & SA_RESTORER != 0,
+		cfg!(target_arch = "aarch64") || handler <= 1 || flags & SA_RESTORER != 0,
 		"a guest handler for signal {signal} without a restorer"
 	);
 	d.sigactions[signal as usize - 1] = action;
@@ -391,6 +409,7 @@ pub fn fault(d: &mut Dbt, s: &mut State, fault: &Fault) -> u64 {
 }
 
 /// A trapping instruction's fault, as Linux describes it.
+#[cfg(target_arch = "x86_64")]
 pub fn trap(signal: i32, rip: u64) -> Fault {
 	let (code, addr, trapno) = match signal {
 		libc::SIGTRAP => (SI_KERNEL, 0, 3),
@@ -460,6 +479,7 @@ fn on_altstack(s: &State, sp: u64) -> bool {
 	flags & libc::SS_DISABLE as u64 == 0 && sp > base && sp - base <= size
 }
 
+#[cfg(target_arch = "x86_64")]
 fn frame_top(sp: u64, switch: bool, altstack: [u64; 3]) -> Option<u64> {
 	if switch {
 		altstack[0].checked_add(altstack[2])
@@ -468,11 +488,13 @@ fn frame_top(sp: u64, switch: bool, altstack: [u64; 3]) -> Option<u64> {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 fn xsave_reserved_header_is_zero(fpstate: u64) -> bool {
 	(528..576).step_by(8).all(|at| read::<u64>(fpstate + at) == 0)
 }
 
 /// How much of the standard XSAVE area Linux puts on the guest's signal stack.
+#[cfg(target_arch = "x86_64")]
 pub fn xsave_size(cpu: &super::Cpuid) -> u64 {
 	// CPUID and AT_MINSIGSTKSZ account for all of XCR0. Linux omits dynamic tile data
 	// until the process requests it, which guests cannot do. Keep any later components
@@ -485,6 +507,7 @@ pub fn xsave_size(cpu: &super::Cpuid) -> u64 {
 
 /// Builds `signal`'s frame on the guest's stack, as Linux's `setup_rt_frame` does, and starts
 /// its handler, whose address it returns.
+#[cfg(target_arch = "x86_64")]
 fn frame(
 	d: &mut Dbt,
 	s: &mut State,
@@ -601,6 +624,7 @@ fn frame(
 }
 
 /// `rt_sigreturn`: the guest state its frame holds, returning where it resumes.
+#[cfg(target_arch = "x86_64")]
 pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 	d.drain(s);
 	d.unpark(s);
@@ -651,7 +675,7 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 
 /// `sigaltstack`, for the calling guest thread.
 pub fn altstack(d: &mut Dbt, s: &mut State, new: u64, old: u64) -> i64 {
-	let on = on_altstack(s, s.gpr[reg::RSP]);
+	let on = on_altstack(s, s.sp());
 	if old != 0
 		&& let Err(e) = d.mem.access(old, 24, libc::PROT_WRITE)
 	{
@@ -706,6 +730,7 @@ pub fn epoch() -> u64 {
 // Linux x86-64 syscall ABI. Between the last check and entry into the kernel,
 // the signal handler redirects the interrupted PC to the EINTR return. After
 // entry the kernel supplies EINTR or a completed result, which must stand.
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
 	".globl swolesim_wait, swolesim_checked, swolesim_entered, swolesim_interrupted",
 	"swolesim_wait:",
@@ -725,6 +750,31 @@ std::arch::global_asm!(
 	"ret",
 	"swolesim_interrupted:",
 	"mov rax, -{eintr}",
+	"ret",
+	interrupts = sym INTERRUPTS,
+	eintr = const libc::EINTR,
+);
+
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+	".globl swolesim_wait, swolesim_checked, swolesim_entered, swolesim_interrupted",
+	"swolesim_wait:",
+	"mov x8, x0",
+	"mov x6, x2",
+	"ldp x4, x5, [x1, #32]",
+	"ldp x2, x3, [x1, #16]",
+	"ldp x0, x1, [x1]",
+	"adrp x7, {interrupts}",
+	"add x7, x7, :lo12:{interrupts}",
+	"ldar x7, [x7]",
+	"swolesim_checked:",
+	"cmp x6, x7",
+	"b.ne swolesim_interrupted",
+	"svc 0",
+	"swolesim_entered:",
+	"ret",
+	"swolesim_interrupted:",
+	"mov x0, #-{eintr}",
 	"ret",
 	interrupts = sym INTERRUPTS,
 	eintr = const libc::EINTR,
@@ -751,11 +801,15 @@ extern "C" fn caught(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
 
 extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
 	INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: SA_SIGINFO supplies the interrupted kernel context.
+	let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.pc };
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: SA_SIGINFO supplies the interrupted thread's writable kernel context.
 	let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] };
 	let window = (&raw const swolesim_checked).addr()..(&raw const swolesim_entered).addr();
 	if window.contains(&(*pc as usize)) {
-		*pc = (&raw const swolesim_interrupted).addr() as i64;
+		*pc = (&raw const swolesim_interrupted).addr() as _;
 	}
 }
 
@@ -776,19 +830,22 @@ unsafe fn reset_host_signal(signal: i32) {
 	};
 	// SAFETY: this is the async-signal-safe raw kernel operation. The fourth argument is the
 	// x86-64 kernel sigset size, which is one u64.
-	let _ = unsafe { libc::syscall(
-		libc::SYS_rt_sigaction,
-		signal,
-		&action,
-		std::ptr::null::<KernelSigaction>(),
-		8,
-	) };
+	let _ = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigaction,
+			signal,
+			&action,
+			std::ptr::null::<KernelSigaction>(),
+			8,
+		)
+	};
 }
 
 /// A fault: in translated code, the guest's, which resumes in the dispatcher with the guest's
 /// registers as they were before the faulting instruction; elsewhere, the translator's own, which
 /// ends it as it did before this handler. This runs with the guest's FS base, so it touches no
 /// thread-local, allocates nothing, and calls nothing that can set `errno`.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
 	// SAFETY: the kernel passes the interrupted context, and the fault's details.
 	let (g, info) = unsafe { (&mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs, &*info) };
@@ -855,5 +912,9 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	g[libc::REG_RIP as usize] = state::swolesim_fault as *const () as i64;
 }
 
+#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;
+
+#[cfg(target_arch = "aarch64")]
+include!("aarch64/linux/delivery.rs");

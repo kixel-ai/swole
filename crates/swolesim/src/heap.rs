@@ -100,6 +100,7 @@ impl Heap {
 	}
 
 	/// Whether an IBL miss to `target` must stay a miss: a hooked call returns there.
+	#[cfg(target_arch = "x86_64")]
 	pub fn watching(&self, target: u64) -> bool {
 		self.pending.as_ref().is_some_and(|p| p.ret == target)
 	}
@@ -141,33 +142,35 @@ impl Heap {
 		}
 	}
 
-	/// A hooked entry: `gpr` holds the arguments, the return address is at rsp, and `stack` is
+	/// A hooked entry with the ABI arguments and matching return. `stack` is
 	/// the call's, which [`Heap::counting`] asks for.
-	pub fn enter(&mut self, f: Fn, gpr: &[u64; 16], stack: Option<Vec<u32>>) -> Option<u64> {
+	pub fn enter(&mut self, f: Fn, call: crate::state::Call, stack: Option<Vec<u32>>) -> Option<u64> {
 		// Allocators can call one another or tail-call an alias. Only the outer request
 		// has the allocation semantics of the API the guest called.
 		if self.pending.is_some() {
 			return None;
 		}
-		let (rdi, rsi, rdx, rsp) = (gpr[7], gpr[6], gpr[2], gpr[4]);
+		let crate::state::Call {
+			args: [first, second, third],
+			ret,
+			sp,
+		} = call;
 		if f == Fn::Free {
-			self.free(rdi, self.measuring);
+			self.free(first, self.measuring);
 			return None;
 		}
-		// SAFETY: a call just pushed its return address at rsp.
-		let ret = unsafe { (rsp as *const u64).read_unaligned() };
 		let (size, arg) = match f {
-			Fn::Malloc => (rdi, 0),
-			Fn::Calloc => (rdi.saturating_mul(rsi), 0),
-			Fn::Realloc => (rsi, rdi),
-			Fn::PosixMemalign => (rdx, rdi),
-			Fn::AlignedAlloc => (rsi, 0),
-			Fn::ReallocArray => (rsi.saturating_mul(rdx), rdi),
+			Fn::Malloc => (first, 0),
+			Fn::Calloc => (first.saturating_mul(second), 0),
+			Fn::Realloc => (second, first),
+			Fn::PosixMemalign => (third, first),
+			Fn::AlignedAlloc => (second, 0),
+			Fn::ReallocArray => (second.saturating_mul(third), first),
 			Fn::Free => unreachable!(),
 		};
 		self.pending = Some(Pending {
 			ret,
-			rsp: rsp + 8,
+			rsp: sp,
 			f,
 			size,
 			arg,
@@ -177,13 +180,9 @@ impl Heap {
 	}
 
 	/// An IBL miss to `target` with the guest's registers: completes a pending call returning there.
-	pub fn returned(&mut self, target: u64, gpr: &[u64; 16]) {
-		if !self
-			.pending
-			.as_ref()
-			.is_some_and(|p| p.ret == target && p.rsp == gpr[4])
-		{
-			return;
+	pub fn returned(&mut self, target: u64, sp: u64, result: u64, mem: &crate::mem::Mem) -> Result<(), i64> {
+		if !self.pending.as_ref().is_some_and(|p| p.ret == target && p.rsp == sp) {
+			return Ok(());
 		}
 		let p = self.pending.take().expect("matched pending allocation");
 		// A peer can change windows while the allocator is parked. Keep the live
@@ -192,23 +191,23 @@ impl Heap {
 			.stack
 			.filter(|(generation, _)| self.measuring && *generation == self.generation)
 			.map(|(_, stack)| stack);
-		let rax = gpr[0];
+
 		match p.f {
 			Fn::Realloc | Fn::ReallocArray => {
-				if p.arg != 0 && (rax != 0 || p.size == 0) {
+				if p.arg != 0 && (result != 0 || p.size == 0) {
 					self.free(p.arg, stack.is_some());
 				}
-				self.alloc(rax, p.size, stack);
+				self.alloc(result, p.size, stack);
 			}
 			Fn::PosixMemalign => {
-				if rax == 0 {
-					// SAFETY: posix_memalign succeeded and wrote its out pointer.
-					let ptr = unsafe { (p.arg as *const u64).read_unaligned() };
+				if result == 0 {
+					let ptr = u64::from_ne_bytes(mem.read_guest(p.arg, 8)?.try_into().unwrap());
 					self.alloc(ptr, p.size, stack);
 				}
 			}
-			_ => self.alloc(rax, p.size, stack),
+			_ => self.alloc(result, p.size, stack),
 		}
+		Ok(())
 	}
 
 	/// Records the live heap before the harness constructs the sampler.

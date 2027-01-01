@@ -24,10 +24,6 @@ Non-goals: emulating general Linux beyond the frozen Rust benchmark + Tokio/`io_
    - Add determinism/leak tests covering: closing fd 1/2 and opening a file before measured write; `readlink("/proc/thread-self/exe")`, `readlink("/proc/./self/exe")`, `readlinkat(proc_self_fd, "exe")`, `open("/dev/./tty")`, and `getdents64("/proc/self/task")`; host `SIG_IGN` isolation; `RLIMIT_NOFILE` enforcement under varying host `ulimit -n`; and repeatable child vpids across runs.
    - Expand `crates/swolesim/src/syscall/test.rs` with a mechanical completeness check asserting every dispatched `SYS_*` is named in `syscall::describe`.
 
-## Related
-
-- [swolesim-aarch64/linux-loader](/quest/m3/swolesim-aarch64/linux-loader.md) - benefits from unified fd/path/vpid runtime
-
 ## Hosts
 
 - linux

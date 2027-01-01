@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use object::{Object, ObjectSymbol};
 
 use super::trace::{self, Access, Event, Record};
-use super::{jit, state};
+use super::state;
 use crate::inputs::{Detail, Entry, Stamp, Trace};
 
 #[derive(Clone, Copy, Debug)]
@@ -236,7 +236,7 @@ impl Observations {
 	pub fn enter(
 		&mut self,
 		call: EnvCall,
-		gpr: &[u64; 16],
+		entry: state::Call,
 		measured: bool,
 		mem: &super::mem::Mem,
 	) -> Result<Option<u64>, ObserveError> {
@@ -254,25 +254,25 @@ impl Observations {
 		if self.lookup.is_some() {
 			return Ok(None);
 		}
-		let [arg, rsp] = [gpr[state::reg::RDI], gpr[state::reg::RSP]];
+		let arg = entry.args[0];
 		// Only read the guest name through its terminating NUL.
 		let name = mem
 			.string(arg, isize::MAX as u64, libc::E2BIG)
 			.map_err(|_| ObserveError::Fault)?
 			.to_bytes();
-		// SAFETY: the dispatcher checked the return address.
-		let target = unsafe { (rsp as *const u64).read_unaligned() };
+		let target = entry.ret;
 		if measured {
 			return Err(ObserveError::Refusal(measured_read(name)));
 		}
 		self.lookup = Some(Lookup {
 			target,
-			rsp: rsp + 8,
+			rsp: entry.sp,
 			name: name.to_vec(),
 		});
 		Ok(Some(target))
 	}
 
+	#[cfg(target_arch = "x86_64")]
 	pub fn watching(&self, target: u64) -> bool {
 		self.lookup.as_ref().is_some_and(|lookup| lookup.target == target)
 	}
@@ -289,9 +289,9 @@ impl Observations {
 			.is_some_and(|lookup| lookup.target == target && lookup.rsp == rsp)
 	}
 
-	pub fn returned(&mut self, gpr: &[u64; 16], mem: &super::mem::Mem) {
+	pub fn returned(&mut self, value: u64, mem: &super::mem::Mem) {
 		let lookup = self.lookup.take().expect("matched getenv return");
-		let value = gpr[state::reg::RAX];
+
 		let hash = if value == 0 {
 			None
 		} else {
@@ -310,7 +310,7 @@ impl Observations {
 		&mut self,
 		trace: &[u64],
 		events: &[Event],
-		infos: &[jit::BlockInfo],
+		infos: &[trace::BlockInfo],
 		measured: bool,
 	) -> Result<(), (usize, u64, String)> {
 		if self.lookup.is_some() {
@@ -318,7 +318,7 @@ impl Observations {
 		}
 		struct Check<'a> {
 			obs: &'a mut Observations,
-			infos: &'a [jit::BlockInfo],
+			infos: &'a [trace::BlockInfo],
 			measured: bool,
 			skip: bool,
 			refusal: Option<(u32, String)>,

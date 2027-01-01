@@ -5,8 +5,11 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_arch = "x86_64")]
 use super::dispatch::Dbt;
-use super::state::{self, State, reg};
+use super::state::State;
+#[cfg(target_arch = "x86_64")]
+use super::state::{self, reg};
 
 /// A ticket lock: the guest thread holding it runs translated code or the dispatcher.
 struct Lock {
@@ -104,6 +107,7 @@ impl Thread {
 }
 
 /// What a new guest thread starts from: its parent's registers and vector state at the clone.
+#[cfg(target_arch = "x86_64")]
 struct Start {
 	dbt: *mut Dbt,
 	gpr: [u64; 16],
@@ -116,10 +120,12 @@ struct Start {
 	clear_tid: u64,
 }
 
+#[cfg(target_arch = "x86_64")]
 // SAFETY: the dispatcher is used only under the lock, which the new thread takes first.
 unsafe impl Send for Start {}
 
 /// The `clone` flags of a new thread in the same process, as `pthread_create` passes them.
+#[cfg(target_arch = "x86_64")]
 pub const THREAD: u64 = (libc::CLONE_VM
 	| libc::CLONE_FS
 	| libc::CLONE_FILES
@@ -127,6 +133,7 @@ pub const THREAD: u64 = (libc::CLONE_VM
 	| libc::CLONE_THREAD
 	| libc::CLONE_SYSVSEM) as u64;
 /// The flags a new thread may add.
+#[cfg(target_arch = "x86_64")]
 pub const THREAD_OPTIONS: u64 =
 	(libc::CLONE_SETTLS | libc::CLONE_PARENT_SETTID | libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64;
 
@@ -136,10 +143,12 @@ pub struct Clone {
 	pub stack: u64,
 	pub parent_tid: u64,
 	pub child_tid: u64,
+	#[cfg(target_arch = "x86_64")]
 	pub tls: u64,
 }
 
 /// Starts a guest thread on a host thread of its own, returning its id or an error.
+#[cfg(target_arch = "x86_64")]
 pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	require!(
 		d,
@@ -203,6 +212,7 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	tid as i64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn run(start: Start, ready: std::sync::mpsc::SyncSender<Thread>) {
 	let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
 	let _altstack = super::signal::host_thread();

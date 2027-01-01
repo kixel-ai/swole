@@ -10,19 +10,29 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use super::jit::{self, Exit, Jit, Special};
+#[cfg(target_arch = "x86_64")]
+use super::jit;
+use super::jit::Jit;
+#[cfg(target_arch = "x86_64")]
+use super::jit::{Exit, Special};
+#[cfg(target_arch = "aarch64")]
+mod arm;
 use super::mem::Mem;
 use super::observe::{self, Observations};
 use super::process::Pipe;
 use super::sim::{Costs, Sim};
-use super::state::{self, State, reg};
+use super::state::{self, State};
+#[cfg(target_arch = "x86_64")]
+use super::{Cpuid, state::reg};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use arm::run;
 
 const CALLERS: usize = 40;
 
 use super::frame;
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
-use super::{Cpuid, Dump, Report, ReturnKind, Scope, process, reactor, signal};
+use super::{Dump, Report, ReturnKind, Scope, process, reactor, signal};
 use crate::inputs::Detail;
 
 mod mem;
@@ -32,8 +42,9 @@ mod vfile;
 use super::mem as guest_mem;
 use mem::{brk, mmap, mremap, unmap_guest};
 pub use syscall::path_bytes;
-use syscall::{errno, raw, syscall};
-use vfile::{own_cmdline, own_maps, pinned_file, VirtualFile};
+pub(crate) use syscall::syscall;
+use syscall::{errno, raw};
+use vfile::{VirtualFile, own_cmdline, own_maps, pinned_file};
 
 /// One SWOLE_BENCH_FN request through its named dump. Only the requesting thread
 /// crosses the boundaries, though all threads count between them.
@@ -59,6 +70,7 @@ pub struct Dbt {
 	pub mode: usize,
 	/// Number and instruction address of the running thread's syscall, including while it waits.
 	syscall: Option<(u64, u64)>,
+	#[cfg(target_arch = "x86_64")]
 	pub cpuid: Cpuid,
 	pub exe: String,
 	/// What `/proc/self/cmdline` holds: the image's `argv` as launched, each NUL-terminated.
@@ -84,6 +96,7 @@ pub struct Dbt {
 	/// Signals sent to the process, not yet taken by a guest thread.
 	pub pending: u64,
 	/// The bytes of a guest signal frame's vector state.
+	#[cfg(target_arch = "x86_64")]
 	pub xsave_size: u64,
 	/// Each live guest thread, by id.
 	pub threads: BTreeMap<u64, Thread>,
@@ -103,7 +116,9 @@ pub struct Dbt {
 
 #[derive(Default, Debug)]
 pub struct Stats {
+	#[cfg(target_arch = "x86_64")]
 	pub ibl_miss: u64,
+	#[cfg(target_arch = "x86_64")]
 	pub direct: u64,
 	pub special: u64,
 	pub syscalls: u64,
@@ -168,12 +183,21 @@ pub enum Outcome {
 }
 
 impl Dbt {
-	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
+	pub fn new(
+		#[cfg(target_arch = "x86_64")] cpuid: Cpuid,
+		launch: process::Launch,
+		#[cfg(target_arch = "x86_64")] writable: u64,
+		#[cfg(target_arch = "aarch64")] jit: Jit,
+	) -> Self {
+		#[cfg(target_arch = "x86_64")]
 		let xsave_size = signal::xsave_size(&cpuid);
 		Self {
 			reactor: Default::default(),
 			checking_waits: false,
+			#[cfg(target_arch = "x86_64")]
 			jit: Jit::new(writable),
+			#[cfg(target_arch = "aarch64")]
+			jit,
 			mem: Mem::default(),
 			sim: Sim::new(),
 			syms: Symbolizer::default(),
@@ -183,6 +207,7 @@ impl Dbt {
 			benchmark: None,
 			mode: 0,
 			syscall: None,
+			#[cfg(target_arch = "x86_64")]
 			cpuid,
 			exe: String::new(),
 			cmdline: Vec::new(),
@@ -200,6 +225,7 @@ impl Dbt {
 			launch,
 			sigactions: [[0; 4]; 64],
 			pending: 0,
+			#[cfg(target_arch = "x86_64")]
 			xsave_size,
 			threads: BTreeMap::new(),
 			next_tid: 0,
@@ -334,6 +360,7 @@ impl Dbt {
 	/// The next rdtsc value, from the table translated code reads, refilled when it runs out: a
 	/// counter that each read advances by 1 to 4096, so jitter entropy's health tests pass, from a
 	/// fixed seed.
+	#[cfg(target_arch = "x86_64")]
 	pub fn next_tsc(&mut self, s: &mut State) -> u64 {
 		let table = s.base() + state::TSC;
 		if s.tsc_left == 0 {
@@ -352,6 +379,7 @@ impl Dbt {
 		v
 	}
 
+	#[cfg(target_arch = "x86_64")]
 	pub fn code_for(&mut self, s: &mut State, key: u64) -> u64 {
 		debug_assert!(self.executable(key));
 		let mode = self.mode;
@@ -366,13 +394,12 @@ impl Dbt {
 			.expect("a single block fits in an empty cache")
 	}
 
+	#[cfg(target_arch = "x86_64")]
 	fn translate(&mut self, s: &mut State, key: u64, mode: usize) -> Option<u64> {
 		let rip = key & !jit::BODY;
-		if !self
-			.mem
-			.find(rip)
-			.is_some_and(|(_, map)| map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ))
-		{
+		if !self.mem.find(rip).is_some_and(|(_, map)| {
+			map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ)
+		}) {
 			return None;
 		}
 		let (_, map) = self.mem.find(rip).expect("executable mapping checked above");
@@ -432,6 +459,7 @@ impl Dbt {
 
 	/// Continues the guest at `key`, first delivering the signals the thread takes there, unless
 	/// it is the body of a hooked call whose hook already ran.
+	#[cfg(target_arch = "x86_64")]
 	pub fn go(&mut self, s: &mut State, key: u64) -> Step {
 		self.syscall = None;
 		self.checking_waits = false;
@@ -457,15 +485,17 @@ impl Dbt {
 		Step::Resume
 	}
 
+	#[cfg(target_arch = "x86_64")]
 	fn executable(&self, key: u64) -> bool {
 		if self.jit.blocks[self.mode].contains_key(&key) {
 			return true;
 		}
-		self.mem
-			.find(key & !jit::BODY)
-			.is_some_and(|(_, map)| map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ))
+		self.mem.find(key & !jit::BODY).is_some_and(|(_, map)| {
+			map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ)
+		})
 	}
 
+	#[cfg(target_arch = "x86_64")]
 	pub fn reset_trace(s: &mut State) {
 		s.trace_ptr = s.base() + state::TRACE;
 		s.blocks_left = state::TRACE_ENTRIES / jit::MAX_ENTRIES - 1;
@@ -485,8 +515,7 @@ impl Dbt {
 			require!(self, !running, "loaded object {path} changed while its code is mapped");
 			self.syms.forget(path);
 		}
-		if let Some(mapping) = self.syms.note_map(path, start..map.end, *offset)
-		{
+		if let Some(mapping) = self.syms.note_map(path, start..map.end, *offset) {
 			self.heap.note_map(&mapping);
 			self.observe.note_map(&mapping);
 		}
@@ -509,7 +538,10 @@ impl Dbt {
 	}
 
 	fn flush_code(&mut self) {
+		#[cfg(target_arch = "x86_64")]
 		self.jit.flush(self.threads.values().map(|t| t.state as u64));
+		#[cfg(target_arch = "aarch64")]
+		self.jit.flush();
 		self.mem.unprotect_code();
 	}
 
@@ -558,6 +590,8 @@ impl Dbt {
 	/// Refuse if a dropped page holds a hooked entry point: the hook stands for the function its
 	/// image put there, which the guest may just have replaced.
 	fn code_written(&mut self, store: Option<&mut State>) {
+		#[cfg(target_arch = "aarch64")]
+		let _ = store;
 		for &page in &self.mem.code_pages {
 			let range = page..page + guest_mem::PAGE;
 			let heap = self.heap.hooks.iter().map(|(&at, f)| (at, format!("{f:?}")));
@@ -566,6 +600,7 @@ impl Dbt {
 				let message = format!(
 					"the guest wrote writable code on the page of its hooked {name} at {at:#x}, which may no longer be the function SwoleSim hooked"
 				);
+				#[cfg(target_arch = "x86_64")]
 				if let Some(s) = store
 					&& let Some(point) = self.jit.point(s.written)
 				{
@@ -581,16 +616,26 @@ impl Dbt {
 
 	/// Simulates what the thread's trace buffer holds.
 	pub fn drain(&mut self, s: &mut State) {
-		let start = s.base() + state::TRACE;
-		let n = ((s.trace_ptr - start) / 8) as usize;
+		#[cfg(target_arch = "x86_64")]
+		let (start, n) = {
+			let start = s.base() + state::TRACE;
+			(start, ((s.trace_ptr - start) / 8) as usize)
+		};
+		#[cfg(target_arch = "aarch64")]
+		let (start, n) = {
+			let start = s.trace.as_ptr() as u64;
+			let n = (s.cpu.trace_ptr as u64 - start) / 8;
+			assert!(n <= s.trace.len() as u64);
+			(start, n as usize)
+		};
 		if n > 0 {
 			let t = std::time::Instant::now();
 			// SAFETY: translated code wrote n entries from TRACE.
 			let trace = unsafe { std::slice::from_raw_parts(start as *const u64, n) };
-		#[cfg(test)]
-		for &entry in trace {
-			self.trace_hash = self.trace_hash.rotate_left(7) ^ entry.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-		}
+			#[cfg(test)]
+			for &entry in trace {
+				self.trace_hash = self.trace_hash.rotate_left(7) ^ entry.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			}
 			if let Err((end, pc, message)) =
 				self.observe
 					.accesses(trace, &self.jit.events, &self.jit.infos, self.mode == 1)
@@ -606,7 +651,14 @@ impl Dbt {
 		}
 		// Allocation hooks can drain on every iteration of a busy loop. Only a
 		// scheduling check may replenish the thread's remaining block budget.
-		s.trace_ptr = start;
+		#[cfg(target_arch = "x86_64")]
+		{
+			s.trace_ptr = start;
+		}
+		#[cfg(target_arch = "aarch64")]
+		{
+			s.cpu.trace_ptr = s.trace.as_mut_ptr();
+		}
 	}
 
 	/// Replay this thread before any other thread or signal handler runs. Caches and
@@ -626,7 +678,7 @@ impl Dbt {
 	/// An indirect jump out of a handler (siglongjmp) skips its rt_sigreturn.
 	/// Resume each interrupted chain the jump crossed and unwind the calls it left.
 	fn jump(&mut self, s: &mut State) {
-		let rsp = s.gpr[reg::RSP];
+		let rsp = s.sp();
 		while let Some(range) = self.threads[&s.tid].saved.last().and_then(|c| c.handler.as_ref()) {
 			if range.contains(&rsp) {
 				break;
@@ -681,23 +733,20 @@ impl Dbt {
 	/// that transfer and the outer return both go through the indirect branch table.
 	/// Keep a miss uncached if an inner call used the same return site at another depth.
 	fn benchmark_transfer(&mut self, s: &mut State, target: u64) -> bool {
-		let sp = s.gpr[reg::RSP];
+		let sp = s.sp();
 		match self.benchmark {
 			Some(Benchmark::Armed { tid, entry }) if s.tid == tid && target == entry => {
-				assert!(
-					self.mem
-						.find(sp)
-						.is_some_and(|(_, m)| m.prot & libc::PROT_READ != 0 && m.end - sp >= 8),
-					"benchmark return address outside readable guest memory"
-				);
-				// SAFETY: the call's return slot is entirely in a readable guest mapping.
-				let ret = unsafe { (sp as *const u64).read_unaligned() };
+				let state::Call { ret, sp: rsp, .. } = s
+					.call(&self.mem)
+					.expect("benchmark return address outside readable guest memory");
+				#[cfg(target_arch = "x86_64")]
 				unlink_indirect(s, ret);
-				self.benchmark = Some(Benchmark::Counting { tid, ret, rsp: sp + 8 });
+				self.benchmark = Some(Benchmark::Counting { tid, ret, rsp });
 				self.drain(s);
 				self.zero();
 				self.start();
-				self.sim.benchmark(sp, self.syms.place(&self.mem, entry).function);
+				self.sim
+					.benchmark_call(sp, ret, self.syms.place(&self.mem, entry).function);
 			}
 			Some(Benchmark::Counting { tid, ret, rsp }) if s.tid == tid && target == ret => {
 				if sp != rsp {
@@ -802,7 +851,7 @@ impl Dbt {
 					let c = cost(&mut by_pc, info.pcs[k as usize], function);
 					c[I1MR] += l1;
 					c[ILMR] += ll;
-					}
+				}
 			}
 			let first = info.first_event as usize + 1;
 			for (e, ev) in (first..).zip(&self.jit.events[first..first + info.events as usize]) {
@@ -879,7 +928,10 @@ impl Dbt {
 		// The sole survivor is the child process leader, even for a fork from a worker.
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
 		me.host = self.launch.pid as i32;
+		#[cfg(target_arch = "x86_64")]
 		self.jit.unshare(me.state as u64);
+		#[cfg(target_arch = "aarch64")]
+		self.jit.flush();
 		self.mem.unprotect_code();
 		self.dumps.clear();
 		self.benchmark = None;
@@ -961,14 +1013,19 @@ impl Dbt {
 
 /// Called by `swolesim_enter` with the guest's state saved and the lock held; leaves the code to
 /// resume in `state().next`, or returns true once the guest thread ended and the lock is let go.
+#[cfg(target_arch = "x86_64")]
 pub extern "C" fn dispatch() -> bool {
 	let at = state::state();
-	let mut step = {
+	let step = {
 		// SAFETY: the assembly saved this thread’s context before calling us with the lock held.
 		let s = unsafe { &mut *at };
 		// SAFETY: the worker installed its dispatcher before guest entry. The lock excludes other workers.
 		exit(unsafe { &mut *s.dbt }, s)
 	};
+	complete(at, step)
+}
+
+fn complete(at: *mut State, mut step: Step) -> bool {
 	loop {
 		match step {
 			Step::Resume => return false,
@@ -1109,9 +1166,8 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 						});
 					}
 					Some(true) => {
-						s.gpr[reg::RCX] = next;
-						s.gpr[reg::R11] = s.rflags;
-						return d.go(s, next - 2);
+						let restart = s.restart(next);
+						return d.go(s, restart);
 					}
 					Some(false) => {}
 				}
@@ -1133,11 +1189,10 @@ pub fn returned(d: &mut Dbt, s: &mut State, ret: i64, next: u64) -> Step {
 }
 
 pub fn set_result(s: &mut State, ret: i64, next: u64) {
-	s.gpr[reg::RAX] = ret as u64;
-	s.gpr[reg::RCX] = next;
-	s.gpr[reg::R11] = s.rflags;
+	s.set_result(ret, next);
 }
 
+#[cfg(target_arch = "x86_64")]
 fn exit(d: &mut Dbt, s: &mut State) -> Step {
 	let id = s.exit as usize;
 	// Translated code wrote write-protected code since it last exited: what it made stale goes
@@ -1152,23 +1207,21 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			d.stats.ibl_miss += 1;
 			d.jump(s);
 			let target = s.ibl_target;
-			d.heap.returned(target, &s.gpr);
-			if d.observe.returns_at(target, s.gpr[reg::RSP]) {
-				d.drain(s);
-				d.observe.returned(&s.gpr, &d.mem);
-			}
-			let watched = d.benchmark_transfer(s, target);
-			if !watched && d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target)
+			let watched = transfer(d, s, target);
+			if !watched
+				&& d.threads[&s.tid].saved.is_empty()
+				&& !d.heap.watching(target)
+				&& !d.observe.watching(target)
 				&& d.executable(target)
 			{
-					let code = d.code_for(s, target);
-					let idx = (target & 0xffff) as usize;
-					// SAFETY: the IBL tables are the thread's, 2^16 entries each.
-					unsafe {
-						*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
-						*((s.base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
-					}
+				let code = d.code_for(s, target);
+				let idx = (target & 0xffff) as usize;
+				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
+				unsafe {
+					*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
+					*((s.base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
 				}
+			}
 			d.go(s, target)
 		}
 		Exit::Fault => {
@@ -1221,20 +1274,12 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 	let g = &mut s.gpr;
 	match kind {
 		Special::Syscall => {
-			d.stats.syscalls += 1;
-			let outcome = syscall(d, s, next);
-			d.drop_translations();
-			return match outcome {
-				Outcome::Return(ret) => returned(d, s, ret, next),
-				Outcome::Jump(rip) => d.go(s, rip),
-				Outcome::Block(Blocked::Yield { key }) if !thread::contended() => d.go(s, key),
-				Outcome::Block(blocked) => Step::Unlocked(blocked),
-				Outcome::Exit(code) => d.exit_thread(s, code),
-			};
+			return service(d, s, next);
 		}
 		Special::Cpuid => {
 			let (leaf, sub) = (g[reg::RAX] as u32, g[reg::RCX] as u32);
@@ -1274,66 +1319,10 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 			s.rflags = (s.rflags & !0x8d5) | 1;
 		}
 		Special::Client => client(d, s, next),
-		Special::Heap(f) => {
-			let rsp = g[reg::RSP];
-			if d.mem.access(rsp, 8, libc::PROT_READ).is_err() {
-				signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
-			}
-			let stack = d.heap.counting(f).then(|| {
-				d.drain(s);
-				let hook = next & !jit::BODY;
-				let entry = match d.hooked.get(&hook) {
-					Some(&entry) => entry,
-					None => {
-						let entry = d.syms.place(&d.mem, hook).function;
-						d.hooked.insert(hook, entry);
-						entry
-					}
-				};
-				// One caller more for realloc, as Callgrind names its callers.
-				let callers =
-					CALLERS + usize::from(matches!(f, super::heap::Fn::Realloc | super::heap::Fn::ReallocArray));
-				std::iter::once(entry)
-					.chain(d.sim.stack().into_iter().take(callers))
-					.collect()
-			});
-			if let Some(ret) = d.heap.enter(f, &s.gpr, stack) {
-				unlink_indirect(s, ret);
-			}
-		}
+		Special::Heap(f) => heap_entry(d, s, next & !jit::BODY, f),
 		Special::Environment(call) => {
-			d.drain(s);
-			if matches!(call, observe::EnvCall::Getenv)
-				&& d.mem
-					.string(s.gpr[reg::RDI], 12, libc::EINVAL)
-					.is_ok_and(|name| name.to_bytes() == b"SWOLE_BENCH")
-			{
-				super::zygote::barrier(d, s);
-			}
-			let rsp = s.gpr[reg::RSP];
-			if matches!(call, observe::EnvCall::Getenv) {
-				if d.mem.access(rsp, 8, libc::PROT_READ).is_err() {
-					signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
-				}
-				// A null name has no lookup. Return NULL without running libc's dereference.
-				if s.gpr[reg::RDI] == 0 {
-					// SAFETY: the return address is readable, checked above.
-					let ret = unsafe { (rsp as *const u64).read_unaligned() };
-					let Some(next_rsp) = rsp.checked_add(8) else {
-						signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(rsp));
-					};
-					s.gpr[reg::RAX] = 0;
-					s.gpr[reg::RSP] = next_rsp;
-					return d.go(s, ret);
-				}
-			}
-			match d.observe.enter(call, &s.gpr, d.mode == 1, &d.mem) {
-				Ok(Some(ret)) => unlink_indirect(s, ret),
-				Ok(None) => {}
-				Err(observe::ObserveError::Fault) => {
-					signal::die(d, s, libc::SIGSEGV, next & !jit::BODY, Some(s.gpr[reg::RDI]))
-				}
-				Err(observe::ObserveError::Refusal(message)) => d.refuse_at(next & !jit::BODY, &message, super::SETUP),
+			if let Some(ret) = environment(d, s, next & !jit::BODY, call) {
+				return d.go(s, ret);
 			}
 		}
 		Special::Trap { signal, rip } => {
@@ -1352,7 +1341,91 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 	d.go(s, next)
 }
 
+fn service(d: &mut Dbt, s: &mut State, next: u64) -> Step {
+	d.stats.syscalls += 1;
+	let outcome = syscall(d, s, next);
+	d.drop_translations();
+	match outcome {
+		Outcome::Return(ret) => returned(d, s, ret, next),
+		Outcome::Jump(rip) => d.go(s, rip),
+		Outcome::Block(Blocked::Yield { key }) if !thread::contended() => d.go(s, key),
+		Outcome::Block(blocked) => Step::Unlocked(blocked),
+		Outcome::Exit(code) => d.exit_thread(s, code),
+	}
+}
+
+fn transfer(d: &mut Dbt, s: &mut State, target: u64) -> bool {
+	if d.heap.returned(target, s.sp(), s.result(), &d.mem).is_err() {
+		signal::die(d, s, libc::SIGSEGV, target, None);
+	}
+	if d.observe.returns_at(target, s.sp()) {
+		d.drain(s);
+		d.observe.returned(s.result(), &d.mem);
+	}
+	d.benchmark_transfer(s, target)
+}
+
+fn heap_entry(d: &mut Dbt, s: &mut State, hook: u64, f: crate::heap::Fn) {
+	let Some(entry) = s.call(&d.mem) else {
+		signal::die(d, s, libc::SIGSEGV, hook, Some(s.sp()));
+	};
+	let stack = d.heap.counting(f).then(|| {
+		d.drain(s);
+
+		let entry = match d.hooked.get(&hook) {
+			Some(&entry) => entry,
+			None => {
+				let entry = d.syms.place(&d.mem, hook).function;
+				d.hooked.insert(hook, entry);
+				entry
+			}
+		};
+		// One caller more for realloc, as Callgrind names its callers.
+		let callers = CALLERS + usize::from(matches!(f, super::heap::Fn::Realloc | super::heap::Fn::ReallocArray));
+		std::iter::once(entry)
+			.chain(d.sim.stack().into_iter().take(callers))
+			.collect()
+	});
+
+	if let Some(_ret) = d.heap.enter(f, entry, stack) {
+		#[cfg(target_arch = "x86_64")]
+		unlink_indirect(s, _ret);
+	}
+}
+
+fn environment(d: &mut Dbt, s: &mut State, hook: u64, call: observe::EnvCall) -> Option<u64> {
+	d.drain(s);
+	let Some(entry) = s.call(&d.mem) else {
+		signal::die(d, s, libc::SIGSEGV, hook, Some(s.sp()));
+	};
+	let name = entry.args[0];
+	if matches!(call, observe::EnvCall::Getenv) {
+		if d.mem
+			.string(name, 12, libc::EINVAL)
+			.is_ok_and(|name| name.to_bytes() == b"SWOLE_BENCH")
+		{
+			crate::zygote::barrier(d, s);
+		}
+		if name == 0 {
+			s.set_sp(entry.sp);
+			s.set_return(0);
+			return Some(entry.ret);
+		}
+	}
+	match d.observe.enter(call, entry, d.mode == 1, &d.mem) {
+		Ok(Some(_ret)) => {
+			#[cfg(target_arch = "x86_64")]
+			unlink_indirect(s, _ret);
+		}
+		Ok(None) => {}
+		Err(observe::ObserveError::Fault) => signal::die(d, s, libc::SIGSEGV, hook, Some(name)),
+		Err(observe::ObserveError::Refusal(message)) => d.refuse_at(hook, &message, crate::SETUP),
+	}
+	None
+}
+
 // Force an indirect call or return through the dispatcher even after a warm-up cached it.
+#[cfg(target_arch = "x86_64")]
 fn unlink_indirect(s: &State, target: u64) {
 	let idx = (target & 0xffff) as usize;
 	// A peer can start or stop instrumentation while this call is parked.
@@ -1369,6 +1442,7 @@ fn unlink_indirect(s: &State, target: u64) {
 
 const CT: u64 = ((b'C' as u64) << 24) | ((b'T' as u64) << 16);
 
+#[cfg(target_arch = "x86_64")]
 fn client(d: &mut Dbt, s: &mut State, next: u64) {
 	// Four rotations followed by xchg rbx, rbx, the Valgrind client request preamble.
 	const MAGIC: [u8; 19] = [
@@ -1384,18 +1458,25 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 	if unsafe { *(start as *const [u8; MAGIC.len()]) } != MAGIC {
 		return;
 	}
-	let args = s.gpr[reg::RAX];
+	request(d, s, next, s.gpr[reg::RAX]);
+}
+
+fn request(d: &mut Dbt, s: &mut State, next: u64, args: u64) {
 	if d.mem.access(args, 48, libc::PROT_READ).is_err() {
 		signal::die(d, s, libc::SIGSEGV, next, Some(args));
 	}
 	// SAFETY: the guest passes six words in its mapped memory.
 	let args = unsafe { (args as *const [u64; 6]).read_unaligned() };
 	match args[0] {
-		0x1001 => s.gpr[reg::RDX] = 1,
+		0x1001 => s.client_result(1),
 		0x5357_0001 => d.heap.setup(),
 		0x5357_0002 => d.heap.sampler(args[1] as i64),
-		0x5357_0003 => s.gpr[reg::RDX] = 1,
-		0x5357_0004 => d.allocator_reaches = Some(d.heap.contains(args[1])),
+		0x5357_0003 => s.client_result(1),
+		0x5357_0004 => {
+			let live = d.heap.contains(args[1]);
+			d.allocator_reaches = Some(live);
+			s.client_result(u64::from(live));
+		}
 		0x5357_0005 => {
 			assert!(
 				d.mode == 0 && d.benchmark.is_none(),
@@ -1405,6 +1486,7 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 				tid: s.tid,
 				entry: args[1],
 			});
+			#[cfg(target_arch = "x86_64")]
 			unlink_indirect(s, args[1]);
 		}
 		x if d.benchmark.is_some() && (x == CT + 1 || x == CT + 4 || x == CT + 5) => {
@@ -1433,12 +1515,21 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 			d.drain(s);
 			d.stop();
 		}
+		#[cfg(target_arch = "aarch64")]
+		unknown => d.refuse_at(
+			next - 20,
+			&format!("unsupported AArch64 client request {unknown:#x}"),
+			crate::NATIVE,
+		),
+		#[cfg(target_arch = "x86_64")]
 		_ => {}
 	}
 }
 
 /// A new thread, or a new process when the guest does not share its memory with it.
 fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
+	#[cfg(target_arch = "aarch64")]
+	let _ = next;
 	let flags = clone.flags;
 	for (flag, at) in [
 		(libc::CLONE_PARENT_SETTID, clone.parent_tid),
@@ -1451,10 +1542,15 @@ fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 		}
 	}
 	if flags & libc::CLONE_THREAD as u64 != 0 {
-		let tid = thread::spawn(d, s, clone, next);
-		d.spawned |= tid > 0;
-		d.threaded |= d.mode == 1 && tid > 0;
-		return tid;
+		#[cfg(target_arch = "aarch64")]
+		d.unsupported(format_args!("unsupported AArch64 thread clone"));
+		#[cfg(target_arch = "x86_64")]
+		{
+			let tid = thread::spawn(d, s, clone, next);
+			d.spawned |= tid > 0;
+			d.threaded |= d.mode == 1 && tid > 0;
+			return tid;
+		}
 	}
 	// A vfork child that shares memory until it execs is a fork that copies it: the parent
 	// cannot see what the child writes, as only a failed exec's error would show.
@@ -1594,6 +1690,19 @@ fn futex_unwatched(d: &Dbt, a: [u64; 6]) {
 	);
 }
 
-
+#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+pub(crate) fn test_dbt() -> (Option<memmap2::MmapMut>, Dbt) {
+	let launch = process::Launch::new(None, None, String::new(), false);
+	#[cfg(target_arch = "x86_64")]
+	{
+		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+		let d = Dbt::new(Cpuid::default(), launch, code.as_mut_ptr() as u64);
+		(Some(code), d)
+	}
+	#[cfg(target_arch = "aarch64")]
+	(None, Dbt::new(launch, Jit::new().unwrap()))
+}

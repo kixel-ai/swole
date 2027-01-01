@@ -1066,9 +1066,8 @@ impl Wait {
 			return super::dispatch::returned(d, s, batch.done as i64, next);
 		}
 		if restart {
-			s.gpr[super::state::reg::RCX] = next;
-			s.gpr[super::state::reg::R11] = s.rflags;
-			d.go(s, next - 2)
+			let restart = s.restart(next);
+			d.go(s, restart)
 		} else {
 			super::dispatch::returned(d, s, -(libc::EINTR as i64), next)
 		}
@@ -1166,8 +1165,8 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 			}
 			return Outcome::Return(ret);
 		}
-		libc::SYS_epoll_wait | libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => {
-			let mask = if nr == libc::SYS_epoll_wait { 0 } else { a[4] };
+		with_legacy!(libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2, libc::SYS_epoll_wait) => {
+			let mask = if !matches!(nr,libc::SYS_epoll_pwait|libc::SYS_epoll_pwait2) { 0 } else { a[4] };
 			let (span, original) = match poll_args(d, s, nr == libc::SYS_epoll_pwait2, a[3], mask, a[5]) {
 				Ok(args) => args,
 				Err(e) => return Outcome::Return(e),

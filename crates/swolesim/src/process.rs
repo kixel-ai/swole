@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::dispatch::Dbt;
-use super::state::{State, reg};
+use super::state::State;
 use super::{signal, thread};
 
 /// The guest's first process id, the same every run.
@@ -148,7 +148,7 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 		unsafe { (at as *mut u32).write_unaligned(pid as u32) };
 	}
 	if stack != 0 {
-		s.gpr[reg::RSP] = stack;
+		s.set_sp(stack);
 	}
 	0
 }

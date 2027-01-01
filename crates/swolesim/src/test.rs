@@ -19,7 +19,7 @@ fn worker_invariant_failures_keep_the_source_location() {
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(out.status.code(), Some(125), "{stderr}");
 	assert!(
-		stderr.contains("panicked at ") && stderr.contains("swolesim/src/implementation.rs:"),
+		stderr.contains("panicked at ") && stderr.contains("swolesim/src/cpuid.rs:"),
 		"{stderr}"
 	);
 	assert!(

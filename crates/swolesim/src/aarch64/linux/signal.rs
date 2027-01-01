@@ -1,5 +1,5 @@
 use super::super::GuestState;
-use super::GuestMemory;
+use crate::mem::Mem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aarch64SigContext {
@@ -44,7 +44,7 @@ pub const SIGFRAME_SIZE: usize = RESERVED + 4096;
 /// Build a baseline AArch64 synchronous SIGSEGV frame. The zeroed record
 /// after FPSIMD terminates the context list.
 pub fn write_signal_frame(
-	memory: &mut GuestMemory,
+	memory: &mut Mem,
 	address: u64,
 	guest: &GuestState,
 	pc: u64,
@@ -75,7 +75,7 @@ pub fn write_signal_frame(
 	for (dst, v) in fpsimd[16..].as_chunks_mut::<16>().0.iter_mut().zip(guest.v) {
 		dst.copy_from_slice(&v.to_le_bytes());
 	}
-	memory.write(address, &frame)
+	memory.copy_to_guest(address, &frame)
 }
 
 pub fn recover_signal_frame(bytes: &[u8], guest: &mut GuestState, pc: &mut u64) -> Result<(), String> {

@@ -1,5 +1,5 @@
+use super::vfile::{GUEST_MEMORY_BYTES, stream_stat, stream_statfs, virtual_file, virtual_stat};
 use super::*;
-use super::vfile::{stream_stat, stream_statfs, virtual_file, virtual_stat, GUEST_MEMORY_BYTES};
 
 pub(super) fn errno() -> i64 {
 	-(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL) as i64)
@@ -11,17 +11,26 @@ pub(super) fn raw(nr: u64, a: [u64; 6]) -> i64 {
 	if r == -1 { errno() } else { r }
 }
 
-
 const MAX_RW: u64 = 0x7fff_f000;
 
-fn raw_read_guest(d: &mut Dbt, nr: u64, mut a: [u64; 6], ptr: u64, len: u64, arg: usize) -> Result<(i64, Vec<u8>), i64> {
+fn raw_read_guest(
+	d: &mut Dbt,
+	nr: u64,
+	mut a: [u64; 6],
+	ptr: u64,
+	len: u64,
+	arg: usize,
+) -> Result<(i64, Vec<u8>), i64> {
 	let len = len.min(MAX_RW);
 	d.prepare_output(ptr, len)?;
 	a[arg] = ptr;
 	a[arg + 1] = len;
 	let ret = raw(nr, a);
 	if ret > 0 {
-		let n = u64::try_from(ret).ok().filter(|&n| n <= len).ok_or(-(libc::EFAULT as i64))?;
+		let n = u64::try_from(ret)
+			.ok()
+			.filter(|&n| n <= len)
+			.ok_or(-(libc::EFAULT as i64))?;
 		return Ok((ret, d.mem.read_guest(ptr, n)?.to_vec()));
 	}
 	Ok((ret, Vec::new()))
@@ -40,18 +49,16 @@ pub fn path_bytes(mem: &Mem, p: u64) -> Result<&[u8], i64> {
 	Ok(mem.string(p, libc::PATH_MAX as u64, libc::ENAMETOOLONG)?.to_bytes())
 }
 
-pub(super) fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
+pub(crate) fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	if d.mode != 0 {
 		d.drain(s);
 	}
-	d.syscall = Some((s.gpr[reg::RAX], next.saturating_sub(2)));
+	d.syscall = Some((s.syscall().0, next.saturating_sub(state::SYSCALL_SIZE)));
 	try_syscall(d, s, next).unwrap_or_else(Outcome::Return)
 }
 
 fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
-	let g = &s.gpr;
-	let nr = g[reg::RAX];
-	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
+	let (nr, a) = s.syscall();
 	let vpid = d.vpid();
 	d.observe.syscall(next);
 	Ok(Outcome::Return(match nr as i64 {
@@ -64,6 +71,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair | libc::SYS_inotify_init1 => {
 			reactor::create(d, nr as i64, a)
 		}
+		#[cfg(target_arch = "x86_64")]
 		libc::SYS_inotify_init => reactor::create(d, libc::SYS_inotify_init1, [0; 6]),
 		libc::SYS_inotify_add_watch => {
 			let mask = a[2] as u32;
@@ -108,7 +116,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		libc::SYS_io_uring_setup | libc::SYS_io_uring_enter | libc::SYS_io_uring_register => {
 			return Ok(reactor::uring(d, s, nr as i64, a, next));
 		}
-		libc::SYS_epoll_ctl
+		with_legacy!(libc::SYS_epoll_ctl, libc::SYS_epoll_wait)
 		| libc::SYS_bind
 		| libc::SYS_listen
 		| libc::SYS_connect
@@ -121,7 +129,6 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		| libc::SYS_shutdown
 		| libc::SYS_sendmmsg
 		| libc::SYS_recvmmsg
-		| libc::SYS_epoll_wait
 		| libc::SYS_epoll_pwait
 		| libc::SYS_epoll_pwait2
 		| libc::SYS_fcntl
@@ -167,7 +174,12 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 						.mem
 						.ranges(a[0], end)
 						.into_iter()
-						.filter_map(|range| d.mem.find(range.start).and_then(|(_, map)| map.file.as_ref()).map(|(path, _)| path.clone()))
+						.filter_map(|range| {
+							d.mem
+								.find(range.start)
+								.and_then(|(_, map)| map.file.as_ref())
+								.map(|(path, _)| path.clone())
+						})
 						.collect();
 					for path in files {
 						let path = Path::new(&path);
@@ -181,6 +193,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		}
 		libc::SYS_mremap => mremap(d, a),
 		libc::SYS_brk => brk(d, a[0]),
+		#[cfg(target_arch = "x86_64")]
 		libc::SYS_arch_prctl => match a[0] {
 			0x1002 => {
 				if a[1] >= state::TASK_SIZE_MAX {
@@ -265,8 +278,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		| libc::SYS_rt_sigqueueinfo
 		| libc::SYS_rt_tgsigqueueinfo
 		| libc::SYS_rt_sigsuspend
-		| libc::SYS_rt_sigtimedwait
-		| libc::SYS_pause => d.unsupported(format_args!("unsupported signal operation")),
+		| libc::SYS_rt_sigtimedwait => d.unsupported(format_args!("unsupported signal operation")),
+		#[cfg(target_arch = "x86_64")]
+		libc::SYS_pause => d.unsupported(format_args!("unsupported signal operation")),
 		libc::SYS_getrandom => {
 			d.prepare_output(a[0], a[1])?;
 			for i in 0..a[1] {
@@ -303,6 +317,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			}
 			0
 		}
+		#[cfg(target_arch = "x86_64")]
 		libc::SYS_time => {
 			let clock = d.clock.checked_add(1000).ok_or(-(libc::EOVERFLOW as i64))?;
 			if a[0] != 0 {
@@ -358,9 +373,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			}
 			8
 		}
-		libc::SYS_poll | libc::SYS_ppoll => return Ok(reactor::poll_fds(d, s, nr as i64, a, next)),
-		libc::SYS_readlink | libc::SYS_readlinkat => {
-			let (dir, ptr, buf, len, call) = if nr as i64 == libc::SYS_readlink {
+		with_legacy!(libc::SYS_ppoll, libc::SYS_poll) => return Ok(reactor::poll_fds(d, s, nr as i64, a, next)),
+		with_legacy!(libc::SYS_readlinkat, libc::SYS_readlink) => {
+			let (dir, ptr, buf, len, call) = if nr as i64 != libc::SYS_readlinkat {
 				(libc::AT_FDCWD, a[0], a[1], a[2], "readlink")
 			} else {
 				(a[0] as i32, a[1], a[2], a[3], "readlinkat")
@@ -389,17 +404,20 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					return Err(-(libc::EFAULT as i64));
 				}
 				let mut args = a;
-				if nr as i64 == libc::SYS_readlink {
+				if nr as i64 != libc::SYS_readlinkat {
 					args[2] = writable;
 				} else {
 					args[3] = writable;
 				}
-				let (ret, output) = raw_read_guest(d, nr, args, buf, writable, if nr as i64 == libc::SYS_readlink { 1 } else { 2 })?;
-				let target = if ret > 0 {
-					&output[..ret as usize]
-				} else {
-					b""
-				};
+				let (ret, output) = raw_read_guest(
+					d,
+					nr,
+					args,
+					buf,
+					writable,
+					if nr as i64 != libc::SYS_readlinkat { 1 } else { 2 },
+				)?;
+				let target = if ret > 0 { &output[..ret as usize] } else { b"" };
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
 					// Keyed by where the link leads, so a target the checkout owns drops as its other
 					// reads do, and one naming no path, such as a pipe's inode, is `?`.
@@ -421,8 +439,8 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				ret
 			}
 		}
-		libc::SYS_open | libc::SYS_openat => {
-			let (dir, ptr, flags, call) = if nr as i64 == libc::SYS_open {
+		with_legacy!(libc::SYS_openat, libc::SYS_open) => {
+			let (dir, ptr, flags, call) = if nr as i64 != libc::SYS_openat {
 				(libc::AT_FDCWD, a[0], a[1] as i32, "open")
 			} else {
 				(a[0] as i32, a[1], a[2] as i32, "openat")
@@ -449,12 +467,12 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
 				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
 				if reads && !tmpfile {
-						let resolved = if ret >= 0 {
-							observe::launch_fd_path(d, ret as i32)
-						} else {
-							observe::fd_path(ret as i32)
-						};
-						d.observe.open(call, ret, flags, &path, &resolved);
+					let resolved = if ret >= 0 {
+						observe::launch_fd_path(d, ret as i32)
+					} else {
+						observe::fd_path(ret as i32)
+					};
+					d.observe.open(call, ret, flags, &path, &resolved);
 				} else {
 					d.observe.file(call, ret, flags, &path, Detail::None);
 				}
@@ -498,11 +516,15 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				ret
 			}
 		}
-		libc::SYS_newfstatat | libc::SYS_statx | libc::SYS_stat | libc::SYS_lstat | libc::SYS_fstat => {
+		with_legacy!(
+			libc::SYS_newfstatat | libc::SYS_statx | libc::SYS_fstat,
+			libc::SYS_stat | libc::SYS_lstat
+		) => {
 			let (dir, ptr, flags, output, call) = match nr as i64 {
 				libc::SYS_newfstatat => (a[0] as i32, a[1], a[3] as i32, a[2], "fstatat"),
 				libc::SYS_statx => (a[0] as i32, a[1], a[2] as i32, a[4], "statx"),
 				libc::SYS_fstat => (a[0] as i32, 0, libc::AT_EMPTY_PATH, a[1], "fstat"),
+				#[cfg(target_arch = "x86_64")]
 				libc::SYS_stat => (libc::AT_FDCWD, a[0], 0, a[1], "stat"),
 				_ => (libc::AT_FDCWD, a[0], 0, a[1], "lstat"),
 			};
@@ -578,8 +600,8 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			}
 			ret
 		}
-		libc::SYS_access | libc::SYS_faccessat | libc::SYS_faccessat2 => {
-			let (dir, ptr, mode, flags, call) = if nr as i64 == libc::SYS_access {
+		with_legacy!(libc::SYS_faccessat | libc::SYS_faccessat2, libc::SYS_access) => {
+			let (dir, ptr, mode, flags, call) = if !matches!(nr as i64, libc::SYS_faccessat | libc::SYS_faccessat2) {
 				(libc::AT_FDCWD, a[0], a[1], 0, "access")
 			} else {
 				(
@@ -596,7 +618,11 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			};
 			let name = path_bytes(&d.mem, ptr)?;
 			let real = d.launched(name);
-			let a = reaching(a, usize::from(nr as i64 != libc::SYS_access), real.as_ref());
+			let a = reaching(
+				a,
+				usize::from(matches!(nr as i64, libc::SYS_faccessat | libc::SYS_faccessat2)),
+				real.as_ref(),
+			);
 			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			let path = d.observe.path(d, dir, name);
 			setup_only!(d, "its measured call called {call} on {}", path.display());
@@ -778,7 +804,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			}
 			ret
 		}
-		libc::SYS_pipe | libc::SYS_pipe2 => {
+		with_legacy!(libc::SYS_pipe2, libc::SYS_pipe) => {
 			// Pipes between guest processes carry only what they wrote, which is pinned already.
 			// A blocking read waits for the writer, so a read to its end gets the same bytes
 			// whatever the host's timing, though how each read splits them can differ.
@@ -786,7 +812,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			require!(d, flags & !libc::O_CLOEXEC == 0, "unsupported pipe flags {flags:#x}");
 			host_pair(d, nr, a, a[0], Pipe::Bytes)
 		}
-		libc::SYS_dup | libc::SYS_dup2 | libc::SYS_dup3 => {
+		with_legacy!(libc::SYS_dup | libc::SYS_dup3, libc::SYS_dup2) => {
 			let (old, new) = (a[0] as i32, a[1] as i32);
 			require!(
 				d,
@@ -889,8 +915,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				flags: a[0],
 				stack: a[1],
 				parent_tid: a[2],
-				child_tid: a[3],
-				tls: a[4],
+				child_tid: if cfg!(target_arch = "aarch64") { a[4] } else { a[3] },
+				#[cfg(target_arch = "x86_64")]
+				tls: if cfg!(target_arch = "aarch64") { a[3] } else { a[4] },
 			},
 			next,
 		),
@@ -933,11 +960,13 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					stack,
 					parent_tid: args[3],
 					child_tid: args[2],
+					#[cfg(target_arch = "x86_64")]
 					tls: args[7],
 				},
 				next,
 			)
 		}
+		#[cfg(target_arch = "x86_64")]
 		libc::SYS_fork | libc::SYS_vfork => process::fork(d, s, 0, None),
 		libc::SYS_execve => process::execve(d, s, a),
 		libc::SYS_execveat => d.unsupported(format_args!("unsupported execveat")),
@@ -980,6 +1009,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			0
 		}
 		// The guest leads its own process group and session.
+		#[cfg(target_arch = "x86_64")]
 		libc::SYS_getpgrp => vpid as i64,
 		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
 		libc::SYS_write | libc::SYS_writev if matches!(a[0], 1 | 2) || d.launch.outputs.contains(&(a[0] as i32)) => {
@@ -1016,15 +1046,26 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					"unsupported sync of guest descriptor {fd}"
 				);
 				let ret = uninterrupted(nr, a);
-					require!(d, ret == 0, "setup's sync of {} failed", observe::launch_fd_path(d, fd).display());
+				require!(
+					d,
+					ret == 0,
+					"setup's sync of {} failed",
+					observe::launch_fd_path(d, fd).display()
+				);
 				0
 			}
 		}
-		libc::SYS_unlink | libc::SYS_unlinkat | libc::SYS_rmdir | libc::SYS_mkdir | libc::SYS_mkdirat => {
+		with_legacy!(
+			libc::SYS_unlinkat | libc::SYS_mkdirat,
+			libc::SYS_unlink | libc::SYS_rmdir | libc::SYS_mkdir
+		) => {
 			let (dir, ptr, flags, call) = match nr as i64 {
+				#[cfg(target_arch = "x86_64")]
 				libc::SYS_unlink => (libc::AT_FDCWD, a[0], 0, "unlink"),
+				#[cfg(target_arch = "x86_64")]
 				libc::SYS_rmdir => (libc::AT_FDCWD, a[0], 0, "rmdir"),
 				libc::SYS_unlinkat => (a[0] as i32, a[1], a[2] as i32, "unlinkat"),
+				#[cfg(target_arch = "x86_64")]
 				libc::SYS_mkdir => (libc::AT_FDCWD, a[0], 0, "mkdir"),
 				_ => (a[0] as i32, a[1], 0, "mkdirat"),
 			};
@@ -1034,8 +1075,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			d.observe.file(call, ret, flags, &path, Detail::None);
 			ret
 		}
-		libc::SYS_rename | libc::SYS_renameat | libc::SYS_renameat2 => {
+		with_legacy!(libc::SYS_renameat | libc::SYS_renameat2, libc::SYS_rename) => {
 			let (from, to, flags) = match nr as i64 {
+				#[cfg(target_arch = "x86_64")]
 				libc::SYS_rename => ((libc::AT_FDCWD, a[0]), (libc::AT_FDCWD, a[1]), 0),
 				libc::SYS_renameat => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), 0),
 				_ => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as i32),
@@ -1053,7 +1095,8 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			require!(d, a[0] == libc::AF_UNIX as u64, "unsupported socket domain {}", a[0]);
 			let ret = raw(nr, a);
 			if ret < 0 {
-				if matches!(-ret, x if x == libc::EMFILE as i64 || x == libc::ENFILE as i64 || x == libc::ENOMEM as i64 || x == libc::ENOBUFS as i64) {
+				if matches!(-ret, x if x == libc::EMFILE as i64 || x == libc::ENFILE as i64 || x == libc::ENOMEM as i64 || x == libc::ENOBUFS as i64)
+				{
 					d.unsupported(format_args!("host cannot allocate a guest socket: errno {}", -ret));
 				}
 				return Ok(Outcome::Return(ret));
@@ -1201,6 +1244,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			for range in d.mem.ranges(a[0], end) {
 				let (_, map) = d.mem.find(range.start).unwrap();
 				match advice {
+					// glibc malloc asks for transparent huge pages. The simulated
+					// cache and 4 KiB page layout never depend on host THP policy.
+					libc::MADV_HUGEPAGE => continue,
 					// io_uring's rings ask for this. A forked child loses those pages, as Linux's would.
 					libc::MADV_DONTFORK | libc::MADV_DOFORK => {
 						require!(
@@ -1259,7 +1305,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			0
 		}
 		_ => d.refuse_at(
-			next.saturating_sub(2),
+			next.saturating_sub(state::SYSCALL_SIZE),
 			&format!("unsupported syscall {}", super::super::syscall::describe(nr)),
 			super::super::NATIVE,
 		),
@@ -1267,18 +1313,20 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 }
 
 fn validate_write_args(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<(), i64> {
-		if nr as i64 == libc::SYS_writev {
-			let bytes = a[2].checked_mul(size_of::<libc::iovec>() as u64).ok_or(-(libc::EINVAL as i64))?;
-			d.mem.access(a[1], bytes, libc::PROT_READ)?;
-			for i in 0..a[2] {
-				// SAFETY: the complete iovec array was checked readable above.
-				let v = unsafe { (a[1] as *const libc::iovec).add(i as usize).read_unaligned() };
-				d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
-			}
-		} else {
-			d.mem.access(a[1], a[2], libc::PROT_READ)?;
+	if nr as i64 == libc::SYS_writev {
+		let bytes = a[2]
+			.checked_mul(size_of::<libc::iovec>() as u64)
+			.ok_or(-(libc::EINVAL as i64))?;
+		d.mem.access(a[1], bytes, libc::PROT_READ)?;
+		for i in 0..a[2] {
+			// SAFETY: the complete iovec array was checked readable above.
+			let v = unsafe { (a[1] as *const libc::iovec).add(i as usize).read_unaligned() };
+			d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
 		}
-		Ok(())
+	} else {
+		d.mem.access(a[1], a[2], libc::PROT_READ)?;
+	}
+	Ok(())
 }
 
 /// Makes a host pipe or socketpair, whose two descriptors the kernel writes at `out`.
@@ -1375,7 +1423,9 @@ fn write_whole(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<Written, i64> {
 		d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
 	}
 	let mut bytes = Vec::new();
-	bytes.try_reserve_exact(len as usize).map_err(|_| -(libc::ENOMEM as i64))?;
+	bytes
+		.try_reserve_exact(len as usize)
+		.map_err(|_| -(libc::ENOMEM as i64))?;
 	for v in &vectors {
 		let old = bytes.len();
 		bytes.resize(old + v.iov_len, 0);
@@ -1387,7 +1437,11 @@ fn write_whole(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<Written, i64> {
 		let mut args = a;
 		args[1] = bytes[done as usize..].as_ptr() as u64;
 		args[2] = (len - done) as u64;
-		let call = if nr as i64 == libc::SYS_writev { libc::SYS_write as u64 } else { nr };
+		let call = if nr as i64 == libc::SYS_writev {
+			libc::SYS_write as u64
+		} else {
+			nr
+		};
 		if nr as i64 == libc::SYS_pwrite64 {
 			let Some(offset) = a[3].checked_add(done as u64) else {
 				return Err(-(libc::EOVERFLOW as i64));

@@ -283,7 +283,8 @@ fn fork_case(d: &mut Dbt, s: &mut State, zygote: &Zygote, case: usize, cpu: usiz
 	// SAFETY: getpid has no preconditions and identifies this forked worker.
 	d.threads.get_mut(&s.tid).expect("barrier thread").host = unsafe { libc::getpid() };
 	Dbt::reset_trace(s);
-	d.jit.isolate();
+	#[cfg(target_arch = "x86_64")]
+d.jit.isolate();
 	let selector = &zygote.selectors[case];
 	let mut value = selector.as_bytes_with_nul().to_vec();
 	// Leave nothing of a longer name the launch put there.
@@ -339,5 +340,6 @@ fn pin(cpu: usize) -> std::io::Result<()> {
 	Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;

@@ -420,6 +420,7 @@ pub fn map_new(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) ->
 
 /// Replace both views of the parent's shared cache without reading any more bytes
 /// from it. The parent may already be patching links to new translations.
+#[cfg(target_arch = "x86_64")]
 pub fn unshare_code(write: u64) -> Result<(), String> {
 	snapshot(write, [0; 2])
 }
@@ -427,6 +428,7 @@ pub fn unshare_code(write: u64) -> Result<(), String> {
 /// Copies the used portions of the parent cache into a private cache mapping. The zygote's
 /// children inherit the guest address space through `fork`, but each child must be free to link
 /// new blocks and flush self-modifying code without changing a sibling.
+#[cfg(target_arch = "x86_64")]
 pub fn snapshot(write: u64, used: [usize; 2]) -> Result<(), String> {
 	use std::os::fd::AsRawFd;
 	use std::os::unix::fs::FileExt;
@@ -462,6 +464,7 @@ pub fn snapshot(write: u64, used: [usize; 2]) -> Result<(), String> {
 	Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn code_file() -> Result<std::fs::File, String> {
 	use std::os::fd::FromRawFd;
 	// SAFETY: the name is NUL-terminated and the descriptor is owned by this process.
@@ -480,6 +483,7 @@ fn code_file() -> Result<std::fs::File, String> {
 }
 
 /// Two views of the same code cache. Only the view at CODE can execute.
+#[cfg(target_arch = "x86_64")]
 pub fn code() -> Result<memmap2::MmapMut, String> {
 	use std::os::fd::AsRawFd;
 	let error = |what| {

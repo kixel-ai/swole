@@ -1,4 +1,4 @@
-//! SwoleSim is the internal x86-64 Linux simulator for [`cargo-swole`](https://docs.rs/cargo-swole).
+//! SwoleSim is the internal Linux simulator for [`cargo-swole`](https://docs.rs/cargo-swole).
 //! Write benchmarks with [`swole`](https://docs.rs/swole) and run them with `swole sim`.
 //! The runner and simulator share a private worker protocol and are released together.
 
@@ -28,5 +28,9 @@ pub mod adapter {
 	pub use super::inputs::{hash_contents, stamp};
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(all(
+	target_os = "linux",
+	any(target_arch = "x86_64", target_arch = "aarch64"),
+	target_env = "gnu"
+))]
 include!("implementation.rs");

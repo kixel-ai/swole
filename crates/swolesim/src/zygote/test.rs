@@ -149,10 +149,7 @@ fn each_unsafe_guest_state_falls_back_before_forking() {
 		("counted", |d, _| d.sim.events = 1),
 		("counted", |d, _| d.mode = 1),
 		("allocator", |d, _| {
-			let ret = 0u64;
-			let mut gpr = [0; 16];
-			gpr[state::reg::RSP] = (&raw const ret).addr() as u64;
-			d.heap.enter(super::super::heap::Fn::Malloc, &gpr, None);
+			d.heap.enter(super::super::heap::Fn::Malloc, state::Call { args: [0;3], ret: 0, sp: 0 }, None);
 		}),
 		("handler", |d, s| {
 			d.threads.get_mut(&s.tid).unwrap().saved.push(Default::default());

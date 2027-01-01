@@ -666,6 +666,14 @@ fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, De
 		}
 		InstructionKind::Barrier
 	} else if is_hint(word) {
+		// NOP, YIELD, PAC/AUT/XPAC, CHKFEAT and BTI are hints on the pinned baseline.
+		// Never run host wait or event instructions on behalf of a guest.
+		if !matches!(
+			(word >> 5) & 127,
+			0 | 1 | 7 | 8 | 10 | 12 | 14 | 24..=32 | 34 | 36 | 38 | 40
+		) {
+			return Err(DecodeError::new(function, pc, "unsupported AArch64 hint"));
+		}
 		InstructionKind::Nop
 	} else if is_memory(word) || is_structure(word) {
 		if is_structure(word) || word & (1 << 26) != 0 {
@@ -711,7 +719,7 @@ pub fn decode_one(word: u32, pc: u64, function: &str) -> Result<DecodedInstructi
 	classify(word, pc, function)
 }
 
-const CLIENT_ROTATES: [u32; 4] = [0x93cc_0d8c, 0x93cc_358c, 0x93cc_cd8c, 0x93cc_f58c];
+pub(super) const CLIENT_ROTATES: [u32; 4] = [0x93cc_0d8c, 0x93cc_358c, 0x93cc_cd8c, 0x93cc_f58c];
 const CLIENT_ORR: u32 = 0xaa0a_014a;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientRequest {

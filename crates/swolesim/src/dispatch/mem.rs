@@ -1,6 +1,11 @@
 use super::*;
 use super::super::mem as guest_mem;
 
+#[cfg(target_arch = "x86_64")]
+const MAP_32BIT:i32=libc::MAP_32BIT;
+#[cfg(target_arch = "aarch64")]
+const MAP_32BIT:i32=0;
+
 pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let [addr, len, prot, flags, fd, off] = a;
 	let (prot, flags, fd) = (prot as i32, flags as i32, fd as i32);
@@ -59,7 +64,11 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let at = if fixed {
 		addr
 	} else {
-		let (lo, hi) = if flags & libc::MAP_32BIT != 0 {
+		#[cfg(target_arch = "x86_64")]
+		let low = flags & MAP_32BIT != 0;
+		#[cfg(target_arch = "aarch64")]
+		let low = false;
+		let (lo, hi) = if low {
 			(state::MAP32, state::MAP32_END)
 		} else if anon {
 			(state::ANON, state::ANON_END)
@@ -71,7 +80,7 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 			None => return -(libc::ENOMEM as i64),
 		}
 	};
-	let mut f = flags & !(libc::MAP_FIXED | libc::MAP_32BIT | libc::MAP_GROWSDOWN);
+	let mut f = flags & !(libc::MAP_FIXED | MAP_32BIT | libc::MAP_GROWSDOWN);
 	let Some(end) = at.checked_add(len) else {
 		return -(libc::ENOMEM as i64);
 	};

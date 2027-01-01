@@ -1,14 +1,8 @@
 use super::*;
-use crate::{Cpuid, process::Launch, state};
 
 #[test]
 fn invalid_sqe_is_dropped_once_and_the_next_slot_runs() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = Dbt::new(
-		Cpuid::default(),
-		Launch::new(None, None, String::new(), false),
-		code.as_mut_ptr() as u64,
-	);
+	let (_code, mut d) = crate::dispatch::test_dbt();
 	let (ring, _fd) = Ring::new(2, 4, true);
 	let array = ring.array.unwrap();
 	ring.word(array).store(2, Ordering::Relaxed);
@@ -23,12 +17,7 @@ fn invalid_sqe_is_dropped_once_and_the_next_slot_runs() {
 
 #[test]
 fn guest_pointer_faults_are_errno_results() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = Dbt::new(
-		Cpuid::default(),
-		Launch::new(None, None, String::new(), false),
-		code.as_mut_ptr() as u64,
-	);
+	let (_code, mut d) = crate::dispatch::test_dbt();
 	let mut page = memmap2::MmapMut::map_anon(crate::mem::PAGE as usize).unwrap();
 	let addr = page.as_mut_ptr() as u64;
 	// A logical PROT_NONE mapping is enough to exercise every checked accessor. The
@@ -36,7 +25,10 @@ fn guest_pointer_faults_are_errno_results() {
 	d.mem.insert(addr, addr + crate::mem::PAGE, libc::PROT_NONE, None);
 	assert_eq!(inet::store(&mut d, addr, &[1]), -(libc::EFAULT as i64));
 	assert_eq!(d.mem.access(addr, 1, libc::PROT_READ), Err(-(libc::EFAULT as i64)));
-	assert_eq!(d.mem.access(u64::MAX - 1, 8, libc::PROT_READ), Err(-(libc::EFAULT as i64)));
+	assert_eq!(
+		d.mem.access(u64::MAX - 1, 8, libc::PROT_READ),
+		Err(-(libc::EFAULT as i64))
+	);
 	let host_heap_storage = [0u8; 1];
 	let host_heap = host_heap_storage.as_ptr() as u64;
 	assert_eq!(d.mem.access(host_heap, 1, libc::PROT_READ), Err(-(libc::EFAULT as i64)));
@@ -44,12 +36,7 @@ fn guest_pointer_faults_are_errno_results() {
 
 #[test]
 fn io_uring_futex_pointer_fault_posts_efault() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = Dbt::new(
-		Cpuid::default(),
-		Launch::new(None, None, String::new(), false),
-		code.as_mut_ptr() as u64,
-	);
+	let (_code, mut d) = crate::dispatch::test_dbt();
 	let (ring, _fd) = Ring::new(2, 4, false);
 	let mut sqe = [0u8; SQE as usize];
 	sqe[0] = OP_FUTEX_WAIT;
@@ -69,17 +56,17 @@ fn io_uring_futex_pointer_fault_posts_efault() {
 
 #[test]
 fn io_uring_futex_wait_completes_when_thread_exit_wakes_clear_tid() {
-	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
-	let mut d = Dbt::new(
-		Cpuid::default(),
-		Launch::new(None, None, String::new(), false),
-		code.as_mut_ptr() as u64,
-	);
-	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
+	let (_code, mut d) = crate::dispatch::test_dbt();
+	#[cfg(target_arch = "x86_64")]
+	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(crate::state::REGION_SIZE as usize).unwrap());
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: each scratch mapping is owned by this test and remains live below.
 	let exiting = unsafe { &mut *buffers[0].as_mut_ptr().cast::<State>() };
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: this second scratch mapping is disjoint and owned by this test.
 	let survivor = unsafe { &mut *buffers[1].as_mut_ptr().cast::<State>() };
+	#[cfg(target_arch = "aarch64")]
+	let [exiting, survivor] = &mut [State::default(), State::default()];
 	exiting.tid = 1;
 	survivor.tid = 2;
 	Dbt::reset_trace(exiting);

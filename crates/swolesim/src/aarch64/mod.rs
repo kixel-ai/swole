@@ -3,8 +3,8 @@
 mod cache;
 mod decode;
 mod emit;
-#[cfg(target_os = "linux")]
-pub mod linux;
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+pub(crate) mod linux;
 #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
 mod native_test;
 #[cfg(test)]
@@ -14,7 +14,7 @@ mod test;
 	dead_code,
 	reason = "the trampoline is called by AArch64 OS adapters and native tests"
 )]
-mod trampoline;
+pub(crate) mod trampoline;
 
 pub use cache::{CodeCache, flush_icache};
 pub use decode::{decode_client_request, decode_function, decode_one};
@@ -26,8 +26,8 @@ use std::fmt;
 
 const WORD_SIZE: u64 = 4;
 const MAX_FUNCTION_BYTES: usize = 16 * 1024 * 1024;
-const MAX_INSTRS: usize = 48;
-const MAX_ENTRIES: usize = 64;
+pub(crate) const MAX_INSTRS: usize = 48;
+pub(crate) const MAX_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisterUse {
@@ -317,11 +317,14 @@ pub struct ExitSite {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Undo {
-	pub rsp: u64,
-	pub regs: [Option<(usize, u64)>; 2],
+	/// Saved scratch slots for materialized x28, x30 and a far literal address.
+	pub regs: [Option<u8>; 4],
+	pub swap: Option<u8>,
+	pub deferred: Option<(u8, u8)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
+	pub cache_offset: usize,
 	pub guest_pc: u64,
 	pub trace_entries: u64,
 	pub undo: Undo,
@@ -539,11 +542,11 @@ fn is_block_end(kind: InstructionKind) -> bool {
 	)
 }
 
-fn needs_fallthrough_exit(instructions: &[DecodedInstruction]) -> bool {
+fn needs_fallthrough_exit(instructions: &[DecodedInstruction], local: bool) -> bool {
 	let Some(last) = instructions.last() else {
 		return false;
 	};
-	if terminal_exit(last, is_internal(last, instructions)).is_some() {
+	if terminal_exit(last, local && is_internal(last, instructions)).is_some() {
 		return false;
 	}
 	matches!(
@@ -758,14 +761,7 @@ fn remapped_instruction(instruction: &DecodedInstruction, temps: [u8; 2]) -> (De
 	(out, written)
 }
 
-fn emit_instruction(
-	instruction: &DecodedInstruction,
-	new_pc: u64,
-	cache_pc: u64,
-	offsets: &[usize],
-	instructions: &[DecodedInstruction],
-	function: &str,
-) -> Result<Vec<u32>, DecodeError> {
+fn temps(instruction: &DecodedInstruction, function: &str) -> Result<([bool; 2], [u8; 2]), DecodeError> {
 	let needs = [
 		instruction
 			.uses
@@ -776,9 +772,6 @@ fn emit_instruction(
 			.iter()
 			.any(|u| u.class == RegisterClass::General && u.number == 30),
 	];
-	if !needs[0] && !needs[1] {
-		return relocate_word(instruction, new_pc, cache_pc, offsets, instructions, function);
-	}
 	let mut extra = Vec::new();
 	let t0 = if needs[0] {
 		free_gpr(instruction, &extra)
@@ -795,6 +788,21 @@ fn emit_instruction(
 	} else {
 		0
 	};
+	Ok((needs, [t0, t1]))
+}
+
+fn emit_instruction(
+	instruction: &DecodedInstruction,
+	new_pc: u64,
+	cache_pc: u64,
+	offsets: &[usize],
+	instructions: &[DecodedInstruction],
+	function: &str,
+) -> Result<Vec<u32>, DecodeError> {
+	let (needs, [t0, t1]) = temps(instruction, function)?;
+	if !needs[0] && !needs[1] {
+		return relocate_word(instruction, new_pc, cache_pc, offsets, instructions, function);
+	}
 	let (mapped, written) = remapped_instruction(instruction, [t0, t1]);
 	let mut out = Vec::new();
 	if needs[0] {
@@ -1079,8 +1087,8 @@ fn trace_event_code(instruction: &DecodedInstruction, kind: Kind, a: u8, b: u8) 
 			};
 			if link != 0 {
 				out.extend(mov_imm(a, link));
-			} else {
-				out.push(ldr_x(a, 28, GUEST_X30));
+			} else if let InstructionKind::IndirectBranch { register, .. } = instruction.kind {
+				trace_guest_register(&mut out, a, register);
 			}
 			out.extend(trace_write(a, b));
 		}
@@ -1422,14 +1430,91 @@ pub fn translate_function(
 	function: &str,
 ) -> Result<Translation, DecodeError> {
 	let instructions = decode_function(bytes, guest_pc, function)?;
+	translate(instructions, guest_pc, cache_pc, function, true)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+pub(crate) fn starts_request(bytes: &[u8]) -> bool {
+	bytes.len() >= 20
+		&& decode_client_request(&std::array::from_fn::<_, 5, _>(|i| {
+			u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap())
+		}))
+		.is_some()
+}
+
+/// Translate just the next straight-line region. Back edges return to the
+/// dispatcher too, so a loop cannot bypass hooks, signals or invalidation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+pub(crate) fn translate_block(
+	bytes: &[u8],
+	guest_pc: u64,
+	cache_pc: u64,
+	function: &str,
+) -> Result<Translation, DecodeError> {
+	let mut len = 0;
+	let mut exclusive = false;
+	let mut forward_exit = None;
+	let mut closed = false;
+	for word in bytes.as_chunks::<4>().0 {
+		let pc = guest_pc + len as u64;
+		if starts_request(&bytes[len..]) {
+			len += 20;
+			break;
+		}
+		if len != 0 && !exclusive && bytes.len() - len < 20 && u32::from_le_bytes(*word) == decode::CLIENT_ROTATES[0] {
+			break;
+		}
+		let i = decode_one(u32::from_le_bytes(*word), pc, function)?;
+		if matches!(i.kind, InstructionKind::Exclusive { load: true, .. }) {
+			if len != 0 {
+				break;
+			}
+			exclusive = true;
+		}
+		len += 4;
+		if exclusive {
+			// A failed compare can branch over STXR and its retry. Include
+			// that exit instruction so the monitor planner can route both
+			// edges without any trampoline call between LDXR and STXR.
+			if !closed
+				&& let InstructionKind::ConditionalBranch { target, .. }
+				| InstructionKind::CompareBranch { target, .. }
+				| InstructionKind::TestBranch { target, .. } = i.kind
+			{
+				forward_exit = Some(target);
+			}
+			if matches!(
+				i.kind,
+				InstructionKind::Exclusive { load: false, .. } | InstructionKind::Clrex
+			) {
+				closed = true;
+			}
+			if closed && forward_exit.is_none_or(|target| pc >= target) {
+				break;
+			}
+		} else if is_block_end(i.kind) {
+			break;
+		}
+	}
+	let instructions = decode_function(&bytes[..len], guest_pc, function)?;
+	translate(instructions, guest_pc, cache_pc, function, exclusive)
+}
+
+fn translate(
+	instructions: Vec<DecodedInstruction>,
+	guest_pc: u64,
+	cache_pc: u64,
+	function: &str,
+	local: bool,
+) -> Result<Translation, DecodeError> {
 	let (monitor, monitor_swap, monitor_end, deferred_temps, deferred_before_end, deferred_save_at) =
 		monitor_plan(&instructions, function)?;
 	let (blocks, events) = blocks_and_events(&instructions, &monitor, &monitor_end);
 	let flush_base = instructions
 		.iter()
-		.filter(|instruction| terminal_exit(instruction, is_internal(instruction, &instructions)).is_some())
+		.filter(|instruction| terminal_exit(instruction, local && is_internal(instruction, &instructions)).is_some())
 		.count()
-		+ usize::from(needs_fallthrough_exit(&instructions));
+		+ usize::from(needs_fallthrough_exit(&instructions, local));
 	let mut body_offsets = vec![0usize; instructions.len()];
 	let mut target_offsets = vec![0usize; instructions.len()];
 	let mut converged = false;
@@ -1462,7 +1547,7 @@ pub fn translate_function(
 			if !monitor[index] || matches!(instruction.kind, InstructionKind::Exclusive { load: true, .. }) {
 				offset += inline_trace_code(instruction, block, &blocks, &events, function)?.len();
 			}
-			let internal = is_internal(instruction, &instructions);
+			let internal = local && is_internal(instruction, &instructions);
 			let this_exit = terminal_exit(instruction, internal);
 			let monitor_prefix = usize::from(
 				monitor_swap[index].is_some() && (index == 0 || monitor_swap[index - 1] != monitor_swap[index]),
@@ -1585,6 +1670,7 @@ pub fn translate_function(
 	let mut points = Vec::with_capacity(instructions.len());
 	let mut trace_entries = 0u64;
 	let mut last_exit = None;
+	let mut deferred = None;
 	for (index, instruction) in instructions.iter().enumerate() {
 		emitted_offsets[index] = code.len();
 		let block = blocks
@@ -1640,7 +1726,7 @@ pub fn translate_function(
 				monitor_swap[index].is_some(),
 			));
 		}
-		let internal = is_internal(instruction, &instructions);
+		let internal = local && is_internal(instruction, &instructions);
 		let dispatch = terminal_exit(instruction, internal);
 		let cache_offset = code.len();
 		let restore_before_exit = dispatch.is_some() && monitor_swap[index].is_some() && monitor_end[index];
@@ -1764,10 +1850,35 @@ pub fn translate_function(
 			code.extend(inline_trace_code(instruction, block, &blocks, &events, function)?);
 			trace_entries += inline_trace_entries(instruction, block, &blocks, &events) as u64;
 		}
+		let mut undo = Undo {
+			swap: monitor_swap[index],
+			deferred,
+			..Default::default()
+		};
+		if monitor_swap[index].is_none() && dispatch.is_none() {
+			let (needed, registers) = temps(instruction, function)?;
+			for k in 0..2 {
+				undo.regs[k] = needed[k].then_some(registers[k]);
+			}
+			if matches!(instruction.kind, InstructionKind::LiteralLoad { .. }) {
+				let at = cache_offset + 2 * needed.into_iter().filter(|&v| v).count();
+				if monitor_literal_is_far(instruction, cache_pc + at as u64 * WORD_SIZE) {
+					// The first word of the literal expansion saves its address register.
+					undo.regs[3] = Some((code[at] & 31) as u8);
+				}
+			}
+		}
+		if deferred_temps[index].is_some() {
+			deferred = deferred_temps[index];
+		}
+		if !deferred_before_end[index].is_empty() {
+			deferred = None;
+		}
 		points.push(Point {
+			cache_offset,
 			guest_pc: instruction.pc,
 			trace_entries,
-			undo: Undo::default(),
+			undo,
 		});
 	}
 	for (index, expected) in target_offsets.iter().copied().enumerate() {
@@ -1787,7 +1898,7 @@ pub fn translate_function(
 			"block entry layout drift for block {block}"
 		);
 	}
-	if needs_fallthrough_exit(&instructions) {
+	if needs_fallthrough_exit(&instructions, local) {
 		let instruction = instructions.last().unwrap();
 		let kind = DispatcherExit::Fallthrough {
 			target: instruction.pc + u64::from(instruction.instruction_count) * WORD_SIZE,
@@ -2239,6 +2350,9 @@ fn relocate_word(
 			function,
 			instruction.pc,
 		),
+		// The baseline guest has no pointer authentication or BTI. Executing
+		// hints like PACIASP on capable hosts would sign the trampoline link.
+		InstructionKind::Nop => Ok(vec![0xd503_201f]),
 		_ => Ok(vec![instruction.word]),
 	}
 }

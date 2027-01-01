@@ -3,17 +3,17 @@ use super::*;
 #[test]
 fn rejects_stack_inputs_before_mapping_or_writing() {
 	let huge = CString::new(vec![b'x'; STACK_BUDGET]).unwrap();
-	assert!(!fits("/bin/true", &[huge], &[]));
+	assert!(!fits("guest", &[huge], &[]));
 	let env = CString::new(vec![b'x'; ENV_STRIDE as usize]).unwrap();
-	assert!(!fits("/bin/true", &[], &[env]));
+	assert!(!fits("guest", &[], &[env]));
 }
 
 #[test]
 fn rejects_short_and_non_little_endian_elf_headers() {
-	assert!(!header(b"\x7fELF\x02"));
+	assert!(!valid_header(b"\x7fELF\x02"));
 	let mut header_bytes = vec![0; size_of::<libc::Elf64_Ehdr>()];
 	header_bytes[..7].copy_from_slice(b"\x7fELF\x02\x02\x01");
-	assert!(!header(&header_bytes));
+	assert!(!valid_header(&header_bytes));
 }
 
 #[test]
@@ -80,14 +80,16 @@ fn elf_with_loads(loads: &[(u64, u64, u64, u64, u64)]) -> Vec<u8> {
 	let mut bytes = vec![0u8; 64 + 56 * loads.len() + 4096];
 	bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
 	bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-	bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+	bytes[18..20].copy_from_slice(&MACHINE.to_le_bytes());
+	bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+	bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
 	bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
 	bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
 	bytes[56..58].copy_from_slice(&(loads.len() as u16).to_le_bytes());
 	for (index, &(offset, vaddr, filesz, memsz, align)) in loads.iter().enumerate() {
 		let at = 64 + index * 56;
 		bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
-		bytes[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
+		bytes[at + 4..at + 8].copy_from_slice(&5u32.to_le_bytes());
 		bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
 		bytes[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
 		bytes[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
@@ -139,14 +141,17 @@ fn malformed_load_segments_refuse_overlap_overflow_and_alignment() {
 fn map_cleans_segments_mapped_before_a_later_segment_fails() {
 	let root = std::env::temp_dir().join(format!("swolesim-loader-cleanup-{}", std::process::id()));
 	std::fs::create_dir_all(&root).unwrap();
-	let mut bytes = elf_with_loads(&[(0, 0, 1, 0x1000, 0x1000), (0x1000, 0x1000, 1, 0x1000, 0x1000)]);
-	// The first PT_LOAD is valid and maps before the second's W|X refusal.
-	bytes[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&3u32.to_le_bytes());
+	let bytes = elf_with_loads(&[(0, 0, 256, 0x1000, 0x1000), (0x1000, 0x1000, 1, 0x1000, 0x1000)]);
 	let path = root.join("partial");
 	std::fs::write(&path, bytes).unwrap();
 	let elf = Elf::open(path.to_str().unwrap()).unwrap();
 	let mut mem = Mem::default();
-	assert!(elf.map(crate::state::ANON, &mut mem).is_err());
+	let base = FILES + 0x500_0000;
+	mem::map_new(base + PAGE, PAGE, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
+	assert!(elf.map(base, &mut mem).is_err());
 	assert!(mem.maps.is_empty());
+	mem::map_new(base, PAGE, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
+	// SAFETY: both adjacent pages were acquired exclusively by this test.
+	unsafe { libc::munmap(base as *mut _, (2 * PAGE) as usize) };
 	let _ = std::fs::remove_dir_all(root);
 }

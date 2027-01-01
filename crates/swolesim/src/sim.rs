@@ -227,6 +227,16 @@ impl Sim {
 		self.shadow.prev = None;
 	}
 
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "aarch64", target_arch = "x86_64")
+	))]
+	pub(crate) fn benchmark_call(&mut self, sp: u64, ret: u64, function: u32) {
+		debug_assert!(self.shadow.frames.is_empty());
+		self.push(sp, cfg!(target_arch = "aarch64").then_some(ret), None, function);
+	}
+
 	pub fn benchmark(&mut self, rsp: u64, function: u32) {
 		debug_assert!(self.shadow.frames.is_empty());
 		self.push(rsp, None, None, function);

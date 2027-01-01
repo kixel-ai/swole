@@ -169,7 +169,7 @@ swolesim_aarch64_exit:
 
 /// Enters translated code with a complete guest register and vector state.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn run(state: &mut ThreadState, entry: *const u8) {
+pub unsafe fn run(state: *mut ThreadState, entry: *const u8) {
 	// SAFETY: the assembly entry owns the state pointer for the duration of the call and restores
 	// the host stack and callee-saved registers before returning.
 	unsafe { swolesim_aarch64_run(state, entry) }

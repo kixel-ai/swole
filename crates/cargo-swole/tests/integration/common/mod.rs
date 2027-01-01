@@ -73,25 +73,6 @@ pub fn sandbox_unavailable(report: &str) -> bool {
 	false
 }
 
-/// A path whose cleanup is unconditional, including while the test is unwinding.
-#[cfg(unix)]
-pub struct TempPath(PathBuf);
-
-#[cfg(unix)]
-impl TempPath {
-	pub fn new(path: impl Into<PathBuf>) -> Self {
-		Self(path.into())
-	}
-}
-
-#[cfg(unix)]
-impl Drop for TempPath {
-	fn drop(&mut self) {
-		let _ = std::fs::remove_file(&self.0);
-		let _ = std::fs::remove_dir_all(&self.0);
-	}
-}
-
 /// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
 pub fn tmpdir() -> PathBuf {
 	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
