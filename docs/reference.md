@@ -1916,3 +1916,4 @@ Historical spikes and measurements that settled major design choices:
 - [release-ledger.md](release-ledger.md): evaluation of release-range attribution and why a standalone ledger command was dropped.
 - [bench-execution-spike.md](bench-execution-spike.md): measured launch and counter experiments for native `bench`.
 - [sim-aarch64.md](sim-aarch64.md): same-ISA ARM64 translator measurements, Linux design, and Apple Silicon loader split.
+- [sim-apple-silicon.md](sim-apple-silicon.md) records the macOS loader and JIT measurements and the production no-go verdict.

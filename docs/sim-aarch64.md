@@ -18,7 +18,8 @@ follow-up quests below and their differential gates.
 layer.** Mach-O and dyld loading, JIT write protection, TLS, and allocator
 interposition are materially different. They do not justify a second ARM64
 instruction translator. A real Apple Silicon host is required before making a
-shipping decision about the loader.
+shipping decision about the loader. The [subsequent Apple Silicon spike](sim-apple-silicon.md)
+confirmed core reuse but returned a **no-go** for production enablement.
 
 This is the record of a spike, and its follow-ups have since landed: `swole sim`
 and `swole inspect` run on aarch64 Linux, as the [reference](reference.md)
@@ -235,8 +236,8 @@ quest files are added by this implementation PR.
 | S | `swolesim-apple-integration` | Apple-specific differential and repeatability coverage, including `x18` preservation and JIT write windows. Decide whether `inspect` can share the Linux report surface. |
 
 The first two Linux quests can land without changing the public harness API.
-The differential and CI quests are merge gates for enabling the backend. Apple
-work remains isolated from Linux until the loader measurements settle.
+The differential and CI quests are merge gates for enabling the backend. The
+[Apple measurements](sim-apple-silicon.md) put both proposed Apple quests on hold.
 
 ## Risks kept explicit
 
