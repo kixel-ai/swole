@@ -26,26 +26,21 @@ Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate anno
 
 Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate publish-swolesim-initial and announcement on the remaining memory-safety, zygote, and cache-poisoning quests ([swolesim-zygote-and-lifecycle-safety](https://github.com/kixel-ai/swole/pull/600), [swolesim-guest-memory-and-syscall-safety](https://github.com/kixel-ai/swole/pull/587), and test-cache-and-sandbox-soundness), after `swolesim-jit-soundness-and-oracle` lands and following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
 
-When upgrading downstream pins after the protocol 3 release, move `push` in
-`moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
-in moq (`kuic`, `kuic-sock`, `kio`, `moq-uring`, `moq-relay`), rind (`rustls.rs`),
-and rattle2 (`threads.rs`). In `edge/benches/wall.rs`, also return the total duration
-instead of a quantile.
-
-Verified 2026-12-23 against the published `v0.3.1` on x86_64 Linux:
-
-- `cargo binstall --disable-strategies compile cargo-swole@0.3.1` installed `swole` and `cargo-swole` from the release archive without compiling, both print `swole 0.3.1` for `--version` and `-V`, and a dry run resolved the x86_64 Windows archive.
-- `cargo install --locked cargo-swole --version 0.3.1` built and printed `swole 0.3.1`.
-- The README quickstart passed in a new crate: two `swole sim` runs printed identical output, and `swole bench` and `swole doctor` succeeded.
-- `swole sim -- -p kio` on `moq` (`d2118f7454`, harness pinned to Git revision `0cc50d407c`, not the crates.io `0.2.0`) ran twice: all 84 exact benchmarks repeated identically, and the 51 threaded ones were sampled (`~`), as documented.
-- `gh attestation verify <archive> --repo kixel-ai/swole --signer-repo kixel-ai/crabx` passed; it fails without `--signer-repo`, since crabx's workflow signs the archives.
+Decided 2027-01-01 (maintainer, `/quest-plan` after long-term vision backlog audit): ✅ refresh this quest after `v0.5.0` shipped ([#518](https://github.com/kixel-ai/swole/pull/518)) by pruning stale `v0.3.1`/protocol-3 downstream notes and gating public announcement on the four post-`v0.5.0` soundness, zygote-revert, and `inspect --json` schema-bump quests from [#623](https://github.com/kixel-ai/swole/pull/623) plus `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)) and the resulting crates.io release (rejected: announcing `v0.5.0` before reverting the regressive zygote fork-server and landing the `inspect --json` `schema_version` `2 → 3` bump; leaving stale notes untouched).
 
 The maintainer writes the announcement; agents leave copy as a stub. Notes on what to cover:
 
-- What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
-- Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
-- Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
+- What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle/allocation counts on x86_64 and aarch64 Linux under SwoleSim, and `bench` for paired wall-clock timing on Linux, macOS, and Windows, with basic hardware counters on x86_64 and aarch64 glibc Linux when available), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
+- Landing page & docs: `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)), `swole skill` for coding agents, and `docs/reference.md`.
+- Install: `cargo binstall cargo-swole` (prebuilt, attested archives for glibc Linux and macOS on x86_64/aarch64 and x86_64 Windows) or `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL`.
+
+## Required
+
+- [revert-swolesim-zygote](/quest/m2/revert-swolesim-zygote.md) - remove regressive zygote fork-server before public announcement
+- [x86-jit-and-fuzz-soundness](/quest/m2/x86-jit-and-fuzz-soundness.md) - close confirmed x86-64 JIT UB and fuzz blind spots before release
+- [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - close confirmed AArch64 register-corruption and runtime soundness bugs before release
+- [costs-api-schema-and-ci-fixes](/quest/m2/costs-api-schema-and-ci-fixes.md) - ship the breaking `inspect --json` `schema_version` `2 → 3` bump before public announcement
 
 ## Waiting
 
-- Maintainer (action): once the pre-announcement changes above ship in a crates.io release, spot-check the README Quickstart and the new CLI and harness surface (`swole skill`, `--json`, direct `-p`, `--filter`). Write and post the combined announcement (including `swole inspect --native` promotion notes). Baseline crates.io `v0.3.1` `cargo install`, `cargo binstall`, and `moq` `swole sim` verification already passed.
+- Maintainer (action): once the `## Required` post-`v0.5.0` fixes and `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)) land and ship in the next crates.io release, spot-check the README Quickstart and CLI/harness surface (`swole skill`, `--json`, direct `-p`, `--filter`, `swole inspect --native`) from crates.io, then write and post the combined announcement.

@@ -1,5 +1,5 @@
-# After m1
+# Current release & launch
 
 ## Goal
 
-The work that follows m1.
+Post-`v0.5.0` soundness and schema fixes, SwoleSim zygote revert, Armv8.0 crypto extensions on AArch64 Linux, and the public `swole` announcement.
