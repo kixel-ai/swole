@@ -165,6 +165,28 @@ fn auxv(memory: &Mem, loaded: &Loaded) -> BTreeMap<u64, u64> {
 }
 
 #[test]
+fn a_guest_has_what_swolesim_supports_of_the_host_alone() {
+	const CRYPTO: u64 = libc::HWCAP_AES | libc::HWCAP_PMULL | libc::HWCAP_SHA1 | libc::HWCAP_SHA2;
+	for (host, guest) in [
+		(u64::MAX, 0x7b),
+		(libc::HWCAP_FP | libc::HWCAP_ASIMD, 0x3),
+		(libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_ATOMICS, 0x3),
+		(
+			libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_AES | libc::HWCAP_SHA512,
+			0xb,
+		),
+		(libc::HWCAP_FP | libc::HWCAP_ASIMD | CRYPTO, 0x7b),
+	] {
+		let aux = guest_auxv(host);
+		assert_eq!((aux.hwcap, aux.hwcap2), (guest, 0), "{host:#x}");
+	}
+	// SAFETY: getauxval only reads this process's own vector.
+	let host = unsafe { libc::getauxval(libc::AT_HWCAP) };
+	assert_eq!(super::auxv().hwcap, host & 0x7b);
+	assert!(crate::cpu().starts_with(&format!("hwcap: {:016x}\nhwcap2: {:016x}\n", host & 0x7b, 0)));
+}
+
+#[test]
 fn loads_fixed_exec_bss_stack_auxv_and_tls() {
 	isolated(|| {
 		with_image(&fixture_elf(), |path| {

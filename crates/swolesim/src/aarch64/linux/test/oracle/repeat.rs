@@ -66,9 +66,11 @@ fn run(path: &str, interrupt: bool) {
 		.collect::<Vec<_>>();
 	assert_eq!(env.len(), 2);
 	assert_eq!(env[0].as_bytes()[0], if path.ends_with("/g") { b'A' } else { b'B' });
-	let aux = crate::aarch64::linux::AUXV;
+	let aux = crate::aarch64::linux::auxv();
+	let expected = (aux.hwcap, aux.hwcap2);
 	let loaded = load(path, &[CString::new(path).unwrap()], &env, aux, None, &mut d.mem).unwrap();
 	let caps = auxv(&d.mem, &loaded);
+	assert_eq!((caps[&libc::AT_HWCAP], caps[&libc::AT_HWCAP2]), expected);
 	let mut s = State {
 		tid: 1,
 		next: loaded.entry,
@@ -189,7 +191,19 @@ fn repeatability() {
 	}
 	std::fs::remove_dir_all(root).unwrap();
 	let (_, record) = baseline.unwrap();
-	assert_eq!(record, include_str!("azure-arm.txt").trim_end());
+	// The pin is of a host with every feature SwoleSim supports. One with fewer shows its guest
+	// fewer, which moves those fields alone: this program reads none of them.
+	let supported = crate::aarch64::linux::SUPPORTED_HWCAP;
+	let hwcap = crate::aarch64::linux::auxv().hwcap;
+	let mut pinned = include_str!("azure-arm.txt").trim_end().to_owned();
+	for (from, to) in [
+		(format!(" hwcap: {supported:016x} "), format!(" hwcap: {hwcap:016x} ")),
+		(format!(" auxv={supported:#x}/"), format!(" auxv={hwcap:#x}/")),
+	] {
+		assert_eq!(pinned.matches(&from).count(), 1, "{from} in {pinned}");
+		pinned = pinned.replace(&from, &to);
+	}
+	assert_eq!(record, pinned);
 	if let Some(path) = std::env::var_os("SWOLESIM_ARM_ORACLE") {
 		std::fs::write(path, format!("{record}\n")).unwrap();
 	}

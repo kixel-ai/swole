@@ -624,15 +624,17 @@ once both sides are counted, unless `--allow-missing`, which skips it with the s
 lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.
 `swole inspect` lists the same way, and fails on a name only the host lists.
 
-On aarch64 the guest is no host's CPU but a fixed one, the same on every host: Armv8.0-A with
-floating point and Advanced SIMD. Its `AT_HWCAP` names `fp` and `asimd` alone and its `AT_HWCAP2`
-nothing, so the crypto extensions, LSE atomics, SVE, and the rest are hidden, by the names
-`/proc/cpuinfo` gives them, and Rust's and glibc's runtime detection picks the baseline's path:
-outlined atomics take their `ldxr`/`stxr` loops, and glibc its generic string functions. Code built
-to require a hidden feature, as `-C target-cpu=native` or `-C target-feature=+lse` asks, fails the
-run where it reaches an instruction the baseline lacks, and so does code that runs one to see
-whether it traps, whatever the host has: otherwise two hosts could count different paths under one
-fingerprint. So does a guest's own cache maintenance (`dc cvau`, `ic ivau`), which a JIT issues after it writes code, and a host whose pages
+On aarch64 the guest is Armv8.0-A with floating point and Advanced SIMD, and with those of its
+cryptographic extensions the host has: AES, 64-bit polynomial multiplication, SHA-1, and SHA-256.
+Its `AT_HWCAP` names `fp` and `asimd`, and `aes`, `pmull`, `sha1`, and `sha2` where the host's does,
+and its `AT_HWCAP2` nothing. So LSE atomics, SVE, SHA-3, SHA-512, and the rest are hidden, by the
+names `/proc/cpuinfo` gives them, and Rust's and glibc's runtime detection picks the path without
+them: outlined atomics take their `ldxr`/`stxr` loops, glibc its generic string functions, and
+SHA-512 its software rounds. Code built to require a hidden feature, as `-C target-cpu=native` or
+`-C target-feature=+lse` asks, fails the run where it reaches an instruction the guest lacks, and so
+does code that runs one to see whether it traps, whatever the host has: otherwise two hosts could
+count different paths under one fingerprint. On a host without a cryptographic extension, an
+instruction of it fails the run the same way, naming the feature. So does a guest's own cache maintenance (`dc cvau`, `ic ivau`), which a JIT issues after it writes code, and a host whose pages
 are not 4 KiB.
 
 ## Bench
@@ -1147,7 +1149,9 @@ On x86_64 SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID
 [features it hides](#cpu-features-swolesim-hides), with the leaves that describe one core (its
 APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
 So two x86_64 hosts share a fingerprint only when their CPUs present the same remaining leaves and
-the other inputs match, while every aarch64 host presents the same guest CPU. A change to SwoleSim that can move a count moves its version, its CPU
+the other inputs match. An aarch64 guest shows only the [few features](#cpu-features-swolesim-hides)
+SwoleSim supports, so every aarch64 host with all of the Armv8.0 cryptographic extensions presents
+the same guest CPU, and one that lacks any presents another. A change to SwoleSim that can move a count moves its version, its CPU
 policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
 series.
 

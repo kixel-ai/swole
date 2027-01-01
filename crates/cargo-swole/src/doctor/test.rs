@@ -54,11 +54,16 @@ fn simulator_names_what_the_fingerprint_pins() {
 	for pinned in [crate::swolesim::BACKEND, crate::swolesim::POLICY] {
 		assert!(check.detail.contains(pinned), "{check:?}");
 	}
-	assert_eq!(
-		check.detail.contains(", AT_HWCAP 0x3, AT_HWCAP2 0x0)"),
-		cfg!(target_arch = "aarch64"),
-		"{check:?}"
-	);
+	#[cfg(target_arch = "aarch64")]
+	{
+		// FP, Advanced SIMD, AES, PMULL, SHA-1 and SHA-256, where the host has them.
+		// SAFETY: getauxval only reads this process's own vector.
+		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x7b;
+		let caps = format!(", AT_HWCAP {guest:#x}, AT_HWCAP2 0x0)");
+		assert!(check.detail.contains(&caps), "{check:?}");
+	}
+	#[cfg(target_arch = "x86_64")]
+	assert!(!check.detail.contains("AT_HWCAP"), "{check:?}");
 }
 
 /// Hiding the random sources is by design and hides no path an instruction set picks.

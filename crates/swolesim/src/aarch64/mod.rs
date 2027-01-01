@@ -1,6 +1,7 @@
 //! OS-independent AArch64 translation primitives.
 
 mod cache;
+mod crypto;
 mod decode;
 mod emit;
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
@@ -17,6 +18,7 @@ mod test;
 pub(crate) mod trampoline;
 
 pub use cache::{CodeCache, flush_icache};
+pub use crypto::{Crypto, CryptoFeature, crypto};
 pub use decode::{decode_client_request, decode_function, decode_one};
 pub use emit::ThreadState;
 use emit::*;

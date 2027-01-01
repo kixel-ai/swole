@@ -20,7 +20,8 @@ fn initial() -> GuestState {
 		nzcv: 0xa000_0000,
 		fpcr: 0x0040_0000,
 		fpsr: 0x0800_0010,
-		v: std::array::from_fn(|i| (i as u128 + 1) * 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+		// The halves differ, as an instruction can take one or swap them.
+		v: std::array::from_fn(|i| (i as u128 + 1) * 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978),
 		..Default::default()
 	};
 	g.x[1] = BSS;
@@ -209,6 +210,54 @@ fn differential() {
 			assert_eq!(expected.signal, sig, "{name}");
 			if name == "division" {
 				assert_eq!(&expected.state.x[3..5], &[0, 0]);
+			}
+		}
+	});
+}
+
+/// Every cryptographic encoding the host has, over registers apart, aliased, and numbered as the
+/// general ones the translator remaps, each stored so memory carries its result too.
+#[test]
+fn crypto_differential() {
+	isolated(|| {
+		let hwcap = super::super::auxv().hwcap;
+		let (mut d, mut s) = machine();
+		for (bit, name, word, operands) in [
+			(libc::HWCAP_AES, "aese", 0x4e28_4800, 2),
+			(libc::HWCAP_AES, "aesd", 0x4e28_5800, 2),
+			(libc::HWCAP_AES, "aesmc", 0x4e28_6800, 2),
+			(libc::HWCAP_AES, "aesimc", 0x4e28_7800, 2),
+			(libc::HWCAP_PMULL, "pmull", 0x0ee0_e000, 3),
+			(libc::HWCAP_PMULL, "pmull2", 0x4ee0_e000, 3),
+			(libc::HWCAP_SHA1, "sha1c", 0x5e00_0000, 3),
+			(libc::HWCAP_SHA1, "sha1p", 0x5e00_1000, 3),
+			(libc::HWCAP_SHA1, "sha1m", 0x5e00_2000, 3),
+			(libc::HWCAP_SHA1, "sha1su0", 0x5e00_3000, 3),
+			(libc::HWCAP_SHA1, "sha1h", 0x5e28_0800, 2),
+			(libc::HWCAP_SHA1, "sha1su1", 0x5e28_1800, 2),
+			(libc::HWCAP_SHA2, "sha256h", 0x5e00_4000, 3),
+			(libc::HWCAP_SHA2, "sha256h2", 0x5e00_5000, 3),
+			(libc::HWCAP_SHA2, "sha256su1", 0x5e00_6000, 3),
+			(libc::HWCAP_SHA2, "sha256su0", 0x5e28_2800, 2),
+		] {
+			if hwcap & bit == 0 {
+				eprintln!("skipping {name}: the host lacks it");
+				continue;
+			}
+			for [vd, vn, vm] in [[0, 1, 2], [28, 30, 31], [30, 28, 16], [17, 3, 17], [5, 5, 9], [7, 7, 7]] {
+				let word = word | vd | vn << 5 | if operands == 3 { vm << 16 } else { 0 };
+				let name = format!("{name} v{vd}, v{vn}, v{vm}");
+				// Twice, so the second reads what the first wrote, past str qd,[x1] and before
+				// str qd,[x1,#16].
+				let words = [word, 0x3d80_0020 | vd, word, 0x3d80_0420 | vd, BRK];
+				let expected = compare(&mut d, &mut s, &name, &words);
+				assert_eq!(expected.signal, libc::SIGTRAP, "{name}");
+				let (before, mut after) = (initial(), expected.state);
+				let [first, second] = [BSS, BSS + 16].map(|at| u128::from_le_bytes(read(&d.mem, at).unwrap()));
+				assert_ne!(first, before.v[vd as usize], "{name}");
+				assert_eq!(second, after.v[vd as usize], "{name}");
+				after.v[vd as usize] = before.v[vd as usize];
+				assert_eq!(after.v, before.v, "{name}");
 			}
 		}
 	});
@@ -512,7 +561,7 @@ fn a_full_code_cache_flushes_and_retries() {
 			}
 			machine()
 		};
-		small.jit = crate::jit::Jit::new(largest).unwrap();
+		small.jit = crate::jit::Jit::new(super::super::auxv().hwcap, largest).unwrap();
 		small.mode = 1;
 		let (counts, retranslated, _) = compare(&mut small, &mut s);
 		assert_eq!(counts, expected);
@@ -692,7 +741,14 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 	if let Ok(input) = std::env::var(CHILD) {
 		crate::IMAGE.set("refusal".into()).unwrap();
 		let (mut d, mut s) = machine();
-		let words = match input.as_str() {
+		// Each refusal below is the guest's, whatever this host has: a guest with every feature
+		// SwoleSim supports lacks the others, and one without the cryptographic extensions, those.
+		let (input, hwcap) = match input.strip_prefix("baseline ") {
+			Some(input) => (input, libc::HWCAP_FP | libc::HWCAP_ASIMD),
+			None => (input.as_str(), super::super::SUPPORTED_HWCAP),
+		};
+		d.jit = crate::jit::Jit::new(hwcap, crate::state::CODE_SIZE as usize).unwrap();
+		let words = match input {
 			"shared" => {
 				d.mem
 					.update_flags(BSS, BSS + PAGE, mem::VmaFlags::SHARED, mem::VmaFlags::default());
@@ -704,6 +760,12 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 			"lse" => vec![0xf8e3_0024],        // ldaddal x3, x4, [x1]
 			"dotprod" => vec![0x4e82_9420],    // sdot v0.4s, v1.16b, v2.16b
 			"crc32" => vec![NOP, 0x1ac2_4020], // crc32b w0, w1, w2, past one the baseline has
+			"sha3" => vec![0xce02_0020],       // eor3 v0.16b, v1.16b, v2.16b, v0.16b
+			"sha512" => vec![0xce62_8020],     // sha512h q0, q1, v2.2d
+			"aes" => vec![0x4e28_4820],        // aese v0.16b, v1.16b
+			"pmull" => vec![0x0ee2_e020],      // pmull v0.1q, v1.1d, v2.1d
+			"sha1" => vec![0x5e02_0020],       // sha1c q0, s1, v2.4s
+			"sha2" => vec![NOP, 0x5e02_4020],  // sha256h q0, q1, v2.4s, past one the baseline has
 			n => {
 				s.cpu.guest.x[8] = n.parse().unwrap();
 				vec![0xd400_0001]
@@ -724,10 +786,17 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 		("midr", "unsupported system register"),
 		("sve", "SVE/SME"),
 		("sme", "SVE/SME"),
-		// The host has each of these, so only the refusal keeps its copy from running.
+		// Each is refused when translated, before it could run, whatever the host has.
 		("lse", "outside the Armv8.0-A baseline"),
 		("dotprod", "outside the Armv8.0-A baseline"),
 		("crc32", "outside the Armv8.0-A baseline"),
+		("sha3", "outside the Armv8.0-A baseline"),
+		("sha512", "outside the Armv8.0-A baseline"),
+		("baseline lse", "outside the Armv8.0-A baseline"),
+		("baseline aes", "needs the CPU feature aes, which"),
+		("baseline pmull", "needs the CPU feature pmull, which"),
+		("baseline sha1", "needs the CPU feature sha1, which"),
+		("baseline sha2", "needs the CPU feature sha2, which"),
 	]
 	.map(|(k, v)| (k.to_owned(), v))
 	.into_iter()

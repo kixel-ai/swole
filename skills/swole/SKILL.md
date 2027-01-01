@@ -176,7 +176,7 @@ swole sim -- --locked                             # Cargo's other flags go after
 ```
 
 `sim` exposes AVX-512 when the host supports it. It hides CPU features it cannot run, such as AMX, and on aarch64 every
-feature past Armv8.0-A's, such as LSE atomics and SVE. Code that detects them at run time counts its fallback, a
+feature past Armv8.0-A and its crypto extensions (AES, PMULL, SHA-1, and SHA-256), such as LSE atomics, SHA-512, and SVE. Code that detects them at run time counts its fallback, a
 benchmark listed only where they exist is skipped with a warning (selected by name, it fails), and code built to
 require them fails. Time those with `bench`, or on x86_64 Linux sample them on real hardware with `swole inspect --native <benchmark>`,
 which takes no `<base>` and needs `perf_event_paranoid` at most 0 or `CAP_PERFMON`.

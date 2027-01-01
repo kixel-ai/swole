@@ -6767,6 +6767,10 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		("sve", std::arch::is_aarch64_feature_detected!("sve")),
 		("fp", false),
 		("asimd", false),
+		("aes", false),
+		("pmull", false),
+		("sha1", false),
+		("sha2", false),
 	] {
 		assert_eq!(hidden.contains(&feature), detected, "{feature}: {hidden:?}");
 	}

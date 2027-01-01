@@ -2,7 +2,7 @@
 
 ## Goal
 
-Extend AArch64 Linux SwoleSim's host-intersected `AT_HWCAP` allow-list beyond Armv8.0-A + Armv8.0 crypto (`/quest/m2/arm64-crypto-sim.md`) to support Armv8.1-A LSE atomics (`HWCAP_ATOMICS`), `CRC32` (`HWCAP_CRC32`), `DOTPROD` (`HWCAP_ASIMDDP`), `RDM` (`HWCAP_ASIMDRDM`), and—gated on the 2026-12-31 `arm64-crypto-sim` cross-host CI parity rule (`rind` usage and `ubuntu-24.04-arm` advertisement)—Armv8.2 crypto (`HWCAP_SHA3`, `HWCAP_SHA512`), each gated individually on host `AT_HWCAP`, LLVM-verified, and proved against native full architectural state so modern Rust `outline-atomics`, SIMD/codec, and crypto benchmarks count their real hardware paths under `swole sim` on ARM64 Linux.
+Extend AArch64 Linux SwoleSim's host-intersected `AT_HWCAP` allow-list beyond Armv8.0-A + Armv8.0 crypto (`arm64-crypto-sim`) to support Armv8.1-A LSE atomics (`HWCAP_ATOMICS`), `CRC32` (`HWCAP_CRC32`), `DOTPROD` (`HWCAP_ASIMDDP`), `RDM` (`HWCAP_ASIMDRDM`), and—gated on the 2026-12-31 `arm64-crypto-sim` cross-host CI parity rule (`rind` usage and `ubuntu-24.04-arm` advertisement)—Armv8.2 crypto (`HWCAP_SHA3`, `HWCAP_SHA512`), each gated individually on host `AT_HWCAP`, LLVM-verified, and proved against native full architectural state so modern Rust `outline-atomics`, SIMD/codec, and crypto benchmarks count their real hardware paths under `swole sim` on ARM64 Linux.
 
 Non-goals: SVE/SVE2 or SME variable-length vector state (continue failing closed); enabling `HWCAP_SHA3` or `HWCAP_SHA512` unconditionally if `rind` does not require them or `ubuntu-24.04-arm` lacks them (preserving `arm64-crypto-sim`'s 2026-12-31 cross-host CI parity gate); software-emulating unsupported extensions on hosts that lack them; adding CLI knobs to select guest ISA profiles; changing x86-64 behavior or `SWOLE_PROTOCOL`.
 
@@ -10,13 +10,13 @@ Non-goals: SVE/SVE2 or SME variable-length vector state (continue failing closed
 
 Decided 2027-01-01 (maintainer, `/quest-plan` after long-term vision backlog audit):
 
-- ✅ Plan AArch64 modern ISA expansion (`LSE`, `CRC32`, `DOTPROD`, `RDM`, plus `SHA3`/`SHA512` subject to `arm64-crypto-sim`'s 2026-12-31 `rind` + `ubuntu-24.04-arm` cross-host parity gate) via host-intersected `AT_HWCAP` in `m3` after `/quest/m2/arm64-crypto-sim.md` establishes the host-intersected `AT_HWCAP` mechanism (rejected: stopping at Armv8.0 crypto; also bundling x86-64 non-elementwise EVEX masked memory forms here).
+- ✅ Plan AArch64 modern ISA expansion (`LSE`, `CRC32`, `DOTPROD`, `RDM`, plus `SHA3`/`SHA512` subject to `arm64-crypto-sim`'s 2026-12-31 `rind` + `ubuntu-24.04-arm` cross-host parity gate) via host-intersected `AT_HWCAP` in `m3` after `arm64-crypto-sim` establishes the host-intersected `AT_HWCAP` mechanism (rejected: stopping at Armv8.0 crypto; also bundling x86-64 non-elementwise EVEX masked memory forms here).
 
 Implementation steps:
 
 1. **Step 1 — Verify `ubuntu-24.04-arm` `AT_HWCAP` parity and `rind` Armv8.2 crypto gate:**
    - Check the live `AT_HWCAP` advertised by `ubuntu-24.04-arm` (`check.yml`) and `azure-arm` so `azure-arm.txt` cross-host CI parity holds after widening `SUPPORTED_HWCAP`.
-   - Preserve `quest/m2/arm64-crypto-sim.md`'s 2026-12-31 gate: include `HWCAP_SHA3` and `HWCAP_SHA512` only if both `kixel-ai/rind` exercises them and `ubuntu-24.04-arm` advertises them; omit either bit (leaving it deferred) if either condition is false, and record the verified `AT_HWCAP` mask on both hosts in PR `## Validation`.
+   - Preserve `arm64-crypto-sim`'s 2026-12-31 gate: include `HWCAP_SHA3` and `HWCAP_SHA512` only if both `kixel-ai/rind` exercises them and `ubuntu-24.04-arm` advertises them; omit either bit (leaving it deferred) if either condition is false, and record the verified `AT_HWCAP` mask on both hosts in PR `## Validation`.
 
 2. **Extend host-intersected `AT_HWCAP` policy and fingerprinting:**
    - In `crates/swolesim/src/aarch64/linux/mod.rs`, widen `SUPPORTED_HWCAP` to include `libc::HWCAP_ATOMICS | libc::HWCAP_CRC32 | libc::HWCAP_ASIMDDP | libc::HWCAP_ASIMDRDM` (plus `libc::HWCAP_SHA3` / `libc::HWCAP_SHA512` only when cleared by Step 1, keeping `AT_HWCAP2 = 0` unless an audited feature requires it).
@@ -39,10 +39,6 @@ Implementation steps:
 
 - linux
 - aarch64
-
-## Required
-
-- [arm64-crypto-sim](/quest/m2/arm64-crypto-sim.md) - establishes host-intersected `AT_HWCAP` gating and parameterized allow-list
 
 ## Related
 

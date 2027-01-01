@@ -352,6 +352,17 @@ fn fp_neon_uses(word: u32, scalar: bool) -> Vec<RegisterUse> {
 		return vec![vector(word, 0, true), gpr(word, 5, false)];
 	}
 
+	if let Some(crypto) = crypto(word) {
+		let mut uses = vec![vector(word, 0, true), vector(word, 5, false)];
+		if crypto.reads_destination {
+			uses.push(vector(word, 0, false));
+		}
+		if crypto.reads_second {
+			uses.push(vector(word, 16, false));
+		}
+		return uses;
+	}
+
 	let mut uses = vec![vector(word, 0, true), vector(word, 5, false), vector(word, 16, false)];
 	if word & (1 << 21) != 0 {
 		uses.push(vector(word, 10, false));

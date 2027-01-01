@@ -100,6 +100,50 @@ fn exact_operand_decoding_does_not_treat_immediates_as_registers() {
 }
 
 #[test]
+fn crypto_operands_are_the_registers_each_form_has() {
+	// Every field names a register no other does, so an opcode bit read as one shows.
+	let (d, n, m) = (28, 30, 31);
+	for (word, name, reads_destination, reads_second) in [
+		(0x4e28_4800, "aese", true, false),
+		(0x4e28_5800, "aesd", true, false),
+		(0x4e28_6800, "aesmc", false, false),
+		(0x4e28_7800, "aesimc", false, false),
+		(0x0ee0_e000, "pmull", false, true),
+		(0x4ee0_e000, "pmull2", false, true),
+		(0x5e00_0000, "sha1c", true, true),
+		(0x5e00_1000, "sha1p", true, true),
+		(0x5e00_2000, "sha1m", true, true),
+		(0x5e00_3000, "sha1su0", true, true),
+		(0x5e28_0800, "sha1h", false, false),
+		(0x5e28_1800, "sha1su1", true, false),
+		(0x5e00_4000, "sha256h", true, true),
+		(0x5e00_5000, "sha256h2", true, true),
+		(0x5e00_6000, "sha256su1", true, true),
+		(0x5e28_2800, "sha256su0", true, false),
+	] {
+		let word = word | d | n << 5 | if reads_second { m << 16 } else { 0 };
+		let decoded = decode_one(word, 0x1000, name).unwrap();
+		assert!(matches!(decoded.kind, InstructionKind::FpNeon { .. }), "{name}");
+		assert_eq!(
+			(decoded.memory, decoded.memory_size, decoded.instruction_count),
+			(MemoryAccess::None, 0, 1),
+			"{name}"
+		);
+		let mut uses = vec![
+			RegisterUse::vector(d as u8, true, 0),
+			RegisterUse::vector(n as u8, false, 5),
+		];
+		if reads_destination {
+			uses.push(RegisterUse::vector(d as u8, false, 0));
+		}
+		if reads_second {
+			uses.push(RegisterUse::vector(m as u8, false, 16));
+		}
+		assert_eq!(decoded.uses, uses, "{name}");
+	}
+}
+
+#[test]
 fn addressing_modes_are_not_cross_classified() {
 	let unsigned = decode_one(0x3960_0820, 0x1000, "unsigned").unwrap();
 	assert!(!unsigned.uses.iter().any(|usage| usage.number == 3));

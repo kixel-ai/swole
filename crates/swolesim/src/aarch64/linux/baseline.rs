@@ -1,14 +1,64 @@
-//! The instructions of the pinned guest CPU: Armv8.0-A with FP and Advanced SIMD, as [`super::AUXV`]
-//! advertises. SwoleSim runs the host's copy of an instruction, so one the guest CPU lacks would run
-//! on a host that has it and trap on a host that does not, and both would share a fingerprint.
+//! The instructions of the guest CPU: Armv8.0-A with FP and Advanced SIMD, and the cryptographic
+//! extensions its `AT_HWCAP` names, as [`super::auxv`] advertises. SwoleSim runs the host's copy of
+//! an instruction, so one the guest CPU lacks would run on a host that has it and trap on a host that
+//! does not, and both would share a fingerprint.
 //!
-//! This lists what the baseline has, by the Arm ARM's encoding classes, so an extension it has never
+//! This lists what the guest has, by the Arm ARM's encoding classes, so an extension it has never
 //! heard of is refused too.
 
-use crate::aarch64::{DecodedInstruction, InstructionKind as Kind};
+use crate::aarch64::{CryptoFeature, DecodedInstruction, InstructionKind as Kind, crypto};
 
-/// Whether the pinned guest CPU has `instruction`, or SwoleSim answers it without the host's CPU.
-pub fn has(instruction: &DecodedInstruction) -> bool {
+/// Why the guest CPU has no such instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+	/// SwoleSim supports the feature it needs, which this host, and so the guest, lacks.
+	Missing(CryptoFeature),
+	/// No guest CPU has it, whatever the host's does.
+	Unsupported,
+}
+
+impl std::fmt::Display for Refusal {
+	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+		let name = match self {
+			Self::Missing(CryptoFeature::Aes) => "aes",
+			Self::Missing(CryptoFeature::Pmull) => "pmull",
+			Self::Missing(CryptoFeature::Sha1) => "sha1",
+			Self::Missing(CryptoFeature::Sha2) => "sha2",
+			Self::Unsupported => {
+				return f.write_str("is outside the Armv8.0-A baseline and cryptographic extensions SwoleSim presents");
+			}
+		};
+		write!(f, "needs the CPU feature {name}, which this host's AT_HWCAP lacks")
+	}
+}
+
+/// Whether the guest CPU whose `AT_HWCAP` is `hwcap` has `instruction`, or SwoleSim answers it
+/// without the host's CPU.
+pub fn check(instruction: &DecodedInstruction, hwcap: u64) -> Result<(), Refusal> {
+	if let Kind::FpNeon { .. } = instruction.kind
+		&& let Some(crypto) = crypto(instruction.word)
+	{
+		let bit = match crypto.feature {
+			CryptoFeature::Aes => libc::HWCAP_AES,
+			CryptoFeature::Pmull => libc::HWCAP_PMULL,
+			CryptoFeature::Sha1 => libc::HWCAP_SHA1,
+			CryptoFeature::Sha2 => libc::HWCAP_SHA2,
+		};
+		return if hwcap & bit != 0 {
+			Ok(())
+		} else {
+			Err(Refusal::Missing(crypto.feature))
+		};
+	}
+	if has(instruction) {
+		Ok(())
+	} else {
+		Err(Refusal::Unsupported)
+	}
+}
+
+/// Whether every guest CPU has `instruction`.
+fn has(instruction: &DecodedInstruction) -> bool {
 	let word = instruction.word;
 	match instruction.kind {
 		// SwoleSim runs these itself, and every CPU ignores a hint or prefetch it does not know.
@@ -236,7 +286,7 @@ fn vector(word: u32) -> bool {
 	if !bit(word, 11) {
 		return match field(word, 12, 4) {
 			9 | 11 | 13 => !u && matches!(size, 1 | 2),
-			14 => !u && size == 0, // PMULL of a doubleword is the crypto extension's.
+			14 => !u && size == 0, // PMULL of a doubleword is an extension's.
 			15 => false,
 			_ => narrow,
 		};
@@ -282,7 +332,7 @@ fn vector(word: u32) -> bool {
 			12 | 15 => u && q && !bit(word, 22),
 			_ => false,
 		},
-		_ => false, // AES
+		_ => false,
 	}
 }
 

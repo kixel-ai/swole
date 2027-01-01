@@ -113,11 +113,11 @@ pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL
 	512-entry BTB, and one access per memory instruction, AArch64 v2";
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
-pub const POLICY: &str = "pinned Armv8.0-A with FP and Advanced SIMD alone, every other HWCAP hidden, EL0 system \
-	registers pinned AArch64 v1";
+pub const POLICY: &str = "Armv8.0-A with FP and Advanced SIMD, and the host's AES, PMULL, SHA1 and SHA2, every other \
+	HWCAP hidden, EL0 system registers pinned AArch64 v2";
 
-/// The pinned CPU the guest sees, the same on every host: what its auxiliary vector and the
-/// system registers it can read report.
+/// The CPU the guest sees: the features its auxiliary vector reports, which are the host's that
+/// SwoleSim supports, and the system registers it can read, which are the same on every host.
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
 pub fn cpu() -> String {
@@ -125,10 +125,11 @@ pub fn cpu() -> String {
 	let register = |register| {
 		linux::read_system_register(&GuestState::default(), register, 0, &mut 0).expect("a pinned register")
 	};
+	let aux = linux::auxv();
 	format!(
 		"hwcap: {:016x}\nhwcap2: {:016x}\nctr_el0: {:016x}\ndczid_el0: {:016x}\ncntfrq_el0: {}\n",
-		linux::AUXV.hwcap,
-		linux::AUXV.hwcap2,
+		aux.hwcap,
+		aux.hwcap2,
 		register(Register::CtrEl0),
 		register(Register::DczidEl0),
 		register(Register::CntfrqEl0),
@@ -160,7 +161,7 @@ pub(crate) fn report_name(kind: &str) -> String {
 const NATIVE: &str = "run this benchmark natively with `swole bench`";
 const SETUP: &str = "move host environment/file reads (and lazy static initialization) into #[bench(setup = ...)], or time natively with `swole bench`";
 #[cfg(target_arch = "aarch64")]
-const ISA: &str = "use baseline AArch64 instructions or run natively with `swole bench`";
+const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or target features, and detect aes, pmull, sha1, and sha2 at run time, or use `swole bench`";
 #[cfg(target_arch = "x86_64")]
 const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or AVX-512/AMX/APX target features, or use `swole bench` / `swole inspect --native`";
 const LOOPBACK: &str = "SwoleSim emulates loopback (127.0.0.1 / ::1) in memory only; bind/connect on loopback or use `swole bench` for real networking";
@@ -368,8 +369,9 @@ pub fn worker() -> Result<(), String> {
 		if launch.cpu != cpu() {
 			return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 		}
-		let aux = aarch64::linux::AUXV;
-		(aux, Dbt::new(launch, jit::Jit::new(state::CODE_SIZE as usize)?))
+		let aux = aarch64::linux::auxv();
+		let jit = jit::Jit::new(aux.hwcap, state::CODE_SIZE as usize)?;
+		(aux, Dbt::new(launch, jit))
 	};
 	if d.launch.detail {
 		d.sim.detail = Some(Default::default());

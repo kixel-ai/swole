@@ -15,6 +15,8 @@ pub struct Block {
 
 pub struct Jit {
 	cache: CodeCache,
+	/// The guest CPU's `AT_HWCAP`, whose features alone its code may use.
+	hwcap: u64,
 	prefixes: HashMap<(u32, u64), u32>,
 	pub blocks: HashMap<u64, Block>,
 	pub infos: Vec<BlockInfo>,
@@ -23,8 +25,9 @@ pub struct Jit {
 }
 
 impl Jit {
-	pub fn new(capacity: usize) -> Result<Self, String> {
+	pub fn new(hwcap: u64, capacity: usize) -> Result<Self, String> {
 		Ok(Self {
+			hwcap,
 			cache: CodeCache::new(capacity)?,
 			blocks: HashMap::new(),
 			prefixes: HashMap::new(),
@@ -104,11 +107,9 @@ impl Jit {
 	/// too full for it. A translation is made for its address, so a flush needs another.
 	pub fn translate(&mut self, pc: u64, bytes: &[u8], name: &str) -> Result<bool, String> {
 		let t = aarch64::translate_block(bytes, pc, self.next_address(), name).map_err(|e| e.to_string())?;
-		if let Some(i) = t.instructions.iter().find(|i| !aarch64::linux::baseline::has(i)) {
-			return Err(format!(
-				"instruction {:#010x} at {:#x} is outside the Armv8.0-A baseline SwoleSim presents",
-				i.word, i.pc
-			));
+		for i in &t.instructions {
+			aarch64::linux::baseline::check(i, self.hwcap)
+				.map_err(|refusal| format!("instruction {:#010x} at {:#x} {refusal}", i.word, i.pc))?;
 		}
 		if !self.cache.fits(t.code.len() * 4) {
 			return Ok(false);

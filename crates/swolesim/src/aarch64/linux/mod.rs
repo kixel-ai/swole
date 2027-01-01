@@ -10,9 +10,22 @@ mod test;
 pub(crate) use signal::{SIGFRAME_SIZE, recover_signal_frame, write_signal_frame};
 pub(crate) use sysreg::read_system_register;
 
-pub(crate) const AUXV: crate::loader::Auxv = crate::loader::Auxv {
-	hwcap: libc::HWCAP_FP | libc::HWCAP_ASIMD,
-	// Every feature past the baseline is hidden, so no host picks another path through a guest.
-	hwcap2: 0,
-	minsigstksz: SIGFRAME_SIZE as u64,
-};
+/// What the guest CPU has wherever the host's does: every feature [`baseline`] knows.
+pub(crate) const SUPPORTED_HWCAP: u64 =
+	libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_AES | libc::HWCAP_PMULL | libc::HWCAP_SHA1 | libc::HWCAP_SHA2;
+
+/// The auxiliary vector of a guest on this host.
+pub(crate) fn auxv() -> crate::loader::Auxv {
+	// SAFETY: getauxval only reads the vector the kernel gave this process.
+	guest_auxv(unsafe { libc::getauxval(libc::AT_HWCAP) })
+}
+
+/// A guest runs the host's copy of an instruction, so it has no feature the host lacks. Every
+/// other feature is hidden, so one fingerprint never covers two paths through a guest.
+fn guest_auxv(host_hwcap: u64) -> crate::loader::Auxv {
+	crate::loader::Auxv {
+		hwcap: host_hwcap & SUPPORTED_HWCAP,
+		hwcap2: 0,
+		minsigstksz: SIGFRAME_SIZE as u64,
+	}
+}

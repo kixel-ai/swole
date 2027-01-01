@@ -1,13 +1,19 @@
 use std::fmt::Write as _;
 
-use crate::aarch64::decode_one;
+use super::{CryptoFeature, Refusal};
+use crate::aarch64::{decode_one, linux::SUPPORTED_HWCAP};
 
-fn has(word: u32) -> bool {
-	decode_one(word, 0x1000, "baseline").is_ok_and(|i| super::has(&i))
+const BASELINE: u64 = libc::HWCAP_FP | libc::HWCAP_ASIMD;
+const AES: u64 = libc::HWCAP_AES | libc::HWCAP_PMULL;
+const SHA: u64 = libc::HWCAP_SHA1 | libc::HWCAP_SHA2;
+
+fn check(word: u32, hwcap: u64) -> Result<(), Refusal> {
+	// The decoder knows no form of some extensions, which refuses them as well.
+	decode_one(word, 0x1000, "baseline").map_or(Err(Refusal::Unsupported), |i| super::check(&i, hwcap))
 }
 
 #[test]
-fn has_the_baseline_and_no_extension() {
+fn has_the_baseline_and_no_unsupported_extension() {
 	for (word, name) in [
 		(0x4ea2_8420, "add v0.4s, v1.4s, v2.4s"),
 		(0x0e20_5820, "cnt v0.8b, v1.8b"),
@@ -22,7 +28,9 @@ fn has_the_baseline_and_no_extension() {
 		(0xd503_233f, "paciasp, a hint"),
 		(0xd53b_2400, "mrs x0, rndr, which SwoleSim answers"),
 	] {
-		assert!(has(word), "{name}");
+		for hwcap in [BASELINE, SUPPORTED_HWCAP] {
+			assert_eq!(check(word, hwcap), Ok(()), "{name}");
+		}
 	}
 	for (word, name) in [
 		(0xb821_0020, "ldadd w1, w0, [x1]"),
@@ -40,19 +48,88 @@ fn has_the_baseline_and_no_extension() {
 		(0x4e82_9420, "sdot v0.4s, v1.16b, v2.16b"),
 		(0x6e82_8420, "sqrdmlah v0.4s, v1.4s, v2.4s"),
 		(0x0e22_ec20, "fmlal v0.2s, v1.2h, v2.2h"),
-		(0x4e28_4820, "aese v0.16b, v1.16b"),
-		(0x0ee2_e020, "pmull v0.1q, v1.1d, v2.1d"),
-		(0x5e02_4020, "sha256h q0, q1, v2.4s"),
 		(0xce02_0020, "eor3 v0.16b, v1.16b, v2.16b, v0.16b"),
+		(0xce62_8020, "sha512h q0, q1, v2.2d"),
+		(0xce62_c020, "sm3partw1 v0.4s, v1.4s, v2.4s"),
+		(0xcec0_8420, "sm4e v0.4s, v1.4s"),
 	] {
-		assert!(!has(word), "{name}");
+		// Whatever the host has, past what SwoleSim supports, allows none of them.
+		for hwcap in [BASELINE, SUPPORTED_HWCAP, u64::MAX] {
+			assert_eq!(check(word, hwcap), Err(Refusal::Unsupported), "{name}");
+		}
 	}
 }
 
-/// Every opcode of scalar FP and Advanced SIMD, and a seeded sample of every other. The list and
-/// `llvm-mc --disassemble --triple=aarch64 -mattr=+v8a,+fp-armv8,+neon` of LLVM 21.1.8 accept the
-/// same of these words, but for those SwoleSim answers itself and those its decoder refuses. To
-/// compare them again after a change, set `SWOLESIM_BASELINE` to a file for each word and verdict.
+#[test]
+fn has_each_cryptographic_extension_with_its_hwcap_alone() {
+	for (feature, bit, name, words) in [
+		(
+			CryptoFeature::Aes,
+			libc::HWCAP_AES,
+			"aes",
+			&[0x4e28_4820, 0x4e28_5820, 0x4e28_6820, 0x4e28_7820][..],
+		),
+		(
+			CryptoFeature::Pmull,
+			libc::HWCAP_PMULL,
+			"pmull",
+			&[0x0ee2_e020, 0x4ee2_e020],
+		),
+		(
+			CryptoFeature::Sha1,
+			libc::HWCAP_SHA1,
+			"sha1",
+			&[
+				0x5e02_0020,
+				0x5e02_1020,
+				0x5e02_2020,
+				0x5e02_3020,
+				0x5e28_0820,
+				0x5e28_1820,
+			],
+		),
+		(
+			CryptoFeature::Sha2,
+			libc::HWCAP_SHA2,
+			"sha2",
+			&[0x5e02_4020, 0x5e02_5020, 0x5e02_6020, 0x5e28_2820],
+		),
+	] {
+		for &word in words {
+			assert_eq!(check(word, BASELINE | bit), Ok(()), "{word:#x}");
+			for hwcap in [0, BASELINE, SUPPORTED_HWCAP & !bit, !bit] {
+				let refusal = check(word, hwcap).unwrap_err();
+				assert_eq!(refusal, Refusal::Missing(feature), "{word:#x}");
+				let text = refusal.to_string();
+				assert!(text.contains(&format!("needs the CPU feature {name},")), "{text}");
+			}
+		}
+	}
+	// What each class leaves unallocated, or a later extension gives another size or opcode.
+	for word in [
+		0x0e28_4820, // aese of 8 bytes
+		0x4e68_4820, // aese with size 1
+		0x4e28_3820, // the opcodes around the AES ones
+		0x4e28_8820,
+		0x0ea2_e020, // pmull of words
+		0x2ee2_e020, // pmull with U set
+		0x5e02_7020, // the opcodes past the SHA ones
+		0x5e28_3820,
+		0x5e42_0020, // sha1c with size 1
+		0x5e68_0820, // sha1h with size 1
+		0x7e02_0020, // sha1c with U set
+		0x5e02_8020, // sha1c with bit 15 set
+	] {
+		assert_eq!(check(word, SUPPORTED_HWCAP), Err(Refusal::Unsupported), "{word:#x}");
+	}
+}
+
+/// Every opcode of scalar FP and Advanced SIMD, and a seeded sample of every other, for a guest with
+/// no cryptographic extension, with each pair LLVM enables together, and with all of them. The list
+/// and `llvm-mc --disassemble --triple=aarch64 -mattr=+v8a,+fp-armv8,+neon` of LLVM 21.1.8, with
+/// `+aes` and `+sha2` as the guest has them, accept the same of these words, but for those SwoleSim
+/// answers itself and those its decoder refuses. To compare them again after a change, set
+/// `SWOLESIM_BASELINE` to a file for each word and its verdict for each guest.
 #[test]
 fn matches_the_verdicts_compared_with_llvm() {
 	let mut seed = 0x6261_7365_6c69_6e65u64;
@@ -68,26 +145,35 @@ fn matches_the_verdicts_compared_with_llvm() {
 	] {
 		words.extend((0..1 << 14).map(|opcode| top << 24 | opcode << 10 | random() >> 22));
 	}
-	let mut verdicts = Vec::with_capacity(words.len());
+	let guests = [BASELINE, BASELINE | AES, BASELINE | SHA, SUPPORTED_HWCAP];
+	let mut verdicts = guests.map(|_| Vec::with_capacity(words.len()));
 	let mut text = String::new();
 	let out = std::env::var_os("SWOLESIM_BASELINE");
 	for word in words {
 		let decoded = decode_one(word, 0x1000, "baseline");
-		let has = decoded.as_ref().is_ok_and(super::has);
-		verdicts.push(u8::from(has));
+		let has = guests.map(|hwcap| decoded.as_ref().is_ok_and(|i| super::check(i, hwcap).is_ok()));
+		for (verdicts, has) in verdicts.iter_mut().zip(has) {
+			verdicts.push(u8::from(has));
+		}
 		if out.is_some() {
 			let kind = decoded.map_or("-".to_owned(), |i| format!("{:?}", i.kind));
 			let kind = kind.split(' ').next().unwrap();
-			writeln!(text, "{word:08x} {} {kind}", u8::from(has)).unwrap();
+			let has = has.map(|has| if has { '1' } else { '0' });
+			writeln!(text, "{word:08x} {} {kind}", String::from_iter(has)).unwrap();
 		}
 	}
 	if let Some(path) = out {
 		std::fs::write(path, text).unwrap();
 	}
+	let accepted = verdicts.each_ref().map(|v| v.iter().filter(|&&has| has != 0).count());
 	assert_eq!(
-		blake3::hash(&verdicts).to_hex().as_str(),
-		"6069f7e21701a01c0ed1ae50612906b0b3449dbe6144ce31a7f134ef953921bf",
-		"{} accepted",
-		verdicts.iter().filter(|&&has| has != 0).count()
+		verdicts.map(|verdicts| blake3::hash(&verdicts).to_hex().to_string()),
+		[
+			"6069f7e21701a01c0ed1ae50612906b0b3449dbe6144ce31a7f134ef953921bf",
+			"f9d42376e5b0b54e96a76ff44dbed362e38b613cf4cc8664c43eff884cb7b461",
+			"47fb303250e9cad22bd1cc2e795c1eb55d155bfb06c0d9f4e78000af72595879",
+			"3355483dd089ee3a25893fc7ab686ee7349fd7cd65470e386049394578021ab9",
+		],
+		"{accepted:?} accepted"
 	);
 }

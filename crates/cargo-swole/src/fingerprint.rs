@@ -532,8 +532,8 @@ pub(crate) const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 ];
 
 /// The aarch64 features a benchmark commonly picks a path by, each as Linux's `/proc/cpuinfo` names
-/// it, with the [`cpu`] line and bit reporting it. SwoleSim presents `fp` and `asimd` alone, and also
-/// hides `evtstrm` and `cpuid`, which report no instruction.
+/// it, with the [`cpu`] line and bit reporting it. SwoleSim presents `fp`, `asimd`, and the first
+/// four where the host has them, and also hides `evtstrm` and `cpuid`, which report no instruction.
 pub(crate) const HWCAPS: &[(&str, &str, u32)] = &[
 	("aes", "hwcap", 3),
 	("pmull", "hwcap", 4),
@@ -892,31 +892,40 @@ mod tests {
 		}
 	}
 
-	/// The guest's capabilities are pinned, so they and the policy they follow name the series.
+	/// The guest's capabilities are the host's that SwoleSim supports, so they and the policy they
+	/// follow name the series.
 	#[test]
 	#[cfg(all(swole_sim, target_arch = "aarch64"))]
 	fn the_fingerprint_pins_the_guest_hwcaps() {
 		let probed = Fingerprint::probe().unwrap();
+		// FP, Advanced SIMD, AES, PMULL, SHA-1 and SHA-256.
+		// SAFETY: getauxval only reads this process's own vector.
+		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x7b;
 		assert!(
 			probed
 				.cpu
-				.starts_with("hwcap: 0000000000000003\nhwcap2: 0000000000000000\n")
+				.starts_with(&format!("hwcap: {guest:016x}\nhwcap2: 0000000000000000\n"))
 		);
+		let hidden = probed.hidden_cpu_features();
+		for feature in ["aes", "pmull", "sha1", "sha2"] {
+			assert!(!hidden.contains(&feature), "{feature} in {hidden:?}");
+		}
 		let text = probed.describe();
 		for input in [&probed.cpu, crate::swolesim::BACKEND, crate::swolesim::POLICY] {
 			assert!(text.contains(input.trim_end()), "{input} in {text}");
 		}
 		assert!(probed.label().starts_with("aarch64-"));
-		// What the host has moves nothing.
+		// What the host has and the guest does not moves nothing.
 		let mut other = probed.clone();
 		other.host_cpu = "hwcap: ffffffffffffffff\nhwcap2: ffffffffffffffff\n".to_owned();
 		assert_eq!(other.label(), probed.label());
-		for bit in [
-			"hwcap: 0000000000000103",
-			"hwcap: 0000000000000003\nhwcap2: 0000000000000001",
-		] {
+		// Another guest's, such as a host without AES shows, starts a series of its own.
+		for (hwcap, hwcap2) in [(guest ^ 1 << 3, 0), (guest | 1 << 8, 0), (guest, 1)] {
 			let mut moved = probed.clone();
-			moved.cpu = bit.to_owned();
+			moved.cpu = probed.cpu.replace(
+				&format!("hwcap: {guest:016x}\nhwcap2: {:016x}\n", 0),
+				&format!("hwcap: {hwcap:016x}\nhwcap2: {hwcap2:016x}\n"),
+			);
 			assert_ne!(moved.label(), probed.label());
 		}
 	}

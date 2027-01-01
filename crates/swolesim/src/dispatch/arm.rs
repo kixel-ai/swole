@@ -111,7 +111,7 @@ impl Dbt {
 				.find(addr)
 				.is_some_and(|(_, map)| map.flags.contains(crate::mem::VmaFlags::SHARED))
 			{
-				self.refuse_at(pc, "exclusive access to shared memory", crate::ISA);
+				self.refuse_at(pc, "exclusive access to shared memory", crate::NATIVE);
 			}
 		}
 		let start = s.cpu.trace_ptr;
@@ -129,7 +129,7 @@ impl Dbt {
 			let n = self
 				.jit
 				.fault_prefix(&mut s.trace[offset..end], fault.rip, &mut self.sim.places)
-				.unwrap_or_else(|| self.refuse_at(fault.rip, "incomplete AArch64 fault trace", crate::ISA));
+				.unwrap_or_else(|| self.refuse_at(fault.rip, "incomplete AArch64 fault trace", crate::NATIVE));
 			s.cpu.trace_ptr = start.wrapping_add(n);
 			let handler = signal::fault(self, s, &fault);
 			return self.go(s, handler);
@@ -139,7 +139,7 @@ impl Dbt {
 		let next = exit.next_pc;
 		let target = match exit.kind {
 			Exit::Svc { immediate: 0 } => return service(self, s, next),
-			Exit::Svc { .. } => self.refuse_at(exit.guest_pc, "unsupported AArch64 SVC immediate", crate::ISA),
+			Exit::Svc { .. } => self.refuse_at(exit.guest_pc, "unsupported AArch64 SVC immediate", crate::NATIVE),
 			Exit::System {
 				write,
 				register,
@@ -225,11 +225,11 @@ impl Dbt {
 				Fpcr => guest.fpcr = value as u32,
 				Fpsr => guest.fpsr = value as u32,
 				Nzcv => guest.nzcv = value as u32 & 0xf000_0000,
-				_ => self.refuse_at(pc, "unsupported AArch64 system register write", crate::ISA),
+				_ => self.refuse_at(pc, "unsupported AArch64 system register write", crate::NATIVE),
 			}
 		} else {
 			let value = linux::read_system_register(guest, reg, self.clock, &mut self.rng)
-				.unwrap_or_else(|message| self.refuse_at(pc, &message, crate::ISA));
+				.unwrap_or_else(|message| self.refuse_at(pc, &message, crate::NATIVE));
 			if reg == CntvctEl0 {
 				self.clock = self.clock.saturating_add(1000);
 			}

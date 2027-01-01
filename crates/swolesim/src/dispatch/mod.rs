@@ -1755,5 +1755,8 @@ pub(crate) fn test_dbt() -> (Option<memmap2::MmapMut>, Dbt) {
 		(Some(code), d)
 	}
 	#[cfg(target_arch = "aarch64")]
-	(None, Dbt::new(launch, Jit::new(state::CODE_SIZE as usize).unwrap()))
+	{
+		let hwcap = crate::aarch64::linux::auxv().hwcap;
+		(None, Dbt::new(launch, Jit::new(hwcap, state::CODE_SIZE as usize).unwrap()))
+	}
 }
