@@ -1,0 +1,33 @@
+name: ARM SPE probe (spike)
+
+on:
+  push:
+    branches: [spike-native-inspect-arm-spe]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustc -O --edition 2024 spike/native-inspect-arm-spe/probe.rs -o "$RUNNER_TEMP/probe"
+      - name: Probe
+        run: |
+          lscpu | grep 'Model name'
+          ls "/lib/modules/$(uname -r)/kernel/drivers/perf" | grep spe || echo "no arm_spe_pmu module file"
+          grep ARM_SPE "/boot/config-$(uname -r)" || true
+          "$RUNNER_TEMP/probe" || echo "exit $?"
+          sudo "$RUNNER_TEMP/probe" || echo "exit $?"
+          # The runner is this job's own VM: these settings die with it.
+          for level in 2 1 0 -1; do
+            sudo sysctl -q "kernel.perf_event_paranoid=$level"
+            "$RUNNER_TEMP/probe" | grep -E 'paranoid|control|SPE:' || true
+          done
+          sudo modprobe arm_spe_pmu || echo "modprobe: exit $?"
+          "$RUNNER_TEMP/probe" | tail -3 || true
