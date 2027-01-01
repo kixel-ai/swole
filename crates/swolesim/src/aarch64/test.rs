@@ -271,6 +271,22 @@ fn decoder_rejects_unallocated_and_unsupported_op0_encodings() {
 	}
 }
 
+/// LDURSW's offset of -4 fills LDAPR's fixed field, and PRFM's offset may be extended or scaled.
+#[test]
+fn neighbours_of_ldapr_and_prefetch_keep_their_own_kinds() {
+	for word in [0x389f_c020, 0x789f_c020, 0xb89f_c020] {
+		let i = decode_one(word, 0x1000, "ldurs").unwrap();
+		assert_eq!(
+			(i.kind, i.memory),
+			(InstructionKind::IntegerLoadStore, MemoryAccess::Read)
+		);
+	}
+	for word in [0xf8a2_7820, 0xf8a2_4820, 0xf8a2_c820, 0xf8a2_f820] {
+		let i = decode_one(word, 0x1000, "prfm").unwrap();
+		assert_eq!((i.kind, i.memory), (InstructionKind::Prefetch, MemoryAccess::None));
+	}
+}
+
 #[test]
 fn decoder_classifies_prefetch_structure_and_clrex() {
 	assert!(matches!(
@@ -631,4 +647,7 @@ fn call_return_blocks_emit_stack_events_for_shared_shadow_matching() {
 			.filter(|event| event.kind == Kind::StackLink)
 			.count() >= 2
 	);
+	// A return is no indirect branch, to the predictor or the counts.
+	assert!(translation.events.iter().all(|event| event.kind != Kind::Indirect));
+	assert!(translation.blocks.iter().all(|block| block.indirects == 0));
 }

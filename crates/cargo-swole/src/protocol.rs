@@ -1,7 +1,7 @@
 //! The runner's side of the harness wire contract. The harness keeps its own copy so benchmark
 //! crates need no runner dependency.
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(any(test, swole_sim))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
@@ -217,7 +217,7 @@ pub(crate) fn parse_line<'a>(line: &'a [u8]) -> Result<Option<Record<'a>>, Strin
 }
 
 /// Declarations from the single call the simulator counts for each benchmark.
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(any(test, swole_sim))]
 #[derive(Debug, Default)]
 pub(crate) struct Simulated<'a> {
 	pub recorded: BTreeMap<&'a str, Vec<crate::Measure>>,
@@ -225,7 +225,7 @@ pub(crate) struct Simulated<'a> {
 	pub self_timed: BTreeSet<&'a str>,
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(any(test, swole_sim))]
 impl<'a> Simulated<'a> {
 	pub fn parse(stdout: &'a [u8]) -> Result<Self, String> {
 		let mut output = Self::default();

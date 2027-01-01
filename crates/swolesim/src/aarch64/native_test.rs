@@ -507,7 +507,7 @@ fn canonical_monitor_trace_walks_into_sim_with_matching_and_mismatching_values()
 	let mut cache = CodeCache::new(64 * 1024).unwrap();
 	let translation = translate_function(&bytes, 0x1000, cache.base(), "canonical_cas").unwrap();
 	let entry = cache.write(&translation.bytes()).unwrap();
-	for (initial, expected, expected_counts) in [(7u32, 7u32, (6, 1, 1, 2, 1)), (7u32, 9u32, (4, 1, 0, 1, 1))] {
+	for (initial, expected, expected_counts) in [(7u32, 7u32, (6, 1, 1, 2, 0)), (7u32, 9u32, (4, 1, 0, 1, 0))] {
 		let mut native_memory = initial;
 		let mut translated_memory = initial;
 		let mut native = ThreadState::default();
@@ -635,7 +635,7 @@ fn monitor_clrex_exit_walks_and_rebases_without_trace_desynchronization() {
 			total.0[crate::sim::BC],
 			total.0[crate::sim::BI],
 		),
-		(5, 1, 0, 1, 1)
+		(5, 1, 0, 1, 0)
 	);
 	assert!(sim.stack().is_empty());
 	translation.rebase_metadata(9, 11);
@@ -692,7 +692,7 @@ fn monitor_cbz_x28_preserves_deferred_value_across_state_swap() {
 				total.add(&costs);
 				total
 			});
-		let expected_counts = if initial == 0 { (4, 1, 1, 2, 0) } else { (3, 1, 0, 1, 1) };
+		let expected_counts = if initial == 0 { (4, 1, 1, 2, 0) } else { (3, 1, 0, 1, 0) };
 		assert_eq!(
 			(
 				total.0[crate::sim::IR],

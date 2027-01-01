@@ -311,7 +311,7 @@ fn run() -> Result<(), String> {
 	}
 	// Whether the program's allocations reach the interposer, found once, before any case.
 	let reaches = heap.as_ref().map(Hooks::reaches);
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	if swolesim() {
 		let probe = std::hint::black_box(Box::new(0u8));
 		client::request(client::SWOLE_HEAP_PROBE, std::ptr::from_ref(&*probe).addr());
@@ -329,13 +329,13 @@ fn run() -> Result<(), String> {
 		let entry = case.entry;
 		let prepared = case.prepare();
 		meter.open_setup();
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 		client::request(client::SWOLE_SETUP, 0);
 		let (throughput, mut sampler, built) = prepared.build_with_size(&name)?;
 		// The box that holds the sampler, its kept input inline, and the one that held its
 		// builder, which the window frees, are the harness's, not the setup's.
 		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64 - built);
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 		client::request(client::SWOLE_SAMPLER, meter.boxed.get() as usize);
 		// Run by swole, a count of one call follows one call it does not count, so what a
 		// benchmark does once a process, such as a library's lazy setup reading the environment
@@ -588,12 +588,12 @@ fn started() -> Option<u64> {
 
 /// Whether the guest runs in SwoleSim, which tells the runner itself whether another guest thread
 /// ran beside a measured call.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn swolesim() -> bool {
 	client::request(client::SWOLE_SIM, 0) != 0
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn swolesim() -> bool {
 	false
 }
@@ -1760,13 +1760,13 @@ mod client {
 	const BASE: usize = ((b'C' as usize) << 24) | ((b'T' as usize) << 16);
 	pub const DUMP_STATS_AT: usize = BASE + 3;
 	pub const SWOLE_BENCH_FN: usize = 0x5357_0005;
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	pub const SWOLE_SETUP: usize = 0x5357_0001;
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	pub const SWOLE_SAMPLER: usize = 0x5357_0002;
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	pub const SWOLE_SIM: usize = 0x5357_0003;
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	pub const SWOLE_HEAP_PROBE: usize = 0x5357_0004;
 
 	/// A client request's magic preamble is a no-op on the CPU, then the request, which

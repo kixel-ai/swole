@@ -9,6 +9,8 @@ pub struct State {
 	pub altstack: [u64; 3],
 	pub dbt: *mut crate::dispatch::Dbt,
 	pub next: u64,
+	/// The blocks this thread may still run before another that waits.
+	pub blocks_left: u64,
 	pub trace: Vec<u64>,
 }
 impl State {

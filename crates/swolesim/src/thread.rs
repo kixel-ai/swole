@@ -5,7 +5,6 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-#[cfg(target_arch = "x86_64")]
 use super::dispatch::Dbt;
 use super::state::State;
 #[cfg(target_arch = "x86_64")]
@@ -42,6 +41,14 @@ pub fn acquire() {
 	loop {
 		let now = LOCK.serving.load(Ordering::SeqCst);
 		if now == ticket {
+			// The last holder may have rewritten the code cache from another CPU. Its cache
+			// maintenance reaches every CPU, but not what this one already fetched, and an
+			// uncontended turn enters no kernel that would resynchronize it.
+			#[cfg(target_arch = "aarch64")]
+			// SAFETY: a context synchronization barrier, which touches no register or memory.
+			unsafe {
+				std::arch::asm!("isb", options(nostack, preserves_flags));
+			}
 			return;
 		}
 		futex(&LOCK.serving, libc::FUTEX_WAIT, now);
@@ -110,34 +117,27 @@ impl Thread {
 }
 
 /// What a new guest thread starts from: its parent's registers and vector state at the clone.
-#[cfg(target_arch = "x86_64")]
 struct Start {
 	dbt: *mut Dbt,
-	gpr: [u64; 16],
-	rflags: u64,
-	fs: u64,
-	xsave: Vec<u8>,
-	rip: u64,
+	cpu: Context,
+	next: u64,
 	sigmask: u64,
 	tid: u64,
 	clear_tid: u64,
 }
 
-#[cfg(target_arch = "x86_64")]
 // SAFETY: the dispatcher is used only under the lock, which the new thread takes first.
 unsafe impl Send for Start {}
 
 /// The `clone` flags of a new thread in the same process, as `pthread_create` passes them.
-#[cfg(target_arch = "x86_64")]
-pub const THREAD: u64 = (libc::CLONE_VM
+const THREAD: u64 = (libc::CLONE_VM
 	| libc::CLONE_FS
 	| libc::CLONE_FILES
 	| libc::CLONE_SIGHAND
 	| libc::CLONE_THREAD
 	| libc::CLONE_SYSVSEM) as u64;
 /// The flags a new thread may add.
-#[cfg(target_arch = "x86_64")]
-pub const THREAD_OPTIONS: u64 =
+const THREAD_OPTIONS: u64 =
 	(libc::CLONE_SETTLS | libc::CLONE_PARENT_SETTID | libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64;
 
 /// What a `clone` or `clone3` for a new thread asks for.
@@ -146,12 +146,10 @@ pub struct Clone {
 	pub stack: u64,
 	pub parent_tid: u64,
 	pub child_tid: u64,
-	#[cfg(target_arch = "x86_64")]
 	pub tls: u64,
 }
 
 /// Starts a guest thread on a host thread of its own, returning its id or an error.
-#[cfg(target_arch = "x86_64")]
 pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	require!(
 		d,
@@ -160,28 +158,17 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 		clone.flags
 	);
 	require!(d, clone.stack != 0, "a new guest thread needs a stack");
-	if clone.flags & libc::CLONE_SETTLS as u64 != 0 && clone.tls >= state::TASK_SIZE_MAX {
-		return -(libc::EINVAL as i64);
-	}
 	require!(d, d.vfork.is_none(), "unsupported thread in a vfork child");
-	let tid = d.next_id();
-	let mut gpr = s.gpr;
-	gpr[reg::RAX] = 0;
-	gpr[reg::RSP] = clone.stack;
-	gpr[reg::RCX] = next;
-	gpr[reg::R11] = s.rflags;
 	let flag = |f: i32| clone.flags & f as u64 != 0;
+	let cpu = match Context::child(s, clone.stack, flag(libc::CLONE_SETTLS).then_some(clone.tls), next) {
+		Ok(cpu) => cpu,
+		Err(err) => return err,
+	};
+	let tid = d.next_id();
 	let start = Start {
 		dbt: s.dbt,
-		gpr,
-		rflags: s.rflags,
-		fs: if flag(libc::CLONE_SETTLS) { clone.tls } else { s.fs },
-		// SAFETY: the calling thread's save area, which the dispatcher entry just wrote.
-		xsave: unsafe {
-			std::slice::from_raw_parts((s.base() + state::XSAVE) as *const u8, state::XSAVE_SIZE as usize)
-		}
-		.to_vec(),
-		rip: next,
+		cpu,
+		next,
 		sigmask: s.sigmask,
 		tid,
 		clear_tid: if flag(libc::CLONE_CHILD_CLEARTID) {
@@ -216,41 +203,117 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	tid as i64
 }
 
+/// The parent's architectural state, as the clone leaves the child's.
 #[cfg(target_arch = "x86_64")]
-fn run(start: Start, ready: std::sync::mpsc::SyncSender<Thread>) {
-	let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
-	let _altstack = super::signal::host_thread();
-	// SAFETY: this thread's scratch, installed above, starts zeroed.
-	let s = unsafe { &mut *state::state() };
-	s.gpr = start.gpr;
-	s.rflags = start.rflags;
-	s.fs = start.fs;
-	s.enter = state::swolesim_enter as *const () as u64;
+struct Context {
+	gpr: [u64; 16],
+	rflags: u64,
+	fs: u64,
+	xsave: Vec<u8>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Context {
+	fn child(s: &State, stack: u64, tls: Option<u64>, next: u64) -> Result<Self, i64> {
+		if tls.is_some_and(|tls| tls >= state::TASK_SIZE_MAX) {
+			return Err(-(libc::EINVAL as i64));
+		}
+		let mut gpr = s.gpr;
+		gpr[reg::RAX] = 0;
+		gpr[reg::RSP] = stack;
+		gpr[reg::RCX] = next;
+		gpr[reg::R11] = s.rflags;
+		Ok(Self {
+			gpr,
+			rflags: s.rflags,
+			fs: tls.unwrap_or(s.fs),
+			// SAFETY: the calling thread's save area, which the dispatcher entry just wrote.
+			xsave: unsafe {
+				std::slice::from_raw_parts((s.base() + state::XSAVE) as *const u8, state::XSAVE_SIZE as usize)
+			}
+			.to_vec(),
+		})
+	}
+
+	fn install(self, s: &mut State) {
+		s.gpr = self.gpr;
+		s.rflags = self.rflags;
+		s.fs = self.fs;
+		s.enter = state::swolesim_enter as *const () as u64;
+		// SAFETY: the save area is XSAVE_SIZE bytes of this thread's scratch.
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				self.xsave.as_ptr(),
+				(s.base() + state::XSAVE) as *mut u8,
+				self.xsave.len(),
+			)
+		};
+	}
+}
+
+/// The parent's architectural state, as the clone leaves the child's: Linux copies every
+/// register, the FP control and status included, then sets the result, the stack and the TLS.
+#[cfg(target_arch = "aarch64")]
+struct Context(crate::aarch64::GuestState);
+
+#[cfg(target_arch = "aarch64")]
+impl Context {
+	fn child(s: &State, stack: u64, tls: Option<u64>, _: u64) -> Result<Self, i64> {
+		let mut guest = s.cpu.guest.clone();
+		guest.x[0] = 0;
+		guest.sp = stack;
+		// TPIDR_EL0 holds any value: Linux checks it no more than an MSR does.
+		guest.tpidr_el0 = tls.unwrap_or(guest.tpidr_el0);
+		Ok(Self(guest))
+	}
+
+	fn install(self, s: &mut State) {
+		s.cpu.guest = self.0;
+	}
+}
+
+/// Readies the new thread's state and hands it to the parent, which waits for it with the lock.
+fn register(s: &mut State, start: Start, ready: std::sync::mpsc::SyncSender<Thread>) {
+	start.cpu.install(s);
 	s.dbt = start.dbt;
 	s.tid = start.tid;
 	s.sigmask = start.sigmask;
 	s.altstack = [0, libc::SS_DISABLE as u64, 0];
-	// SAFETY: the save area is XSAVE_SIZE bytes of this thread's scratch.
-	unsafe {
-		std::ptr::copy_nonoverlapping(
-			start.xsave.as_ptr(),
-			(s.base() + state::XSAVE) as *mut u8,
-			start.xsave.len(),
-		)
-	};
 	Dbt::reset_trace(s);
 	ready
 		.send(Thread::new(s, start.clear_tid))
 		.expect("parent waiting for guest thread");
+}
+
+/// A host thread's whole life: one guest thread, from its clone to its exit.
+fn run(start: Start, ready: std::sync::mpsc::SyncSender<Thread>) {
+	#[cfg(target_arch = "x86_64")]
+	let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
+	#[cfg(target_arch = "aarch64")]
+	let mut scratch = State::default();
+	let _altstack = super::signal::host_thread();
+	#[cfg(target_arch = "x86_64")]
+	let at = state::state();
+	#[cfg(target_arch = "aarch64")]
+	let at = &raw mut scratch;
+	let (dbt, next) = (start.dbt, start.next);
+	// SAFETY: this thread's scratch, installed above, which nothing else refers to yet.
+	register(unsafe { &mut *at }, start, ready);
 	acquire();
 	// SAFETY: the lock is held, so no other thread uses the dispatcher.
-	let d = unsafe { &mut *start.dbt };
+	let d = unsafe { &mut *dbt };
 	// SAFETY: the parent has finished registering this scratch and released the lock.
-	let s = unsafe { &mut *state::state() };
+	let s = unsafe { &mut *at };
 	d.unpark(s);
-	d.go(s, start.rip);
-	// SAFETY: the guest's context and the code cache are live; the dispatcher releases the lock
-	// and returns here once the guest thread ends.
-	unsafe { state::swolesim_run() };
+	d.go(s, next);
+	// The guest's context and the code cache are live; the dispatcher releases the lock and
+	// returns here once the guest thread ends.
+	#[cfg(target_arch = "x86_64")]
+	// SAFETY: as above, with this thread's scratch installed.
+	unsafe {
+		state::swolesim_run()
+	};
+	#[cfg(target_arch = "aarch64")]
+	super::dispatch::run(at);
 	drop(scratch);
 }

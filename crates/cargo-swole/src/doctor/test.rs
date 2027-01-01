@@ -46,3 +46,28 @@ fn missing_pmu_and_missing_permissions_have_distinct_remedies() {
 	assert!(checks[0].fix.contains(&paranoid(2)));
 	assert!(hint(&checks).unwrap().contains("swole doctor"));
 }
+
+#[cfg(swole_sim)]
+#[test]
+fn simulator_names_what_the_fingerprint_pins() {
+	let check = sim_cpu_features();
+	for pinned in [crate::swolesim::BACKEND, crate::swolesim::POLICY] {
+		assert!(check.detail.contains(pinned), "{check:?}");
+	}
+	assert_eq!(
+		check.detail.contains(", AT_HWCAP 0x3, AT_HWCAP2 0x0)"),
+		cfg!(target_arch = "aarch64"),
+		"{check:?}"
+	);
+}
+
+/// Hiding the random sources is by design and hides no path an instruction set picks.
+#[test]
+fn hidden_random_sources_leave_the_cpu_available() {
+	for random in [&["rdrand", "rdseed"][..], &["rng"]] {
+		let check = hidden(random);
+		assert_eq!(check.state, State::Available, "{check:?}");
+		assert!(check.detail.contains(&random.join(", ")), "{check:?}");
+	}
+	assert_eq!(hidden(&["atomics", "rng"]).state, State::Unsupported);
+}

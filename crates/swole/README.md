@@ -303,7 +303,7 @@ path with `--remap-path-prefix` so names stay the same across hosts.
 
 Call `swole::main()` once in your benchmark target. `cargo bench` and `cargo test --benches`
 run each case once, in name order, as a native check. For measurements, `swole sim` runs
-each case in its own SwoleSim process on x86_64 Linux. `swole bench` times repeated calls
+each case in its own SwoleSim process on x86_64 or aarch64 Linux. `swole bench` times repeated calls
 on the host and collects the hardware counters it can access.
 
 Use `swole list` to see case names without running setup or the benchmarks. On `list`,

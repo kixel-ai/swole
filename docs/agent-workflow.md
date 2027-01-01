@@ -17,7 +17,7 @@
 
 ## Why this order
 
-- **`doctor` first.** `sim` needs x86_64 Linux and skips a benchmark gated on a CPU feature
+- **`doctor` first.** `sim` needs x86_64 or aarch64 Linux with glibc and skips a benchmark gated on a CPU feature
   SwoleSim hides, which `doctor` names; `bench` without perf access times by wall clock alone,
   saying so. `doctor` says what to grant before a run spends its build.
 - **`sim` to find and iterate.** `sim` is exact and attributes cost to functions, so even a

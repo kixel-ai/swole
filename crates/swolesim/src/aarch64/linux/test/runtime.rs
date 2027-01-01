@@ -2,39 +2,65 @@ use crate::{Launch, Report, Request, ReturnKind, Scope};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-#[test]
-fn dynamic_guest() {
-	const CHILD: &str = "SWOLESIM_DYNAMIC_GUEST";
-	if std::env::var_os(CHILD).is_some() {
-		crate::worker().unwrap();
-		unreachable!()
-	}
-	let root = std::env::temp_dir().join(format!("swolesim-glibc-{}", std::process::id()));
-	std::fs::create_dir(&root).unwrap();
-	let program = root.join("guest");
-	let source = root.join("guest.c");
-	std::fs::write(&source, include_str!("../guest.c")).unwrap();
-	assert!(
-		Command::new("cc")
-			.args(["-g", "-O2", "-fno-builtin", "-o"])
-			.arg(&program)
-			.arg(source)
+/// A C guest compiled for the host and run in a worker process of its own.
+struct Guest {
+	root: std::path::PathBuf,
+	test: &'static str,
+}
+
+impl Guest {
+	/// Compiles `source`, unless the calling process is the worker `test` re-enters: that runs it.
+	fn new(test: &'static str, source: &str) -> Self {
+		if std::env::var_os(CHILD).is_some() {
+			// The worker outlives its first guest thread as the process's main thread, which
+			// libtest gives no test. A fork's one thread is its process's main thread.
+			// SAFETY: the child runs the worker and never returns to the test harness.
+			let pid = unsafe { libc::fork() };
+			assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+			if pid == 0 {
+				crate::worker().unwrap();
+				unreachable!()
+			}
+			let mut status = 0;
+			// SAFETY: waits for the child above, then ends as it did without libtest's own report.
+			unsafe {
+				assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+				libc::_exit(if libc::WIFEXITED(status) {
+					libc::WEXITSTATUS(status)
+				} else {
+					128
+				})
+			}
+		}
+		let root = std::env::temp_dir().join(format!("swolesim-{test}-{}", std::process::id()));
+		std::fs::create_dir(&root).unwrap();
+		std::fs::write(root.join("guest.c"), source).unwrap();
+		let status = Command::new("cc")
+			.args(["-g", "-O2", "-fno-builtin", "-pthread", "-o"])
+			.args([root.join("guest"), root.join("guest.c")])
 			.status()
-			.unwrap()
-			.success()
-	);
-	let run = |arg: Option<&str>| {
+			.unwrap();
+		assert!(status.success());
+		Self { root, test }
+	}
+
+	fn program(&self) -> std::path::PathBuf {
+		self.root.join("guest")
+	}
+
+	/// Runs the guest with `arg`, returning what its worker reported under `extension`.
+	fn run(&self, arg: Option<&str>, extension: &str) -> (Option<Vec<u8>>, std::process::Output) {
 		let mut request = Request {
-			program: program.as_os_str().as_encoded_bytes().to_vec(),
+			program: self.program().as_os_str().as_encoded_bytes().to_vec(),
 			args: vec![b"guest".to_vec()],
 			env: vec![b"LD_BIND_NOW=1".to_vec(), b"FIXTURE=yes".to_vec()],
-			launch: Launch::new(Some(root.clone()), None, crate::cpu(), true),
+			launch: Launch::new(Some(self.root.clone()), None, crate::cpu(), true),
 		};
 		if let Some(arg) = arg {
 			request.args.push(arg.as_bytes().to_vec());
 		}
 		let mut child = Command::new(std::env::current_exe().unwrap())
-			.arg(module_path!().split_once("::").unwrap().1.to_owned() + "::dynamic_guest")
+			.arg(module_path!().split_once("::").unwrap().1.to_owned() + "::" + self.test)
 			.env(CHILD, "1")
 			.env("RUST_TEST_NOCAPTURE", "1")
 			.stdin(Stdio::piped())
@@ -48,19 +74,73 @@ fn dynamic_guest() {
 			.unwrap()
 			.write_all(&serde_json::to_vec(&request).unwrap())
 			.unwrap();
-		let report = format!("{:07}-{:07}-00000", request.launch.pid, child.id());
-		(root.join(report), child.wait_with_output().unwrap())
-	};
-	let (report, output) = run(None);
+		let output = child.wait_with_output().unwrap();
+		// The image that launched, not one a guest forked, by the id the guest knows it by.
+		let launched = format!("{:07}-", request.launch.pid);
+		let report = std::fs::read_dir(&self.root)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.find(|path| {
+				path.extension().is_some_and(|found| found == extension)
+					&& path.file_name().unwrap().to_str().unwrap().starts_with(&launched)
+			});
+		let report = report.map(|path| {
+			let report = std::fs::read(&path).unwrap();
+			std::fs::remove_file(path).unwrap();
+			report
+		});
+		(report, output)
+	}
+
+	/// Every guest `arg` names is refused with its diagnostic.
+	fn refuses(&self, cases: &[(&str, &str)]) {
+		for (arg, diagnostic) in cases {
+			let (message, output) = self.run(Some(arg), "failed");
+			assert_eq!(
+				output.status.code(),
+				Some(125),
+				"{arg}: {}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			let message = String::from_utf8(message.expect("a refusal's report")).unwrap();
+			assert!(message.contains(diagnostic), "{arg}: {message}");
+		}
+	}
+}
+
+const CHILD: &str = "SWOLESIM_GUEST";
+
+fn succeeded(what: &str, output: &std::process::Output) {
 	assert!(
 		output.status.success(),
-		"guest {} failed: {}\n{}\n{}",
-		program.display(),
+		"{what} failed: {}\n{}\n{}",
 		output.status,
 		String::from_utf8_lossy(&output.stdout),
 		String::from_utf8_lossy(&output.stderr)
 	);
-	let report: Report = serde_json::from_slice(&std::fs::read(report.with_extension("json")).unwrap()).unwrap();
+}
+
+/// The same checks hold natively, so the guest tests Linux's contract and not SwoleSim's own.
+#[test]
+fn threaded_guest() {
+	let guest = Guest::new("threaded_guest", include_str!("../threads.c"));
+	succeeded("native", &Command::new(guest.program()).output().unwrap());
+	succeeded("simulated", &guest.run(None, "json").1);
+	guest.refuses(&[
+		("flags", "unsupported thread flags 0x50b00"),
+		("stack", "a new guest thread needs a stack"),
+		("deadlock", "guest deadlock: all threads in unbounded waits"),
+		("unpaired", "unmatched or unsafe exclusive store"),
+	]);
+	std::fs::remove_dir_all(guest.root).unwrap();
+}
+
+#[test]
+fn dynamic_guest() {
+	let guest = Guest::new("dynamic_guest", include_str!("../guest.c"));
+	let (report, output) = guest.run(None, "json");
+	succeeded("guest", &output);
+	let report: Report = serde_json::from_slice(&report.expect("a guest's report")).unwrap();
 	assert!(
 		report
 			.inputs
@@ -99,26 +179,15 @@ fn dynamic_guest() {
 	assert!(matches!(plus.scope, Scope::Function(ReturnKind::Work)));
 	assert_eq!(plus.costs[crate::sim::IR], 2);
 	assert_eq!(plus.heap, crate::Counts::default());
-	for (arg, diagnostic) in [
+	guest.refuses(&[
 		("client", "unsupported AArch64 client request"),
 		("wait", "unsupported AArch64 hint"),
 		("svc", "unsupported AArch64 SVC immediate"),
 		("mrs", "unsupported system register"),
 		("syscall", "unsupported syscall"),
 		("env", "measured call read the environment"),
-		("thread", "unsupported AArch64 thread clone"),
-	] {
-		let (report, output) = run(Some(arg));
-		assert_eq!(
-			output.status.code(),
-			Some(125),
-			"{arg}: {}",
-			String::from_utf8_lossy(&output.stderr)
-		);
-		let message = std::fs::read_to_string(report.with_extension("failed")).unwrap();
-		assert!(message.contains(diagnostic), "{arg}: {message}");
-	}
-	std::fs::remove_dir_all(root).unwrap();
+	]);
+	std::fs::remove_dir_all(guest.root).unwrap();
 }
 
 #[test]
@@ -229,20 +298,27 @@ fn folded_leaves_require_constant_sources_and_read_only_operands() {
 	};
 	for (body, expected) in [
 		(&[][..], Empty),
-		(&[0xd503_245f], Empty),                          // BTI c
-		(&[0x2f00_e400], Constant),                       // MOVI d0, #0
-		(&[0x4f00_0460], Constant),                       // MOVI v0.4s, #3
-		(&[0x1e6f_1000], Constant),                       // FMOV d0, #1.5
-		(&[0x1e2f_1000], Constant),                       // FMOV s0, #1.5
-		(&[0x9e67_03e0], Constant),                       // FMOV d0, xzr
-		(&[0xd280_00a8, 0x9e67_0100], Constant),          // MOV x8, #5; FMOV d0, x8
-		(&[0xb200_f3e0], Constant),                       // ORR x0, xzr, #0x5555555555555555
-		(&[0xb200_f020], Work),                           // ORR reads x1
-		(&[0x4f00_9580], Work),                           // ORR v0.8h, #12 reads v0
-		(&[0x1e27_0100], Work),                           // FMOV s0, w8
-		(&[0x2f00_e400, 0x9e67_0000], Work),              // d0 is known, x0 isn't
-		(&[0xfd40_0900], Work),                           // LDR d0, [x8,#16] without ADRP
-		(&[0x9000_0008, 0xf900_0900], Work),              // STR
+		(&[0xd503_245f], Empty), // BTI c
+		// STP x29, x30, [sp, #-16]!; MOV x29, sp; LDP x29, x30, [sp], #16
+		(&[0xa9bf_7bfd, 0x9100_03fd, 0xa8c1_7bfd], Empty),
+		(&[0xd100_43ff, 0x9100_43ff], Empty), // SUB sp, sp, #16; ADD sp, sp, #16
+		(&[0xd503_233f, 0xd503_23bf], Empty), // PACIASP; AUTIASP
+		(&[0xd503_233f, 0xd280_00a0, 0xd503_23bf], Constant), // MOV x0, #5 between them
+		(&[0xa9bf_03e0], Work),               // STP x0, x0, [sp, #-16]!
+		(&[0x9100_43e0], Work),               // ADD x0, sp, #16
+		(&[0x2f00_e400], Constant),           // MOVI d0, #0
+		(&[0x4f00_0460], Constant),           // MOVI v0.4s, #3
+		(&[0x1e6f_1000], Constant),           // FMOV d0, #1.5
+		(&[0x1e2f_1000], Constant),           // FMOV s0, #1.5
+		(&[0x9e67_03e0], Constant),           // FMOV d0, xzr
+		(&[0xd280_00a8, 0x9e67_0100], Constant), // MOV x8, #5; FMOV d0, x8
+		(&[0xb200_f3e0], Constant),           // ORR x0, xzr, #0x5555555555555555
+		(&[0xb200_f020], Work),               // ORR reads x1
+		(&[0x4f00_9580], Work),               // ORR v0.8h, #12 reads v0
+		(&[0x1e27_0100], Work),               // FMOV s0, w8
+		(&[0x2f00_e400, 0x9e67_0000], Work),  // d0 is known, x0 isn't
+		(&[0xfd40_0900], Work),               // LDR d0, [x8,#16] without ADRP
+		(&[0x9000_0008, 0xf900_0900], Work),  // STR
 		(&[0x9000_0008, 0xd280_00a8, 0xf940_0900], Work), // clobbered ADRP
 	] {
 		assert_eq!(classify(body, 32, false), expected, "{body:x?}");

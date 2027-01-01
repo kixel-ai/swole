@@ -1606,8 +1606,6 @@ fn request(d: &mut Dbt, s: &mut State, next: u64, args: u64) {
 
 /// A new thread, or a new process when the guest does not share its memory with it.
 fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
-	#[cfg(target_arch = "aarch64")]
-	let _ = next;
 	let flags = clone.flags;
 	for (flag, at) in [
 		(libc::CLONE_PARENT_SETTID, clone.parent_tid),
@@ -1620,15 +1618,10 @@ fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 		}
 	}
 	if flags & libc::CLONE_THREAD as u64 != 0 {
-		#[cfg(target_arch = "aarch64")]
-		d.unsupported(format_args!("unsupported AArch64 thread clone"));
-		#[cfg(target_arch = "x86_64")]
-		{
-			let tid = thread::spawn(d, s, clone, next);
-			d.spawned |= tid > 0;
-			d.threaded |= d.mode == 1 && tid > 0;
-			return tid;
-		}
+		let tid = thread::spawn(d, s, clone, next);
+		d.spawned |= tid > 0;
+		d.threaded |= d.mode == 1 && tid > 0;
+		return tid;
 	}
 	// A vfork child that shares memory until it execs is a fork that copies it, whose parent waits
 	// for the exec as Linux's does, and which must not end without one.

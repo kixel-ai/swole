@@ -102,6 +102,12 @@ impl Jit {
 
 	pub fn translate(&mut self, pc: u64, bytes: &[u8], name: &str) -> Result<(), String> {
 		let t = aarch64::translate_block(bytes, pc, self.next_address(), name).map_err(|e| e.to_string())?;
+		if let Some(i) = t.instructions.iter().find(|i| !aarch64::linux::baseline::has(i)) {
+			return Err(format!(
+				"instruction {:#010x} at {:#x} is outside the Armv8.0-A baseline SwoleSim presents",
+				i.word, i.pc
+			));
+		}
 		self.install(t)
 	}
 

@@ -36,11 +36,12 @@ fn is_structure(word: u32) -> bool {
 	matches!(word & 0x3f00_0000, 0x0c00_0000 | 0x0d00_0000)
 }
 fn is_ldapr(word: u32) -> bool {
-	(word & 0x3fdf_fc00) == 0x389f_c000
+	// Bit 21 tells it from LDURSB, LDURSH and LDURSW, whose offset of -4 fills the same field.
+	(word & 0x3fff_fc00) == 0x38bf_c000
 }
 fn is_prefetch(word: u32) -> bool {
 	(word & 0xffe0_0000) == 0xf880_0000
-		|| (word & 0xffe0_7c00) == 0xf8a0_6800
+		|| (word & 0xffe0_4c00) == 0xf8a0_4800 // any extension and scale of the register offset
 		|| (word & (1 << 26) == 0
 			&& (word >> 30) & 3 == 3
 			&& (word >> 22) & 3 == 2

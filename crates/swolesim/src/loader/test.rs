@@ -44,6 +44,8 @@ fn malformed_elf_corpus_refuses_without_mapping() {
 			&[],
 			Auxv {
 				hwcap: 0,
+				#[cfg(target_arch = "aarch64")]
+				hwcap2: 0,
 				minsigstksz: 0,
 			},
 			None,
@@ -126,6 +128,8 @@ fn malformed_load_segments_refuse_overlap_overflow_and_alignment() {
 			&[],
 			Auxv {
 				hwcap: 0,
+				#[cfg(target_arch = "aarch64")]
+				hwcap2: 0,
 				minsigstksz: 0,
 			},
 			None,

@@ -1048,8 +1048,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				stack: a[1],
 				parent_tid: a[2],
 				child_tid: if cfg!(target_arch = "aarch64") { a[4] } else { a[3] },
-				#[cfg(target_arch = "x86_64")]
-				tls: a[4],
+				tls: if cfg!(target_arch = "aarch64") { a[3] } else { a[4] },
 			},
 			next,
 		),
@@ -1092,7 +1091,6 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 					stack,
 					parent_tid: args[3],
 					child_tid: args[2],
-					#[cfg(target_arch = "x86_64")]
 					tls: args[7],
 				},
 				next,

@@ -175,7 +175,7 @@ fn translated(d: &mut Dbt, s: &mut State, limit: usize) -> Trap {
 fn differential() {
 	isolated(|| {
 		let (mut d, mut s) = machine();
-		let mut cases: &[(&str, &[u32], i32)] = &[
+		let cases: &[(&str, &[u32], i32)] = &[
 			// adds x28,x28,x30; adc x30,x16,x17; str x30,[x1]
 			("flags", &[0xab1e_039c, 0x9a11_021e, 0xf900_003e, BRK], libc::SIGTRAP),
 			("division", &[0x9ac2_0803, 0x9ac2_0c04, BRK], libc::SIGTRAP),
@@ -203,11 +203,7 @@ fn differential() {
 			("pair", &[0xc87f_9020, 0xc823_9825, 0x35ff_ffc3, BRK], libc::SIGTRAP),
 			("fault", &[0xf900_003f, 0xaa02_03fc, 0xf940_039e], libc::SIGSEGV),
 			("undefined", &[0xab1e_039c, 0x1234], libc::SIGILL),
-			("lse", &[0xf8e3_0024, BRK], libc::SIGTRAP),
 		];
-		if !std::arch::is_aarch64_feature_detected!("lse") {
-			cases = &cases[..cases.len() - 1];
-		}
 		for &(name, words, sig) in cases {
 			protect(&mut d, RW);
 			d.copy_to_guest(PC - 8, &bytes(&[0xf940_7b9e, 0xf940_739c])).unwrap();
@@ -415,6 +411,9 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 			"midr" => vec![0xd538_0000],
 			"sve" => vec![0x2518_e3e0],
 			"sme" => vec![0x8080_0000],
+			"lse" => vec![0xf8e3_0024],        // ldaddal x3, x4, [x1]
+			"dotprod" => vec![0x4e82_9420],    // sdot v0.4s, v1.16b, v2.16b
+			"crc32" => vec![NOP, 0x1ac2_4020], // crc32b w0, w1, w2, past one the baseline has
 			n => {
 				s.cpu.guest.x[8] = n.parse().unwrap();
 				vec![0xd400_0001]
@@ -435,6 +434,10 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 		("midr", "unsupported system register"),
 		("sve", "SVE/SME"),
 		("sme", "SVE/SME"),
+		// The host has each of these, so only the refusal keeps its copy from running.
+		("lse", "outside the Armv8.0-A baseline"),
+		("dotprod", "outside the Armv8.0-A baseline"),
+		("crc32", "outside the Armv8.0-A baseline"),
 	]
 	.map(|(k, v)| (k.to_owned(), v))
 	.into_iter()

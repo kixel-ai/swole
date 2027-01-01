@@ -140,12 +140,21 @@ impl ReturnKind {
 			let w = u32::from_le_bytes(*word);
 			let src = ((w >> 5) & 31) as usize;
 			let dst = (w & 31) as usize;
-			if matches!(w, 0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df) {
+			// A frame: STP x29, x30, [sp, #-N]!, MOV x29, sp, LDP x29, x30,
+			// [sp], #N, and SUB or ADD sp, sp, #N.
+			if w == 0x9100_03fd
+				|| matches!(w & 0xffc0_7fff, 0xa980_7bfd | 0xa8c0_7bfd)
+				|| w & 0xbf80_03ff == 0x9100_03ff
+			{
 				continue;
 			}
 			let Ok(i) = decode_one(w, addr + index as u64 * 4, "leaf") else {
 				return Self::Work;
 			};
+			// NOP, and the BTI and pointer authentication hints the guest CPU ignores.
+			if i.kind == Op::Nop {
+				continue;
+			}
 			let mut address = None;
 			let writes_gpr = match i.kind {
 				Op::Adr { target, .. } => {

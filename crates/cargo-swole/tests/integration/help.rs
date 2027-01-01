@@ -104,7 +104,7 @@ fn a_page_leaves_out_what_its_command_does_not_take() {
 
 /// Where SwoleSim cannot run, `sim` and `inspect` say so before looking for `<base>` or a workspace,
 /// neither of which the directory has.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(swole_sim))]
 #[test]
 fn a_host_without_swolesim_fails_before_a_checkout_or_build() {
 	let dir = crate::common::scratch("no-swolesim");
@@ -122,7 +122,8 @@ fn a_host_without_swolesim_fails_before_a_checkout_or_build() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{args:?}");
 		assert!(
-			err.starts_with(&format!("swole: swole {} needs x86_64 Linux", args[0])) && err.contains("swole bench"),
+			err.starts_with(&format!("swole: swole {} needs x86_64 or aarch64 Linux", args[0]))
+				&& err.contains("swole bench"),
 			"{args:?}: {err}"
 		);
 		assert!(!err.contains("--native") && err.lines().count() == 1, "{args:?}: {err}");
@@ -138,7 +139,7 @@ fn a_cargo_flag_before_the_dashes_prints_a_hint() {
 		String::from_utf8(out.stderr).unwrap()
 	};
 	let mut commands = vec![("bench", "bench"), ("list", "list"), ("inspect", "inspect <benchmark>")];
-	if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+	if cfg!(swole_sim) {
 		commands.push(("sim", "sim"));
 		let err = run(&["sim", "--program", "true", "-p", "a"]);
 		assert!(err.contains("not --program's"), "{err}");
@@ -162,7 +163,7 @@ fn a_cargo_flag_before_the_dashes_prints_a_hint() {
 #[test]
 fn json_and_markdown_details_conflict_before_building() {
 	for command in ["sim", "bench"] {
-		if command == "sim" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+		if command == "sim" && !cfg!(swole_sim) {
 			continue;
 		}
 		for flags in [["--all-details", "--json"], ["--json", "--all-details"]] {

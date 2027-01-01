@@ -6,6 +6,7 @@ use std::process::Command;
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(swole_supported)");
+	println!("cargo::rustc-check-cfg=cfg(swole_sim)");
 	for source in [
 		"allocs.rs",
 		"interpose.rs",
@@ -97,4 +98,8 @@ fn main() {
 		}
 	}
 	println!("cargo::rustc-cfg=swole_supported");
+	// The targets SwoleSim translates, which `sim` and `inspect` run on.
+	if target.ends_with("-unknown-linux-gnu") {
+		println!("cargo::rustc-cfg=swole_sim");
+	}
 }

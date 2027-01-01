@@ -172,13 +172,15 @@ fn descriptors() {
 			(libc::SYS_fsync, [0, 0]),
 			(libc::SYS_fchdir, [0, 0]),
 			(libc::SYS_listen, [1, 0]),
+			#[cfg(target_arch = "x86_64")]
 			(libc::SYS_epoll_wait, [at, 1]),
+			(libc::SYS_epoll_pwait, [at, 1]),
 			(libc::SYS_openat, [c"name".as_ptr() as usize, 0]),
 		] {
 			for fd in [50, -1] {
 				// openat's -1 is as unknown as 50; only AT_FDCWD names a directory.
 				assert_eq!(
-					failed(libc::syscall(nr, fd, args[0], args[1], 0)),
+					failed(libc::syscall(nr, fd, args[0], args[1], 0, 0, 0)),
 					libc::EBADF,
 					"{nr} of {fd}"
 				);
@@ -502,7 +504,11 @@ fn children() {
 			}
 		}
 		let flags = libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID | libc::SIGCHLD;
+		// The architectures swap the last two: the child's id and its TLS.
+		#[cfg(target_arch = "x86_64")]
 		let pid = libc::syscall(libc::SYS_clone, flags, 0, 0, ID.as_ptr(), 0) as i32;
+		#[cfg(target_arch = "aarch64")]
+		let pid = libc::syscall(libc::SYS_clone, flags, 0, 0, 0, ID.as_ptr()) as i32;
 		if pid == 0 {
 			let mut thread = 0;
 			let made = libc::pthread_create(&mut thread, std::ptr::null(), watch, std::ptr::null_mut());
@@ -666,20 +672,20 @@ fn swolesim_answers_every_spelling_of_a_kernel_path_alike() {
 
 #[test]
 fn swolesim_refuses_kernel_paths_that_name_the_host() {
+	// ARM64 Linux has no readlink of its own, so libc calls readlinkat.
+	let readlink = if cfg!(target_arch = "aarch64") {
+		"its measured call called readlinkat on /proc/self/exe"
+	} else {
+		"its measured call called readlink on /proc/self/exe"
+	};
 	for (case, expected) in [
 		("kernel-list-task", "unpinned guest listing of /proc/self/task"),
 		("kernel-list-fd", "unpinned guest listing of /proc/self/fd"),
 		("kernel-list-cpu", "unpinned guest listing of /sys/devices/system/cpu"),
 		("kernel-measured-link", "its measured call called open"),
 		("kernel-relative", "unsupported path to another process, /proc/4241"),
-		(
-			"kernel-measured-thread-exe",
-			"its measured call called readlink on /proc/self/exe",
-		),
-		(
-			"kernel-measured-dot-exe",
-			"its measured call called readlink on /proc/self/exe",
-		),
+		("kernel-measured-thread-exe", readlink),
+		("kernel-measured-dot-exe", readlink),
 	] {
 		refuses(case, expected, |_| {});
 	}
@@ -727,7 +733,8 @@ fn swolesim_forks_past_a_thread_tearing_down() {
 /// carries on and measures.
 #[test]
 fn swolesim_fails_a_run_whose_child_it_refused() {
-	refuses("kernel-child-refusal", "unsupported syscall 140 (getpriority)", |_| {});
+	let expected = format!("unsupported syscall {} (getpriority)", libc::SYS_getpriority);
+	refuses("kernel-child-refusal", &expected, |_| {});
 }
 
 /// `posix_spawn`'s child says why its exec failed in the memory it shares, which SwoleSim's copy

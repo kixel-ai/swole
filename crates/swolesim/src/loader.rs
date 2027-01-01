@@ -326,6 +326,8 @@ pub(super) fn fits(exe: &str, argv: &[CString], envp: &[CString]) -> bool {
 
 pub struct Auxv {
 	pub hwcap: u64,
+	#[cfg(target_arch = "aarch64")]
+	pub hwcap2: u64,
 	pub minsigstksz: u64,
 }
 
@@ -483,7 +485,7 @@ fn load_image(
 		(libc::AT_RANDOM, random),
 		(libc::AT_HWCAP, aux.hwcap),
 		#[cfg(target_arch = "aarch64")]
-		(libc::AT_HWCAP2, 0),
+		(libc::AT_HWCAP2, aux.hwcap2),
 		(libc::AT_CLKTCK, 100),
 		(libc::AT_PLATFORM, platform),
 		(libc::AT_EXECFN, execfn),

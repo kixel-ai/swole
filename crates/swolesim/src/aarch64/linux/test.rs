@@ -39,6 +39,7 @@ const PRIVATE: u64 = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
 const FIXED: u64 = PRIVATE | libc::MAP_FIXED as u64;
 const AUX: Auxv = Auxv {
 	hwcap: 0x1234,
+	hwcap2: 0x5678,
 
 	minsigstksz: SIGFRAME_SIZE as u64,
 };
@@ -207,7 +208,7 @@ fn loads_fixed_exec_bss_stack_auxv_and_tls() {
 				assert_eq!(aux[&libc::AT_ENTRY], loaded.entry);
 				assert_eq!(aux[&libc::AT_BASE], 0);
 				assert_eq!(aux[&libc::AT_HWCAP], AUX.hwcap);
-				assert_eq!(aux[&libc::AT_HWCAP2], 0);
+				assert_eq!(aux[&libc::AT_HWCAP2], AUX.hwcap2);
 				assert_eq!(read(&mem, aux[&libc::AT_RANDOM]), Some(*b"swole-sim-random"));
 				assert_eq!(
 					mem.string(aux[&libc::AT_PLATFORM], PAGE, libc::EINVAL)
@@ -321,7 +322,7 @@ fn native_glibc_image_starts_at_its_interpreter() {
 		assert_eq!(aux[&libc::AT_BASE], loaded.interpreter.start);
 		assert!(!loaded.interpreter.contains(&aux[&libc::AT_ENTRY]));
 		assert!(mem.access(aux[&libc::AT_ENTRY], 4, libc::PROT_EXEC).is_ok());
-		assert_eq!(aux[&libc::AT_HWCAP2], 0);
+		assert_eq!(aux[&libc::AT_HWCAP2], AUX.hwcap2);
 		assert!(mem.access(loaded.tpidr_el0, 16, RW).is_ok());
 	});
 }

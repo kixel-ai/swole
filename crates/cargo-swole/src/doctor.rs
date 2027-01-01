@@ -375,12 +375,12 @@ fn gid() -> u32 {
 	unsafe { libc::getegid() }
 }
 
-/// Whether this host is Linux, the only one `sim` and `inspect` run on.
+/// Whether this host is Linux, whose executables hold file capabilities.
 const LINUX: bool = cfg!(target_os = "linux");
 
 /// The host's CPU features SwoleSim's guest CPUID hides, where SwoleSim runs.
 fn sim_cpu_features() -> Check {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	{
 		let cpu = match crate::sim_cpu() {
 			Ok(cpu) => cpu,
@@ -388,20 +388,35 @@ fn sim_cpu_features() -> Check {
 				return Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Indeterminate, err);
 			}
 		};
-		let simulated = match crate::perf::with_affinity(&[cpu], || {
-			let simulated = crate::swolesim::cpu()?;
+		let (simulated, guest) = match crate::perf::with_affinity(&[cpu], || {
+			let guest = crate::swolesim::cpu()?;
 			let host = crate::fingerprint::cpu();
-			Ok(crate::fingerprint::hidden_cpu_features(&host, &simulated))
+			Ok((crate::fingerprint::hidden_cpu_features(&host, &guest), guest))
 		}) {
-			Ok(features) => features,
+			Ok(found) => found,
 			Err(err) => {
 				return Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Indeterminate, err);
 			}
 		};
-		hidden(&simulated)
+		let mut check = hidden(&simulated);
+		check.detail += &simulator(&guest);
+		check
 	}
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+	#[cfg(not(swole_sim))]
 	Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Unsupported, crate::SIM_HOST)
+}
+
+/// What the fingerprint pins of the simulator: its backend and its policy for the guest's CPU, and
+/// on aarch64, whose `cpu` is a few lines and not a CPUID table, the capabilities the guest reads.
+#[cfg(swole_sim)]
+fn simulator(cpu: &str) -> String {
+	let mut text = format!(" ({}, {}", crate::swolesim::BACKEND, crate::swolesim::POLICY);
+	for (key, hex) in cpu.lines().filter_map(|line| line.split_once(": ")) {
+		if let ("hwcap" | "hwcap2", Ok(caps)) = (key, u64::from_str_radix(hex, 16)) {
+			write!(text, ", AT_{} {caps:#x}", key.to_uppercase()).expect("a String takes every write");
+		}
+	}
+	text + ")"
 }
 
 const FEATURES: &str = "sim_cpu_features";
@@ -415,7 +430,7 @@ fn hidden(features: &[&str]) -> Check {
 	let check = Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK);
 	let (random, isa): (Vec<&str>, Vec<&str>) = features
 		.iter()
-		.partition(|feature| matches!(**feature, "rdrand" | "rdseed"));
+		.partition(|feature| matches!(**feature, "rdrand" | "rdseed" | "rng"));
 	let random = random.join(", ");
 	if isa.is_empty() {
 		let mut detail = "SwoleSim's CPU shows every ISA feature this host has".to_owned();

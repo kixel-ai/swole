@@ -1176,10 +1176,7 @@ impl Discovered {
 }
 
 impl Discovered {
-	#[cfg_attr(
-		not(all(target_os = "linux", target_arch = "x86_64")),
-		allow(dead_code, reason = "only SwoleSim relists")
-	)]
+	#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim relists"))]
 	/// Lists each harness target again with `run`, under SwoleSim, whose CPU lacks features the
 	/// host's has, so a benchmark whose args check one lists differently. `sim` counts what SwoleSim
 	/// lists; this returns the benchmarks only the host lists, which it skips.

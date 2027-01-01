@@ -20,8 +20,9 @@ interposition are materially different. They do not justify a second ARM64
 instruction translator. A real Apple Silicon host is required before making a
 shipping decision about the loader.
 
-This is a spike result. Production `swole sim` and `swole inspect` remain
-x86-64 Linux only until the follow-up quests land.
+This is the record of a spike, and its follow-ups have since landed: `swole sim`
+and `swole inspect` run on aarch64 Linux, as the [reference](reference.md)
+describes.
 
 ## Archived prototype
 

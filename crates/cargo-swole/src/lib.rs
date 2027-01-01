@@ -20,7 +20,7 @@
 //!
 //! Pass a Git revision to compare your working tree with a base commit. For example,
 //! `swole sim main` shows count changes and `swole bench main` pairs timing samples.
-//! `sim` and `inspect` require x86_64 Linux.
+//! `sim` and `inspect` require x86_64 or aarch64 Linux with glibc.
 //! `bench` runs on Linux, macOS, and Windows.
 //!
 //! See the [README](https://github.com/kixel-ai/swole/blob/main/README.md) for a complete
@@ -43,10 +43,7 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod profile;
 /// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
@@ -75,17 +72,11 @@ mod cores {
 		Ok(None)
 	}
 }
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod fingerprint;
 mod heap;
 mod hot;
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod inputs;
 mod inspect;
 mod lifecycle;
@@ -101,21 +92,15 @@ mod metrics;
 mod perf;
 mod preload;
 mod protocol;
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod recorded;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing samples"))]
 mod sampling;
 #[cfg(test)]
 mod schema;
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod sites;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 mod swolesim;
 #[cfg(unix)]
 mod test;
@@ -123,13 +108,13 @@ mod usage;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,17 +125,14 @@ use fingerprint::{Fingerprint, Native};
 use lifecycle::Capture as _;
 
 /// Why `sim` cannot run on this host.
-#[cfg_attr(
-	all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
-	expect(dead_code, reason = "named only where SwoleSim cannot run")
-)]
-const SIM_HOST: &str = "swole sim needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this host, \
+#[cfg_attr(swole_sim, expect(dead_code, reason = "named only where SwoleSim cannot run"))]
+const SIM_HOST: &str = "swole sim needs x86_64 or aarch64 Linux with glibc, where SwoleSim runs: swole bench times benchmarks by wall clock on this host, \
                         paired with <base>'s when given one";
 
 /// Runs swole's command line, as either of its binaries.
 #[doc(hidden)]
 pub fn main() -> ExitCode {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::GRANTED)) {
 		let helper = match perf::helper() {
 			Ok(helper) => helper,
@@ -166,7 +148,7 @@ pub fn main() -> ExitCode {
 		eprintln!("swole: cannot exec SwoleSim worker: {err}");
 		return ExitCode::FAILURE;
 	}
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
 		return match swolesim::worker() {
 			Ok(()) => ExitCode::SUCCESS,
@@ -282,7 +264,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		return Ok(());
 	}
 	if let Some(mode) = Mode::parse(command) {
-		#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+		#[cfg(not(swole_sim))]
 		match mode {
 			Mode::Sim => return Err(SIM_HOST.into()),
 			Mode::Bench => {}
@@ -685,10 +667,7 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 	new
 }
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 /// A job's executable and loader aliases, kept until its process (or heap pass) is done.
 /// Native processes get fresh copies on Unix and use the original on Windows.
 ///
@@ -717,10 +696,7 @@ pub(crate) struct Launch {
 	library_path: Option<OsString>,
 }
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only SwoleSim, on x86-64 Linux, counts sim")
-)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 impl Launch {
 	/// Native timing and profiling use a fresh copy per process, so where the file's pages
 	/// land in memory is drawn anew. A heap pass keeps one copy across all its samples.
@@ -1434,10 +1410,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let dir = &dir;
-	#[cfg_attr(
-		not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
-		expect(unused_mut, reason = "only SwoleSim skips a benchmark")
-	)]
+	#[cfg_attr(not(swole_sim), expect(unused_mut, reason = "only SwoleSim skips a benchmark"))]
 	let mut skipped = BTreeSet::new();
 	let mut foreign = Vec::new();
 	let jobs = if options.programs.is_empty() {
@@ -1448,11 +1421,11 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 			build.benchmarks = None;
 		}
 		let mut found = cargo::discover(dir, &build)?;
-		#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+		#[cfg(swole_sim)]
 		{
 			skipped = crate::swolesim::relist(&mut found, &counter.probe.cpu)?;
 		}
-		#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+		#[cfg(not(swole_sim))]
 		let _ = (&mut found, counter);
 		if skipped.is_empty() {
 			foreign = found.foreign().to_vec();
@@ -2022,7 +1995,7 @@ impl Drop for Jobs {
 
 /// What zygotes and fresh workers share while a run has both. One lock covers it all, so a worker
 /// never misses the wake for work or a CPU returned between its check and its wait.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 struct Pool<'a> {
 	/// Jobs for fresh workers, including those a zygote returned.
 	fresh: VecDeque<(usize, &'a Job)>,
@@ -2033,7 +2006,7 @@ struct Pool<'a> {
 	zygotes: usize,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 impl<'a> Pool<'a> {
 	/// The next job for a fresh worker and the CPU to run it on, once both are free, or `None` when
 	/// no job can come or the run failed.
@@ -2058,7 +2031,7 @@ impl<'a> Pool<'a> {
 /// Groups share the slots in proportion to the work they carry, so a large target is not squeezed
 /// onto one CPU because a few single-case leftovers were queued beside it. A group past the slots
 /// gets none, and waits for a running one to hand its own over.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 fn group_widths(groups: &[usize], leftover: usize, parallel: usize, cpus: usize) -> Vec<usize> {
 	let slots = parallel.min(cpus).max(1);
 	let cases = groups.iter().sum::<usize>();
@@ -2101,13 +2074,10 @@ fn run(
 	let mut results: Vec<(usize, Measured)> = Vec::new();
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
-	#[cfg_attr(
-		not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
-		allow(unused_mut, reason = "only zygote runs on x86-64 Linux")
-	)]
+	#[cfg_attr(not(swole_sim), allow(unused_mut, reason = "only SwoleSim has a zygote"))]
 	let mut served = BTreeSet::new();
 	let pending: Vec<(usize, &Job)> = jobs.iter().copied().enumerate().collect();
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	let pending = {
 		let mut pending = pending;
 		// A reservation wrapper clears its environment when it re-enters the helper, so mbx runs stay
@@ -2300,10 +2270,10 @@ fn run(
 								break;
 							}
 						};
-						#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+						#[cfg(swole_sim)]
 						let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu);
 						// `sim`'s setup refuses such a host first.
-						#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+						#[cfg(not(swole_sim))]
 						let result: Measured = {
 							let _ = (&dir, cpu, counter);
 							Err(SIM_HOST.to_owned())
@@ -2532,7 +2502,7 @@ mod tests {
 	use super::*;
 
 	/// Every group and leftover finds a CPU, whatever `--jobs` asks past the cores there are.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	#[test]
 	fn zygote_groups_share_the_cpus_there_are() {
 		// Eight jobs on four performance cores: the first group used to take all four.

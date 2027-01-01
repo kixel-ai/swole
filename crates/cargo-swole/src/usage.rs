@@ -33,11 +33,12 @@ a command's options, with examples.
 
 commands:
   sim [<base>]                     count each benchmark under SwoleSim, the same on any host that
-                                   shares its fingerprint (x86_64 Linux)
+                                   shares its fingerprint (x86_64 or aarch64
+                                   Linux with glibc)
   bench [<base>]                   time each benchmark by wall clock, with basic perf counters on
                                    x86_64 or aarch64 Linux with glibc when available
   inspect <benchmark> [<base>]     show one benchmark's hottest functions, source lines, and
-                                   instructions (x86_64 Linux)
+                                   instructions (x86_64 or aarch64 Linux with glibc)
   list                             build the benchmarks and print their names, running none
   test [<filter>...]               run the workspace's tests
   check                            build and lint the workspace's tests, running none
@@ -56,8 +57,8 @@ usage: swole sim [<base>] [options] [selectors] [-- cargo bench args...]
        swole sim [<base>] [--build <command>] --program <command>... [options]
 
 Counts each benchmark's instructions and estimates its cycles under SwoleSim, the same on any host
-that shares its fingerprint. Needs x86_64 Linux. With <base>, a git commit, counts it too and
-prints each change.
+that shares its fingerprint. Needs x86_64 or aarch64 Linux with glibc. With <base>, a git commit,
+counts it too and prints each change.
 
 examples:
   swole sim
@@ -123,9 +124,9 @@ usage: swole inspect <benchmark> [<base> | --base-dir <folder>] [--json] [select
        swole inspect --native <benchmark> [--json] [selectors] [-- cargo bench args...]
 
 Runs one benchmark under SwoleSim and prints its hottest source lines and functions, each
-function's code size, and annotated disassembly. Needs x86_64 Linux. <benchmark> is a name from
-swole list, or any part of one that names only one. With <base>, a git commit, prints each change
-from it.
+function's code size, and annotated disassembly. Needs x86_64 or aarch64 Linux with glibc, and
+--native x86_64 Linux. <benchmark> is a name from swole list, or any part of one that names only
+one. With <base>, a git commit, prints each change from it.
 
 examples:
   swole inspect checksum

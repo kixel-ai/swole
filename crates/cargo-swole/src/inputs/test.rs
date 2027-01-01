@@ -37,7 +37,7 @@ fn trace_of(entries: impl IntoIterator<Item = Entry>) -> Trace {
 	trace
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 #[test]
 fn preserves_the_series_and_report_across_the_worker_boundary() {
 	let raw = swolesim::adapter::Trace {

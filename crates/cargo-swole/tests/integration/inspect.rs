@@ -1,7 +1,7 @@
 //! `swole inspect` end to end under SwoleSim: comparing hot code and diagnosing inputs.
 
-// SwoleSim, and the fingerprint, are x86_64 Linux's here.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone.
+#![cfg(swole_sim)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -281,7 +281,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 		.unwrap_or_else(|| panic!("{out}"));
 	assert!(line.contains("if *x % 7 == 3"), "{line}");
 	assert!(line.contains(" → "), "{line}");
-	// The function's code grew by the instructions the branch took.
+	// The branch changed the function's code size. Vectorizing decides which way.
 	let row = out
 		.lines()
 		.find(|line| line.starts_with("| loops::sum |"))
@@ -295,7 +295,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 		.map(|n| n.split(' ').next().unwrap().replace(',', "").parse().unwrap())
 		.collect();
 	let [was, now] = bytes[..] else { panic!("{row}") };
-	assert!(now > was, "{row}");
+	assert_ne!(now, was, "{row}");
 	// And the diff names an instruction each side has alone.
 	let diff = out.split("```diff").nth(1).unwrap_or_else(|| panic!("{out}"));
 	assert!(diff.lines().any(|line| line.starts_with("+ ")), "{diff}");
@@ -346,7 +346,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 	assert_eq!(function["status"], "paired");
 	assert_eq!(function["base"]["code_bytes"], was);
 	assert_eq!(function["head"]["code_bytes"], now);
-	assert_eq!(function["delta"]["code_bytes"], now - was);
+	assert_eq!(function["delta"]["code_bytes"], now as i64 - was as i64);
 	let listing = sum(&alone, "disassembly");
 	assert_eq!(listing["kind"], "listing");
 	assert!(listing["entries"].as_array().unwrap().iter().any(|entry| {
@@ -385,7 +385,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 	assert_eq!(report["base"], git(&repo, &["rev-parse", "HEAD"]));
 	let text = &report["benchmarks"]["benches/loops.rs::sum"]["text_bytes"];
 	let (base, head) = (text["base"].as_u64().unwrap(), text["head"].as_u64().unwrap());
-	assert!(head > base, "{text}");
+	assert_ne!(head, base, "{text}");
 
 	// A benchmark that is none fails, and names what it could be.
 	let none = swole(&dir).args(["inspect", "--json", "nothing"]).output().unwrap();

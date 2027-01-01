@@ -1,8 +1,8 @@
 //! swole end to end, under SwoleSim: this test binary is also the program it counts, before
 //! libtest starts, which brackets each benchmark with Callgrind's client requests.
 
-// SwoleSim, and the fingerprint, are x86_64 Linux's here.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone.
+#![cfg(swole_sim)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -676,7 +676,10 @@ fn counts_each_benchmark_a_program_brackets() {
 	assert_eq!(units.len(), 2);
 	let (measure, unit) = units.iter().find(|(name, _)| name.starts_with("instructions")).unwrap();
 	assert_eq!(unit, "instructions");
-	assert!(measure.starts_with("instructions (x86_64-"), "{measure}");
+	assert!(
+		measure.starts_with(&format!("instructions ({}-", std::env::consts::ARCH)),
+		"{measure}"
+	);
 	let (cycles, unit) = units.iter().find(|(name, _)| name.starts_with("estimated")).unwrap();
 	assert_eq!(unit, "cycles");
 	assert_eq!(cycles, &measure.replace("instructions", "estimated cycles"));
@@ -930,7 +933,7 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 			"--bench",
 			"x",
 			"--target",
-			"x86_64-unknown-linux-gnu",
+			common::TARGET,
 		])
 		.output()
 		.unwrap();
@@ -1869,9 +1872,9 @@ fn counted(report: &Path) -> Vec<(String, f64, f64)> {
 		.collect()
 }
 
-/// The harness's `hardware` target spins as many times as its setup's `rdtsc`, `rdtscp`, `rdrand`,
-/// and `rdseed` say, and fails unless its own `SIGILL` handler gets the `ud2` it runs, so its counts
-/// repeat only when SwoleSim pins those instructions and delivers the process's own `SIGILL`,
+/// The harness's `hardware` target spins as many times as its setup's clock and randomness
+/// instructions say, and fails unless its own `SIGILL` handler gets the undefined instruction it
+/// runs, so its counts repeat only when SwoleSim pins those instructions and delivers the process's own `SIGILL`,
 /// whatever the jobs run beside them.
 #[test]
 fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
@@ -1918,8 +1921,16 @@ fn repeats_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
 #[swole::bench]
 fn clock() -> u64 {
 	let (lo, hi): (u32, u32);
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: rdtsc only writes edx:eax.
 	unsafe { std::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+	#[cfg(target_arch = "aarch64")]
+	{
+		let ticks: u64;
+		// SAFETY: the read only writes its register.
+		unsafe { std::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) ticks, options(nomem, nostack)) };
+		(lo, hi) = (ticks as u32, (ticks >> 32) as u32);
+	}
 	// Spins as many times as the clock's low bits say, so a host value moves the count.
 	(0..u64::from(lo) % 1000 + u64::from(hi) % 2).map(std::hint::black_box).sum()
 }
@@ -1927,6 +1938,10 @@ fn clock() -> u64 {
 #[swole::bench]
 fn random() -> u64 {
 	let value: u64;
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: RNDR writes its register and the flags alone; a failed read returns zero.
+	unsafe { std::arch::asm!("mrs {v}, s3_3_c2_c4_0", v = out(reg) value, options(nomem, nostack)) };
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: rdrand writes its register and the flags alone; a failed read returns zero.
 	unsafe { std::arch::asm!("rdrand {v}", v = out(reg) value, options(nomem, nostack)) };
 	(0..value % 1000).map(std::hint::black_box).sum()
@@ -2971,10 +2986,13 @@ fn refuses_only_a_runner_for_the_target_it_builds() {
 		);
 		assert!(!err.contains("building benchmarks"), "{args:?}: {err}");
 	};
-	const HOST: &str = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
-	refused(&["list"], Some(HOST), HOST);
-	refused(&["sim", "--", "--target", "host-tuple"], Some(HOST), HOST);
-	for name in ["x86_64-unknown-linux-gnu", "'cfg(target_os = \"linux\")'"] {
+	let host = format!(
+		"CARGO_TARGET_{}_RUNNER",
+		common::TARGET.replace('-', "_").to_uppercase()
+	);
+	refused(&["list"], Some(&host), &host);
+	refused(&["sim", "--", "--target", "host-tuple"], Some(&host), &host);
+	for name in [common::TARGET, "'cfg(target_os = \"linux\")'"] {
 		std::fs::write(&config, format!("[target.{name}]\nrunner = \"/nonexistent/runner\"\n")).unwrap();
 		refused(
 			&["list"],
@@ -2983,11 +3001,11 @@ fn refuses_only_a_runner_for_the_target_it_builds() {
 		);
 	}
 	std::fs::remove_file(&config).unwrap();
-	let set = "target.x86_64-unknown-linux-gnu.runner='/nonexistent/runner'";
+	let set = &format!("target.{}.runner='/nonexistent/runner'", common::TARGET);
 	refused(
 		&["list", "--", "--config", set],
 		None,
-		&format!("--config {set} sets target.x86_64-unknown-linux-gnu.runner"),
+		&format!("--config {set} sets target.{}.runner", common::TARGET),
 	);
 }
 
@@ -2996,11 +3014,21 @@ fn refuses_only_a_runner_for_the_target_it_builds() {
 /// names it, unless `--allow-missing`.
 #[test]
 fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
-	// SwoleSim hides `rdrand` on every host, which every x86-64 CPU of the last decade has.
-	assert!(
+	// SwoleSim hides these on every host, which every server CPU of the last decade has, or on
+	// ARM64 of the last several years.
+	#[cfg(target_arch = "x86_64")]
+	let (has, hidden, feature) = (
 		std::arch::is_x86_feature_detected!("rdrand"),
-		"this test gates a benchmark on rdrand, which this host lacks"
+		"!std::is_x86_feature_detected!(\"rdrand\")",
+		"rdrand",
 	);
+	#[cfg(target_arch = "aarch64")]
+	let (has, hidden, feature) = (
+		std::arch::is_aarch64_feature_detected!("lse"),
+		"!std::arch::is_aarch64_feature_detected!(\"lse\")",
+		"atomics",
+	);
+	assert!(has, "this test gates a benchmark on {feature}, which this host lacks");
 	let repo = scratch("sim-hides");
 	let cache = scratch("sim-hides-cache");
 	git(&repo, &["init", "--quiet"]);
@@ -3031,7 +3059,6 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let manifest = repo.join("a/Cargo.toml");
 	let toml = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(&manifest, toml + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
-	let hidden = "!std::is_x86_feature_detected!(\"rdrand\")";
 	std::fs::write(
 		repo.join("a/benches/y.rs"),
 		format!(
@@ -3084,7 +3111,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 		report["hidden_cpu_features"]
 			.as_array()
 			.unwrap()
-			.contains(&"rdrand".into()),
+			.contains(&feature.into()),
 		"{report}"
 	);
 	// The run's capabilities name the features SwoleSim hides, as swole doctor does: degraded by an
@@ -3093,7 +3120,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 		.as_array()
 		.unwrap()
 		.iter()
-		.any(|feature| feature != "rdrand" && feature != "rdseed");
+		.any(|feature| !["rdrand", "rdseed", "rng"].contains(&feature.as_str().unwrap()));
 	let capabilities = &report["capabilities"];
 	assert_eq!(capabilities["schema_version"], 4, "{capabilities}");
 	assert_eq!(capabilities["checks"][0]["name"], "sim_cpu_features", "{capabilities}");
@@ -3105,7 +3132,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(capabilities["checks"][0]["state"], state, "{capabilities}");
 	assert_eq!(capabilities["degraded"], degraded, "{capabilities}");
 	assert!(
-		capabilities["checks"][0]["detail"].as_str().unwrap().contains("rdrand"),
+		capabilities["checks"][0]["detail"].as_str().unwrap().contains(feature),
 		"{capabilities}"
 	);
 	// SwoleSim counts allocations in the same pass, so it counts the fallback only it lists.
@@ -3235,7 +3262,8 @@ fn probe() -> bool {
 			let mut file = std::fs::OpenOptions::new()
 				.read(true)
 				.write(true)
-				.custom_flags(0o20200000)
+				// __O_TMPFILE | O_DIRECTORY, whose value is each architecture's own.
+				.custom_flags(0o20000000 | if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 })
 				.open(path.parent().unwrap())
 				.unwrap();
 			file.write_all(b"scratch").unwrap();
@@ -4782,7 +4810,7 @@ fn folded_zero(_: &u64) -> usize { 0 }
 fn opaque_sum() -> u64 { (0..swole::black_box(1000u64)).sum() }
 
 #[swole::bench(setup = input)]
-fn encode(n: u64) -> [u8; 8] { n.to_le_bytes() }
+fn encode(n: u64) -> [u8; 8] { n.to_be_bytes() }
 
 #[swole::bench(setup = input)]
 fn clear(out: &mut u64) { *out = 0; }
@@ -4837,8 +4865,12 @@ fn main() {
 fn swolesim_repeats_and_measures_heap_in_one_pass() {
 	let repo = scratch("swolesim");
 	reader(&repo);
-	// mov eax, 43; ret, which a benchmark reads over its own translated code.
-	std::fs::write(repo.join("a/code.bin"), [0xb8, 43, 0, 0, 0, 0xc3]).unwrap();
+	// A function returning 43, which a benchmark reads over its own translated code.
+	#[cfg(target_arch = "x86_64")]
+	let code: &[u8] = &[0xb8, 43, 0, 0, 0, 0xc3]; // mov eax, 43; ret
+	#[cfg(target_arch = "aarch64")]
+	let code: &[u8] = &[0x60, 5, 0x80, 0x52, 0xc0, 3, 0x5f, 0xd6]; // mov w0, #43; ret
+	std::fs::write(repo.join("a/code.bin"), code).unwrap();
 	std::fs::write(
 		repo.join("a/benches/e.rs"),
 		r#"use std::hint::black_box;
@@ -4851,6 +4883,10 @@ fn empty() {}
 #[swole::bench]
 #[unsafe(naked)]
 extern "C" fn framed() {
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: the empty frame restores x29, x30 and sp.
+	std::arch::naked_asm!("bti c", "stp x29, x30, [sp, #-16]!", "mov x29, sp", "ldp x29, x30, [sp], #16", "ret");
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: the empty frame restores rbp and the return slot.
 	std::arch::naked_asm!("endbr64", "push rbp", "mov rbp, rsp", "pop rbp", "ret");
 }
@@ -4864,6 +4900,15 @@ fn discarded(n: u64) {
 #[swole::bench(args = [4])]
 #[unsafe(naked)]
 extern "C" fn recursive(_: u64) -> u64 {
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: AAPCS64 passes the depth in x0. Each call saves it beside its return address.
+	std::arch::naked_asm!(
+		"cbz x0, 2f", "stp x0, x30, [sp, #-16]!", "sub x0, x0, #1", "bl {this}",
+		"ldp x1, x30, [sp], #16", "add x0, x0, x1", "ret",
+		"2:", "mov x0, xzr", "ret",
+		this = sym recursive,
+	);
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: SysV passes the depth in rdi. Each call saves it, keeping the stack aligned.
 	std::arch::naked_asm!(
 		"test rdi, rdi", "jz 2f", "push rdi", "dec rdi", "call {this}",
@@ -4876,6 +4921,10 @@ extern "C" fn recursive(_: u64) -> u64 {
 #[swole::bench(args = [42])]
 #[unsafe(naked)]
 extern "C" fn leaf(_: u32) -> u32 {
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: AAPCS64 passes the input in w0 and returns it there.
+	std::arch::naked_asm!("mov w0, w0", "ret");
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: SysV passes the input in edi and returns it in eax.
 	std::arch::naked_asm!("mov eax, edi", "ret");
 }
@@ -4883,6 +4932,10 @@ extern "C" fn leaf(_: u32) -> u32 {
 #[swole::bench(args = [42])]
 #[unsafe(naked)]
 extern "C" fn tail(_: u32) -> u32 {
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: leaf has the same ABI and returns to our caller.
+	std::arch::naked_asm!("b {leaf}", leaf = sym leaf);
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: leaf has the same ABI and returns to our caller.
 	std::arch::naked_asm!("jmp {leaf}", leaf = sym leaf);
 }
@@ -4930,6 +4983,12 @@ fn read_array() -> u8 {
 #[inline(never)]
 fn priority() -> i64 {
 	let result;
+	#[cfg(target_arch = "aarch64")]
+	// SAFETY: Linux ARM64 getpriority(PRIO_PROCESS, 0) takes no pointers.
+	unsafe {
+		std::arch::asm!("svc #0", in("x8") 141_i64, inlateout("x0") 0_i64 => result, in("x1") 0, options(nostack));
+	}
+	#[cfg(target_arch = "x86_64")]
 	// SAFETY: Linux x86-64 getpriority(PRIO_PROCESS, 0) takes no pointers.
 	unsafe {
 		std::arch::asm!("syscall", inlateout("rax") 140_i64 => result,
@@ -4943,6 +5002,7 @@ fn unsupported() -> i64 {
 	priority()
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn masked_load(data: &[u8; 64]) {
 	// SAFETY: the whole load is in bounds. This fixture exercises the AVX-512
@@ -4953,11 +5013,13 @@ fn masked_load(data: &[u8; 64]) {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 #[swole::bench]
 fn avx512() {
 	masked_load(&[0; 64]);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn evex_non_elementwise(data: &[u8; 16]) {
 	// SAFETY: the source and destination registers are scratch, and the memory operand is in bounds.
@@ -4972,6 +5034,7 @@ fn evex_non_elementwise(data: &[u8; 16]) {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 #[swole::bench]
 fn evex_refusal() {
 	evex_non_elementwise(&[0; 16]);
@@ -5049,6 +5112,14 @@ fn signals() {
 		GUARD.store(guard as usize, Relaxed);
 		// A raw tkill's SIGUSR1 runs its handler before the next instruction, which finds the
 		// registers the handler's frame and its call overwrite as they were.
+		#[cfg(target_arch = "aarch64")]
+		std::arch::asm!(
+			"mov x9, #0x5157", "fmov d1, x9", "svc #0", "mov {kept}, x9", "fmov {vector}, d1",
+			kept = out(reg) sent[0], vector = out(reg) sent[1],
+			in("x8") 130u64, inlateout("x0") u64::from(gettid() as u32) => _, in("x1") 10u64,
+			out("x9") _, out("v1") _,
+		);
+		#[cfg(target_arch = "x86_64")]
 		std::arch::asm!(
 			"mov rdx, 0x5157", "movq xmm1, rdx", "syscall", "mov {kept}, rdx", "movq {vector}, xmm1",
 			kept = out(reg) sent[0], vector = out(reg) sent[1],
@@ -5056,15 +5127,31 @@ fn signals() {
 			out("rdx") _, out("rcx") _, out("r11") _, out("xmm1") _,
 		);
 		// The store faults on the guard page, and runs again once the handler opens it.
+		#[cfg(target_arch = "aarch64")]
+		std::arch::asm!(
+			"mov x9, #0x1234", "fmov d2, x9", "strb {seven:w}, [{guard}]", "mov {kept}, x9", "fmov {vector}, d2",
+			guard = in(reg) guard, seven = in(reg) 7u64,
+			kept = lateout(reg) stored[0], vector = lateout(reg) stored[1],
+			out("x9") _, out("v2") _,
+		);
+		#[cfg(target_arch = "x86_64")]
 		std::arch::asm!(
 			"mov rdi, 0x1234", "movq xmm2, rdi", "mov byte ptr [rsi], 7", "mov {kept}, rdi", "movq {vector}, xmm2",
 			in("rsi") guard, kept = out(reg) stored[0], vector = out(reg) stored[1],
 			out("rdi") _, out("xmm2") _,
 		);
 		assert_eq!(guard.read_volatile(), 7);
+		assert_eq!(mprotect(guard, 4096, 0), 0);
+		// A faulting pair writes back its base only once, when it runs again.
+		#[cfg(target_arch = "aarch64")]
+		{
+			let mut end = guard;
+			std::arch::asm!("stp {a}, {b}, [{at}], #16", a = in(reg) sent[0], b = in(reg) sent[1], at = inout(reg) end);
+			assert_eq!(end, guard.add(16));
+		}
 		// A faulting REP hasn't emitted its operand trace yet. Roll back only the words
 		// already written, then count the copy once the handler opens the page.
-		assert_eq!(mprotect(guard, 4096, 0), 0);
+		#[cfg(target_arch = "x86_64")]
 		std::arch::asm!(
 			"rep movsb",
 			inout("rdi") guard => _, inout("rsi") sent.as_ptr() => _, inout("rcx") 8usize => _,
@@ -5168,11 +5255,17 @@ unsafe extern "C" {
 	fn fstat(fd: i32, output: *mut u8) -> i32;
 }
 
+/// The kernel's `struct stat` length, where its mode is, and its `struct statfs` length.
+#[cfg(target_arch = "x86_64")]
+const STAT: (usize, usize, usize) = (144, 24, 120);
+#[cfg(target_arch = "aarch64")]
+const STAT: (usize, usize, usize) = (128, 16, 120);
+
 fn stdio_stat_setup() -> u64 {
-	let mut output = [0u8; 144];
-	// SAFETY: SwoleSim's x86-64 guest stat layout is 144 bytes and fd 1 is inherited.
+	let mut output = [0u8; STAT.0];
+	// SAFETY: the output holds the guest's stat, and fd 1 is inherited.
 	unsafe { assert_eq!(fstat(1, output.as_mut_ptr()), 0) };
-	u64::from_ne_bytes(output[24..32].try_into().unwrap())
+	u64::from_ne_bytes(output[STAT.1..STAT.1 + 8].try_into().unwrap())
 }
 
 #[swole::bench(setup = stdio_stat_setup)]
@@ -5195,16 +5288,16 @@ fn stdio_dup_setup() -> Vec<u8> {
 	}
 	// SAFETY: fd 1 is inherited and stays open.
 	let copy = unsafe { BorrowedFd::borrow_raw(1) }.try_clone_to_owned().unwrap();
-	let mut output = vec![0u8; 144 + 120];
-	// SAFETY: x86-64's stat takes 144 bytes and its statfs 120.
+	let mut output = vec![0u8; STAT.0 + STAT.2];
+	// SAFETY: the output holds a stat and then a statfs.
 	unsafe {
 		assert_eq!(fstat(copy.as_raw_fd(), output.as_mut_ptr()), 0);
-		assert_eq!(fstatfs(copy.as_raw_fd(), output[144..].as_mut_ptr()), 0);
+		assert_eq!(fstatfs(copy.as_raw_fd(), output[STAT.0..].as_mut_ptr()), 0);
 	}
 	// The mode, links, size, and block size of an empty pipe, whoever captures the stream.
-	assert_eq!(output[24..28], 0o010600u32.to_ne_bytes());
+	assert_eq!(output[STAT.1..STAT.1 + 4], 0o010600u32.to_ne_bytes());
 	assert_eq!(output[48..64], [0u64.to_ne_bytes(), 4096u64.to_ne_bytes()].concat());
-	assert_eq!(output[144..152], 0x5049_5045u64.to_ne_bytes());
+	assert_eq!(output[STAT.0..STAT.0 + 8], 0x5049_5045u64.to_ne_bytes());
 	output
 }
 
@@ -5298,18 +5391,35 @@ fn writable_code(code: &[u8]) -> *mut u8 {
 	}
 }
 
+/// A function returning `value`, whose code is the same bytes but for it.
+fn returning(value: u8) -> Vec<u8> {
+	#[cfg(target_arch = "x86_64")]
+	return vec![0xb8, value, 0, 0, 0, 0xc3]; // mov eax, imm32; ret
+	#[cfg(target_arch = "aarch64")] // movz w0, #imm16; ret
+	return [0x5280_0000 | u32::from(value) << 5, 0xd65f_03c0].map(u32::to_le_bytes).concat();
+}
+
 // Writable code patched as it runs, by itself and from outside: each call runs the latest bytes.
 #[swole::bench]
 fn patched_code() -> i32 {
-	// mov byte ptr [rip + 1], 43; mov eax, 42; ret: the first instruction rewrites the second's
-	// immediate before it runs.
-	let page = writable_code(&[0xc6, 0x05, 1, 0, 0, 0, 43, 0xb8, 42, 0, 0, 0, 0xc3]);
+	// The store rewrites the next instruction's immediate before it runs. `patch` is the store's
+	// own immediate, and its byte to return 44.
+	// mov byte ptr [rip + 1], 43; mov eax, 42; ret
+	#[cfg(target_arch = "x86_64")]
+	let (code, patch) = ([[0xc6, 0x05, 1, 0, 0, 0, 43].as_slice(), &returning(42)].concat(), (6, 44));
+	// movz w2, #0x60; adr x1, .+8; strb w2, [x1]; movz w0, #42; ret, whose immediate starts at bit 5.
+	#[cfg(target_arch = "aarch64")]
+	let (code, patch) = (
+		[[0x5280_0c02u32, 0x1000_0041, 0x3900_0022].map(u32::to_le_bytes).concat(), returning(42)].concat(),
+		(1, 0x10),
+	);
+	let page = writable_code(&code);
 	// SAFETY: the page holds a function returning its patched immediate.
 	unsafe {
 		let f: extern "C" fn() -> i32 = std::mem::transmute(page);
 		assert_eq!(f(), 43);
 		// What the first instruction stores, rewritten once both were translated.
-		*page.add(6) = 44;
+		*page.add(patch.0) = patch.1;
 		assert_eq!(f(), 44);
 		let sum = f() + black_box(f());
 		assert_eq!(munmap(page, 4096), 0);
@@ -5319,12 +5429,12 @@ fn patched_code() -> i32 {
 
 // The kernel's read over translated writable code, which the next call runs.
 fn read_code_setup() -> usize {
-	let page = writable_code(&[0xb8, 42, 0, 0, 0, 0xc3]);
-	// SAFETY: the page holds `mov eax, imm32; ret`, before and after the read.
+	let page = writable_code(&returning(42));
+	// SAFETY: the page holds `returning`'s function, before and after the read.
 	unsafe {
 		let f: extern "C" fn() -> i32 = std::mem::transmute(page);
 		assert_eq!(f(), 42);
-		let code = std::slice::from_raw_parts_mut(page, 6);
+		let code = std::slice::from_raw_parts_mut(page, returning(42).len());
 		std::fs::File::open("code.bin").unwrap().read_exact(code).unwrap();
 		assert_eq!(f(), 43);
 	}
@@ -5333,7 +5443,7 @@ fn read_code_setup() -> usize {
 
 #[swole::bench(setup = read_code_setup)]
 fn read_code(page: &mut usize) -> i32 {
-	// SAFETY: the setup's page holds `mov eax, 43; ret`.
+	// SAFETY: the setup's page holds a function returning 43.
 	let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(*page) };
 	f()
 }
@@ -5341,14 +5451,15 @@ fn read_code(page: &mut usize) -> i32 {
 // Write-then-protect JIT code: each rewrite must run, never a stale translation of the last.
 #[swole::bench]
 fn jit_code() -> i32 {
-	// SAFETY: the page holds `mov eax, imm32; ret` whenever it is executable.
+	// SAFETY: the page holds `returning`'s function whenever it is executable.
 	unsafe {
 		let page = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
 		assert_ne!(page as isize, -1);
 		let mut sum = 0;
 		for value in [42u8, 43] {
 			assert_eq!(mprotect(page, 4096, 3), 0);
-			page.copy_from_nonoverlapping([0xb8, value, 0, 0, 0, 0xc3].as_ptr(), 6);
+			let code = returning(value);
+			page.copy_from_nonoverlapping(code.as_ptr(), code.len());
 			assert_eq!(mprotect(page, 4096, 5), 0);
 			let f: extern "C" fn() -> i32 = std::mem::transmute(page);
 			assert_eq!(f(), i32::from(value));
@@ -5359,7 +5470,7 @@ fn jit_code() -> i32 {
 	}
 }
 
-// What glibc reads from the guest's CPUID: the simulated caches, on every host.
+// What glibc reads from the guest's CPU: the simulated caches, on every host.
 #[swole::bench]
 fn cache_geometry() -> [i64; 10] {
 	unsafe extern "C" {
@@ -5367,26 +5478,35 @@ fn cache_geometry() -> [i64; 10] {
 	}
 	// SAFETY: _SC_LEVEL1_ICACHE_SIZE through _SC_LEVEL3_CACHE_SIZE.
 	let got = std::array::from_fn(|i| unsafe { sysconf(185 + i as i32) });
-	// glibc leaves the L1 instruction cache's ways unread on Intel, and reads no L3 as 0 or -1.
-	let [i_size, _, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line, l3_size] = got;
-	assert_eq!(
-		[i_size, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line],
-		[32768, 64, 32768, 8, 64, 8 << 20, 16, 64],
-		"{got:?}"
-	);
-	assert!(l3_size <= 0, "{got:?}");
+	// ARM64's CTR_EL0 holds the L1 line sizes alone.
+	#[cfg(target_arch = "aarch64")]
+	assert_eq!(got, [0, 0, 64, 0, 0, 64, 0, 0, 0, 0]);
+	#[cfg(target_arch = "x86_64")]
+	{
+		// glibc leaves the L1 instruction cache's ways unread on Intel, and reads no L3 as 0 or -1.
+		let [i_size, _, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line, l3_size] = got;
+		assert_eq!(
+			[i_size, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line],
+			[32768, 64, 32768, 8, 64, 8 << 20, 16, 64],
+			"{got:?}"
+		);
+		assert!(l3_size <= 0, "{got:?}");
+	}
 	got
 }
 
 // The same instructions around one REP string instruction each, so their counts differ by its
 // iterations alone. DST starts as SRC, which a copy keeps: a 1 at index 100 for `repne scasb`.
+#[cfg(target_arch = "x86_64")]
 static SRC: [u8; 4096] = {
 	let mut a = [0; 4096];
 	a[100] = 1;
 	a
 };
+#[cfg(target_arch = "x86_64")]
 static mut DST: [u8; 4096] = SRC;
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! rep {
 	($name:ident, $dir:literal, $op:literal, $count:literal, $off:literal) => {
 		#[swole::bench]
@@ -5415,14 +5535,21 @@ macro_rules! rep {
 		}
 	};
 }
+#[cfg(target_arch = "x86_64")]
 rep!(rep_forward, "cld", "rep movsb", 4096, 0);
+#[cfg(target_arch = "x86_64")]
 rep!(rep_backward, "std", "rep movsb", 4096, 4095);
+#[cfg(target_arch = "x86_64")]
 rep!(rep_empty, "cld", "rep movsb", 0, 0);
+#[cfg(target_arch = "x86_64")]
 rep!(rep_scan, "cld", "repne scasb", 4096, 0);
 
+#[cfg(target_arch = "x86_64")]
 static TABLE: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+#[cfg(target_arch = "x86_64")]
 static INDICES: [u32; 8] = [0, 2, 4, 6, 8, 10, 12, 14];
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! gather {
 	($name:ident, $mask:ident, $expected:ident) => {
 		#[swole::bench]
@@ -5453,11 +5580,17 @@ macro_rules! gather {
 		}
 	};
 }
+#[cfg(target_arch = "x86_64")]
 const ON: u32 = 1 << 31;
+#[cfg(target_arch = "x86_64")]
 static THREE: [u32; 8] = [ON, 0, ON, 0, 0, 0, 0, ON];
+#[cfg(target_arch = "x86_64")]
 static NONE: [u32; 8] = [0; 8];
+#[cfg(target_arch = "x86_64")]
 static GATHERED: [u32; 8] = [0, 0, 4, 0, 0, 0, 0, 14];
+#[cfg(target_arch = "x86_64")]
 gather!(gather_three, THREE, GATHERED);
+#[cfg(target_arch = "x86_64")]
 gather!(gather_none, NONE, NONE);
 
 #[swole::bench]
@@ -5470,9 +5603,12 @@ fn low_mappings() -> u8 {
 	// SAFETY: both pages are private anonymous mappings; use them only after checking mmap.
 	unsafe {
 		let fixed = mmap(old_scratch, 4096, 3, 0x32, -1, 0);
-		let low = mmap(std::ptr::null_mut(), 4096, 3, 0x62, -1, 0);
+		// x86-64's MAP_32BIT, which no other architecture has, promises a low address.
+		let flags = if cfg!(target_arch = "x86_64") { 0x62 } else { 0x22 };
+		let low = mmap(std::ptr::null_mut(), 4096, 3, flags, -1, 0);
 		assert_eq!(fixed, old_scratch);
-		assert!(low.addr() < 1 << 31 && low != fixed);
+		assert!(low.addr() != usize::MAX && low != fixed);
+		assert!(cfg!(not(target_arch = "x86_64")) || low.addr() < 1 << 31);
 		fixed.write_volatile(7);
 		low.write_volatile(11);
 		let result = fixed.read_volatile() + low.read_volatile();
@@ -5487,6 +5623,14 @@ fn short_loop_branches() {
 	let mut result: u32;
 	// SAFETY: the loop only changes its declared outputs and flags.
 	unsafe {
+		#[cfg(target_arch = "aarch64")]
+		std::arch::asm!(
+			"mov {n:w}, wzr", "mov {left:w}, #3", "2:", "add {n:w}, {n:w}, #1", "sub {left:w}, {left:w}, #1",
+			"cbnz {left:w}, 2b", "mov {left:w}, #4", "3:", "add {n:w}, {n:w}, #1", "subs {left:w}, {left:w}, #1",
+			"b.ne 3b",
+			n = out(reg) result, left = out(reg) _, options(nomem, nostack),
+		);
+		#[cfg(target_arch = "x86_64")]
 		std::arch::asm!(
 			"xor eax, eax", "mov ecx, 3", "2:", "lea eax, [eax + 1]", "loope 2b",
 			"mov ecx, 4", "test ecx, ecx", "3:", "lea eax, [eax + 1]", "loopne 3b",
@@ -5507,7 +5651,7 @@ fn absolute_sleep() {
 	let deadline = now + Duration::from_secs(2);
 	let sleep = |deadline: Duration| {
 		let ts = [deadline.as_secs() as i64, deadline.subsec_nanos() as i64];
-		// SAFETY: ts is an initialized Linux x86-64 timespec. Absolute sleep ignores remain.
+		// SAFETY: ts is an initialized 64-bit Linux timespec. Absolute sleep ignores remain.
 		let result = unsafe { clock_nanosleep(0, 1, &ts, std::ptr::null_mut()) };
 		assert_eq!(result, 0);
 	};
@@ -5541,7 +5685,7 @@ fn main() { swole::main(); }
 			Command::new(exe)
 		} else {
 			let mut command = Command::new("setarch");
-			command.args(["x86_64", "--addr-no-randomize", exe]);
+			command.args([std::env::consts::ARCH, "--addr-no-randomize", exe]);
 			command
 		};
 		if static_reloc || tag == "static-zygote" {
@@ -5571,7 +5715,7 @@ fn main() { swole::main(); }
 			.current_dir(&*repo);
 		if static_reloc || tag == "static-zygote" {
 			// Scope the relocation model to the guest, leaving host proc macros position independent.
-			command.args(["--target", "x86_64-unknown-linux-gnu"]);
+			command.args(["--target", common::TARGET]);
 		}
 		let output = command.output().unwrap();
 		let benchmarks = if output.status.success() {
@@ -5593,7 +5737,7 @@ fn main() { swole::main(); }
 
 	// Batch independent passing benchmarks into one `swole sim` run, then repeat the
 	// exactness checks in one second run, instead of spawning Cargo and probe once per benchmark.
-	let mut passing = vec![
+	let passing = vec![
 		"leaf[42]",
 		"recursive[4]",
 		"tail[42]",
@@ -5616,17 +5760,25 @@ fn main() { swole::main(); }
 		"pinned[2]",
 		"spawn",
 		"handed",
-		"rep_forward",
-		"rep_backward",
-		"rep_empty",
-		"rep_scan",
-		"gather_three",
-		"gather_none",
 	];
-	if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
-		passing.push("avx512");
-	}
+	#[cfg(target_arch = "x86_64")]
+	let passing = {
+		let mut passing = passing;
+		passing.extend([
+			"rep_forward",
+			"rep_backward",
+			"rep_empty",
+			"rep_scan",
+			"gather_three",
+			"gather_none",
+		]);
+		if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+			passing.push("avx512");
+		}
+		passing
+	};
 	let first = ok(&passing, true, "abc", false, "first");
+	#[cfg(target_arch = "x86_64")]
 	if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
 		let (err, benchmarks) = run_many(&["evex_refusal"], true, "abc", false, "evex-refusal");
 		assert!(benchmarks.is_none(), "unexpectedly accepted EVEX refusal: {err}");
@@ -5688,8 +5840,14 @@ fn main() { swole::main(); }
 	);
 
 	// The entry call, its indirect branch, and the harness on both sides contribute nothing.
-	// The recursive body's base case executes four instructions, each outer frame eight.
-	for (name, instructions) in [("leaf[42]", 2), ("recursive[4]", 4 + 4 * 8), ("tail[42]", 3)] {
+	// The recursive body's base case executes four instructions and each outer frame eight, or on
+	// ARM64 three and seven.
+	let recursive = if cfg!(target_arch = "aarch64") {
+		3 + 4 * 7
+	} else {
+		4 + 4 * 8
+	};
+	for (name, instructions) in [("leaf[42]", 2), ("recursive[4]", recursive), ("tail[42]", 3)] {
 		let entry = row(&first, name);
 		assert_eq!(entry["head"], row(&repeat, name)["head"]);
 		assert_eq!(entry["functions"], row(&repeat, name)["functions"]);
@@ -5708,9 +5866,11 @@ fn main() { swole::main(); }
 		}
 	}
 	let leaf = &row(&first, "leaf[42]")["head"];
-	assert_eq!(leaf["data reads"]["value"], 1); // ret
+	// x86-64's ret reads its address from the stack.
+	let reads = u64::from(cfg!(target_arch = "x86_64"));
+	assert_eq!(leaf["data reads"]["value"], reads);
 	assert_eq!(leaf["data writes"]["value"], 0);
-	assert_eq!(leaf["D1 read misses"]["value"], 1);
+	assert_eq!(leaf["D1 read misses"]["value"], reads);
 	assert_eq!(leaf["D1 write misses"]["value"], 0);
 
 	let first_dropped = row(&first, "dropped");
@@ -5718,7 +5878,7 @@ fn main() { swole::main(); }
 	assert_eq!(first_dropped["head"], repeat_dropped["head"]);
 	assert_eq!(first_dropped["functions"], repeat_dropped["functions"]);
 	if Command::new("setarch")
-		.args(["x86_64", "--addr-no-randomize", "true"])
+		.args([std::env::consts::ARCH, "--addr-no-randomize", "true"])
 		.status()
 		.unwrap()
 		.success()
@@ -5764,7 +5924,13 @@ fn main() { swole::main(); }
 	let wrote = row(&first, "setup_writes");
 	assert_eq!(wrote["head"], row(&repeat, "setup_writes")["head"]);
 	let files = wrote["files"].to_string();
-	for call in ["mkdir", "rename", "rename-to", "rmdir", "unlink", "bind", "connect"] {
+	// ARM64 has the directory-relative calls alone.
+	let (mkdir, rmdir, unlink, readlink) = if cfg!(target_arch = "aarch64") {
+		("mkdirat", "unlinkat", "unlinkat", "readlinkat")
+	} else {
+		("mkdir", "rmdir", "unlink", "readlink")
+	};
+	for call in [mkdir, "rename", "rename-to", rmdir, unlink, "bind", "connect"] {
 		assert!(files.contains(&format!("{call} 0 ")), "{call}: {files}");
 	}
 	// Another thread's work counts, and labels the count threaded.
@@ -5781,22 +5947,34 @@ fn main() { swole::main(); }
 	let patched_again = row(&repeat, "patched_code");
 	assert_eq!(patched["head"], patched_again["head"]);
 	assert_eq!(patched["functions"], patched_again["functions"]);
-	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
-	// counts its instruction alone), backward as forward, and an early exit stops the count.
-	let counts = |name: &str| {
-		let head = &row(&first, name)["head"];
-		["instructions", "data reads", "data writes"].map(|measure| head[measure]["value"].as_f64().unwrap() as i64)
-	};
-	let [forward, backward, empty, scan] = ["rep_forward", "rep_backward", "rep_empty", "rep_scan"].map(counts);
-	let less = |a: [i64; 3], b: [i64; 3]| std::array::from_fn::<i64, 3, _>(|i| a[i] - b[i]);
-	assert_eq!(less(forward, empty), [4095, 4096, 4096]);
-	assert_eq!(backward, forward);
-	assert_eq!(less(scan, empty), [100, 101, 0]);
-	if std::is_x86_feature_detected!("avx2") {
-		// A gather reads each active lane. Checking the lanes it gathered can branch apart.
-		assert_eq!(less(counts("gather_three"), counts("gather_none"))[1..], [3, 0]);
+	#[cfg(target_arch = "x86_64")]
+	{
+		// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
+		// counts its instruction alone), backward as forward, and an early exit stops the count.
+		let counts = |name: &str| {
+			let head = &row(&first, name)["head"];
+			["instructions", "data reads", "data writes"].map(|measure| head[measure]["value"].as_f64().unwrap() as i64)
+		};
+		let [forward, backward, empty, scan] = ["rep_forward", "rep_backward", "rep_empty", "rep_scan"].map(counts);
+		let less = |a: [i64; 3], b: [i64; 3]| std::array::from_fn::<i64, 3, _>(|i| a[i] - b[i]);
+		assert_eq!(less(forward, empty), [4095, 4096, 4096]);
+		assert_eq!(backward, forward);
+		assert_eq!(less(scan, empty), [100, 101, 0]);
+		if std::is_x86_feature_detected!("avx2") {
+			// A gather reads each active lane. Checking the lanes it gathered can branch apart.
+			assert_eq!(less(counts("gather_three"), counts("gather_none"))[1..], [3, 0]);
+		}
 	}
 
+	// Each refusal names the syscall the guest made, by its architecture's own number.
+	let statx = format!("{} (statx)", libc::SYS_statx);
+	let getpriority = format!(
+		"unsupported syscall {} (getpriority) in e::priority",
+		libc::SYS_getpriority
+	);
+	let read = format!("fixture.bin [syscall {} (read)]", libc::SYS_read);
+	let sched_setaffinity = format!("{} (sched_setaffinity)", libc::SYS_sched_setaffinity);
+	let sendto = format!("{} (sendto)", libc::SYS_sendto);
 	let failures: &[(&str, &[&str])] = &[
 		(
 			"framed",
@@ -5826,20 +6004,16 @@ fn main() { swole::main(); }
 		),
 		(
 			"file",
-			&["its measured call called", "332 (statx)", "(called from ", "e::file"],
+			&["its measured call called", &statx, "(called from ", "e::file"],
 		),
-		("unsupported", &["unsupported syscall 140 (getpriority) in e::priority"]),
+		("unsupported", &[&getpriority]),
 		(
 			"measured_read",
-			&[
-				"its measured call read ",
-				"fixture.bin [syscall 0 (read)]",
-				"(called from e::measured_read",
-			],
+			&["its measured call read ", &read, "(called from e::measured_read"],
 		),
 		(
 			"executable_path",
-			&["its measured call called readlink on /proc/self/exe"],
+			&[&format!("its measured call called {readlink} on /proc/self/exe")],
 		),
 		("measured_write", &["its measured call wrote "]),
 		("measured_create", &["its measured call called openat on "]),
@@ -5847,17 +6021,17 @@ fn main() { swole::main(); }
 			"pinned[3]",
 			&[
 				"asks for more than the one CPU sim pins every count to",
-				"203 (sched_setaffinity)",
+				&sched_setaffinity,
 				"pin to a single CPU",
 			],
 		),
-		("measured_mkdir", &["its measured call called mkdir on "]),
+		("measured_mkdir", &[&format!("its measured call called {mkdir} on ")]),
 		("measured_bind", &["its measured call called bind on "]),
 		(
 			"outside",
 			&[
 				"non-loopback socket address",
-				"44 (sendto)",
+				&sendto,
 				" in sendto",
 				"bind/connect on loopback",
 			],
@@ -6187,9 +6361,9 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 			format!("unsupported exec inheriting guest reactor eventfd descriptor {fd}")
 		};
 		let syscall = if case == "fork-reactor-use" {
-			"1 (write)"
+			format!("{} (write)", libc::SYS_write)
 		} else {
-			"59 (execve)"
+			format!("{} (execve)", libc::SYS_execve)
 		};
 		let reason = format!(": {expected} [syscall {syscall}]");
 		assert!(
@@ -6528,7 +6702,13 @@ fn reject_epoll(case: &str, expected: &str) {
 	assert!(!out.status.success() && err.contains(expected), "{err}");
 	if expected == "guest deadlock" {
 		if case == "epoll-deadlock" {
-			assert!(err.contains("[syscall 232 (epoll_wait)] in epoll_wait"), "{err}");
+			// ARM64 has no epoll_wait, so glibc calls epoll_pwait.
+			let epoll = if cfg!(target_arch = "aarch64") {
+				"[syscall 22 (epoll_pwait)] in epoll_pwait"
+			} else {
+				"[syscall 232 (epoll_wait)] in epoll_wait"
+			};
+			assert!(err.contains(epoll), "{err}");
 		}
 		assert!(
 			err.contains("check channel/lock/socket waits") && !err.contains("panicked at"),
@@ -6544,8 +6724,10 @@ fn swolesim_refuses_nonterminal_ioctls() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		!out.status.success()
-			&& err.contains("unsupported ioctl request 0x541b [syscall 16 (ioctl)]")
-			&& err.contains("hint: run this benchmark natively with `swole bench`")
+			&& err.contains(&format!(
+				"unsupported ioctl request 0x541b [syscall {} (ioctl)]",
+				libc::SYS_ioctl
+			)) && err.contains("hint: run this benchmark natively with `swole bench`")
 			&& !err.contains("panicked at"),
 		"{err}"
 	);
@@ -6744,31 +6926,43 @@ fn swolesim_names_the_cpu_features_it_hides() {
 	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
 	assert!(report["benchmarks"]["benches/main.rs::spin"]["head"]["instructions"].is_object());
 	assert_eq!(report["skipped_by_sim"], serde_json::json!([]));
-	// SwoleSim names what its pinned CPUID hides: the random sources, and the ISA it can't translate.
+	// SwoleSim names what its pinned CPU hides: on x86-64, the random sources, and the ISA it can't translate.
 	let hidden: Vec<&str> = report["hidden_cpu_features"]
 		.as_array()
 		.unwrap()
 		.iter()
 		.map(|feature| feature.as_str().unwrap())
 		.collect();
-	assert!(
-		hidden.iter().all(|feature| {
-			matches!(*feature, "rdrand" | "rdseed" | "avx10.1" | "apxf")
-				|| feature.starts_with("avx512")
-				|| feature.starts_with("amx-")
-		}),
-		"{hidden:?}"
-	);
-	assert_eq!(
-		hidden.contains(&"rdrand"),
-		std::arch::is_x86_feature_detected!("rdrand"),
-		"{hidden:?}"
-	);
-	assert_eq!(
-		hidden.contains(&"avx512f"),
-		std::arch::is_x86_feature_detected!("avx512f") && !std::arch::is_x86_feature_detected!("avx512bw"),
-		"{hidden:?}"
-	);
+	#[cfg(target_arch = "x86_64")]
+	{
+		assert!(
+			hidden.iter().all(|feature| {
+				matches!(*feature, "rdrand" | "rdseed" | "avx10.1" | "apxf")
+					|| feature.starts_with("avx512")
+					|| feature.starts_with("amx-")
+			}),
+			"{hidden:?}"
+		);
+		assert_eq!(
+			hidden.contains(&"rdrand"),
+			std::arch::is_x86_feature_detected!("rdrand"),
+			"{hidden:?}"
+		);
+		assert_eq!(
+			hidden.contains(&"avx512f"),
+			std::arch::is_x86_feature_detected!("avx512f") && !std::arch::is_x86_feature_detected!("avx512bw"),
+			"{hidden:?}"
+		);
+	}
+	#[cfg(target_arch = "aarch64")]
+	for (feature, detected) in [
+		("atomics", std::arch::is_aarch64_feature_detected!("lse")),
+		("sve", std::arch::is_aarch64_feature_detected!("sve")),
+		("fp", false),
+		("asimd", false),
+	] {
+		assert_eq!(hidden.contains(&feature), detected, "{feature}: {hidden:?}");
+	}
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
 		stderr.contains("SwoleSim hides this host's CPU features"),

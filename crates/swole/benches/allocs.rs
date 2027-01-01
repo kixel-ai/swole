@@ -238,14 +238,14 @@ fn dropped(input: Vec<u8>) -> (Vec<u8>, Counted) {
 }
 
 /// The guest CPU can take a different allocation path from the native CPU.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[bench]
 fn dispatched() -> Vec<u8> {
-	if std::is_x86_feature_detected!("adx") {
-		Vec::new()
-	} else {
-		black_box(vec![1; 64])
-	}
+	#[cfg(target_arch = "x86_64")]
+	let wide = std::is_x86_feature_detected!("adx");
+	#[cfg(target_arch = "aarch64")]
+	let wide = std::arch::is_aarch64_feature_detected!("lse");
+	if wide { Vec::new() } else { black_box(vec![1; 64]) }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

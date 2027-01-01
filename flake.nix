@@ -33,7 +33,7 @@
         let
           inherit (pkgs) lib;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          # Both runner binaries count on x86_64 Linux and time anywhere.
+          # Both runner binaries count on Linux and time anywhere.
           cargo-swole =
             (pkgs.makeRustPlatform {
               cargo = toolchain;
@@ -75,7 +75,7 @@
           };
         in
         {
-          # Every host times; only x86_64 Linux's counts, which the fingerprint reads CPUID for.
+          # Every host times; only Linux's count.
           packages = {
             default = cargo-swole;
             inherit cargo-swole;

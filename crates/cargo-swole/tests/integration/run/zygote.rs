@@ -325,7 +325,7 @@ fn a_failed_fork_returns_the_cases_it_never_started() {
 		r#"
 use std::sync::atomic::{AtomicU32, Ordering};
 unsafe extern "C" {
-	fn dlsym(handle: *mut u8, name: *const i8) -> *mut u8;
+	fn dlsym(handle: *mut u8, name: *const std::ffi::c_char) -> *mut u8;
 	fn __errno_location() -> *mut i32;
 }
 static FORKS: AtomicU32 = AtomicU32::new(0);

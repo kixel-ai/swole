@@ -73,7 +73,7 @@ pub struct Fingerprint {
 impl Fingerprint {
 	/// Probes this environment: the CPU SwoleSim presents, beside the host's, and swole's own
 	/// libc, which [`Self::with_libc`] replaces with the benchmarks' once they report it.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	pub fn probe() -> Result<Self, String> {
 		let preferred = crate::sim_cpu()?;
 		crate::perf::with_affinity(&[preferred], || {
@@ -100,7 +100,7 @@ impl Fingerprint {
 		})
 	}
 
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+	#[cfg(not(swole_sim))]
 	pub fn probe() -> Result<Self, String> {
 		Err(crate::SIM_HOST.to_owned())
 	}
@@ -123,7 +123,7 @@ impl Fingerprint {
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\nmemory: {}\nremaps: {}\n{}cpu:\n{}",
+			"arch: {}\nbackend: {}\nguest CPU policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\nmemory: {}\nremaps: {}\n{}cpu:\n{}",
 			self.arch,
 			self.backend,
 			self.policy,
@@ -468,6 +468,15 @@ pub fn cpu() -> String {
 	out
 }
 
+/// The CPU as Linux describes it to a program: the capabilities in the auxiliary vector, which are
+/// what an aarch64 program picks its paths by.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn cpu() -> String {
+	// SAFETY: getauxval reads this process's own auxiliary vector.
+	let [hwcap, hwcap2] = [libc::AT_HWCAP, libc::AT_HWCAP2].map(|entry| unsafe { libc::getauxval(entry) });
+	format!("hwcap: {hwcap:016x}\nhwcap2: {hwcap2:016x}\n")
+}
+
 /// The x86_64 features a benchmark commonly picks a path by, and every one SwoleSim hides, each as
 /// `is_x86_feature_detected!` names it (or Linux's `/proc/cpuinfo` where Rust detects none), with
 /// the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
@@ -522,26 +531,94 @@ pub(crate) const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 	("lzcnt", 0x8000_0001, 0, 2, 5),
 ];
 
-/// The features of [`FEATURES`] the CPU [`cpu`] described as `host` has and the one it described
+/// The aarch64 features a benchmark commonly picks a path by, each as Linux's `/proc/cpuinfo` names
+/// it, with the [`cpu`] line and bit reporting it. SwoleSim presents `fp` and `asimd` alone, and also
+/// hides `evtstrm` and `cpuid`, which report no instruction.
+pub(crate) const HWCAPS: &[(&str, &str, u32)] = &[
+	("aes", "hwcap", 3),
+	("pmull", "hwcap", 4),
+	("sha1", "hwcap", 5),
+	("sha2", "hwcap", 6),
+	("crc32", "hwcap", 7),
+	("atomics", "hwcap", 8),
+	("fphp", "hwcap", 9),
+	("asimdhp", "hwcap", 10),
+	("asimdrdm", "hwcap", 12),
+	("jscvt", "hwcap", 13),
+	("fcma", "hwcap", 14),
+	("lrcpc", "hwcap", 15),
+	("dcpop", "hwcap", 16),
+	("sha3", "hwcap", 17),
+	("sm3", "hwcap", 18),
+	("sm4", "hwcap", 19),
+	("asimddp", "hwcap", 20),
+	("sha512", "hwcap", 21),
+	("sve", "hwcap", 22),
+	("asimdfhm", "hwcap", 23),
+	("dit", "hwcap", 24),
+	("uscat", "hwcap", 25),
+	("ilrcpc", "hwcap", 26),
+	("flagm", "hwcap", 27),
+	("ssbs", "hwcap", 28),
+	("sb", "hwcap", 29),
+	("paca", "hwcap", 30),
+	("pacg", "hwcap", 31),
+	("dcpodp", "hwcap2", 0),
+	("sve2", "hwcap2", 1),
+	("sveaes", "hwcap2", 2),
+	("svepmull", "hwcap2", 3),
+	("svebitperm", "hwcap2", 4),
+	("svesha3", "hwcap2", 5),
+	("svesm4", "hwcap2", 6),
+	("flagm2", "hwcap2", 7),
+	("frint", "hwcap2", 8),
+	("svei8mm", "hwcap2", 9),
+	("svef32mm", "hwcap2", 10),
+	("svef64mm", "hwcap2", 11),
+	("svebf16", "hwcap2", 12),
+	("i8mm", "hwcap2", 13),
+	("bf16", "hwcap2", 14),
+	("dgh", "hwcap2", 15),
+	("rng", "hwcap2", 16),
+	("bti", "hwcap2", 17),
+	("mte", "hwcap2", 18),
+	("ecv", "hwcap2", 19),
+	("afp", "hwcap2", 20),
+	("rpres", "hwcap2", 21),
+	("mte3", "hwcap2", 22),
+	("sme", "hwcap2", 23),
+	("sve2p1", "hwcap2", 36),
+	("sme2", "hwcap2", 37),
+	("mops", "hwcap2", 43),
+];
+
+/// The features of [`FEATURES`] and [`HWCAPS`] the CPU [`cpu`] described as `host` has and the one it described
 /// as `guest` lacks, such as the host's beside SwoleSim's, which presents fewer: code that picks a
 /// path by them takes another under `sim`. A leaf a description lacks reports no feature. These are
 /// CPUID's bits alone: unlike `is_x86_feature_detected!`, they ignore whether the OS enabled AVX's
 /// state, which only a host whose OS disables it, and so whose native code never takes the path
 /// either, would differ by.
 pub fn hidden_cpu_features(host: &str, guest: &str) -> Vec<&'static str> {
-	let (host, guest) = (cpuid(host), cpuid(guest));
-	FEATURES
-		.iter()
-		.filter(|(_, leaf, sub, reg, bit)| {
-			let has = |leaves: &BTreeMap<(u32, u32), [u32; 4]>| {
-				leaves
-					.get(&(*leaf, *sub))
-					.is_some_and(|regs| regs[*reg] >> bit & 1 == 1)
-			};
-			has(&host) && !has(&guest)
-		})
-		.map(|(name, ..)| *name)
-		.collect()
+	let leaves = (cpuid(host), cpuid(guest));
+	let x86 = FEATURES.iter().filter_map(|(name, leaf, sub, reg, bit)| {
+		let has = |leaves: &BTreeMap<(u32, u32), [u32; 4]>| {
+			leaves
+				.get(&(*leaf, *sub))
+				.is_some_and(|regs| regs[*reg] >> bit & 1 == 1)
+		};
+		(has(&leaves.0) && !has(&leaves.1)).then_some(*name)
+	});
+	let arm = HWCAPS.iter().filter_map(|(name, line, bit)| {
+		let has = |text: &str| {
+			text.lines()
+				.filter_map(|found| found.split_once(": "))
+				.find(|(key, _)| key == line)
+				.and_then(|(_, hex)| u64::from_str_radix(hex, 16).ok())
+				.is_some_and(|caps| caps >> bit & 1 == 1)
+		};
+		(has(host) && !has(guest)).then_some(*name)
+	});
+	x86.chain(arm).collect()
 }
 
 /// Each leaf and subleaf of a [`cpu`] description, with its four registers, skipping any line
@@ -638,7 +715,7 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[cfg(swole_sim)]
 	fn changed_counts_start_a_new_series() {
 		// Each changed what some guest counts.
 		for backend in ["SwoleSim v4", "SwoleSim v6"] {
@@ -794,6 +871,54 @@ mod tests {
 		assert_eq!(hidden_cpu_features(host, host), Vec::<&str>::new());
 		// A feature only the guest reports is not hidden.
 		assert_eq!(hidden_cpu_features(guest, host), Vec::<&str>::new());
+	}
+
+	#[test]
+	fn names_each_hwcap_the_host_has_and_the_guest_hides() {
+		// FP, Advanced SIMD, AES and LSE atomics, then SVE2 and the random source.
+		let host = "hwcap: 000000000000010b\nhwcap2: 0000000000010002\n";
+		let guest = "hwcap: 0000000000000003\nhwcap2: 0000000000000000\nctr_el0: 0000000000040004\n";
+		assert_eq!(hidden_cpu_features(host, guest), ["aes", "atomics", "sve2", "rng"]);
+		assert_eq!(hidden_cpu_features(host, host), Vec::<&str>::new());
+		assert_eq!(hidden_cpu_features(guest, host), Vec::<&str>::new());
+		// A feature SwoleSim hides and nothing names would leave a fallback path unexplained.
+		for (line, bits) in [("hwcap", 0..32), ("hwcap2", 0..24)] {
+			for bit in bits.filter(|bit| line == "hwcap2" || ![0, 1, 2, 11].contains(bit)) {
+				assert!(
+					HWCAPS.iter().any(|&(_, l, b)| (l, b) == (line, bit)),
+					"{line} bit {bit} is hidden but unnamed"
+				);
+			}
+		}
+	}
+
+	/// The guest's capabilities are pinned, so they and the policy they follow name the series.
+	#[test]
+	#[cfg(all(swole_sim, target_arch = "aarch64"))]
+	fn the_fingerprint_pins_the_guest_hwcaps() {
+		let probed = Fingerprint::probe().unwrap();
+		assert!(
+			probed
+				.cpu
+				.starts_with("hwcap: 0000000000000003\nhwcap2: 0000000000000000\n")
+		);
+		let text = probed.describe();
+		for input in [&probed.cpu, crate::swolesim::BACKEND, crate::swolesim::POLICY] {
+			assert!(text.contains(input.trim_end()), "{input} in {text}");
+		}
+		assert!(probed.label().starts_with("aarch64-"));
+		// What the host has moves nothing.
+		let mut other = probed.clone();
+		other.host_cpu = "hwcap: ffffffffffffffff\nhwcap2: ffffffffffffffff\n".to_owned();
+		assert_eq!(other.label(), probed.label());
+		for bit in [
+			"hwcap: 0000000000000103",
+			"hwcap: 0000000000000003\nhwcap2: 0000000000000001",
+		] {
+			let mut moved = probed.clone();
+			moved.cpu = bit.to_owned();
+			assert_ne!(moved.label(), probed.label());
+		}
 	}
 
 	#[test]

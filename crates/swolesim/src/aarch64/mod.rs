@@ -524,7 +524,7 @@ fn block_info(instructions: &[DecodedInstruction], first_event: u32) -> BlockInf
 			.count() as u32,
 		indirects: instructions
 			.iter()
-			.filter(|i| matches!(i.kind, InstructionKind::IndirectBranch { .. }))
+			.filter(|i| matches!(i.kind, InstructionKind::IndirectBranch { return_: false, .. }))
 			.count() as u32,
 		events: 0,
 		first_event,
@@ -693,32 +693,20 @@ fn blocks_and_events(
 					InstructionKind::ConditionalBranch { .. }
 					| InstructionKind::CompareBranch { .. }
 					| InstructionKind::TestBranch { .. } => Some(Kind::Cond),
-					InstructionKind::IndirectBranch { .. } => Some(Kind::Indirect),
+					// The CPU's return stack predicts a return, so it is no indirect branch, as on x86-64.
+					InstructionKind::IndirectBranch { return_: false, .. } => Some(Kind::Indirect),
 					_ => None,
 				}
 			};
-			if let Some(kind) = flow {
-				if matches!(
-					instruction.kind,
-					InstructionKind::Branch { link: true, .. }
-						| InstructionKind::IndirectBranch { link: true, .. }
-						| InstructionKind::IndirectBranch { return_: true, .. }
-				) {
-					events.push(Event {
-						kind: Kind::StackLink,
-						block: block_id,
-						instr: index,
-					});
-				}
+			let linked = matches!(
+				instruction.kind,
+				InstructionKind::Branch { link: true, .. }
+					| InstructionKind::IndirectBranch { link: true, .. }
+					| InstructionKind::IndirectBranch { return_: true, .. }
+			) && !suppressed;
+			for kind in [linked.then_some(Kind::StackLink), flow].into_iter().flatten() {
 				events.push(Event {
 					kind,
-					block: block_id,
-					instr: index,
-				});
-			}
-			if matches!(instruction.kind, InstructionKind::Branch { link: true, .. }) {
-				events.push(Event {
-					kind: Kind::StackLink,
 					block: block_id,
 					instr: index,
 				});

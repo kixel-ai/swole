@@ -90,9 +90,10 @@ fn run(path: &str, interrupt: bool) {
 	let mut trace = Vec::new();
 	for _ in 0..3 * N + 1 {
 		let len = (s.cpu.trace_ptr as usize - s.trace.as_ptr() as usize) / 8;
-		if s.trace.len() - len < aarch64::MAX_ENTRIES {
+		if s.blocks_left == 0 || s.trace.len() - len < aarch64::MAX_ENTRIES {
 			trace.extend_from_slice(&s.trace[..len]);
 			d.drain(&mut s);
+			Dbt::reset_trace(&mut s);
 		}
 		d.execute(&mut s);
 	}
@@ -104,13 +105,13 @@ fn run(path: &str, interrupt: bool) {
 	);
 	trace.extend_from_slice(&s.trace[..(s.cpu.trace_ptr as usize - s.trace.as_ptr() as usize) / 8]);
 	let counts = costs(&mut d, &mut s);
-	assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [7 * N + 4, N + 3, N, 2 * N, 1]);
+	assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [7 * N + 4, N + 3, N, 2 * N, 0]);
 	let raw = trace.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>();
 	std::fs::write(format!("{path}.trace"), &raw).unwrap();
 	let record = format!(
-		"{} {} HWCAP={:#x}/{:#x} counts={counts:?} trace={}",
+		"{} {} auxv={:#x}/{:#x} counts={counts:?} trace={}",
 		crate::BACKEND,
-		crate::cpu(),
+		crate::cpu().trim_end().replace('\n', " "),
 		caps[&libc::AT_HWCAP],
 		caps[&libc::AT_HWCAP2],
 		blake3::hash(&raw)

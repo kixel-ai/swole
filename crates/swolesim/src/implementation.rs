@@ -110,8 +110,30 @@ include!("cpuid.rs");
 
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
+pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
+	512-entry BTB, and one access per memory instruction, AArch64 v1";
+#[cfg(target_arch = "aarch64")]
+#[doc(hidden)]
+pub const POLICY: &str = "pinned Armv8.0-A with FP and Advanced SIMD alone, every other HWCAP hidden, EL0 system \
+	registers pinned AArch64 v1";
+
+/// The pinned CPU the guest sees, the same on every host: what its auxiliary vector and the
+/// system registers it can read report.
+#[cfg(target_arch = "aarch64")]
+#[doc(hidden)]
 pub fn cpu() -> String {
-	"aarch64 FP ASIMD".to_owned()
+	use aarch64::{GuestState, SystemRegister as Register, linux};
+	let register = |register| {
+		linux::read_system_register(&GuestState::default(), register, 0, &mut 0).expect("a pinned register")
+	};
+	format!(
+		"hwcap: {:016x}\nhwcap2: {:016x}\nctr_el0: {:016x}\ndczid_el0: {:016x}\ncntfrq_el0: {}\n",
+		linux::AUXV.hwcap,
+		linux::AUXV.hwcap2,
+		register(Register::CtrEl0),
+		register(Register::DczidEl0),
+		register(Register::CntfrqEl0),
+	)
 }
 
 /// The executable this worker runs, which a failure names.
@@ -425,7 +447,7 @@ pub fn worker() -> Result<(), String> {
 		drop((scratch, code));
 	}
 	#[cfg(target_arch = "aarch64")]
-	dispatch::run(s);
+	dispatch::run(&raw mut *s);
 	drop(altstack);
 	unreachable!("the first guest thread's host thread outlives it")
 }

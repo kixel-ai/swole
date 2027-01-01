@@ -2,7 +2,7 @@
 name = "cargo-swole"
 version.workspace = true
 edition.workspace = true
-description = "Deterministic Rust benchmarks under SwoleSim (x86_64 simulator), paired wall-clock timing, and assembly diffing"
+description = "Deterministic Rust benchmarks under SwoleSim (x86_64 and aarch64 Linux simulator), paired wall-clock timing, and assembly diffing"
 documentation = "https://docs.rs/cargo-swole"
 readme = "../../README.md"
 homepage.workspace = true
@@ -64,14 +64,18 @@ toml = "1.2.3"
 # Check the harness's const name validation against the runner's measures.
 swole = { path = "../swole" }
 
-# SwoleSim translates x86_64 code and inspect disassembles it.
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-iced-x86.workspace = true
-
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 # The io_uring the reactor tests drive, natively and under SwoleSim, as moq-uring does.
 io-uring = "0.7.17"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+# What inspect disassembles the code SwoleSim translates with, each on its own architecture.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+yaxpeax-arch = { version = "0.3.4", default-features = false }
+yaxpeax-arm = { version = "0.5.0", default-features = false, features = ["fmt", "std"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+iced-x86.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"

@@ -1,4 +1,4 @@
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(swole_sim)]
 pub mod callgrind;
 // `run`'s sim cache and `test`'s cached runs.
 #[cfg(all(
@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
 use std::sync::OnceLock;
+
+/// The target SwoleSim's hosts build for.
+#[cfg(swole_sim)]
+pub const TARGET: &str = if cfg!(target_arch = "aarch64") {
+	"aarch64-unknown-linux-gnu"
+} else {
+	"x86_64-unknown-linux-gnu"
+};
 
 /// The fixture benchmarks whose measured calls run another thread.
 #[cfg(unix)]

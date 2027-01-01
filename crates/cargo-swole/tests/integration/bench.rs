@@ -529,7 +529,7 @@ fn checks_counter_declarations_before_output() {
 		assert!(!repo.join("metrics.json").exists() && !repo.join("report.json").exists());
 	};
 	let modes = [
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		#[cfg(swole_sim)]
 		"sim",
 		"bench",
 	];
@@ -1384,7 +1384,7 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 }
 
 /// The fixture and runner share a FIFO so a launch failure gives EOF with diagnostics.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(swole_sim)]
 #[test]
 fn lifecycle_interrupts_live_benchmarks_and_removes_launches() {
 	use std::fs::{self, File};

@@ -7,8 +7,8 @@ writes the measures as Kixel Quest's `metrics.json`, or compares a base commit w
 tree:
 
 - `swole sim`, what gates a merge, counts its instructions and [simulates](#simulated-cycles) its caches and
-  branches under SwoleSim, swole's own x86_64 Linux binary translator, one SwoleSim process a job, in
-  parallel across the host's cores, the same on any x86_64 Linux host that shares its
+  branches under SwoleSim, swole's own binary translator for x86_64 and aarch64 Linux with glibc, one SwoleSim process a job, in
+  parallel across the host's cores, the same on any host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
@@ -42,7 +42,8 @@ harness speaking another protocol, which only changes when their contract breaks
 names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
 Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
 requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
-move the harness. `sim` and both forms of `inspect` run on x86_64 Linux alone.
+move the harness. `sim` and `inspect` run on x86_64 and aarch64 Linux with glibc, and
+`inspect --native` on x86_64 Linux alone.
 The runner includes SwoleSim and the disassembler.
 
 Run `swole --help` for the installed runner's commands, and `swole <command> --help` (or `-h`) for
@@ -64,7 +65,7 @@ swole --version
 
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
 each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `--allow-missing`
-none's. Off x86_64 Linux, `sim` and `inspect` fail before any checkout or build, naming `swole bench`.
+none's. Elsewhere than x86_64 and aarch64 Linux with glibc, `sim` and `inspect` fail before any checkout or build, naming `swole bench`.
 
 Every option that takes a value takes it as `--flag <value>` or `--flag=<value>`.
 
@@ -271,7 +272,7 @@ stay read-only on the host so a guest store traps and drops their translations b
 (failing if a dropped page holds a hooked allocator or environment entry point).
 
 When SwoleSim refuses an operation, it names the guest executable and suggests a fix.
-It includes the Linux x86-64 syscall name when known and the function at the guest
+It includes the guest architecture's Linux syscall name when known and the function at the guest
 instruction when symbols are available. Inside a measured call it also shows up to
 three callers from the guest stack, skipping libc, the dynamic loader and Rust library helpers.
 
@@ -348,9 +349,10 @@ and branches it cannot predict. So every count also simulates caches, as Cachegr
 does, sized outright rather than from the host's: a 32 KiB, 8-way first level for instructions
 (I1) and one for data (D1), and an 8 MiB, 16-way last level (LL), each of 64-byte lines replaced
 least recently used first; and branches, with a gshare predictor for conditional ones and a
-512-entry branch target buffer for indirect ones. The guest's CPUID
-cache leaves describe these caches, so code that sizes its work by the cache follows the
-simulation rather than the host. Each benchmark reports every event Callgrind defines, by
+512-entry branch target buffer for indirect ones. A return is no indirect branch, since a core's
+return stack predicts it. On x86_64 the guest's CPUID cache leaves describe these caches, and on
+aarch64 its `CTR_EL0` describes their line size, so code that sizes its work by the cache follows
+the simulation rather than the host. Each benchmark reports every event Callgrind defines, by
 Callgrind's names:
 
 | event | measure |
@@ -417,11 +419,12 @@ itself, in every process it runs, with no preload and no change to the executabl
   process's other threads take their turn; the guest has no vDSO, so every clock read reaches
   SwoleSim;
 - `rdtsc` and `rdtscp` read a counter that steps 1 to 4,096 ticks a read, from a fixed seed, so
-  the health tests of a jitter entropy source, such as aws-lc's, pass;
+  the health tests of a jitter entropy source, such as aws-lc's, pass; on aarch64, `cntvct_el0`
+  reads the guest clock in nanoseconds, as `cntfrq_el0` says;
 - the process: `getpid` in the process swole starts returns the same id every run;
-- the CPU: the guest's `CPUID` hides RDRAND and RDSEED, so OpenSSL, BoringSSL, and aws-lc, which
-  mix `rdrand` into each draw where the CPU has it, draw from `getrandom` instead, and it
-  [hides more](#cpu-features-swolesim-hides) besides.
+- the CPU: the guest's `CPUID` hides RDRAND and RDSEED, and its `AT_HWCAP2` RNDR, so OpenSSL,
+  BoringSSL, and aws-lc, which mix such an instruction into each draw where the CPU has it, draw
+  from `getrandom` instead, and it [hides more](#cpu-features-swolesim-hides) besides.
 
 These hold whether setup or a measured call reads them, so a measured call may read the clock or
 draw randomness. Host timing still decides which guest thread runs next, so a benchmark another
@@ -486,7 +489,7 @@ which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the 
 `/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap. The `sysinfo`
 call reports the same pinned total and free memory. The size is what the guest is told, not a
 limit: its allocations still come from the host, which may have less.
-`/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
+`/proc/filesystems` lists a fixed set of filesystems from a stock Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
 already holds. The runner's own launch's first is `/tmp/swole-0000000000000000/<name>` on every run, and an
@@ -620,6 +623,17 @@ once both sides are counted, unless `--allow-missing`, which skips it with the s
 `sim` report holds both as `hidden_cpu_features` and `skipped_by_sim`. A benchmark only SwoleSim
 lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.
 `swole inspect` lists the same way, and fails on a name only the host lists.
+
+On aarch64 the guest is no host's CPU but a fixed one, the same on every host: Armv8.0-A with
+floating point and Advanced SIMD. Its `AT_HWCAP` names `fp` and `asimd` alone and its `AT_HWCAP2`
+nothing, so the crypto extensions, LSE atomics, SVE, and the rest are hidden, by the names
+`/proc/cpuinfo` gives them, and Rust's and glibc's runtime detection picks the baseline's path:
+outlined atomics take their `ldxr`/`stxr` loops, and glibc its generic string functions. Code built
+to require a hidden feature, as `-C target-cpu=native` or `-C target-feature=+lse` asks, fails the
+run where it reaches an instruction the baseline lacks, and so does code that runs one to see
+whether it traps, whatever the host has: otherwise two hosts could count different paths under one
+fingerprint. So does a guest's own cache maintenance (`dc cvau`, `ic ivau`), which a JIT issues after it writes code, and a host whose pages
+are not 4 KiB.
 
 ## Bench
 
@@ -866,7 +880,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens on x86_64 and aarch64 Linux with glibc. A VM without PMU passthrough reports `unsupported` once permissions allow the probe |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's; `unsupported` when it hides an ISA feature, such as AMX, and `available` when only RDRAND and RDSEED, hidden on every host |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID, or on aarch64 its `AT_HWCAP` and `AT_HWCAP2`, beside the guest's, with SwoleSim's version and guest CPU policy; `unsupported` when it hides an ISA feature, such as AMX or LSE, and `available` when only random sources, hidden on every host |
 | `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
@@ -1006,8 +1020,8 @@ tables, like `bench`, and runs the one named, a whole name or any part that name
 under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
 leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
 fails on a name only the host lists. As in `sim`, a measured call that reads the environment or
-files fails the run. Both forms of `inspect` disassemble x86_64 ELF code in process with
-`iced-x86` and print AT&T syntax. A simulated run prints:
+files fails the run. Both forms of `inspect` disassemble ELF code in process, x86_64's with
+`iced-x86` in AT&T syntax and aarch64's with `yaxpeax-arm` in Arm's. A simulated run prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
@@ -1077,15 +1091,16 @@ in code size shows without inspecting.
 
 ## Fingerprints
 
-Counts compare only within one environment. SwoleSim presents a CPU derived from the host's,
+Counts compare only within one environment. On x86_64 SwoleSim presents a CPU derived from the host's,
 and a binary that picks a path by CPU feature, such as glibc's string functions or Rust's
 runtime detection, counts differently on another; so can another SwoleSim, or another policy for
-the CPUID it presents, and glibc's tunables, which mask features under the same CPU, and another
+the CPU it presents, and glibc's tunables, which mask features under the same CPU, and another
 libc; so can another simulated cache or branch predictor, and another cycle model moves the
 estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, every
-CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
+the architecture, SwoleSim's version (`backend`) and its guest CPU policy, every
+CPUID leaf the guest reads, or on aarch64 its `AT_HWCAP`, `AT_HWCAP2`, and the system registers
+that describe the CPU, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
 counted process (fixed guest mappings and stack, no vDSO, LD_BIND_NOW=1), the CPUs it may run on and the memory it
@@ -1098,13 +1113,14 @@ where SwoleSim's CPUID hides some of it, AMX for one. A build given no rustflags
 label of the host alone, as does a program built outside swole with `--build`, since swole
 never sees its flags.
 
-Swole hashes these inputs into a label such as `x86_64-3059cd1d9e65`.
+Swole hashes these inputs into a label such as `x86_64-3059cd1d9e65`, whose architecture keeps
+x86_64 and aarch64 counts in series of their own.
 The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
 fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
-a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
-`simulation`, `launch`, `cpus`, `memory`, `remaps`, the rustflags, and the guest's CPUID leaves. A measurement checks
+a line each: `arch`, `backend`, `guest CPU policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
+`simulation`, `launch`, `cpus`, `memory`, `remaps`, the rustflags, and what the guest reads of its CPU. A measurement checks
 that its measuring processes loaded a single libc build, and prints the fingerprint for that
 build, which adds the build's rustflags, after counting.
 Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
@@ -1125,11 +1141,11 @@ Nix-packaged runner running benchmarks built in a project dev shell), `bench`
 fingerprints the benchmark's mapped libc instead, and the governor it found, so look up a measurement series by the fingerprint printed by
 the run or recorded in `--out` / `--report`.
 
-SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the host's, less the
+On x86_64 SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the host's, less the
 [features it hides](#cpu-features-swolesim-hides), with the leaves that describe one core (its
 APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
-So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
-other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
+So two x86_64 hosts share a fingerprint only when their CPUs present the same remaining leaves and
+the other inputs match, while every aarch64 host presents the same guest CPU. A change to SwoleSim that can move a count moves its version, its CPU
 policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
 series.
 

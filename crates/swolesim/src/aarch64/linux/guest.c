@@ -138,7 +138,6 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "svc")) asm volatile("svc #17");
         if (!strcmp(arg, "mrs")) asm volatile("mrs x0,midr_el1" ::: "x0");
         if (!strcmp(arg, "syscall")) syscall(9999);
-        if (!strcmp(arg, "thread")) syscall(SYS_clone, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND, 0, 0, 0, 0);
         if (!strcmp(arg, "env")) {
             signals();
             const char *saved = getenv("FIXTURE");

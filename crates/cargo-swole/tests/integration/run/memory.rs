@@ -54,7 +54,7 @@ pub fn faults() {
 			libc::EFAULT
 		);
 		assert_eq!(
-			failed(libc::syscall(libc::SYS_readlink, path, pages, 8) as isize),
+			failed(libc::syscall(libc::SYS_readlinkat, libc::AT_FDCWD, path, pages, 8) as isize),
 			libc::EFAULT
 		);
 		let argv = [path, std::ptr::null_mut()];

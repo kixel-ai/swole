@@ -13,6 +13,7 @@ fn only_measuring_images_must_share_one_libc() {
 	assert!(measured_libc(&images).unwrap_err().contains("different libc builds"));
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn every_hidden_feature_is_named() {
 	for (leaf, sub, regs) in [(1, 0, &[2][..]), (7, 0, &[1, 2, 3]), (7, 1, &[0, 3])] {
@@ -30,6 +31,7 @@ fn every_hidden_feature_is_named() {
 	}
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn avx512f_without_bw_hides_dependent_features() {
 	let f = 1 << 16;

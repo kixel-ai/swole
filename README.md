@@ -12,7 +12,7 @@ with SwoleSim to speed up repeatable measurements by counting instructions and h
 in one pass.
 
 - 🎯 **Repeatable counts.** `swole sim` counts instructions and simulates cycles. For the same
-  build, exact counts repeat bit for bit on x86_64 Linux hosts that share a fingerprint. If other threads run
+  build, exact counts repeat bit for bit on Linux hosts that share a fingerprint. If other threads run
   alongside the benchmark, swole marks the sampled result `~` and shows its spread.
 - 🔬 **Real hardware.** `swole bench` times the same compiled `#[bench]` functions.
   Give it a base commit to pair its samples with those of your working tree.
@@ -120,8 +120,8 @@ unit and aggregation consistent across the suite and across revisions of a bench
 
 | Platform | First run | Compare an edit with the last commit |
 |---|---|---|
-| x86_64 Linux (glibc) | `swole sim` | `swole sim HEAD` |
-| macOS, x86_64 Windows (MSVC), aarch64 Linux (glibc) | `swole bench` | `swole bench HEAD` |
+| x86_64 or aarch64 Linux (glibc) | `swole sim` | `swole sim HEAD` |
+| macOS, x86_64 Windows (MSVC) | `swole bench` | `swole bench HEAD` |
 
 To reproduce [the comparison above](#see-it), commit the benchmark and manifest first,
 then apply the one-line edit. You can also run `swole bench` on Linux to check timing and hardware counters where the host exposes a PMU.
@@ -130,17 +130,16 @@ then apply the one-line edit. You can also run `swole bench` on Linux to check t
 
 | command | what it does | where |
 |---|---|---|
-| `swole sim [<base>]` | exact simulated instruction and cycle counts, for merge gates | x86_64 Linux |
+| `swole sim [<base>]` | exact simulated instruction and cycle counts, for merge gates | x86_64 or aarch64 Linux with glibc |
 | `swole bench [<base>]` | paired wall-clock timing, with basic hardware counters on x86_64 or aarch64 Linux with glibc when available, for releases | Linux, macOS, Windows |
-| `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
+| `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 or aarch64 Linux with glibc |
 | `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AMX | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole list` | sorted benchmark names, one per line | Linux, macOS, Windows |
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | Linux, macOS, Windows |
 | `swole skill` | the [agent skill](https://github.com/kixel-ai/swole/blob/main/skills/swole/SKILL.md), which teaches a coding agent all of this | Linux, macOS, Windows |
 
 Use `--json` with `sim`, `bench`, `inspect`, `list`, or `doctor` to pipe a [JSON document](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#output) directly to tools like `jq`.
-`sim` counts heap allocations on x86_64 Linux. `bench` counts them on x86_64 and aarch64 Linux
-with glibc and on macOS. Both write `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
+`sim` and `bench` count heap allocations on x86_64 and aarch64 Linux with glibc, and `bench` on macOS too. Both write `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 
 ## Compared
 

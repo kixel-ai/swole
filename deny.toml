@@ -11,6 +11,11 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.9
+# What `swole inspect` disassembles ARM64 with. 0BSD asks nothing, not even attribution.
+exceptions = [
+  { allow = ["0BSD"], crate = "yaxpeax-arch" },
+  { allow = ["0BSD"], crate = "yaxpeax-arm" },
+]
 
 [graph]
 all-features = true

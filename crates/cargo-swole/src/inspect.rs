@@ -3,7 +3,6 @@
 //! given, from one run of the benchmark under SwoleSim costing every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod disasm;
 mod json;
 pub(crate) mod native;
@@ -39,8 +38,8 @@ const COPIES: usize = 8;
 const RESEMBLANCE: f64 = 0.5;
 
 /// Why `inspect` cannot simulate on this host, whose hardware `--native` cannot sample either.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-const HOST: &str = "swole inspect needs x86_64 Linux, where SwoleSim runs: swole bench times benchmarks by wall clock on this \
+#[cfg(not(swole_sim))]
+const HOST: &str = "swole inspect needs x86_64 or aarch64 Linux with glibc, where SwoleSim runs: swole bench times benchmarks by wall clock on this \
                     host, paired with <base>'s when given one";
 
 /// The flag that samples the benchmark on this host's hardware rather than simulating it.
@@ -56,7 +55,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		options,
 	} = arguments(args)?;
 	// Before a checkout and a build that could only end here.
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+	#[cfg(not(swole_sim))]
 	if !native {
 		return Err(HOST.to_owned());
 	}
@@ -249,18 +248,18 @@ struct Side {
 
 /// Lists the harness targets `found` again under SwoleSim, as `sim` does, returning the benchmarks
 /// only the host lists.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 fn relist(found: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 	crate::swolesim::relist(found, &crate::swolesim::cpu()?)
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(not(swole_sim))]
 fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 	Err(HOST.to_owned())
 }
 
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(swole_sim)]
 fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
 	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu()?, true)?
 		.try_into()
@@ -268,7 +267,7 @@ fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::
 		.map_err(|_| "expected one benchmark for inspect".to_owned())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(not(swole_sim))]
 fn profile(_: &Job, _: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
 	Err(HOST.to_owned())
 }
@@ -481,9 +480,6 @@ struct Elf {
 	/// Each sized function symbol's address and size, by address.
 	symbols: Vec<(u64, u64)>,
 	index: crate::sampling::SymbolIndex,
-	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-	names: Rc<Names>,
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	table: Rc<disasm::Table>,
 	/// The report measures `.text`, but a hot function can live in any executable section.
 	text_size: u64,
@@ -495,8 +491,12 @@ impl Elf {
 		use object::{Object as _, ObjectSection as _, ObjectSymbol as _, ObjectSymbolTable as _};
 		let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let file = object::File::parse(&*data).map_err(|e| format!("{} is not an executable: {e}", path.display()))?;
-		if file.format() != object::BinaryFormat::Elf || file.architecture() != object::Architecture::X86_64 {
-			return Err(format!("{} is not an x86_64 ELF file", path.display()));
+		if file.format() != object::BinaryFormat::Elf || file.architecture() != disasm::ARCHITECTURE.0 {
+			return Err(format!(
+				"{} is not an {} ELF file",
+				path.display(),
+				disasm::ARCHITECTURE.1
+			));
 		}
 		let text_size = file
 			.section_by_name(".text")
@@ -520,9 +520,8 @@ impl Elf {
 		// directly, or branch to a PLT stub that jumps through it.
 		if let (Some(table), Some(relocations)) = (file.dynamic_symbol_table(), file.dynamic_relocations()) {
 			for (slot, relocation) in relocations {
-				if let object::RelocationFlags::Elf {
-					r_type: object::elf::R_X86_64_GLOB_DAT | object::elf::R_X86_64_JUMP_SLOT,
-				} = relocation.flags()
+				if let object::RelocationFlags::Elf { r_type } = relocation.flags()
+					&& disasm::import_slot(r_type)
 					&& let object::RelocationTarget::Symbol(index) = relocation.target()
 					&& let Ok(symbol) = table.symbol_by_index(index)
 					&& let Ok(name) = symbol.name()
@@ -540,20 +539,15 @@ impl Elf {
 					path.display()
 				)
 			})?;
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 			if matches!(section.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")) {
 				disasm::plt(bytes, section.address(), &mut names);
 			}
 			code.insert(section.address(), bytes.to_vec());
 		}
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		let table = Rc::new(disasm::Table::new(&Rc::new(names.clone())));
+		let table = Rc::new(disasm::Table::new(&names));
 		Ok(Self {
 			symbols,
 			index,
-			#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-			names: Rc::new(names),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 			table,
 			text_size,
 			code,
@@ -569,12 +563,7 @@ impl Elf {
 			.and_then(|(&address, bytes)| bytes.as_slice().read_bytes_at(start - address, size).ok())
 			.filter(|bytes| !bytes.is_empty())
 			.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		{
-			disasm::decode_with_table(bytes, start, &self.table)
-		}
-		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-		decode(bytes, start, &self.names)
+		disasm::decode_with_table(bytes, start, &self.table)
 	}
 
 	/// The instructions of one profiled function.
@@ -1173,11 +1162,6 @@ fn source_table(out: &mut String, lines: &[Source], comparing: bool) {
 	}
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn decode(_: &[u8], _: u64, _: &Rc<Names>) -> Result<Vec<Insn>, String> {
-	Err("swole inspect needs x86_64 Linux".to_owned())
-}
-
 /// One instruction, its listing, and what a diff compares independently of that listing.
 #[derive(Clone)]
 struct Insn {
@@ -1189,8 +1173,7 @@ struct Insn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Normal {
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	instruction: iced_x86::Instruction,
+	instruction: disasm::Code,
 	symbol: Option<(Rc<str>, u64)>,
 }
 
@@ -1578,8 +1561,19 @@ mod tests {
 		);
 		assert_eq!(spots[1].name(), "fold (copy 2)");
 
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		#[cfg(swole_sim)]
 		{
+			// A nop, a return, and a jump over the next instruction or to it.
+			#[cfg(target_arch = "x86_64")]
+			const CODE: [&[u8]; 4] = [&[0x90], &[0xc3], &[0xeb, 1], &[0xeb, 0]];
+			#[cfg(target_arch = "aarch64")]
+			const CODE: [&[u8]; 4] = [
+				&0xd503_201f_u32.to_le_bytes(),
+				&0xd65f_03c0_u32.to_le_bytes(),
+				&0x1400_0002_u32.to_le_bytes(),
+				&0x1400_0001_u32.to_le_bytes(),
+			];
+			let [nop, ret, over, next] = CODE;
 			let row = Row {
 				label: "fold".into(),
 				was: Some(&spots[1]),
@@ -1595,8 +1589,8 @@ mod tests {
 			};
 			let code = Assembly {
 				spot: &spots[0],
-				insns: disasm::decode(&[0x90], 0x204, &Rc::default()).unwrap(),
-				before: Some((&spots[1], disasm::decode(&[0xc3], 0x100, &Rc::default()).unwrap())),
+				insns: disasm::decode(nop, 0x204, &Rc::default()).unwrap(),
+				before: Some((&spots[1], disasm::decode(ret, 0x100, &Rc::default()).unwrap())),
 				unpaired: false,
 			};
 			let doc = json::document(
@@ -1665,8 +1659,8 @@ mod tests {
 				crate::schema::assert_contract(&document, &format!("inspect-sim-{name}"), schema);
 				assert_eq!(document["disassembly"][0]["kind"], name);
 			}
-			let before = disasm::decode(&[0xeb, 0x01, 0x90, 0xc3], 0x100, &Rc::default()).unwrap();
-			let after = disasm::decode(&[0xeb, 0x00, 0x90, 0xc3], 0x100, &Rc::default()).unwrap();
+			let before = disasm::decode(&[over, nop, ret].concat(), 0x100, &Rc::default()).unwrap();
+			let after = disasm::decode(&[next, nop, ret].concat(), 0x100, &Rc::default()).unwrap();
 			let retargeted = json::document(
 				"retargeted",
 				Some(&side),

@@ -2,7 +2,7 @@
 name = "swolesim"
 version.workspace = true
 edition.workspace = true
-description = "Swole's deterministic x86_64 Linux simulator"
+description = "Swole's deterministic x86_64 and aarch64 Linux simulator"
 documentation = "https://docs.rs/swolesim"
 homepage.workspace = true
 repository.workspace = true

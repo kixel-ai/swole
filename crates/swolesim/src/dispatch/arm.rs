@@ -3,11 +3,15 @@ use super::*;
 use crate::aarch64::{self, DispatcherExit as Exit, SystemRegister, linux};
 use crate::state::Fault;
 
+/// The blocks a guest thread runs before it lets a waiting one run: as many as x86-64's.
+const BLOCKS: u64 = state::TRACE_ENTRIES / aarch64::MAX_ENTRIES as u64 - 1;
+
 impl Dbt {
 	pub fn reset_trace(s: &mut State) {
 		s.trace.resize(state::TRACE_ENTRIES as usize, 0);
 		s.cpu.trace_ptr = s.trace.as_mut_ptr();
 		s.cpu.trace_end = s.trace.as_mut_ptr_range().end;
+		s.blocks_left = BLOCKS;
 	}
 
 	pub fn go(&mut self, s: &mut State, pc: u64) -> Step {
@@ -64,11 +68,17 @@ impl Dbt {
 			let handler = signal::fault(self, s, &fault);
 			return self.go(s, handler);
 		}
-		// Reserve before running a hook so a full trace cannot re-enter it.
-		if s.cpu.trace_end as usize - (s.cpu.trace_ptr as usize) < aarch64::MAX_ENTRIES * 8 {
+		// Before a hook, which neither a full trace nor another thread's turn may re-enter.
+		// The block budget bounds a turn even where hooks keep draining the trace.
+		if s.blocks_left == 0 || s.cpu.trace_end as usize - (s.cpu.trace_ptr as usize) < aarch64::MAX_ENTRIES * 8 {
 			self.drain(s);
+			Self::reset_trace(s);
 			self.stats.flushes += 1;
+			if thread::contended() {
+				return Step::Unlocked(Blocked::Yield { key: pc });
+			}
 		}
+		s.blocks_left -= 1;
 		if let Some(&f) = self.heap.hooks.get(&pc) {
 			heap_entry(self, s, pc, f);
 		} else if let Some(&call) = self.observe.hooks.get(&pc)
@@ -220,11 +230,17 @@ impl Dbt {
 	}
 }
 
-pub(crate) fn run(s: &mut State) {
+/// Runs the calling host thread's guest thread from `at` until it ends. The state stays a pointer,
+/// as x86-64's does: other threads signal it while this one waits without the lock.
+pub(crate) fn run(at: *mut State) {
 	loop {
-		// SAFETY: only the thread holding the dispatcher lock can execute a block.
-		let step = unsafe { &mut *s.dbt }.execute(s);
-		if complete(s, step) {
+		let step = {
+			// SAFETY: the caller's state outlives this loop, and the lock is held.
+			let s = unsafe { &mut *at };
+			// SAFETY: only the thread holding the dispatcher lock can execute a block.
+			unsafe { &mut *s.dbt }.execute(s)
+		};
+		if complete(at, step) {
 			return;
 		}
 	}

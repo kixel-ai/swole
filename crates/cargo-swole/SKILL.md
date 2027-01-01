@@ -9,7 +9,7 @@ One `#[bench]` function, measured two ways from the same build:
 
 - `swole sim` counts instructions and estimates cycles in a simulator. Exact counts repeat bit for bit on hosts that
   share its fingerprint, so any change is real. Iterate and gate merges with it. It and `swole inspect` need x86_64
-  Linux; elsewhere, only `bench` measures.
+  or aarch64 Linux with glibc; elsewhere, only `bench` measures.
 - `swole bench` times real hardware (Linux, macOS, Windows). Use it for wall-clock claims, SIMD, threads, and I/O.
 
 Every command is non-interactive. `swole <command> --help` lists its options.
@@ -175,9 +175,10 @@ swole sim main -p my-crate --bench codec --features simd
 swole sim -- --locked                             # Cargo's other flags go after --
 ```
 
-`sim` exposes AVX-512 when the host supports it. It hides CPU features it cannot run, such as AMX. Code that detects them at run time counts its fallback, a
+`sim` exposes AVX-512 when the host supports it. It hides CPU features it cannot run, such as AMX, and on aarch64 every
+feature past Armv8.0-A's, such as LSE atomics and SVE. Code that detects them at run time counts its fallback, a
 benchmark listed only where they exist is skipped with a warning (selected by name, it fails), and code built to
-require them fails. Time those with `bench`, or sample them on real hardware with `swole inspect --native <benchmark>`,
+require them fails. Time those with `bench`, or on x86_64 Linux sample them on real hardware with `swole inspect --native <benchmark>`,
 which takes no `<base>` and needs `perf_event_paranoid` at most 0 or `CAP_PERFMON`.
 
 ## Read the results
