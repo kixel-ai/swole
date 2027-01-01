@@ -1058,7 +1058,8 @@ PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, o
 weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
 the report counts them. It takes no `<base>`.
 An Arm PMU can open `cycles:pp` as imprecise cycles, so `inspect --native` is explicitly unsupported
-on aarch64 Linux.
+on aarch64 Linux; [docs/native-inspect-arm.md](native-inspect-arm.md) records why Arm's SPE does not
+replace it yet.
 [docs/native-inspect.md](native-inspect.md) records
 the spike that measured both vendors' samples.
 
@@ -1913,6 +1914,7 @@ Historical spikes and measurements that settled major design choices:
 - [sim-cycle-model.md](sim-cycle-model.md): an out-of-order core model vs. the `estimated cycles` formula on two hosts, and its no-go verdict.
 - [sim-compare-worktree.md](sim-compare-worktree.md): warm-base comparison measurements and the exact-count no-go verdict.
 - [native-inspect.md](native-inspect.md): Intel PEBS and AMD IBS op sampling and latency weighting for `swole inspect --native` (with fixture [amd-ibs-boundary.rs](amd-ibs-boundary.rs)).
+- [native-inspect-arm.md](native-inspect-arm.md): Arm SPE for `swole inspect --native` on AArch64 Linux, and its no-go verdict while swole's hosts expose no SPE.
 - [release-ledger.md](release-ledger.md): evaluation of release-range attribution and why a standalone ledger command was dropped.
 - [bench-execution-spike.md](bench-execution-spike.md): measured launch and counter experiments for native `bench`.
 - [sim-aarch64.md](sim-aarch64.md): same-ISA ARM64 translator measurements, Linux design, and Apple Silicon loader split.

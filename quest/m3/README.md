@@ -2,4 +2,4 @@
 
 ## Goal
 
-Long-horizon `VISION.md` bets and architectural cleanups following `m2`: AArch64 SwoleSim fast path, modern AArch64 ISA coverage, ARM SPE `inspect --native` spike, loader/syscall fuzzing, AArch64 PMU parity, and oracle/monolith simplifications.
+Long-horizon `VISION.md` bets and architectural cleanups following `m2`: AArch64 SwoleSim fast path, modern AArch64 ISA coverage, loader/syscall fuzzing, AArch64 PMU parity, and oracle/monolith simplifications.
