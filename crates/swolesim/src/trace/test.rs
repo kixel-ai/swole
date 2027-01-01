@@ -81,6 +81,7 @@ fn records(kinds: &[Kind], entries: &[u64]) -> Vec<Record> {
 }
 
 const MOVSQ: Kind = Kind::Rep {
+	kind: RepKind::Movs,
 	size: 8,
 	first: Rw::Read,
 	second: Some(Rw::Write),
@@ -93,6 +94,7 @@ fn rep_counts_iterations_and_direction_from_the_addresses_it_stopped_at() {
 	let backward = records(&[MOVSQ], &[0x100, 0xe8, 0x200, 0x1e8]);
 	let [
 		Record::Rep {
+			kind: RepKind::Movs,
 			count: 3,
 			size: 8,
 			first,
@@ -124,6 +126,7 @@ fn rep_counts_iterations_and_direction_from_the_addresses_it_stopped_at() {
 #[test]
 fn rep_that_runs_no_iteration_reads_nothing() {
 	let scas = Kind::Rep {
+		kind: RepKind::Scas,
 		size: 1,
 		first: Rw::Read,
 		second: None,
@@ -392,6 +395,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 			};
 			let second_kind = rng.next() & 1 != 0;
 			let kind = Kind::Rep {
+				kind: if second_kind { RepKind::Movs } else { RepKind::Lods },
 				size,
 				first: Rw::Read,
 				second: second_kind.then_some(Rw::Write),
@@ -409,6 +413,7 @@ fn property_kind(rng: &mut CorpusRng) -> (Kind, Vec<u64>, Seen) {
 				kind,
 				entries,
 				Seen::Record(Record::Rep {
+					kind: if second_kind { RepKind::Movs } else { RepKind::Lods },
 					count,
 					size: u64::from(size),
 					first: second_op,

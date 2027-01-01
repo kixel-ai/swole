@@ -651,6 +651,17 @@ mod tests {
 	}
 
 	#[test]
+	fn cycle_model_change_starts_a_new_series() {
+		let mut old = Fingerprint::fixture();
+		old.simulation =
+			"caches and branches; Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)".to_owned();
+		let mut current = Fingerprint::fixture();
+		current.simulation = format!("caches and branches; {}", crate::profile::CYCLES);
+		assert_ne!(old.simulation, current.simulation);
+		assert_ne!(old.label(), current.label());
+	}
+
+	#[test]
 	fn every_input_moves_the_label() {
 		let base = Fingerprint::fixture().label();
 		let mut tuned = Fingerprint::fixture();

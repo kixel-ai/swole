@@ -10,7 +10,7 @@ use iced_x86::{
 };
 
 use super::state::{self, slot};
-use super::trace::{Event, Kind, Layout, Rw};
+use super::trace::{Event, Kind, Layout, RepKind, Rw};
 
 // Keep the historical `jit::BlockInfo` and `jit::Flow` paths available while making the
 // metadata canonical for AArch64 and x86-64 alike.
@@ -746,7 +746,19 @@ pub(crate) fn plan_with_features_and_prefix(
 			_ => return Err("REP string operation's operands"),
 		};
 		return Ok(vec![Planned {
-			kind: Kind::Rep { size, first, second },
+			kind: Kind::Rep {
+				kind: match i.mnemonic() {
+					Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq => RepKind::Movs,
+					Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq => RepKind::Stos,
+					Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => RepKind::Lods,
+					Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq => RepKind::Cmps,
+					Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq => RepKind::Scas,
+					_ => unreachable!("is_string checked the mnemonic"),
+				},
+				size,
+				first,
+				second,
+			},
 			mem: used,
 			regs: Vec::new(),
 		}]);

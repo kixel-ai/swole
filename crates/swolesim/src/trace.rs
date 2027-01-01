@@ -53,6 +53,7 @@ pub enum Kind {
 	/// before and after the instruction, which give the iterations it ran (an early `cmps` or
 	/// `scas` exit included) and their direction.
 	Rep {
+		kind: RepKind,
 		size: u8,
 		first: Rw,
 		second: Option<Rw>,
@@ -99,6 +100,15 @@ pub enum Kind {
 	/// The guest's stack pointer and link register after an AArch64 call/return transfer.
 	/// The second entry is x30, allowing a dispatcher to match the link with the shadow frame.
 	StackLink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepKind {
+	Movs,
+	Stos,
+	Lods,
+	Cmps,
+	Scas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +190,7 @@ pub enum Record {
 	NoAccess,
 	/// A `REP` string instruction that ran `count` iterations, each accessing every operand.
 	Rep {
+		kind: RepKind,
 		count: u64,
 		size: u64,
 		first: RepOp,
@@ -251,7 +262,12 @@ fn active(mask: &[u8; 32], lane: usize, size: usize) -> bool {
 #[inline(never)]
 fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 	match kind {
-		Kind::Rep { size, first, second } => {
+		Kind::Rep {
+			kind,
+			size,
+			first,
+			second,
+		} => {
 			let size = u64::from(size);
 			let op = |pre: u64, post: u64, rw| {
 				let delta = post.wrapping_sub(pre) as i64;
@@ -272,6 +288,7 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 				op
 			});
 			Record::Rep {
+				kind,
 				count,
 				size,
 				first,

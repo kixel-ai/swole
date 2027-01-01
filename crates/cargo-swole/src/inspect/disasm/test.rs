@@ -179,6 +179,7 @@ fn rejects_a_profile_in_the_middle_of_an_instruction() {
 	};
 	let mut costs = Costs::default();
 	costs.0[0] = 1;
+	costs.0[crate::profile::EVENTS.len()] = 1;
 	let instr = Instr {
 		costs,
 		at: ("f.rs".into(), 1),

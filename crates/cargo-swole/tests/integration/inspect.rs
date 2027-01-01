@@ -313,7 +313,7 @@ fn names_the_lines_instructions_and_code_a_change_moved_without_objdump() {
 			"{err}"
 		);
 		let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-		assert_eq!(doc["schema_version"], 1);
+		assert_eq!(doc["schema_version"], 2);
 		assert_eq!(doc["mode"], "sim");
 		assert_eq!(doc["benchmark"], "benches/loops.rs::sum");
 		assert!(doc["head"]["instructions"].as_u64().unwrap() > 0);

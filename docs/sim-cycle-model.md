@@ -1,6 +1,10 @@
 # Why `estimated cycles` keeps KCachegrind's formula
 
-`sim` estimates cycles as `Ir + 10 L1 misses + 100 LL misses + 20 mispredicts`, which gives a `div` and
+REP string instructions have a separate byte and element cost in `estimated cycles` since #582.
+This adjustment does not change the no-go verdict below on replacing the model with an out-of-order
+core simulation.
+
+The original model estimated cycles as `Ir + 10 L1 misses + 100 LL misses + 20 mispredicts`, which gave a `div` and
 an `add` a cycle each. A spike (2026-12-30) scheduled SwoleSim's real trace on a deterministic
 out-of-order core instead, and compared both with `cycles:u` on two hosts. **Verdict: no-go for
 replacing `estimated cycles`.**

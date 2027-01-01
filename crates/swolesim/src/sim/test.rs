@@ -1,4 +1,4 @@
-use super::super::trace::{Event, Kind, Rw};
+use super::super::trace::{Event, Kind, RepKind, Rw};
 use super::*;
 use crate::trace::Flow;
 
@@ -48,6 +48,7 @@ fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 	let d = sim.detail.as_ref().unwrap().events.get(&1).copied().unwrap_or_default();
 	let mut fixed = Costs::default();
 	fixed.0[IR] = u64::from(1 - reps);
+	fixed.0[BASE] = u64::from(1 - reps);
 	fixed.0[I1MR] = c.0[I1MR];
 	fixed.0[ILMR] = c.0[ILMR];
 	fixed.add(&d);
@@ -56,6 +57,7 @@ fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 }
 
 const MOVSB: Kind = Kind::Rep {
+	kind: RepKind::Movs,
 	size: 1,
 	first: Rw::Read,
 	second: Some(Rw::Write),
@@ -68,7 +70,9 @@ fn rep_counts_an_instruction_and_an_access_per_iteration() {
 	assert_eq!(c.0[IR], 256);
 	assert_eq!((c.0[DR], c.0[DW]), (256, 256));
 	assert_eq!((c.0[D1MR], c.0[D1MW]), (4, 4));
+	assert_eq!(c.0[BASE], 28);
 	assert_eq!((c.0[DLMR], c.0[DLMW]), (4, 4));
+	assert_eq!(c.0[BASE], 28);
 }
 
 #[test]
@@ -86,18 +90,46 @@ fn backward_rep_costs_the_lines_it_walked() {
 fn early_exit_counts_only_iterations_run() {
 	// repne scasb over 4096 bytes that matched at index 100.
 	let scas = Kind::Rep {
+		kind: RepKind::Scas,
 		size: 1,
 		first: Rw::Read,
 		second: None,
 	};
 	let c = one(scas, 1, &[0x10000, 0x10000 + 101]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (101, 101, 2));
+	assert_eq!(c.0[BASE], 202);
 }
 
 #[test]
 fn rep_of_no_iterations_counts_its_instruction_alone() {
 	let c = one(MOVSB, 1, &[0x10000, 0x10000, 0x20000, 0x20000]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[DW], c.0[D1MR], c.0[D1MW]), (1, 0, 0, 0, 0));
+	assert_eq!(c.0[BASE], 1);
+}
+
+#[test]
+fn each_rep_kind_uses_its_base_cycle_model() {
+	let rep = |kind: RepKind, first: Rw, second: Option<Rw>, count: u64| {
+		let mut entries = vec![0x10000, 0x10000 + 4 * count];
+		if second.is_some() {
+			entries.extend([0x20000, 0x20000 + 4 * count]);
+		}
+		one(
+			Kind::Rep {
+				kind,
+				size: 4,
+				first,
+				second,
+			},
+			1,
+			&entries,
+		)
+	};
+	assert_eq!(rep(RepKind::Movs, Rw::Read, Some(Rw::Write), 8).0[BASE], 21);
+	assert_eq!(rep(RepKind::Stos, Rw::Write, None, 8).0[BASE], 21);
+	assert_eq!(rep(RepKind::Lods, Rw::Read, None, 8).0[BASE], 8);
+	assert_eq!(rep(RepKind::Cmps, Rw::Read, Some(Rw::Read), 8).0[BASE], 16);
+	assert_eq!(rep(RepKind::Scas, Rw::Read, None, 8).0[BASE], 16);
 }
 
 #[test]
@@ -168,6 +200,13 @@ fn seeded_records_keep_process_costs_and_detail_in_sync() {
 				let first = rng.next();
 				let second = rng.next();
 				let second_kind = rng.next() & 1 != 0;
+				let kind = match rng.next() % 5 {
+					0 => RepKind::Movs,
+					1 => RepKind::Stos,
+					2 => RepKind::Lods,
+					3 => RepKind::Cmps,
+					_ => RepKind::Scas,
+				};
 				let end = |start: u64| start.wrapping_add_signed(step * count as i64);
 				let mut entries = vec![first, end(first)];
 				if second_kind {
@@ -175,6 +214,7 @@ fn seeded_records_keep_process_costs_and_detail_in_sync() {
 				}
 				one(
 					Kind::Rep {
+						kind,
 						size,
 						first: Rw::Read,
 						second: second_kind.then_some(Rw::Write),
@@ -354,6 +394,8 @@ fn costs_each_call_inclusively_from_entry_to_return() {
 	];
 	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
 	assert_eq!(calls(&sim), [((MAIN, F), (1, 3)), ((F, G), (1, 1))]);
+	let edge = sim.calls.get(&((MAIN as u64) << 32 | F as u64)).unwrap();
+	assert_eq!(edge.costs.0[BASE], 3);
 	assert!(sim.shadow.frames.is_empty());
 }
 

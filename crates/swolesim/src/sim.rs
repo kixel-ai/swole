@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::Place;
-use super::trace::{self, Event, Record, Rw};
+use super::trace::{self, Event, Record, RepKind, Rw};
 use super::trace::{BlockInfo, Flow};
 
 /// A set-associative LRU cache of 64-byte lines, as Cachegrind's `cachesim_setref_is_miss`.
@@ -62,7 +62,7 @@ pub const L1: (u32, u32) = (32 << 10, 8);
 pub const LL: (u32, u32) = (8 << 20, 16);
 
 #[derive(Clone, Copy, Default)]
-pub struct Costs(pub [u64; 13]);
+pub struct Costs(pub [u64; 14]);
 
 pub const IR: usize = 0;
 pub const DR: usize = 1;
@@ -77,11 +77,12 @@ pub const BC: usize = 9;
 pub const BCM: usize = 10;
 pub const BI: usize = 11;
 pub const BIM: usize = 12;
+pub const BASE: usize = 13;
 
 impl Costs {
 	pub fn add(&mut self, o: &Costs) {
-		for i in 0..13 {
-			self.0[i] += o.0[i];
+		for (a, b) in self.0.iter_mut().zip(o.0) {
+			*a += b;
 		}
 	}
 	pub fn is_zero(&self) -> bool {
@@ -281,8 +282,13 @@ impl Sim {
 				.entry(u64::from(caller) << 32 | u64::from(frame.callee))
 				.or_default();
 			call.count += 1;
-			for i in 0..13 {
-				call.costs.0[i] += self.shadow.total.0[i] - frame.enter.0[i];
+			for (cost, (total, enter)) in call
+				.costs
+				.0
+				.iter_mut()
+				.zip(self.shadow.total.0.into_iter().zip(frame.enter.0))
+			{
+				*cost += total - enter;
 			}
 		}
 	}
@@ -412,12 +418,20 @@ impl Sim {
 			Record::Access(a) => self.data(b, event, a.addr, a.size, a.rw),
 			Record::NoAccess => {}
 			Record::Rep {
+				kind,
 				count,
 				size,
 				first,
 				second,
 			} => {
 				self.count(b, event, IR, count.max(1));
+				let base = match (kind, count) {
+					(_, 0) => 1,
+					(RepKind::Movs | RepKind::Stos, count) => 20 + (count * size).div_ceil(32),
+					(RepKind::Cmps | RepKind::Scas, count) => 2 * count,
+					(RepKind::Lods, count) => count,
+				};
+				self.count(b, event, BASE, base);
 				self.count(b, event, at(first.rw), count);
 				if let Some(second) = second {
 					self.count(b, event, at(second.rw), count);
@@ -464,6 +478,7 @@ impl Sim {
 				c.0[DW] += n * u64::from(i.writes);
 				c.0[BC] = n * u64::from(i.conds);
 				c.0[BI] = n * u64::from(i.indirects);
+				c.0[BASE] += n * u64::from(i.instrs - i.reps);
 				(b, c)
 			})
 	}
@@ -513,6 +528,7 @@ impl trace::Visit for Walk<'_> {
 		t[DW] += u64::from(info.writes);
 		t[BC] += u64::from(info.conds);
 		t[BI] += u64::from(info.indirects);
+		t[BASE] += u64::from(info.instrs - info.reps);
 		// The front end fetches the whole block before it executes.
 		for (n, &(_, line)) in info.lines.iter().enumerate() {
 			if sim.i1.miss(line) {

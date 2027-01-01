@@ -905,11 +905,13 @@ impl Dbt {
 			let info = &self.jit.infos[b];
 			let runs = self.sim.runs[b];
 			let function = self.sim.places[b].function;
-			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 13] {
+			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 14] {
 				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1.0
 			}
 			for k in 0..info.pcs.len() {
-				cost(&mut by_pc, info.pcs[k], function)[IR] += runs;
+				let costs = cost(&mut by_pc, info.pcs[k], function);
+				costs[IR] += runs;
+				costs[super::sim::BASE] += runs;
 			}
 			for (n, &(k, _)) in info.lines.iter().enumerate() {
 				if let Some(&[l1, ll]) = detail.lines.get(&(b as u32, n as u16)) {
@@ -928,12 +930,11 @@ impl Dbt {
 					Kind::Cond => c[BC] += runs,
 					Kind::Indirect => c[BI] += runs,
 					// A `REP` counts its instructions per iteration, in its detail.
-					Kind::Rep { .. } => c[IR] -= runs,
-					Kind::Gather { .. }
-					| Kind::EvexGather { .. }
-					| Kind::EvexMasked { .. }
-					| Kind::Stack
-					| Kind::StackLink => {}
+					Kind::Rep { .. } => {
+						c[IR] -= runs;
+						c[super::sim::BASE] -= runs;
+					}
+					Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } | Kind::Stack | Kind::StackLink => {}
 					Kind::Block => unreachable!("a block event inside a block"),
 				}
 				if let Some(d) = detail.events.get(&(e as u32)) {

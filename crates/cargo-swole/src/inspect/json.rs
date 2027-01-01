@@ -52,7 +52,7 @@ pub(super) fn document(
 		.collect();
 	let disassembly: Vec<_> = assembly.iter().map(|code| disassemble(code, base, head)).collect();
 	let mut document = json!({
-		"schema_version": 1, "mode": "sim", "benchmark": name,
+		"schema_version": 2, "mode": "sim", "benchmark": name,
 		"base": base.map(totals), "head": totals(head),
 		"functions": functions, "lines": lines, "disassembly": disassembly,
 	});

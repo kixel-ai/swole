@@ -178,6 +178,7 @@ mod tests {
 	fn costs(ir: u64, misses: u64) -> Costs {
 		let mut costs = Costs::default();
 		costs.0[0] = ir;
+		costs.0[crate::profile::EVENTS.len()] = ir;
 		costs.0[4] = misses;
 		costs
 	}

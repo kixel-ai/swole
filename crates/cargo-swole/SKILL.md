@@ -197,7 +197,7 @@ swole bench main --json | jq '.benchmarks | map_values(.change)'
 - **`sim` reports** use `schema_version: 4`. For an `unresolved` change, read `change.<measure>.reason` before
   interpreting its delta. Match `self_timed` on both sides for `scope_changed`. For `throughput_changed`, compare
   per byte or per item if only the amount changed. Sampled `alloc_churn` has no interval (`no_spread`).
-- **`cycles` moved but instructions did not**: cache or branch behavior changed. Read the likely cause.
+- **`cycles` moved but instructions did not**: REP string width/bytes, cache, or branch behavior changed. Read the likely cause.
 - **`bench` verdicts** (report schema_version 6). `faster` and `slower` put the whole 95% interval beyond ±2%.
   `unchanged` keeps the whole interval within ±2%. An interval crossing either cutoff is `inconclusive`.
 - **`unresolved`**. Read `change.reason`. Match the timer for `timer_changed` (no ratio or bounds) or the timing

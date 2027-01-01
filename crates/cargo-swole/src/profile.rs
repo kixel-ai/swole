@@ -14,7 +14,7 @@ const LL_MISS: u64 = 100;
 const MISPREDICT: u64 = 20;
 
 /// The model [`Costs::cycles`] estimates with, as the fingerprint records it.
-pub const CYCLES: &str = "Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)";
+pub const CYCLES: &str = "non-REP Ir + REP (zero: 1; movs/stos: 20 + ceil(bytes/32); cmps/scas: 2/element; lods: 1/element) + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)";
 
 /// Every event SwoleSim counts, by Callgrind's name, and the measure each reports as.
 pub const EVENTS: [(&str, &str); 13] = [
@@ -38,7 +38,7 @@ pub const ESTIMATED: &str = "estimated cycles";
 
 /// One benchmark's count of each of [`EVENTS`], in its order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Costs(pub [u64; EVENTS.len()]);
+pub struct Costs(pub [u64; EVENTS.len() + 1]);
 
 impl Costs {
 	/// The count of the event Callgrind names `event`.
@@ -63,7 +63,7 @@ impl Costs {
 	/// The cycles a core like the simulated one would take, by [`CYCLES`]'s model.
 	pub fn cycles(&self) -> u64 {
 		let sum = |events: &[&str]| events.iter().map(|event| self.get(event)).sum::<u64>();
-		self.ir()
+		self.0[EVENTS.len()]
 			+ L1_MISS * sum(&["I1mr", "D1mr", "D1mw"])
 			+ LL_MISS * sum(&["ILmr", "DLmr", "DLmw"])
 			+ MISPREDICT * sum(&["Bcm", "Bim"])
@@ -163,10 +163,10 @@ mod tests {
 
 	#[test]
 	fn estimates_cycles_and_reports_every_event() {
-		let costs = Costs([1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+		let costs = Costs([1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 40]);
 		assert_eq!(
 			costs.cycles(),
-			1000 + 10 * (4 + 5 + 6) + 100 * (7 + 8 + 9) + 20 * (11 + 13)
+			40 + 10 * (4 + 5 + 6) + 100 * (7 + 8 + 9) + 20 * (11 + 13)
 		);
 		let measures = costs.measures();
 		assert_eq!(measures.len(), EVENTS.len() + 1);

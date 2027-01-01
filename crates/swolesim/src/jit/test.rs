@@ -51,6 +51,7 @@ fn rep_string_operations_record_each_operand() {
 	assert_eq!(
 		kinds(&movsb),
 		[Kind::Rep {
+			kind: RepKind::Movs,
 			size: 1,
 			first: Rw::Read,
 			second: Some(Rw::Write)
@@ -63,6 +64,7 @@ fn rep_string_operations_record_each_operand() {
 	assert_eq!(
 		kinds(&plan_bytes(&[0xf2, 0xae])),
 		[Kind::Rep {
+			kind: RepKind::Scas,
 			size: 1,
 			first: Rw::Read,
 			second: None
@@ -71,6 +73,7 @@ fn rep_string_operations_record_each_operand() {
 	assert_eq!(
 		kinds(&plan_bytes(&[0xf3, 0x48, 0xab])),
 		[Kind::Rep {
+			kind: RepKind::Stos,
 			size: 8,
 			first: Rw::Write,
 			second: None
@@ -79,6 +82,7 @@ fn rep_string_operations_record_each_operand() {
 	assert_eq!(
 		kinds(&plan_bytes(&[0xf3, 0xa7])),
 		[Kind::Rep {
+			kind: RepKind::Cmps,
 			size: 4,
 			first: Rw::Read,
 			second: Some(Rw::Read)
@@ -825,6 +829,7 @@ fn every_planned_event_fits_a_block() {
 			mask_bytes: 32,
 		},
 		Kind::Rep {
+			kind: RepKind::Movs,
 			size: 1,
 			first: Rw::Read,
 			second: Some(Rw::Write),

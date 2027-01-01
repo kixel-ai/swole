@@ -367,8 +367,13 @@ which the last level serves, 100 more for each last-level miss, which memory ser
 for each mispredicted branch, whose work the core throws away:
 
 ```text
-estimated cycles = Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)
+estimated cycles = base cycles + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)
 ```
+
+The base-cycle term is one cycle for each ordinary instruction. A `REP` string instruction costs
+one cycle when it runs zero iterations, `20 + ceil(bytes / 32)` for `movs` and `stos`, two cycles
+per element for `cmps` and `scas`, and one cycle per element for `lods`. Its Callgrind `Ir` remains
+one per element, so `estimated cycles` can be lower than `Ir` on `REP`-heavy code.
 
 The weights are KCachegrind's classic cycle estimate's, plus a mispredict's typical penalty. They model no real core, so a change of a few percent
 says where to look rather than what a host will time: `bench` times. But the simulation is
@@ -1505,7 +1510,7 @@ no benchmarks at all fails in either format.
 
 ### Inspect JSON
 
-`swole inspect --json` returns integer `schema_version` 1, the full `benchmark` name, `mode`
+`swole inspect --json` returns integer `schema_version` 2 for `sim` and 1 for `native`, the full `benchmark` name, `mode`
 (`"sim"` or `"native"`), `head` totals and the ranked arrays `functions` (up to five), `lines`
 (up to ten) and `disassembly` (up to three). These follow the same selection as [Inspect](#inspect).
 Each disassembly has `function`, `object`, an `entries` array and a boolean `truncated` indicating
@@ -1691,7 +1696,8 @@ Added and removed benchmarks have only their measured side.
 | `bench` report (`--report` / `--json`) | 6 |
 | `doctor --json` and report `capabilities` | 4 |
 | `list --json` | 1 |
-| `inspect --json` (`sim` and `native`) | 1 |
+| `inspect --json` (`sim`) | 2 |
+| `inspect --json` (`native`) | 1 |
 
 A schema version bumps only when an emitted field changes meaning or is removed; new fields
 keep the version and may be ignored by older readers. Within a schema version, compare `sim`

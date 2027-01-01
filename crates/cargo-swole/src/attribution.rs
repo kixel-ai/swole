@@ -279,6 +279,7 @@ mod tests {
 			.map(|(name, ir)| {
 				let mut costs = Costs::default();
 				costs.0[0] = *ir;
+				costs.0[crate::profile::EVENTS.len()] = *ir;
 				costs.0[1] = *ir / 4;
 				let (name, object) = name.split_once('@').unwrap_or((name, "bin"));
 				(

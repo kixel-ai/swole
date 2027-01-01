@@ -1534,6 +1534,7 @@ mod tests {
 		let ir = |n: u64| {
 			let mut costs = Costs::default();
 			costs.0[0] = n;
+			costs.0[crate::profile::EVENTS.len()] = n;
 			costs
 		};
 		let instr = |n: u64| Instr {
@@ -1698,6 +1699,7 @@ mod tests {
 		let ir = |n: u64| {
 			let mut costs = Costs::default();
 			costs.0[0] = n;
+			costs.0[crate::profile::EVENTS.len()] = n;
 			costs
 		};
 		let instr = |n: u64| Instr {
@@ -1790,6 +1792,7 @@ mod tests {
 		let ir = {
 			let mut costs = Costs::default();
 			costs.0[0] = 1;
+			costs.0[crate::profile::EVENTS.len()] = 1;
 			costs
 		};
 		let side = |workspace: &str, repo: &str| Side {
