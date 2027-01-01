@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/kixel-ai/swole/compare/swole-v0.4.0...swole-v0.5.0) - 2027-01-01
+
+### Added
+
+- enable swole sim and inspect on aarch64 Linux ([#611](https://github.com/kixel-ai/swole/pull/611))
+- *(sim)* add SwoleSim zygote fork-server ([#574](https://github.com/kixel-ai/swole/pull/574))
+- *(bench)* [**breaking**] make verdicts honest and guard per-call clock overhead ([#535](https://github.com/kixel-ai/swole/pull/535))
+- *(swole)* [**breaking**] reject unpolled futures and invalid throughput declarations ([#532](https://github.com/kixel-ai/swole/pull/532))
+- *(sim)* [**breaking**] reject constant-folded benchmark bodies ([#533](https://github.com/kixel-ai/swole/pull/533))
+
+### Fixed
+
+- *(swolesim)* [**breaking**] unify fd table, canonicalize virtual paths, isolate SIG_IGN, and virtualize child vpids ([#601](https://github.com/kixel-ai/swole/pull/601))
+- *(swolesim)* harden zygote fork-server, hook lifecycle, and hybrid CPU slots ([#600](https://github.com/kixel-ai/swole/pull/600))
+
+### Other
+
+- Fix bench metric honesty, lifecycle/core/Windows/harness bugs, and expand Monte Carlo proofs ([#592](https://github.com/kixel-ai/swole/pull/592))
+- *(ci)* enforce unsafe safety docs, schema versions, harness deps, and refusal tests ([#563](https://github.com/kixel-ai/swole/pull/563))
+- prune legacy shims and Valgrind names ([#564](https://github.com/kixel-ai/swole/pull/564))
+- *(swole)* [**breaking**] split Peak from Counter and validate counter consistency ([#531](https://github.com/kixel-ai/swole/pull/531))
+- audit and reorganize repository documentation ([#526](https://github.com/kixel-ai/swole/pull/526))
+
 ## [0.4.0](https://github.com/kixel-ai/swole/compare/swole-v0.3.1...swole-v0.4.0) - 2026-12-27
 
 ### Added

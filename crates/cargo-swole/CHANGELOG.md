@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.4.0...cargo-swole-v0.5.0) - 2027-01-01
+
+### Added
+
+- enable swole sim and inspect on aarch64 Linux ([#611](https://github.com/kixel-ai/swole/pull/611))
+- *(swolesim)* cost REP string instructions by bytes/elements in simulated cycles ([#585](https://github.com/kixel-ai/swole/pull/585))
+- *(swolesim)* run AArch64 Linux guests through shared runtime ([#603](https://github.com/kixel-ai/swole/pull/603))
+- *(sim)* add SwoleSim zygote fork-server ([#574](https://github.com/kixel-ai/swole/pull/574))
+- *(bench)* count heap allocations and track short-lived threads on aarch64 Linux ([#566](https://github.com/kixel-ai/swole/pull/566))
+- *(bench)* [**breaking**] make verdicts honest and guard per-call clock overhead ([#535](https://github.com/kixel-ai/swole/pull/535))
+- *(swole)* [**breaking**] reject unpolled futures and invalid throughput declarations ([#532](https://github.com/kixel-ai/swole/pull/532))
+- *(sim)* [**breaking**] make comparison verdicts honest ([#534](https://github.com/kixel-ai/swole/pull/534))
+- *(sim)* [**breaking**] reject constant-folded benchmark bodies ([#533](https://github.com/kixel-ai/swole/pull/533))
+- *(swolesim)* add AArch64 Linux ABI loader, memory, sysreg, signal, and heap foundations ([#586](https://github.com/kixel-ai/swole/pull/586))
+
+### Fixed
+
+- *(swolesim)* [**breaking**] unify fd table, canonicalize virtual paths, isolate SIG_IGN, and virtualize child vpids ([#601](https://github.com/kixel-ai/swole/pull/601))
+- *(test)* expose static libc in ci devShell and canonicalize cache tmp ([#607](https://github.com/kixel-ai/swole/pull/607))
+- *(swolesim)* harden zygote fork-server, hook lifecycle, and hybrid CPU slots ([#600](https://github.com/kixel-ai/swole/pull/600))
+- *(bench)* fix clock-overhead probe and verdict edge cases ([#558](https://github.com/kixel-ai/swole/pull/558))
+- *(sampling)* preserve Rust symbol paths under line-tables-only debuginfo and gate macOS mbx helper ([#568](https://github.com/kixel-ai/swole/pull/568))
+- *(release)* skip untagged companions and trim the swolesim boundary ([#557](https://github.com/kixel-ai/swole/pull/557))
+- *(cache)* unlock file locks on drop before closing ([#548](https://github.com/kixel-ai/swole/pull/548))
+- *(test)* isolate affinity-pinned integration tests from host mbx scheduler ([#547](https://github.com/kixel-ai/swole/pull/547))
+- *(bench)* give setup-heavy comparisons a second checkpoint ([#520](https://github.com/kixel-ai/swole/pull/520))
+- *(swolesim)* update AArch64 oracle costs and base-cycles for 14-slot Costs ([#616](https://github.com/kixel-ai/swole/pull/616))
+
+### Other
+
+- enforce queue subjects and cross-arch lint guards ([#595](https://github.com/kixel-ai/swole/pull/595))
+- Unify SwoleSim guest memory validation and harden signal/syscall/reactor boundaries ([#587](https://github.com/kixel-ai/swole/pull/587))
+- [**breaking**] harden CI contracts and platform coverage ([#596](https://github.com/kixel-ai/swole/pull/596))
+- Fix swole test cache poisoning, sandbox bypasses, and signal/parser bugs ([#590](https://github.com/kixel-ai/swole/pull/590))
+- Fix x86-64 SwoleSim JIT translation bugs and expand oracle/fuzz proofs ([#589](https://github.com/kixel-ai/swole/pull/589))
+- Fix allocation-site panic, nested ELF lookup, sampling bounds, and sim/inspect reporting bugs ([#591](https://github.com/kixel-ai/swole/pull/591))
+- Fix preload UB, data races, atfork safety, and live-table corruption ([#588](https://github.com/kixel-ai/swole/pull/588))
+- *(quest)* refresh AGENTS.md, add CLAUDE.md, and plan mechanical context guards ([#594](https://github.com/kixel-ai/swole/pull/594))
+- Fix bench metric honesty, lifecycle/core/Windows/harness bugs, and expand Monte Carlo proofs ([#592](https://github.com/kixel-ai/swole/pull/592))
+- Fix Cargo rustflags/runner config bugs and compare worktree integrity ([#593](https://github.com/kixel-ai/swole/pull/593))
+- Fix AVX-512 JIT instrumentation, aarch64 preload lints, and prune refusals.rs ([#579](https://github.com/kixel-ai/swole/pull/579))
+- Add AVX-512 support to swolesim ([#571](https://github.com/kixel-ai/swole/pull/571))
+- *(bench)* verify verdicts with seeded Monte Carlo ([#573](https://github.com/kixel-ai/swole/pull/573))
+- Enable Linux hardware PMU counters in bench on aarch64 Linux ([#572](https://github.com/kixel-ai/swole/pull/572))
+- Split crates/cargo-swole/src/bench.rs into focused submodules ([#570](https://github.com/kixel-ai/swole/pull/570))
+- *(ci)* enforce unsafe safety docs, schema versions, harness deps, and refusal tests ([#563](https://github.com/kixel-ai/swole/pull/563))
+- Guard mbx scheduling under narrowed CPU affinity and clean up SwoleSim worker pinning ([#560](https://github.com/kixel-ai/swole/pull/560))
+- *(sim)* check path and launch repeatability and add native ARM Linux CI ([#562](https://github.com/kixel-ai/swole/pull/562))
+- prune legacy shims and Valgrind names ([#564](https://github.com/kixel-ai/swole/pull/564))
+- Eliminate warm preload lock contention, fix Windows sweep race, and wire new fixture tests ([#559](https://github.com/kixel-ai/swole/pull/559))
+- *(sim)* extract SwoleSim into standalone crate ([#522](https://github.com/kixel-ai/swole/pull/522))
+- *(swole)* [**breaking**] split Peak from Counter and validate counter consistency ([#531](https://github.com/kixel-ai/swole/pull/531))
+- *(cargo-swole)* reuse integration fixture targets ([#537](https://github.com/kixel-ai/swole/pull/537))
+- *(sim)* pace SwoleSim workers through mbx reserve ([#536](https://github.com/kixel-ai/swole/pull/536))
+- *(cargo-swole)* run independent bench fixtures concurrently on Linux ([#544](https://github.com/kixel-ai/swole/pull/544))
+- parallelize lint and trim test builds and binary workflow runs ([#540](https://github.com/kixel-ai/swole/pull/540))
+- *(cache)* release manifests lock before cache sweeps and prune stale cache ([#539](https://github.com/kixel-ai/swole/pull/539))
+- audit and reorganize repository documentation ([#526](https://github.com/kixel-ai/swole/pull/526))
+- *(sim)* [**breaking**] freeze kernel emulation at the Rust benchmark boundary ([#521](https://github.com/kixel-ai/swole/pull/521))
+- *(nix)* bump quest flake input past v0.39.35 ([#516](https://github.com/kixel-ai/swole/pull/516))
+- *(swolesim)* tighten x86-64 oracle PMU harness and fail-closed diagnostics ([#613](https://github.com/kixel-ai/swole/pull/613))
+- *(swolesim)* isolate oracle and fuzz tests behind an exec boundary ([#609](https://github.com/kixel-ai/swole/pull/609))
+- *(swolesim)* add AArch64 differential oracle, decoder fuzzing, and repeatability CI ([#606](https://github.com/kixel-ai/swole/pull/606))
+- Build AArch64 SwoleSim translator core with register-preservation proof ([#580](https://github.com/kixel-ai/swole/pull/580))
+- Add seeded arbitrary-encoding x86-64 translator and decoder fuzzing ([#581](https://github.com/kixel-ai/swole/pull/581))
+- *(swolesim)* add differential x86-64 translator oracle and fuzzing ([#556](https://github.com/kixel-ai/swole/pull/556))
+- *(swolesim)* split dispatch into focused modules ([#561](https://github.com/kixel-ai/swole/pull/561))
+
 ## [0.4.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.3.1...cargo-swole-v0.4.0) - 2026-12-27
 
 ### Added

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.4.0...swole-macros-v0.5.0) - 2027-01-01
+
+### Added
+
+- enable swole sim and inspect on aarch64 Linux ([#611](https://github.com/kixel-ai/swole/pull/611))
+- *(bench)* [**breaking**] make verdicts honest and guard per-call clock overhead ([#535](https://github.com/kixel-ai/swole/pull/535))
+- *(swole)* [**breaking**] reject unpolled futures and invalid throughput declarations ([#532](https://github.com/kixel-ai/swole/pull/532))
+- *(sim)* [**breaking**] reject constant-folded benchmark bodies ([#533](https://github.com/kixel-ai/swole/pull/533))
+
+### Fixed
+
+- *(bench)* fix clock-overhead probe and verdict edge cases ([#558](https://github.com/kixel-ai/swole/pull/558))
+
+### Other
+
+- Fix bench metric honesty, lifecycle/core/Windows/harness bugs, and expand Monte Carlo proofs ([#592](https://github.com/kixel-ai/swole/pull/592))
+- prune legacy shims and Valgrind names ([#564](https://github.com/kixel-ai/swole/pull/564))
+- *(swole)* [**breaking**] split Peak from Counter and validate counter consistency ([#531](https://github.com/kixel-ai/swole/pull/531))
+- audit and reorganize repository documentation ([#526](https://github.com/kixel-ai/swole/pull/526))
+
 ## [0.4.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.3.1...swole-macros-v0.4.0) - 2026-12-27
 
 ### Added

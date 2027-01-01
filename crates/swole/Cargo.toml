@@ -47,7 +47,7 @@ name = "zygote_fallback"
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
-swole-macros = { path = "../swole-macros", version = "=0.4.0" }
+swole-macros = { path = "../swole-macros", version = "=0.5.0" }
 
 [lints]
 workspace = true
