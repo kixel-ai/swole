@@ -3,6 +3,14 @@ use crate::profile::{Costs, Function};
 use crate::sites::Site;
 
 #[test]
+fn the_skill_states_live_report_schema_versions() {
+	assert!(crate::SKILL.contains(&format!("**`sim` reports** use `schema_version: {SCHEMA_VERSION}`")));
+	assert!(crate::SKILL.contains(&format!(
+		"**`bench` verdicts** (report schema_version {BENCH_SCHEMA_VERSION})"
+	)));
+}
+
+#[test]
 fn writes_metrics_by_replacing_the_destination_atomically() {
 	let scratch = crate::cargo::Scratch::create().unwrap();
 	let path = scratch.0.join("metrics.json");

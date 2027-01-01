@@ -24,3 +24,4 @@ jobs:
         with:
           # cargo-semver-checks compares against the latest published local tag.
           fetch-depth: 0
+          command: nix develop --command just _lint-commits ci

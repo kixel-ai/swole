@@ -87,6 +87,10 @@
             yq-go
             tombi
           ];
+          # Keep the pinned compiler ahead of host rustup shims. Quest adds its Cargo shim last.
+          shell.shellHook = ''
+            export PATH="${toolchain}/bin:$PATH"
+          '';
           # Only the static heap and exec refusal fixtures should link this libc.
           shell.SWOLE_TEST_STATIC_LIBC = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.glibc.static}/lib";
           devShells.ci = pkgs.mkShell {

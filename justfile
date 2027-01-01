@@ -5,10 +5,43 @@ default:
     @just --list
 
 # Lint the crates, the workflows, the flake, and the quest tree.
-check: clippy _lint
+check: _lint-env clippy _lint
+
+_lint: _lint-env _lint-parallel
 
 [parallel]
-_lint: _lint-cargo _lint-preloads _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
+_lint-parallel: _lint-cargo _lint-preloads _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
+
+_lint-env:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fail() {
+        echo "just: $1" >&2
+        echo "run: nix develop --command quest gate just ci" >&2
+        exit 1
+    }
+    [[ -n "${IN_NIX_SHELL:-}" ]] || fail "just ci must run inside the Nix development shell"
+    if [[ $(uname -sm) == 'Linux x86_64' && -z ${SWOLE_TEST_STATIC_LIBC:-} ]]; then
+        fail "SWOLE_TEST_STATIC_LIBC is missing from the x86_64 Linux development shell"
+    fi
+    channel=$(yq -er '.toolchain.channel' rust-toolchain.toml) || fail "cannot read the Rust toolchain pin"
+    version=$(rustc --version) || fail "cannot run rustc"
+    [[ $version == "rustc $channel "* ]] || fail "$version does not match the pinned Rust $channel"
+
+# Only the queue has the squash subjects release-plz will see on main.
+_lint-commits:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git log --format=%s origin/main..HEAD | awk '
+        !/^(feat|fix|chore|docs|refactor|test|ci|perf|build|style)(\([^)]+\))?!?: / {
+            print "Invalid commit subject: " $0
+            bad = 1
+        }
+        END {
+            if (bad) print "Rename the PR with a conventional title like fix(scope): summary. Use ! for breaking changes, e.g. feat!: summary."
+            exit bad
+        }
+    ' >&2
 
 # Validate the lock before shear can update it and fetch all targets for offline deny.
 _lint-cargo: _lint-fetch _lint-dependencies _lint-swole-dependencies
@@ -17,7 +50,7 @@ _lint-fetch:
     cargo fetch --locked
 
 [parallel]
-_lint-dependencies: _lint-windows _lint-shear _lint-deny
+_lint-dependencies: _lint-windows (_lint-arm "aarch64-unknown-linux-gnu") (_lint-arm "aarch64-apple-darwin") _lint-shear _lint-deny
 
 # Check direct edges and the graph a consumer builds, including every platform and feature.
 _lint-swole-dependencies:
@@ -39,11 +72,29 @@ _lint-preloads:
             -D clippy::correctness \
             -D clippy::suspicious "$@"
     }
-    case "$(rustc -vV | awk '/^host:/ {print $2}')" in
-        x86_64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;
-        aarch64-unknown-linux-gnu) lint preload_bench.rs; lint --cfg heap preload_bench.rs; lint --cfg test_shim preload_test.rs ;;
-        *-apple-darwin) lint interpose.rs; lint test_interpose.rs ;;
-    esac
+    host=$(rustc -vV | awk '/^host:/ {print $2}')
+    targets=("$host")
+    # Only the x86_64 Linux queue has cross targets. The native CI shells are minimal.
+    if [[ "$host" == x86_64-unknown-linux-gnu ]]; then
+        targets+=(aarch64-unknown-linux-gnu aarch64-apple-darwin)
+    fi
+    for target in "${targets[@]}"; do
+        case "$target" in
+            *-unknown-linux-gnu)
+                lint --target "$target" preload_bench.rs
+                lint --target "$target" --cfg heap preload_bench.rs
+                lint --target "$target" --cfg test_shim preload_test.rs
+                ;;
+            *-apple-darwin)
+                lint --target "$target" interpose.rs
+                lint --target "$target" test_interpose.rs
+                ;;
+        esac
+    done
+
+# The runner builds native cdylibs and swolesim pulls in C code on ARM.
+_lint-arm target:
+    cargo clippy --locked -p swole -p swole-macros --all-targets --target {{quote(target)}} -- -D warnings
 
 _lint-windows:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
