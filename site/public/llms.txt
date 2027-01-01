@@ -1,0 +1,50 @@
+# swole
+
+> Rust benchmarks for coding agents. `swole sim` counts instructions and estimates cycles in a simulator, so an unchanged build gives the same number every time. `swole bench` times the same benchmark on real hardware in pairs. Both compare your working tree with any commit in one command.
+
+Use swole when you optimize Rust, check a change for a performance regression, or need a number for a pull request. Every command is non-interactive and prints text. `sim`, `bench`, `inspect`, `list`, and `doctor` print JSON with `--json`.
+
+## Start
+
+```bash
+cargo binstall cargo-swole   # or: cargo install --locked cargo-swole
+swole skill                  # the full instructions for the installed version: read these next
+swole doctor --json          # what this host can measure
+```
+
+## Loop
+
+1. Commit the benchmark first if it is new: a commit without it gives nothing to compare with. Then `git rev-parse HEAD`, and compare with that commit throughout.
+2. `swole sim --report target/before.json` finds the hot functions.
+3. `swole inspect <benchmark>` shows their hottest lines and assembly.
+4. Edit, then `swole sim <commit>` shows each change, the functions behind it, and the allocation sites behind it.
+5. `swole bench <commit>` before you claim a change in time.
+
+## Read the results
+
+- In `sim`'s tables, a count without `~` is exact. Any difference between two comparable exact counts is real, so one run is enough.
+- A count with `~` is sampled, because other threads ran. Compare its range, not its value.
+- JSON has no `~`. There, a sampled count has `lower` and `upper`, and a sampled `change` has `"sampled": true` and a `verdict`: `within_spread` is no difference, and `beyond_spread` is a real one.
+- In either form, treat an `unresolved` change as no answer and read its `reason`.
+- `bench` gives a 95% interval and a verdict. Treat `inconclusive` and `unresolved` as no answer.
+- swole fails, and says what to fix, rather than print a number it can't trust. Report a failure as a failure.
+- An instruction count is not a time. Don't report a `sim` change as a speedup.
+
+## Requirements
+
+- `swole sim` and `swole inspect`: x86-64 or ARM64 Linux with glibc.
+- `swole bench`: Linux, macOS, or Windows.
+- No config file, account, or Valgrind.
+
+## Compared with other tools
+
+- Criterion and Divan measure time, which moves with the machine's load, and Divan can total allocations. Criterion compares with a commit if you check it out and save a baseline first. Divan has no comparison.
+- Gungraun (formerly iai-callgrind) gives repeatable counts through Valgrind, and compares through saved baselines. It doesn't measure wall-clock time.
+- CodSpeed simulates and times, in several languages, and compares against runs uploaded to its service. Choose it for a hosted dashboard or code that isn't Rust.
+
+## Docs
+
+- [Agent skill](https://raw.githubusercontent.com/kixel-ai/swole/main/skills/swole/SKILL.md): writing, running, and reading benchmarks. Prefer `swole skill`, which matches the installed version.
+- [Reference](https://raw.githubusercontent.com/kixel-ai/swole/main/docs/reference.md): everything swole measures, guarantees, and writes.
+- [Why the loop runs in that order](https://raw.githubusercontent.com/kixel-ai/swole/main/docs/agent-workflow.md)
+- [Source](https://github.com/kixel-ai/swole)

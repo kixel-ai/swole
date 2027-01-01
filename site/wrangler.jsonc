@@ -1,0 +1,9 @@
+// The static files that `just site` builds. The Worker is attached to swole.kixel.me already, and deploys keep it so. Naming the
+// domain here would need a token that can change all of kixel.me. A new Worker needs that once: `wrangler deploy --domain swole.kixel.me`.
+{
+	"name": "swole-kixel-me",
+	"compatibility_date": "2026-12-11",
+	"assets": { "directory": "../.tmp/site" },
+	"workers_dev": false,
+	"preview_urls": false
+}

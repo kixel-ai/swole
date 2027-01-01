@@ -1,0 +1,35 @@
+[package]
+name = "evidence"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bench]]
+harness = false
+name = "log"
+
+[[bench]]
+harness = false
+name = "wall"
+
+[[bench]]
+harness = false
+name = "checksum"
+
+[[bench]]
+harness = false
+name = "config"
+
+[[bench]]
+harness = false
+name = "threads"
+
+[[bench]]
+harness = false
+name = "sum"
+
+[dev-dependencies]
+criterion = { version = "=0.8.2", default-features = false }
+swole = "=0.5.0"
+
+[workspace]

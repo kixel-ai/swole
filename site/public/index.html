@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>swole · Rust benchmarks your agent can trust</title>
+	<meta name="description" content="swole counts what your Rust executes, so an unchanged build gives the same number every time. Compare any commit in one command and see which function got heavier.">
+	<meta name="theme-color" content="#ffc414">
+	<link rel="canonical" href="https://swole.kixel.me/">
+	<link rel="alternate" type="text/markdown" href="/llms.txt" title="For agents">
+	<link rel="icon" href="/favicon.svg">
+	<meta property="og:type" content="website">
+	<meta property="og:title" content="swole · Rust benchmarks your agent can trust">
+	<meta property="og:description" content="The same number every time, and the function that got heavier. One command, no account.">
+	<meta property="og:url" content="https://swole.kixel.me/">
+	<meta property="og:image" content="https://swole.kixel.me/og.png">
+	<meta property="og:image:alt" content="A robot lifts a barbell that tips to the right, where one code edit added heavier plates.">
+	<meta name="twitter:card" content="summary_large_image">
+	<link rel="preload" href="/fonts/Anybody.woff2" as="font" type="font/woff2" crossorigin>
+	<link rel="stylesheet" href="/style.css">
+	<script src="/site.js" defer></script>
+</head>
+<body>
+	<div class="hero">
+		<header class="wrap">
+			<a class="brand" href="/" aria-label="swole home"><span>s</span><span>w</span><span>o</span><span>l</span><span>e</span></a>
+			<nav aria-label="Main">
+				<a class="wide" href="#noise">Why</a>
+				<a href="#compare">Compare</a>
+				<a href="#start">Install</a>
+				<a href="https://github.com/kixel-ai/swole">GitHub</a>
+			</nav>
+		</header>
+		<div class="wrap intro">
+			<h1>Rust benchmarks your agent can trust</h1>
+			<div class="pitch">
+				<p>Timings shift with whatever else the machine is doing. swole counts what your code executes, so the number moves only when the code does.</p>
+				<div class="actions">
+					<button class="solid" type="button" data-copy="#prompt" hidden>Copy agent prompt</button>
+					<button class="code" type="button" data-copy="cargo binstall cargo-swole">cargo binstall cargo-swole</button>
+				</div>
+			</div>
+		</div>
+		<!-- build:barbell -->
+		<div class="platform">
+			<div class="wrap">
+				<div class="weight">
+					<h2>Last commit</h2>
+					<p><strong>{{base_cycles}}</strong> cycles</p>
+				</div>
+				<div class="edit">
+					<pre tabindex="0" aria-label="The edit"><code><del>- line.eq_ignore_ascii_case(target)</del>
+<ins>+ line.to_ascii_lowercase() == target</ins></code></pre>
+					<button type="button" id="toggle" hidden>Undo the edit</button>
+				</div>
+				<div class="weight after">
+					<h2>Working tree</h2>
+					<p><strong data-base="{{base_cycles}}" data-head="{{head_cycles}}">{{head_cycles}}</strong> cycles</p>
+				</div>
+			</div>
+			<ul class="wrap plates"><!-- build:legend --></ul>
+			<p class="wrap key">A real <code>swole sim HEAD</code> run. Each plate is a function, as thick as its share of the simulated cycles.</p>
+		</div>
+	</div>
+
+	<main>
+		<section id="noise" class="wrap">
+			<div class="lead">
+				<h2>Nobody touched the&nbsp;code</h2>
+				<p>We measured one function {{runs}} times on a busy shared server, without changing a byte between runs. Criterion still called {{criterion_false}} of {{comparisons}} comparisons an improvement or a regression. An agent acting on those would keep bad edits and throw out good ones.</p>
+			</div>
+			<!-- build:noise -->
+			<p class="note">{{date}}, 128-thread Xeon VM, load average {{load_low}} to {{load_high}}, Criterion 0.8.2 and swole {{version}} with default settings, taking turns. Criterion does much better on a quiet, dedicated machine, which agents and CI rarely get. <a href="https://github.com/criterion-rs/criterion.rs/blob/master/book/src/faq.md">Its own FAQ</a> says of cloud CI, “You probably shouldn’t (or, if you do, don’t rely on the results).” <a href="https://github.com/kixel-ai/swole/tree/main/site/evidence">See the raw output</a>.</p>
+		</section>
+
+		<section id="cause" class="wrap">
+			<div class="lead">
+				<h2>See what got heavier</h2>
+				<p>A slower number is only half an answer. swole builds both versions, compares them, and names the cause in plain text that an agent can read and act on.</p>
+			</div>
+			<ol class="steps">
+				<li>
+					<div>
+						<h3>Which function?</h3>
+						<p><code>free</code> and <code>malloc</code> weren’t in the base at all.</p>
+					</div>
+					<pre tabindex="0"><code><b>$ swole sim HEAD --bench log</b>
+<!-- build:functions --></code></pre>
+				</li>
+				<li>
+					<div>
+						<h3>Which allocation?</h3>
+						<p>The edit builds a new string for every line it checks, {{allocs}} in all.</p>
+					</div>
+					<pre tabindex="0"><code><!-- build:sites --></code></pre>
+				</li>
+				<li>
+					<div>
+						<h3>Which instruction?</h3>
+						<p><code>swole inspect</code> diffs the assembly against any commit, with each instruction’s cycles and source line.</p>
+					</div>
+					<pre tabindex="0"><code><b>$ swole inspect errors HEAD --bench log</b>
+<!-- build:assembly --></code></pre>
+				</li>
+			</ol>
+			<p class="note">Condensed from <a href="https://github.com/kixel-ai/swole/blob/main/site/evidence/sim-edit.md">the full output</a>, which also covers cache misses, branches, and peak memory. Add <code>--json</code> for a document to pipe into <code>jq</code>.</p>
+		</section>
+
+		<section id="refuse" class="dark">
+			<div class="wrap">
+				<div class="lead">
+					<h2>Bad reps don’t&nbsp;count</h2>
+					<p>An agent believes whatever number it gets. When swole can’t stand behind one, it stops and says what to fix.</p>
+				</div>
+				<ul class="lights">
+					<li>
+						<h3>The compiler deleted the work</h3>
+						<p>Given constant inputs, a benchmark can compile down to its answer. A timer calls that very fast.</p>
+						<pre tabindex="0"><code><!-- build:refuse-folded --></code></pre>
+					</li>
+					<li>
+						<h3>The benchmark read the machine</h3>
+						<p>A file or an environment variable can change the count from one host to the next.</p>
+						<pre tabindex="0"><code><!-- build:refuse-read --></code></pre>
+					</li>
+					<li class="sampled">
+						<h3>Other threads were running</h3>
+						<p>Scheduling can move a count. swole runs it again, marks it with <code>~</code>, and prints the range, so nobody mistakes it for exact.</p>
+						<pre tabindex="0"><code><!-- build:refuse-threads --></code></pre>
+					</li>
+				</ul>
+			</div>
+		</section>
+
+		<section id="hardware" class="wrap">
+			<div class="lead">
+				<h2>Count it, then time&nbsp;it</h2>
+				<p>A count isn’t a time. Caches, branches, and SIMD can move one without the other, so the same benchmark also runs on real hardware.</p>
+			</div>
+			<div class="modes">
+				<div>
+					<h3><code>swole sim</code></h3>
+					<p class="figure">{{sim_change}}</p>
+					<p>simulated cycles for the edit above</p>
+					<p>Use it on every edit and to gate merges. One run is enough, even on a busy machine, and the count repeats bit for bit on hosts that share the fingerprint swole prints. It runs swole’s own simulator, so there’s no Valgrind to install.</p>
+				</div>
+				<div>
+					<h3><code>swole bench</code></h3>
+					<p class="figure">{{bench_change}}</p>
+					<p>measured time on that busy server, with a 95% interval of {{bench_low}} to {{bench_high}}</p>
+					<p>Use it before you claim a speedup. It alternates the old and new builds so that both feel the same noise, and says <code>inconclusive</code> when it can’t tell.</p>
+				</div>
+			</div>
+		</section>
+
+		<section id="compare" class="wrap">
+			<div class="lead">
+				<h2>How it compares</h2>
+				<p>Each of these is a good tool. swole is the one built for an agent working alone on a shared machine.</p>
+			</div>
+			<div class="scroll" tabindex="0" role="region" aria-label="Comparison with other benchmark tools">
+				<table>
+					<thead>
+						<tr><td></td><th scope="col">swole</th><th scope="col">Criterion</th><th scope="col">Divan</th><th scope="col">Gungraun</th><th scope="col">CodSpeed</th></tr>
+					</thead>
+					<tbody>
+						<tr><th scope="row">Ignores machine noise</th><td>Yes, with <code>sim</code></td><td class="no">No</td><td class="no">No</td><td>Yes</td><td>Yes, in simulation mode</td></tr>
+						<tr><th scope="row">Times real hardware</th><td>Yes, in pairs</td><td>Yes</td><td>Yes</td><td class="no">CPU time only, with Linux perf</td><td>Yes</td></tr>
+						<tr><th scope="row">Compares with a commit</th><td>One command</td><td class="no">Check out, save a baseline, switch back, rerun</td><td class="no">No</td><td class="no">Check out, save a baseline, switch back, rerun</td><td>Against uploaded runs</td></tr>
+						<tr><th scope="row">Names the function at fault</th><td>Yes, as text</td><td class="no">No</td><td class="no">No</td><td>Callgrind profiles and flamegraphs</td><td>Yes, in hosted flamegraphs or over MCP</td></tr>
+						<tr><th scope="row">Counts heap allocations</th><td>Yes, with call sites</td><td class="no">No</td><td>Totals</td><td>Yes, with DHAT</td><td>Yes</td></tr>
+						<tr><th scope="row">Also needs</th><td>Nothing</td><td>Nothing</td><td>Nothing</td><td class="no">Valgrind or Linux perf</td><td class="no">An account, except to time locally</td></tr>
+						<tr><th scope="row">Languages</th><td class="no">Rust</td><td class="no">Rust</td><td class="no">Rust</td><td class="no">Rust</td><td>Rust, C++, Python, Node.js, Go, Java, and more</td></tr>
+					</tbody>
+				</table>
+			</div>
+			<div class="elsewhere">
+				<h3>Pick something else if</h3>
+				<ul>
+					<li>you want a hosted dashboard with history and pull request comments, or your code isn’t Rust. Use <a href="https://codspeed.io">CodSpeed</a>.</li>
+					<li>you have a quiet, dedicated machine and want plots of its timings. Use <a href="https://github.com/criterion-rs/criterion.rs">Criterion</a>.</li>
+					<li>you need instruction counts on macOS or Windows. There, <code>swole bench</code> times, and on macOS it also counts allocations. <code>sim</code> and <code>inspect</code> need x86-64 or ARM64 Linux with glibc.</li>
+				</ul>
+			</div>
+		</section>
+
+		<section id="start" class="yellow">
+			<div class="wrap">
+				<h2>Put your agent on a&nbsp;program</h2>
+				<div class="start">
+					<div>
+						<h3>Hand it over</h3>
+						<p>Paste this into Claude Code, Codex, or any agent with a shell. <code>swole skill</code> prints the instructions for the version you installed.</p>
+						<blockquote id="prompt">Install swole with `cargo binstall cargo-swole`, or `cargo install --locked cargo-swole`. Run `swole skill` and follow it. Pick a hot path in this repo. If it has no benchmark, write one and commit it before you optimize. Make the path cheaper without changing what it does, and compare every edit with the commit you started optimizing from, using `swole sim &lt;commit&gt;`. Run `swole bench &lt;commit&gt;` before you claim it takes less time. Show me both tables.</blockquote>
+						<button class="solid" type="button" data-copy="#prompt" hidden>Copy agent prompt</button>
+					</div>
+					<div>
+						<h3>Or lift it yourself</h3>
+						<p>There’s no config file and no account. A benchmark is a plain function.</p>
+						<pre tabindex="0"><code>cargo binstall cargo-swole
+cargo add --dev swole</code></pre>
+						<pre tabindex="0"><code><i># Cargo.toml</i>
+[[bench]]
+name = "sum"
+harness = false</code></pre>
+						<pre tabindex="0"><code><i>// benches/sum.rs</i>
+<!-- build:sample --></code></pre>
+						<pre tabindex="0"><code>swole sim        <i># count it, then commit the benchmark</i>
+swole sim HEAD   <i># after an edit, compare with that commit</i></code></pre>
+					</div>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<footer>
+		<div class="wrap">
+			<a class="brand" href="/" aria-label="swole home"><span>s</span><span>w</span><span>o</span><span>l</span><span>e</span></a>
+			<nav aria-label="More">
+				<a href="https://github.com/kixel-ai/swole/blob/main/docs/reference.md">Reference</a>
+				<a href="https://docs.rs/swole">docs.rs</a>
+				<a href="https://crates.io/crates/cargo-swole">crates.io</a>
+				<a href="/llms.txt">llms.txt</a>
+				<a href="https://github.com/kixel-ai/swole">GitHub</a>
+			</nav>
+			<p>MIT or Apache-2.0</p>
+		</div>
+	</footer>
+	<div id="status" role="status"></div>
+</body>
+</html>

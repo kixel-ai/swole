@@ -1,0 +1,46 @@
+# run 1
+errors                  time:   [10.266 µs 10.475 µs 10.681 µs]
+# run 2
+errors                  time:   [9.6266 µs 9.9775 µs 10.341 µs]
+                        change: [−5.6606% −2.9305% +0.0274%] (p = 0.04 < 0.05)
+                        Change within noise threshold.
+# run 3
+errors                  time:   [8.4580 µs 8.8712 µs 9.3831 µs]
+                        change: [−19.919% −16.355% −11.700%] (p = 0.00 < 0.05)
+                        Performance has improved.
+# run 4
+errors                  time:   [7.9437 µs 7.9915 µs 8.0480 µs]
+                        change: [−7.7403% −2.8932% +1.2356%] (p = 0.25 > 0.05)
+                        No change in performance detected.
+# run 5
+errors                  time:   [7.9435 µs 8.0798 µs 8.2100 µs]
+                        change: [−8.0796% −5.7266% −3.4640%] (p = 0.00 < 0.05)
+                        Performance has improved.
+# run 6
+errors                  time:   [8.1084 µs 8.1682 µs 8.2408 µs]
+                        change: [+5.6518% +7.3874% +9.2203%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+# run 7
+errors                  time:   [7.9892 µs 8.1114 µs 8.2413 µs]
+                        change: [−4.8394% −2.8376% −0.6475%] (p = 0.01 < 0.05)
+                        Change within noise threshold.
+# run 8
+errors                  time:   [7.8999 µs 7.9751 µs 8.0611 µs]
+                        change: [−3.2239% −0.9881% +1.0587%] (p = 0.38 > 0.05)
+                        No change in performance detected.
+# run 9
+errors                  time:   [7.7564 µs 7.8289 µs 7.9140 µs]
+                        change: [−4.6305% −2.9397% −1.0574%] (p = 0.00 < 0.05)
+                        Performance has improved.
+# run 10
+errors                  time:   [8.1860 µs 8.3491 µs 8.5329 µs]
+                        change: [+1.8163% +4.0875% +6.2444%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+# run 11
+errors                  time:   [8.0991 µs 8.1982 µs 8.3097 µs]
+                        change: [+0.5846% +2.8085% +5.1053%] (p = 0.02 < 0.05)
+                        Change within noise threshold.
+# run 12
+errors                  time:   [8.2908 µs 8.4189 µs 8.5546 µs]
+                        change: [−2.7388% −0.5712% +1.5747%] (p = 0.60 > 0.05)
+                        No change in performance detected.

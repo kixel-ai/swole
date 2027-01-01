@@ -8,6 +8,10 @@ Keep the PR body short and structured, and list every public surface change: the
 
 Pull requests run no CI, so run `just ci` locally before `quest review`. Queue the reviewed head with `quest pr land <pr> <reviewed head's full SHA>`, which runs `Queue / Check` (`just ci` on `quest-queue/main/candidate`) and squashes into `main`. The admin bypass of `main`'s rulesets is for emergencies only.
 
+# Website
+
+[swole.kixel.me](https://swole.kixel.me) is `site/public`, and `just site` fills in its numbers from the raw runs in [`site/evidence`](site/evidence/README.md). Describe only released behavior there. `og.png` is a 1200 by 630 capture of the hero, so retake it when the barbell changes. After landing a change, publish it with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set by running `just deploy-site`.
+
 # Releasing
 
 `.github/workflows/release.yml` runs `release-plz` on pushes to `main` touching a crate: it opens or updates a release PR (bumping the workspace version, the exact `swole-macros` and `swolesim` pins, and each crate's `CHANGELOG.md`) from conventional-commit titles, and publishes `swole-macros`, `swole`, `swolesim`, and `cargo-swole` to crates.io once that PR merges through the queue.

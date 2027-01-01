@@ -10,7 +10,7 @@ check: _lint-env clippy _lint
 _lint: _lint-env _lint-parallel
 
 [parallel]
-_lint-parallel: _lint-cargo _lint-preloads _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest
+_lint-parallel: _lint-cargo _lint-preloads _lint-format _lint-actionlint _lint-copies _lint-action-pins _lint-tombi _lint-nixfmt _lint-quest _lint-site
 
 _lint-env:
     #!/usr/bin/env bash
@@ -131,6 +131,9 @@ _lint-nixfmt:
 
 _lint-quest:
     quest check
+
+# The build fails if the page quotes something its evidence no longer holds.
+_lint-site: site
 
 # Cargo prints preload warnings from build.rs even when build.warnings cannot deny them.
 warnings := """awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'"""
@@ -260,6 +263,14 @@ release:
     done
     git checkout --quiet "$start"
     release-plz release-pr --git-token "$GITHUB_TOKEN"
+
+# Build swole.kixel.me into .tmp/site from site/public and the runs in site/evidence.
+site:
+    nix shell --inputs-from . nixpkgs#python3 -c python3 site/build.py
+
+# Publish it. Needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
+deploy-site *args: site
+    WRANGLER_SEND_METRICS=false nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy --config site/wrangler.jsonc {{ args }}
 
 # Apply formatters without changing program behavior.
 fix:

@@ -1,0 +1,69 @@
+<!-- site/build.py adds the plates. The scene shows the edit until site.js takes its class away. -->
+<svg class="lift edited" viewBox="0 0 1280 424" role="img" aria-label="A robot holds a barbell. Before the edit, both ends carry the same plates. After it, the right end carries more and the bar tips.">
+	<defs>
+		<linearGradient id="round" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0" stop-color="#000" stop-opacity=".42"/>
+			<stop offset=".2" stop-color="#000" stop-opacity=".06"/>
+			<stop offset=".36" stop-color="#fff" stop-opacity=".2"/>
+			<stop offset=".52" stop-color="#fff" stop-opacity="0"/>
+			<stop offset="1" stop-color="#000" stop-opacity=".5"/>
+		</linearGradient>
+		<linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0" stop-color="#7c848d"/>
+			<stop offset=".35" stop-color="#f7f9fa"/>
+			<stop offset="1" stop-color="#596069"/>
+		</linearGradient>
+		<linearGradient id="shell" x1="0" y1="0" x2="1" y2="1">
+			<stop offset="0" stop-color="#fff"/>
+			<stop offset="1" stop-color="#b9c0c8"/>
+		</linearGradient>
+		<radialGradient id="joint" cx=".36" cy=".3" r=".8">
+			<stop offset="0" stop-color="#fff"/>
+			<stop offset="1" stop-color="#a9b1ba"/>
+		</radialGradient>
+	</defs>
+	<ellipse class="shadow" cx="640" cy="416" rx="120" ry="7"/>
+	<ellipse class="shadow" cx="270" cy="417" rx="120" ry="6"/>
+	<ellipse class="shadow" cx="1062" cy="417" rx="150" ry="6"/>
+	<g class="robot">
+		<path fill="#2b2f35" d="M601 340h28v62h-28zM651 340h28v62h-28z"/>
+		<path fill="#c8262c" d="M588 416c0-13 9-20 22-20h20v20zM692 416c0-13-9-20-22-20h-20v20z"/>
+		<path fill="#15171a" d="M588 411h42v6h-42zM650 411h42v6h-42z"/>
+		<path fill="url(#shell)" d="M522 176c0-26 20-40 48-40h140c28 0 48 14 48 40 0 42-34 76-56 108l-8 40H586l-8-40c-22-32-56-66-56-108Z"/>
+		<path fill="#15171a" d="M578 136h26c2 34 14 50 36 50s34-16 36-50h26c0 50 2 92 0 132l10 86h-52l-20-22-20 22h-52l10-86c-2-40 0-82 0-132Z"/>
+		<path fill="#c8262c" d="M577 262h126l2 22H575z"/>
+		<rect x="624" y="259" width="32" height="28" rx="5" fill="#ffc414"/>
+		<path fill="none" stroke="#98a1ab" stroke-width="4" stroke-linecap="round" d="M540 196c8 14 18 20 32 22M740 196c-8 14-18 20-32 22"/>
+		<path fill="#2b2f35" d="M618 116h44v24h-44z"/>
+		<rect x="560" y="22" width="160" height="104" rx="30" fill="url(#shell)"/>
+		<rect x="575" y="50" width="130" height="62" rx="20" fill="#15171a"/>
+		<path fill="#c8262c" d="M560 52c0-4 0-8 1-12 52-9 106-9 158 0 1 4 1 8 1 12v4c-52-9-108-9-160 0z"/>
+		<path fill="#a31c22" d="m716 42 30-12-6 15 16 9-34 2z"/>
+		<g class="eyes" fill="none" stroke="#ffc414" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+			<path class="calm" d="M610 74v14M670 74v14"/>
+			<path class="strain" d="m602 72 15 9-15 9M678 72l-15 9 15 9"/>
+		</g>
+		<path class="mouth" fill="none" stroke="#ffc414" stroke-width="5" stroke-linecap="round" d="M632 99h16"/>
+		<path class="sweat" fill="#1f4fc4" d="M738 78c7 9 10 14 10 19a10 10 0 0 1-20 0c0-5 3-10 10-19Z"/>
+		<circle cx="520" cy="190" r="46" fill="url(#joint)"/>
+		<circle cx="760" cy="190" r="46" fill="url(#joint)"/>
+		<path fill="none" stroke="#98a1ab" stroke-width="4" stroke-linecap="round" d="M500 214c10 10 26 13 40 6M780 214c-10 10-26 13-40 6"/>
+		<path fill="none" stroke="#2b2f35" stroke-width="24" d="M517 232v56M763 232v56"/>
+		<path fill="none" stroke="url(#joint)" stroke-width="42" stroke-linecap="round" d="M516 250l1 14M764 250l-1 14"/>
+	</g>
+	<g class="bar">
+		<rect x="62" y="280" width="300" height="24" rx="4" fill="url(#bar)"/>
+		<rect x="918" y="280" width="300" height="24" rx="4" fill="url(#bar)"/>
+		<rect x="340" y="285" width="600" height="14" fill="url(#bar)"/>
+		<rect x="341" y="268" width="13" height="48" rx="4" fill="url(#bar)"/>
+		<rect x="926" y="268" width="13" height="48" rx="4" fill="url(#bar)"/>
+		<g>{{left}}</g>
+		<g class="before">{{before}}</g>
+		<g>{{right}}</g>
+		<g fill="url(#shell)">
+			<rect x="494" y="272" width="46" height="40" rx="14"/>
+			<rect x="740" y="272" width="46" height="40" rx="14"/>
+		</g>
+		<path fill="none" stroke="#98a1ab" stroke-width="3" stroke-linecap="round" d="M507 283v18M517 283v18M527 283v18M753 283v18M763 283v18M773 283v18"/>
+	</g>
+</svg>

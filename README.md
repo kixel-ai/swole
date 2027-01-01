@@ -2,6 +2,8 @@
 
 **Rust benchmarks your coding agent can trust.**
 
+**[swole.kixel.me](https://swole.kixel.me)**
+
 [![crates.io](https://img.shields.io/crates/v/cargo-swole.svg)](https://crates.io/crates/cargo-swole)
 [![docs.rs](https://img.shields.io/docsrs/swole)](https://docs.rs/swole)
 [![license](https://img.shields.io/crates/l/cargo-swole.svg)](#license)
@@ -33,15 +35,15 @@ One small edit more than doubles the instruction count.
 ```
 
 `swole sim HEAD` compares the working tree with the last commit. In this run on x86_64 Linux,
-SwoleSim v6 counted from entry to `errors` through its return. Here are the key rows.
+SwoleSim v7 counted from entry to `errors` through its return. Here are the key rows.
 
 | benchmark | measure | base | head | change |
 |---|---|---:|---:|---:|
-| benches/log.rs::errors | instructions | 108029 | 227323 | +110.43% |
-| benches/log.rs::errors | estimated cycles | 133969 | 251323 | +87.60% |
+| benches/log.rs::errors | instructions | 108029 | 225019 | +108.29% |
+| benches/log.rs::errors | estimated cycles | 138959 | 248649 | +78.94% |
 | benches/log.rs::errors | alloc_count | 0 allocations | 768 allocations | +768 |
 | benches/log.rs::errors | alloc_bytes | 0 bytes | 3328 bytes | +3328 |
-| benches/log.rs::errors | instructions/byte | 26.374 instructions/byte | 55.499 instructions/byte | +110.43% |
+| benches/log.rs::errors | instructions/byte | 26.374 instructions/byte | 54.936 instructions/byte | +108.29% |
 
 | benchmark | site | base | head | change (of benchmark) |
 |---|---|---:|---:|---:|
@@ -52,14 +54,14 @@ SwoleSim v6 counted from entry to `errors` through its return. Here are the key 
 
 ```console
 $ swole inspect errors HEAD
-benches/log.rs::errors: 133,969 → 251,323 (+87.6%) cycles, 108,029 → 227,323 (+110.4%) instructions, simulated by one run under SwoleSim
+benches/log.rs::errors: 138,959 → 248,649 (+78.9%) cycles, 108,029 → 225,019 (+108.3%) instructions, simulated by one run under SwoleSim
 …
 __rustc::__rdl_alloc (93 code bytes, new):
 
  address   executed     cycles  instruction  (source)
    …
-   472c4        768        768  mov %rdx,%rdi  (library/std/src/sys/alloc/unix.rs:14)
-   472c7        768        898  jmpq *malloc(%rip)  (library/std/src/sys/alloc/unix.rs:14)
+   47154        768        768  mov %rdx,%rdi  (library/std/src/sys/alloc/unix.rs:14)
+   47157        768        898  jmpq *malloc(%rip)  (library/std/src/sys/alloc/unix.rs:14)
 …
 ```
 
