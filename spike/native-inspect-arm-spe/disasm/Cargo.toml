@@ -1,0 +1,12 @@
+[package]
+name = "disasm-coverage"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# What crates/cargo-swole/src/inspect/disasm/arm.rs prints with, at swole's own versions.
+[dependencies]
+yaxpeax-arch = { version = "=0.3.4", default-features = false }
+yaxpeax-arm = { version = "=0.5.0", default-features = false, features = ["fmt", "std"] }
+
+[workspace]
