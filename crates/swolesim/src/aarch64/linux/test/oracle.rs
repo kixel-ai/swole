@@ -1,0 +1,487 @@
+//! Each test re-execs into its own address space. The native run uses the
+//! same guest addresses as the DBT, but Linux supplies the expected state.
+use super::*;
+use crate::aarch64::{self, ThreadState, trampoline};
+use crate::sim::{BC, BI, Costs, DR, DW, IR};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+const PC: u64 = TEXT + 256;
+const HANDLER: u64 = TEXT + PAGE - 4;
+const RX: i32 = libc::PROT_READ | libc::PROT_EXEC;
+const BRK: u32 = 0xd420_0020;
+const RET: u32 = 0xd65f_03c0;
+const NOP: u32 = 0xd503_201f;
+const STACK: u64 = STACK_TOP - PAGE;
+
+fn initial() -> GuestState {
+	let mut g = GuestState {
+		x: std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1)),
+		sp: STACK,
+		nzcv: 0xa000_0000,
+		fpcr: 0x0040_0000,
+		fpsr: 0x0800_0010,
+		v: std::array::from_fn(|i| (i as u128 + 1) * 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+		..Default::default()
+	};
+	g.x[1] = BSS;
+	g.x[2] = 0;
+	g
+}
+
+fn machine() -> (Dbt, Box<State>) {
+	let (_, mut d) = dispatch::test_dbt();
+	map(&mut d.mem, TEXT, PAGE);
+	map(&mut d.mem, BSS, PAGE);
+	map(&mut d.mem, ANON, PAGE);
+	d.write_guest(ANON, 0xd400_0001u32).unwrap();
+	d.mem.protect(ANON, ANON + PAGE, RX);
+	map(&mut d.mem, STACK - 2 * PAGE, 3 * PAGE);
+	let mut s = Box::new(State {
+		tid: 1,
+		next: PC,
+		altstack: [0, libc::SS_DISABLE as u64, 0],
+		..Default::default()
+	});
+	s.cpu.guest = initial();
+	Dbt::reset_trace(&mut s);
+	d.threads.insert(1, crate::thread::Thread::new(&mut *s, 0));
+	for sig in [libc::SIGSEGV, libc::SIGILL, libc::SIGTRAP] {
+		d.sigactions[sig as usize - 1] = [HANDLER, libc::SA_SIGINFO as u64, 0, 0];
+	}
+	(d, s)
+}
+
+fn protect(d: &mut Dbt, prot: i32) {
+	let mut s = State {
+		tid: 1,
+		next: ANON,
+		..Default::default()
+	};
+	Dbt::reset_trace(&mut s);
+	s.cpu.guest = initial();
+	s.cpu.guest.x[..3].copy_from_slice(&[TEXT, PAGE, prot as u64]);
+	s.cpu.guest.x[8] = libc::SYS_mprotect as u64;
+	d.execute(&mut s);
+	assert_eq!(s.result(), 0);
+	assert_eq!(s.next, ANON + 4);
+}
+
+fn bytes(words: &[u32]) -> Vec<u8> {
+	words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Trap {
+	signal: i32,
+	code: i32,
+	addr: u64,
+	pc: u64,
+	state: GuestState,
+}
+
+#[derive(Default)]
+struct Native {
+	cpu: ThreadState,
+	trap: Trap,
+}
+static ACTIVE: AtomicPtr<Native> = AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn capture(signal: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+	// SAFETY: SA_SIGINFO supplies the kernel context on an alternate
+	// stack. Only this isolated thread enters the native fixture.
+	unsafe {
+		let mc = &mut (*ctx.cast::<libc::ucontext_t>()).uc_mcontext;
+		let ptr = ACTIVE.load(Ordering::Acquire);
+		if ptr.is_null() || !(PC..TEXT + PAGE).contains(&mc.pc) {
+			libc::_exit(126);
+		}
+		let native = &mut *ptr;
+		let trap = &mut native.trap;
+		trap.signal = signal;
+		trap.code = (*info).si_code;
+		trap.addr = (*info).si_addr() as u64;
+		trap.pc = mc.pc;
+		let g = &mut trap.state;
+		g.x = mc.regs;
+		g.sp = mc.sp;
+		g.nzcv = mc.pstate as u32 & 0xf000_0000;
+		g.pstate = u64::from(g.nzcv);
+		// Linux places fpsimd_context first in sigcontext.__reserved;
+		// SVE-capable kernels may append further records.
+		let fp = std::ptr::from_ref(mc)
+			.cast::<u8>()
+			.add(size_of::<libc::mcontext_t>() - 4096)
+			.cast::<u32>();
+		if *fp != 0x4650_8001 || *fp.add(1) != 528 {
+			libc::_exit(127);
+		}
+		g.fpsr = *fp.add(2);
+		g.fpcr = *fp.add(3);
+		g.v = fp.add(4).cast::<[u128; 32]>().read();
+		mc.regs[28] = std::ptr::addr_of_mut!(native.cpu) as u64;
+		mc.pc = trampoline::exit_address() as u64;
+	}
+}
+
+fn native() -> Trap {
+	let _alt = crate::signal::host_thread();
+	let mut n = Native::default();
+	n.cpu.guest = initial();
+	// SAFETY: the isolated process owns the text mapping. Only the
+	// hand-written, trap-terminated fixtures below run here. The two
+	// prefix loads replace both trampoline registers with guest values.
+	unsafe {
+		let mut act: libc::sigaction = std::mem::zeroed();
+		act.sa_sigaction = capture as *const () as usize;
+		act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+		for sig in [libc::SIGSEGV, libc::SIGILL, libc::SIGTRAP] {
+			assert_eq!(libc::sigaction(sig, &act, std::ptr::null_mut()), 0);
+		}
+		assert_eq!(libc::mprotect(TEXT as *mut _, PAGE as usize, RX), 0);
+		aarch64::flush_icache(TEXT as *const _, PAGE as usize);
+		ACTIVE.store(&raw mut n, Ordering::Release);
+		trampoline::run(&raw mut n.cpu, (PC - 8) as *const u8);
+		ACTIVE.store(std::ptr::null_mut(), Ordering::Release);
+		assert_eq!(libc::mprotect(TEXT as *mut _, PAGE as usize, libc::PROT_READ), 0);
+	}
+	n.trap
+}
+
+fn translated(d: &mut Dbt, s: &mut State, limit: usize) -> Trap {
+	let _alt = crate::signal::install();
+	for _ in 0..limit {
+		d.execute(s);
+		if s.next == HANDLER {
+			let frame = s.sp();
+			let mut t = Trap {
+				signal: d.read_guest(frame).unwrap(),
+				code: d.read_guest(frame + 8).unwrap(),
+				addr: word(&d.mem, frame + 16),
+				..Default::default()
+			};
+			recover_signal_frame(
+				d.mem.read_guest(frame, SIGFRAME_SIZE as u64).unwrap(),
+				&mut t.state,
+				&mut t.pc,
+			)
+			.unwrap();
+			return t;
+		}
+	}
+	panic!("no trap at {:#x}", s.next);
+}
+
+#[test]
+fn differential() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		let mut cases: &[(&str, &[u32], i32)] = &[
+			// adds x28,x28,x30; adc x30,x16,x17; str x30,[x1]
+			("flags", &[0xab1e_039c, 0x9a11_021e, 0xf900_003e, BRK], libc::SIGTRAP),
+			("division", &[0x9ac2_0803, 0x9ac2_0c04, BRK], libc::SIGTRAP),
+			// cbnz x1,+8; ...; adr x30,+12; blr x30; brk; add; ret
+			(
+				"indirect",
+				&[0xb500_0041, NOP, 0x1000_007e, 0xd63f_03c0, BRK, 0x9100_0400, RET],
+				libc::SIGTRAP,
+			),
+			(
+				"relocation",
+				&[0x1000_005c, 0x9000_001e, 0x5800_0043, BRK, 0xfeed_face, 0x7654_3210],
+				libc::SIGTRAP,
+			),
+			(
+				"neon",
+				&[0x3d80_003f, 0x3dc0_003c, 0x4e3c_87fd, 0x3d80_043d, BRK],
+				libc::SIGTRAP,
+			),
+			(
+				"exclusive",
+				&[0x885f_fc20, 0x1100_0400, 0x8803_fc20, 0x35ff_ffa3, BRK],
+				libc::SIGTRAP,
+			),
+			("pair", &[0xc87f_9020, 0xc823_9825, 0x35ff_ffc3, BRK], libc::SIGTRAP),
+			("fault", &[0xf900_003f, 0xaa02_03fc, 0xf940_039e], libc::SIGSEGV),
+			("undefined", &[0xab1e_039c, 0x1234], libc::SIGILL),
+			("lse", &[0xf8e3_0024, BRK], libc::SIGTRAP),
+		];
+		if !std::arch::is_aarch64_feature_detected!("lse") {
+			cases = &cases[..cases.len() - 1];
+		}
+		for &(name, words, sig) in cases {
+			protect(&mut d, RW);
+			d.copy_to_guest(PC - 8, &bytes(&[0xf940_7b9e, 0xf940_739c])).unwrap();
+			d.copy_to_guest(PC, &bytes(words)).unwrap();
+			protect(&mut d, RX);
+			let memory = [0xa5; PAGE as usize];
+			d.copy_to_guest(BSS, &memory).unwrap();
+			let expected = native();
+			assert_eq!(expected.signal, sig, "{name}");
+			if name == "division" {
+				assert_eq!(&expected.state.x[3..5], &[0, 0]);
+			}
+			let after = read::<{ PAGE as usize }>(&d.mem, BSS).unwrap();
+			d.copy_to_guest(BSS, &memory).unwrap();
+			s.cpu.guest = initial();
+			s.next = PC;
+			s.sigmask = 0;
+			let got = translated(&mut d, &mut s, words.len());
+			assert_eq!(got, expected, "{name}");
+			assert_eq!(read(&d.mem, BSS), Some(after), "{name}");
+			d.unpark(&s);
+		}
+	});
+}
+
+fn costs(d: &mut Dbt, s: &mut State) -> [u64; 13] {
+	d.drain(s);
+	d.sim
+		.block_costs(&d.jit.infos)
+		.fold(Costs::default(), |mut sum, (_, c)| {
+			sum.add(&c);
+			sum
+		})
+		.0
+}
+
+#[test]
+fn instructions_u() {
+	isolated(|| {
+		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+		// PERF_ATTR_SIZE_VER0: hardware instructions, read time enabled
+		// and running, disabled, pinned, exclude kernel and hypervisor.
+		let attr = [64u64 << 32, 1, 0, 0, 3, 1 | 4 | 32 | 64, 0, 0];
+		// SAFETY: attr is the complete initialized 64-byte Linux ABI prefix.
+		let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, 0, -1, -1, 0) };
+		if fd < 0 {
+			eprintln!(
+				"skipping instructions:u: perf_event_open: {}",
+				std::io::Error::last_os_error()
+			);
+			return;
+		}
+		// SAFETY: the syscall returned a fresh descriptor.
+		let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+		let (mut d, mut s) = machine();
+		let program = [0x5280_8000, 0xf100_0400, 0x54ff_ffe1, RET]; // mov w0,#1024; subs; b.ne; ret
+		d.copy_to_guest(PC, &bytes(&program)).unwrap();
+		protect(&mut d, RX);
+		// SAFETY: private page containing only the fixed loop and RET.
+		assert_eq!(unsafe { libc::mprotect(TEXT as *mut _, PAGE as usize, RX) }, 0);
+		aarch64::flush_icache(PC as *const _, 16);
+		let count = |entry: u64| {
+			let (enable, disable): (i64, i64);
+			// SAFETY: bracket exactly one call with PERF_EVENT_IOC_ENABLE /
+			// DISABLE. Both entries return through LR and only touch x0 and
+			// NZCV. Linux preserves other registers across svc.
+			unsafe {
+				std::arch::asm!(
+					"mov x0,x9","mov x1,#0x2400","svc #0","mov x11,x0",
+					"blr x10",
+					"mov x0,x9","mov x1,#0x2401","svc #0",
+					in("x8") libc::SYS_ioctl,in("x9") fd.as_raw_fd() as u64,in("x10") entry,
+					in("x2") 0u64,out("x11") enable,out("x0") disable,out("x1") _,out("x30") _,
+				);
+			}
+			assert_eq!((enable, disable), (0, 0));
+			let mut values = [0u64; 3];
+			assert_eq!(
+				// SAFETY: read all three configured u64 fields into the array.
+				unsafe { libc::read(fd.as_raw_fd(), values.as_mut_ptr().cast(), 24) },
+				24
+			);
+			assert!(values[1] > 0);
+			assert_eq!(values[1], values[2], "multiplexed instructions:u");
+			values[0]
+		};
+		let empty = count(PC + 12);
+		let measured = count(PC) - empty - empty + 1; // cumulative, add back baseline RET
+		s.cpu.guest.x[30] = HANDLER;
+		d.mode = 1;
+		for _ in 0..1025 {
+			d.execute(&mut s);
+		}
+		assert_eq!(s.next, HANDLER);
+		let ir = costs(&mut d, &mut s)[IR];
+		assert_eq!(ir, 2050);
+		assert_eq!(measured, ir);
+	});
+}
+
+#[test]
+fn seeded_decode_and_relocation() {
+	// Exercise both arbitrary words and the neighborhood of supported
+	// instructions. Never execute arbitrary input as host code.
+	let seeds = [
+		0x1000_005c,
+		0x9000_001e,
+		0x5800_0043,
+		0x5400_0040,
+		0x3dc0_003c,
+		0x885f_fc20,
+		0xf8e3_0024,
+		0xd53b_4200,
+	];
+	let mut x = 0x92ec_aa21u32;
+	for i in 0..(1 << 14) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		let mutated = seeds[i % seeds.len()] ^ (1u32 << (x % 32));
+		for word in [x, mutated] {
+			let cache = if i % 2 == 0 { PC + PAGE } else { ANON };
+			let input = bytes(&[word, RET]);
+			let decoded = aarch64::decode_one(word, PC, "seed");
+			let block = aarch64::translate_block(&input, PC, cache, "seed");
+			let function = aarch64::translate_function(&input, PC, cache, "seed");
+			if decoded.is_err() {
+				assert!(block.is_err() && function.is_err(), "{word:#x}");
+			}
+			for t in [block, function].into_iter().flatten() {
+				assert_eq!(t.instructions[0].word, word);
+				assert!(!t.code.is_empty());
+				assert!(t.points.iter().all(|p| p.cache_offset < t.code.len()));
+			}
+		}
+		// SVE, SME, reserved SIMD and unpinned ID register space.
+		for word in [
+			(x & !0x1e00_0000) | 0x0400_0000,
+			(x & !0x9e00_0000) | 0x8000_0000,
+			0xdc00_0000 | (x & 0xff_ffff),
+			0xd538_0000 | (x & 0xfff),
+		] {
+			assert!(aarch64::decode_one(word, PC, "reject").is_err(), "{word:#x}");
+			assert!(
+				aarch64::translate_block(&word.to_le_bytes(), PC, ANON, "reject").is_err(),
+				"{word:#x}"
+			);
+		}
+	}
+}
+
+#[test]
+fn refuses_invalid_monitor_windows_and_short_fetches() {
+	for words in [
+		&[0x8803_fc20][..],
+		&[0x885f_fc20, 0xc803_fc20],
+		&[0x885f_fc20, 0x8803_fc40],
+		&[0x885f_fc20, 0x9100_1021, 0x8803_fc20],
+		&[0x885f_fc20, 0x8800_fc20],
+		&[0x7ca0_7800],
+	] {
+		assert!(
+			aarch64::translate_block(&bytes(words), PC, ANON, "exclusive").is_err(),
+			"{words:x?}"
+		);
+	}
+	let cleared = bytes(&[0x885f_fc20, 0xd503_3f5f, 0x8803_fc20]);
+	let first = aarch64::translate_block(&cleared, PC, ANON, "clear").unwrap();
+	assert_eq!(first.instructions.len(), 2);
+	assert!(aarch64::translate_block(&cleared[8..], PC + 8, ANON, "clear").is_err());
+	let code = bytes(&[NOP, RET]);
+	for len in [0, 1, 2, 3, 5, 6, 7] {
+		assert!(aarch64::decode_function(&code[..len], PC, "short").is_err());
+		assert!(aarch64::translate_block(&code[..len], PC, ANON, "short").is_err());
+	}
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		d.write_guest(HANDLER, NOP).unwrap();
+		protect(&mut d, RX);
+		s.next = HANDLER;
+		d.execute(&mut s);
+		assert_eq!(s.next, TEXT + PAGE);
+		let trap = translated(&mut d, &mut s, 1);
+		assert_eq!(
+			(trap.signal, trap.pc, trap.addr),
+			(libc::SIGSEGV, TEXT + PAGE, TEXT + PAGE)
+		);
+	});
+}
+
+mod repeat;
+
+#[test]
+fn refuses_unpinned_inputs_and_shared_exclusives() {
+	const CHILD: &str = "SWOLESIM_REFUSAL";
+	if let Ok(input) = std::env::var(CHILD) {
+		crate::IMAGE.set("refusal".into()).unwrap();
+		let (mut d, mut s) = machine();
+		let words = match input.as_str() {
+			"shared" => {
+				d.mem
+					.update_flags(BSS, BSS + PAGE, mem::VmaFlags::SHARED, mem::VmaFlags::default());
+				vec![0x885f_fc20, 0x8803_fc20]
+			}
+			"midr" => vec![0xd538_0000],
+			"sve" => vec![0x2518_e3e0],
+			"sme" => vec![0x8080_0000],
+			n => {
+				s.cpu.guest.x[8] = n.parse().unwrap();
+				vec![0xd400_0001]
+			}
+		};
+		d.copy_to_guest(PC, &bytes(&words)).unwrap();
+		protect(&mut d, RX);
+		d.execute(&mut s);
+		panic!("unexpected execution of {input}");
+	}
+	let mut seed = 0xabe3_2cd1u32;
+	let numbers = (0..8).map(|_| {
+		seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+		((seed | 0x10000).to_string(), "unsupported syscall")
+	});
+	for (case, diagnostic) in [
+		("shared", "exclusive access to shared memory"),
+		("midr", "unsupported system register"),
+		("sve", "SVE/SME"),
+		("sme", "SVE/SME"),
+	]
+	.map(|(k, v)| (k.to_owned(), v))
+	.into_iter()
+	.chain(numbers)
+	{
+		let output = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+			.env(CHILD, &case)
+			.output()
+			.unwrap();
+		let message = String::from_utf8_lossy(&output.stderr);
+		assert_eq!(output.status.code(), Some(125), "{case}: {message}");
+		assert!(message.contains(diagnostic), "{case}: {message}");
+	}
+}
+
+#[test]
+fn writable_code_retranslation() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		// Native reference under W^X. The DBT runs the same final words
+		// after a translated store patches an already cached RWX page.
+		let replacement = 0x9100_079eu32; // add x30,x28,#1
+		d.copy_to_guest(
+			PC - 8,
+			&bytes(&[0xf940_7b9e, 0xf940_739c, replacement, 0xf900_003e, BRK]),
+		)
+		.unwrap();
+		let expected = native();
+		assert_eq!(expected.signal, libc::SIGTRAP);
+		let after = read::<{ PAGE as usize }>(&d.mem, BSS).unwrap();
+		d.copy_to_guest(BSS, &[0; PAGE as usize]).unwrap();
+		protect(&mut d, RW | libc::PROT_EXEC);
+		d.write_guest(PC, NOP).unwrap();
+		d.write_guest(PC + 64, 0xb900_0020u32).unwrap(); // str w0,[x1]
+		let _alt = crate::signal::install();
+		d.execute(&mut s);
+		assert_eq!(s.next, PC + 4);
+		assert!(d.jit.blocks.contains_key(&PC));
+		s.next = PC + 64;
+		s.cpu.guest.x[..2].copy_from_slice(&[u64::from(replacement), PC]);
+		d.execute(&mut s);
+		assert_eq!(d.read_guest::<u32>(PC), Ok(replacement));
+		assert!(!d.jit.blocks.contains_key(&PC));
+		s.next = PC;
+		s.cpu.guest = initial();
+		assert_eq!(translated(&mut d, &mut s, 3), expected);
+		assert_eq!(read(&d.mem, BSS), Some(after));
+	});
+}

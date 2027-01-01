@@ -15,6 +15,10 @@ on:
       - "AGENTS.md"
   workflow_dispatch:
     inputs:
+      arm_oracle:
+        description: Commit and fresh native ARM Linux report from just arm-compare
+        type: string
+        default: ""
       kodecs:
         description: Compare byte-identical kodecs-rtmp benchmark executables with swole bench instead of checking
         type: boolean
@@ -36,7 +40,7 @@ jobs:
   # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
   macos:
     runs-on: macos-15
-    if: ${{ !inputs.kodecs }}
+    if: ${{ !inputs.kodecs && !inputs.arm_oracle }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -56,13 +60,25 @@ jobs:
             target/debug
             target/release
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: nix develop .#ci --command just _lint-preloads test-doc
-      - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+      # No self-hosted runner accepts this workflow. A manual comparison
+      # carries the other machine's output as data, bound to its commit.
+      - name: Compare live ARM Linux fingerprint, counts and trace
+        if: inputs.arm_oracle != ''
+        env:
+          REFERENCE: ${{ inputs.arm_oracle }}
+        run: |
+          nix develop .#ci --command just _arm-oracle "$RUNNER_TEMP/arm-oracle"
+          printf '%s\n' "$REFERENCE" | diff -u - "$RUNNER_TEMP/arm-oracle"
+      - if: inputs.arm_oracle == ''
+        run: nix develop .#ci --command just _lint-preloads test-doc
+      - if: inputs.arm_oracle == '' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
+  # The shared test-doc step runs the differential oracle, decoder fuzzing and
+  # repeatability suite against the checked-in baseline on every main push.
   aarch64-linux:
     runs-on: ubuntu-24.04-arm
     if: ${{ !inputs.kodecs }}
@@ -76,7 +92,7 @@ jobs:
   # and we run the Cargo command from `just test`.
   windows:
     runs-on: windows-2025
-    if: ${{ !inputs.kodecs }}
+    if: ${{ !inputs.kodecs && !inputs.arm_oracle }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0

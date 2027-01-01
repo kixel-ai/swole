@@ -81,6 +81,16 @@ impl Dbt {
 			self.translate(pc);
 		}
 		let block = &self.jit.blocks[&pc];
+		if let Some(base) = block.exclusive_base {
+			let addr = s.cpu.guest.x.get(base).copied().unwrap_or_else(|| s.sp());
+			if self
+				.mem
+				.find(addr)
+				.is_some_and(|(_, map)| map.flags.contains(crate::mem::VmaFlags::SHARED))
+			{
+				self.refuse_at(pc, "exclusive access to shared memory", crate::ISA);
+			}
+		}
 		let start = s.cpu.trace_ptr;
 		let (fault, written) = signal::execute(block, &self.mem, &mut s.cpu);
 		let site = block.exits.iter().find(|exit| exit.id == s.cpu.exit_id).cloned();
@@ -119,10 +129,15 @@ impl Dbt {
 				request(self, s, next, s.cpu.guest.x[4]);
 				next
 			}
-			Exit::Break { .. } => {
+			Exit::Break { .. } | Exit::Undefined => {
+				let (signal, code) = if exit.kind == Exit::Undefined {
+					(libc::SIGILL, 1)
+				} else {
+					(libc::SIGTRAP, libc::TRAP_BRKPT)
+				};
 				let fault = Fault {
-					signal: libc::SIGTRAP as u64,
-					code: libc::TRAP_BRKPT as u64,
+					signal: signal as u64,
+					code: code as u64,
 					rip: exit.guest_pc,
 					addr: exit.guest_pc,
 					trapno: 0,

@@ -54,10 +54,13 @@ fn isolated(test: impl FnOnce()) {
 		return;
 	}
 	let output = std::process::Command::new(std::env::current_exe().unwrap())
-		.args(["--exact", name, "--format", "pretty"])
+		.args(["--exact", name, "--format", "pretty", "--nocapture"])
 		.env(CHILD, name)
 		.output()
 		.unwrap();
+	if output.status.success() {
+		eprint!("{}", String::from_utf8_lossy(&output.stderr));
+	}
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	assert!(
 		output.status.success() && stdout.contains("1 passed"),
@@ -569,4 +572,5 @@ fn real_signal_frame_restores_all_registers_and_refuses_invalid_state_atomically
 	assert_eq!(pc, 0x4000);
 }
 
+mod oracle;
 mod runtime;

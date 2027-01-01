@@ -338,10 +338,7 @@ pub fn worker() -> Result<(), String> {
 		if launch.cpu != cpu() {
 			return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 		}
-		let aux = loader::Auxv {
-			hwcap: libc::HWCAP_FP | libc::HWCAP_ASIMD,
-			minsigstksz: aarch64::linux::SIGFRAME_SIZE as u64,
-		};
+		let aux = aarch64::linux::AUXV;
 		(aux, Dbt::new(launch, jit::Jit::new()?))
 	};
 	if d.launch.detail {

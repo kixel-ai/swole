@@ -151,6 +151,28 @@ test *args:
     if [[ $# -eq 0 || "$*" == --no-run ]]; then targets=(--tests --benches --examples); else targets=(--tests); fi; \
     cargo test --color=never --locked --workspace {{lint_flags}} "${targets[@]}" "$@" 2>&1 | {{warnings}}
 
+# On azure-arm, compare this pushed commit with the native ubuntu-24.04-arm runner.
+arm-compare:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -z "$(git status --porcelain)" || { echo "Commit your changes first" >&2; exit 1; }
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    just _arm-oracle "$work/report"
+    gh workflow run check.yml --ref "$(git symbolic-ref --short HEAD)" -f arm_oracle="$(cat "$work/report")"
+
+# Bind the two reports to the same commit even if the branch moves before dispatch.
+_arm-oracle report:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    sha=$(git rev-parse HEAD)
+    SWOLESIM_ARM_ORACLE="$work/result" cargo test --locked -p swolesim --lib {{lint_flags}} aarch64::linux::test::oracle -- --nocapture
+    test -s "$work/result"
+    printf '%s ' "$sha" > {{quote(report)}}
+    cat "$work/result" >> {{quote(report)}}
+
 # Run the doc tests, whose `compile_fail` proves a counter's name is checked as it compiles.
 doc:
     cargo test --color=never --locked --workspace {{lint_flags}} --doc 2>&1 | {{warnings}}

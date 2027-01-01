@@ -10,7 +10,7 @@ Non-goals: exposing private `swolesim` translator internals (`Dbt`, `Jit`, `mem`
 
 Decided 2026-12-31 (orchestrator, `/quest-import` for https://github.com/kixel-ai/swole/issues/599):
 
-- ✅ Replace all three multi-threaded `libc::fork()` paths in `crates/swolesim/src/test/oracle.rs` with re-exec isolation inside `cargo test` (`Command::new(std::env::current_exe())`), drop `TRANSLATED_EXECUTION_LOCK` across child execution/waiting, enforce bounded per-child timeouts with clean kill/reap and honest failure diagnostics, and prove multi-threaded stability with stress tests. Place in `m2` as non-release-gating so it gets picked up promptly to stop merge-queue hangs without blocking `publish-swolesim-initial` or `announce-swole`, and link [differential-and-ci](/quest/m3/swolesim-aarch64/differential-and-ci.md) so the upcoming ARM64 oracle reuses the exec-isolated pattern (rejected: a dedicated `tests/oracle.rs` with `harness = false`, which would force exposing private `swolesim` internals in `crates/swolesim/src/implementation.rs:21-38` on the published crate API and serialize the suite; `--test-threads=1` or longer timeouts, since `libtest` still runs tests on a worker thread beside the main thread and timeouts only mask deadlocks; `pthread_atfork` handlers, which cannot guard arbitrary glibc/pthread/allocator/`std`/`libtest` locks; gating `publish-swolesim-initial` / `announce-swole`, since this is a test-harness deadlock rather than a published-crate soundness or API blocker; deferring to `m3` while merge-queue hangs recur).
+- ✅ Replace all three multi-threaded `libc::fork()` paths in `crates/swolesim/src/test/oracle.rs` with re-exec isolation inside `cargo test` (`Command::new(std::env::current_exe())`), drop `TRANSLATED_EXECUTION_LOCK` across child execution/waiting, enforce bounded per-child timeouts with clean kill/reap and honest failure diagnostics, and prove multi-threaded stability with stress tests. Place in `m2` as non-release-gating so it gets picked up promptly to stop merge-queue hangs without blocking `publish-swolesim-initial` or `announce-swole`, and link differential-and-ci so the upcoming ARM64 oracle reuses the exec-isolated pattern (rejected: a dedicated `tests/oracle.rs` with `harness = false`, which would force exposing private `swolesim` internals in `crates/swolesim/src/implementation.rs:21-38` on the published crate API and serialize the suite; `--test-threads=1` or longer timeouts, since `libtest` still runs tests on a worker thread beside the main thread and timeouts only mask deadlocks; `pthread_atfork` handlers, which cannot guard arbitrary glibc/pthread/allocator/`std`/`libtest` locks; gating `publish-swolesim-initial` / `announce-swole`, since this is a test-harness deadlock rather than a published-crate soundness or API blocker; deferring to `m3` while merge-queue hangs recur).
 
 Culprit context: originated in PR [#556](https://github.com/kixel-ai/swole/pull/556) (`8a0992b9`), amplified by [#581](https://github.com/kixel-ai/swole/pull/581) (`25a0efd0`) and [#589](https://github.com/kixel-ai/swole/pull/589) (`c3dba76e`).
 
@@ -40,10 +40,6 @@ Implementation steps:
 ## Closes
 
 - [#599](https://github.com/kixel-ai/swole/issues/599)
-
-## Related
-
-- [swolesim-aarch64/differential-and-ci](/quest/m3/swolesim-aarch64/differential-and-ci.md) - reuse exec-isolated oracle pattern instead of `libc::fork()`
 
 ## Hosts
 

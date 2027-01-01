@@ -116,6 +116,10 @@ fn is_exclusive(word: u32) -> Option<(bool, bool, bool)> {
 	if (word & 0x3f00_0000) != 0x0800_0000 || word & (1 << 23) != 0 {
 		return None;
 	}
+	let pair = word & (1 << 21) != 0;
+	if (pair && word >> 30 < 2) || (!pair && (word >> 10) & 31 != 31) {
+		return None;
+	}
 	let load = word & (1 << 22) != 0;
 	if load && ((word >> 16) & 31) != 31 {
 		return None;
@@ -199,8 +203,13 @@ fn memory_size(word: u32, kind: InstructionKind) -> u8 {
 		| InstructionKind::OrderedLoadStore { .. }
 		| InstructionKind::LseAtomic { .. } => {
 			let scalar = 1u8 << ((word >> 30) & 3);
-			let pair = matches!(kind, InstructionKind::Exclusive { .. }) && ((word >> 10) & 31) != 31
-				|| matches!(kind, InstructionKind::LseAtomic { .. }) && word & (1 << 23) == 0;
+			let pair = matches!(kind, InstructionKind::Exclusive { .. }) && word & (1 << 21) != 0
+				|| matches!(
+					kind,
+					InstructionKind::LseAtomic {
+						operation: LseOperation::Cas
+					}
+				) && word & (1 << 23) == 0;
 			if matches!(kind, InstructionKind::LseAtomic { .. }) && pair {
 				// CASP encodes W-pairs with size=00 and X-pairs with
 				// size=01.  Each pair therefore spans 8 or 16 bytes.
@@ -223,6 +232,9 @@ fn memory_size(word: u32, kind: InstructionKind) -> u8 {
 				return structure_width(word).unwrap_or(0);
 			}
 			if is_pair(word) {
+				if word >> 30 == 3 {
+					return 0;
+				}
 				let element = 4u8 << ((word >> 30) & 3);
 				return element * 2;
 			}
@@ -451,6 +463,7 @@ fn uses_for(word: u32, kind: InstructionKind) -> Vec<RegisterUse> {
 		InstructionKind::Branch { .. }
 		| InstructionKind::ConditionalBranch { .. }
 		| InstructionKind::Svc { .. }
+		| InstructionKind::Undefined
 		| InstructionKind::Break { .. }
 		| InstructionKind::Barrier
 		| InstructionKind::Clrex
@@ -470,7 +483,7 @@ fn uses_for(word: u32, kind: InstructionKind) -> Vec<RegisterUse> {
 		InstructionKind::NeonLoadStore => memory_uses(word, true),
 		InstructionKind::OrderedLoadStore { load } => vec![gpr(word, 0, load), gpr(word, 5, false)],
 		InstructionKind::Exclusive { load, .. } => {
-			let pair = ((word >> 10) & 31) != 31;
+			let pair = word & (1 << 21) != 0;
 			if load {
 				let mut u = vec![gpr(word, 0, true), gpr(word, 5, false)];
 				if pair {
@@ -626,6 +639,8 @@ fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, De
 		InstructionKind::Svc {
 			immediate: ((word >> 5) & 0xffff) as u16,
 		}
+	} else if word <= 0xffff {
+		InstructionKind::Undefined // UDF #imm16 is architecturally guaranteed to trap.
 	} else if is_brk(word) {
 		InstructionKind::Break {
 			immediate: ((word >> 5) & 0xffff) as u16,
@@ -704,6 +719,9 @@ fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, De
 	};
 	let memory = memory_access(word, kind);
 	let memory_size = memory_size(word, kind);
+	if memory != MemoryAccess::None && memory_size == 0 {
+		return Err(DecodeError::new(function, pc, "unallocated memory operand size"));
+	}
 	Ok(DecodedInstruction {
 		pc,
 		word,

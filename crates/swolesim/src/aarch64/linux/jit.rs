@@ -6,6 +6,7 @@ use crate::aarch64::{self, CodeCache, ExitSite, Point};
 use crate::trace::{BlockInfo, Event, Flow, Kind};
 
 pub struct Block {
+	pub exclusive_base: Option<usize>,
 	pub entry: *const u8,
 	pub bytes: usize,
 	pub exits: Vec<ExitSite>,
@@ -100,8 +101,16 @@ impl Jit {
 	}
 
 	pub fn translate(&mut self, pc: u64, bytes: &[u8], name: &str) -> Result<(), String> {
-		let at = self.cache.base() + self.cache.cursor() as u64;
-		let mut t = aarch64::translate_block(bytes, pc, at, name).map_err(|e| e.to_string())?;
+		let t = aarch64::translate_block(bytes, pc, self.next_address(), name).map_err(|e| e.to_string())?;
+		self.install(t)
+	}
+
+	pub fn next_address(&self) -> u64 {
+		self.cache.base() + self.cache.cursor() as u64
+	}
+
+	pub fn install(&mut self, mut t: aarch64::Translation) -> Result<(), String> {
+		let pc = t.guest_pc;
 		t.rebase_metadata(
 			self.infos.len().try_into().expect("too many blocks"),
 			self.events.len().try_into().expect("too many events"),
@@ -113,6 +122,11 @@ impl Jit {
 		self.blocks.insert(
 			pc,
 			Block {
+				exclusive_base: matches!(
+					t.instructions[0].kind,
+					aarch64::InstructionKind::Exclusive { load: true, .. }
+				)
+				.then(|| ((t.instructions[0].word >> 5) & 31) as usize),
 				entry,
 				bytes: t.code.len() * 4,
 				exits: t.exits,

@@ -131,6 +131,7 @@ pub enum InstructionKind {
 	Svc {
 		immediate: u16,
 	},
+	Undefined,
 	Break {
 		immediate: u16,
 	},
@@ -263,6 +264,7 @@ pub enum DispatcherExit {
 		register: SystemRegister,
 		operand: u8,
 	},
+	Undefined,
 	Break {
 		immediate: u16,
 	},
@@ -409,6 +411,7 @@ fn terminal_exit(instruction: &DecodedInstruction, internal: bool) -> Option<Dis
 			register,
 			operand: (instruction.word & 31) as u8,
 		}),
+		InstructionKind::Undefined => Some(DispatcherExit::Undefined),
 		InstructionKind::Break { immediate } => Some(DispatcherExit::Break { immediate }),
 		InstructionKind::Branch { link, target } => Some(DispatcherExit::Branch { link, target }),
 		InstructionKind::ConditionalBranch { condition, target } => {
@@ -537,6 +540,7 @@ fn is_block_end(kind: InstructionKind) -> bool {
 			| InstructionKind::IndirectBranch { .. }
 			| InstructionKind::Svc { .. }
 			| InstructionKind::System { .. }
+			| InstructionKind::Undefined
 			| InstructionKind::Break { .. }
 			| InstructionKind::ClientRequest
 	)
@@ -1430,7 +1434,7 @@ pub fn translate_function(
 	function: &str,
 ) -> Result<Translation, DecodeError> {
 	let instructions = decode_function(bytes, guest_pc, function)?;
-	translate(instructions, guest_pc, cache_pc, function, true)
+	translate(instructions, guest_pc, cache_pc, function, true, None)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
@@ -1451,6 +1455,9 @@ pub(crate) fn translate_block(
 	cache_pc: u64,
 	function: &str,
 ) -> Result<Translation, DecodeError> {
+	if !bytes.len().is_multiple_of(4) {
+		return Err(DecodeError::new(function, guest_pc, "truncated instruction"));
+	}
 	let mut len = 0;
 	let mut exclusive = false;
 	let mut forward_exit = None;
@@ -1497,7 +1504,8 @@ pub(crate) fn translate_block(
 		}
 	}
 	let instructions = decode_function(&bytes[..len], guest_pc, function)?;
-	translate(instructions, guest_pc, cache_pc, function, exclusive)
+	let store = linux::exclusive_store(&instructions, function)?;
+	translate(instructions, guest_pc, cache_pc, function, exclusive, store)
 }
 
 fn translate(
@@ -1506,6 +1514,7 @@ fn translate(
 	cache_pc: u64,
 	function: &str,
 	local: bool,
+	store: Option<(usize, [u32; 5])>,
 ) -> Result<Translation, DecodeError> {
 	let (monitor, monitor_swap, monitor_end, deferred_temps, deferred_before_end, deferred_save_at) =
 		monitor_plan(&instructions, function)?;
@@ -1578,7 +1587,9 @@ fn translate(
 			} else {
 				0
 			};
-			let len = if let Some(exit) = this_exit {
+			let len = if let Some((_, words)) = store.filter(|(i, _)| *i == index) {
+				words.len()
+			} else if let Some(exit) = this_exit {
 				let link = matches!(exit, DispatcherExit::Branch { link: true, .. })
 					|| matches!(exit, DispatcherExit::Indirect { link: true, register, .. } if register != 30);
 				usize::from(link) * 7 + exit_stub(0).len()
@@ -1741,7 +1752,9 @@ fn translate(
 			let swap = monitor_swap[index].unwrap();
 			code.extend([str_x(28, swap, GUEST_X28), mov_reg(28, swap), ldr_x(swap, 28, SCRATCH2)]);
 		}
-		if let Some(kind) = dispatch {
+		if let Some((_, words)) = store.filter(|(i, _)| *i == index) {
+			code.extend(words);
+		} else if let Some(kind) = dispatch {
 			if matches!(kind, DispatcherExit::Branch { link: true, .. })
 				|| matches!(kind, DispatcherExit::Indirect { link: true, register, .. } if register != 30)
 			{
@@ -1971,6 +1984,7 @@ fn monitor_plan(instructions: &[DecodedInstruction], function: &str) -> Result<M
 			InstructionKind::IndirectBranch { .. }
 			| InstructionKind::Svc { .. }
 			| InstructionKind::System { .. }
+			| InstructionKind::Undefined
 			| InstructionKind::Break { .. }
 			| InstructionKind::ClientRequest => {}
 			_ => {
