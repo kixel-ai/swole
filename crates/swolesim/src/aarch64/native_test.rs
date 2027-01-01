@@ -296,6 +296,7 @@ fn mid_window_block_marker_rebases_and_trace_walks_on_both_edges() {
 	let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
 	let mut cache = CodeCache::new(64 * 1024).unwrap();
 	let mut translation = translate_function(&bytes, 0x1500, cache.base(), "mid_window_marker").unwrap();
+	assert_retry_is_internal(&translation);
 	let entry = cache.write(&translation.bytes()).unwrap();
 	for initial in [0u32, 7] {
 		let mut value = initial;
@@ -493,6 +494,51 @@ fn conditional_trace_entry_preserves_flags_and_branch_result() {
 	assert!(trace[..16].contains(&1));
 }
 
+/// A retry target outside the function silently becomes a dispatcher exit, which only
+/// runs when the host clears the exclusive reservation.
+fn assert_retry_is_internal(translation: &Translation) {
+	assert!(
+		!translation
+			.exits
+			.iter()
+			.any(|exit| matches!(exit.kind, DispatcherExit::Compare { .. })),
+		"retry branch leaves the function: {:x?}",
+		translation.exits
+	);
+}
+
+/// How often the branch at `retry_pc` was taken. A host context switch can fail any
+/// store-exclusive, so exact counts depend on this.
+fn retries(translation: &Translation, trace: &[u64], retry_pc: u64) -> u64 {
+	struct Visitor<'a> {
+		translation: &'a Translation,
+		retry_pc: u64,
+		taken: u64,
+	}
+	impl trace::Visit for Visitor<'_> {
+		fn block(&mut self, _: u32) {}
+		fn access(&mut self, _: u32, _: trace::Access) {}
+		fn cond(&mut self, event: u32, taken: bool) {
+			let event = self.translation.events[event as usize];
+			let pc = self.translation.blocks[event.block as usize].pcs[event.instr as usize];
+			self.taken += u64::from(taken && pc == self.retry_pc);
+		}
+		fn indirect(&mut self, _: u32, _: u64) {}
+		fn stack(&mut self, _: u64) {}
+		fn record(&mut self, _: u32, _: trace::Record) {}
+	}
+	let mut visitor = Visitor {
+		translation,
+		retry_pc,
+		taken: 0,
+	};
+	assert_eq!(
+		trace::walk(trace, &translation.events, &translation.blocks, &mut visitor),
+		trace.len()
+	);
+	visitor.taken
+}
+
 #[test]
 fn canonical_monitor_trace_walks_into_sim_with_matching_and_mismatching_values() {
 	let words = [
@@ -506,6 +552,7 @@ fn canonical_monitor_trace_walks_into_sim_with_matching_and_mismatching_values()
 	let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
 	let mut cache = CodeCache::new(64 * 1024).unwrap();
 	let translation = translate_function(&bytes, 0x1000, cache.base(), "canonical_cas").unwrap();
+	assert_retry_is_internal(&translation);
 	let entry = cache.write(&translation.bytes()).unwrap();
 	for (initial, expected, expected_counts) in [(7u32, 7u32, (6, 1, 1, 2, 0)), (7u32, 9u32, (4, 1, 0, 1, 0))] {
 		let mut native_memory = initial;
@@ -554,10 +601,12 @@ fn canonical_monitor_trace_walks_into_sim_with_matching_and_mismatching_values()
 				total.add(&costs);
 				total
 			});
-		assert_eq!(total.0[crate::sim::IR], expected_counts.0);
-		assert_eq!(total.0[crate::sim::DR], expected_counts.1);
-		assert_eq!(total.0[crate::sim::DW], expected_counts.2);
-		assert_eq!(total.0[crate::sim::BC], expected_counts.3);
+		// Each failed store repeats all five instructions before RET.
+		let retries = retries(&translation, &trace[..entries], 0x1010);
+		assert_eq!(total.0[crate::sim::IR], expected_counts.0 + 5 * retries);
+		assert_eq!(total.0[crate::sim::DR], expected_counts.1 + retries);
+		assert_eq!(total.0[crate::sim::DW], expected_counts.2 + retries);
+		assert_eq!(total.0[crate::sim::BC], expected_counts.3 + 2 * retries);
 		assert_eq!(total.0[crate::sim::BI], expected_counts.4);
 		assert!(sim.stack().is_empty());
 	}
@@ -578,6 +627,7 @@ fn monitor_clrex_exit_walks_and_rebases_without_trace_desynchronization() {
 	let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
 	let mut cache = CodeCache::new(64 * 1024).unwrap();
 	let mut translation = translate_function(&bytes, 0x1000, cache.base(), "cas_clrex").unwrap();
+	assert_retry_is_internal(&translation);
 	let entry = cache.write(&translation.bytes()).unwrap();
 	let mut native_memory = 7u32;
 	let mut translated_memory = native_memory;
@@ -648,12 +698,13 @@ fn monitor_cbz_x28_preserves_deferred_value_across_state_swap() {
 		0x885f_fc3cu32,
 		0x3500_007cu32,
 		0x8803_fc24u32,
-		0x35ff_ff83u32,
+		0x35ff_ffa3u32,
 		0xd65f_03c0u32,
 	];
 	let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
 	let mut cache = CodeCache::new(64 * 1024).unwrap();
 	let translation = translate_function(&bytes, 0x1000, cache.base(), "cas_cbz_x28").unwrap();
+	assert_retry_is_internal(&translation);
 	let entry = cache.write(&translation.bytes()).unwrap();
 	for (initial, expected_memory) in [(0u32, 11u32), (7u32, 7u32)] {
 		let mut translated_memory = initial;
@@ -692,7 +743,14 @@ fn monitor_cbz_x28_preserves_deferred_value_across_state_swap() {
 				total.add(&costs);
 				total
 			});
-		let expected_counts = if initial == 0 { (4, 1, 1, 2, 0) } else { (3, 1, 0, 1, 0) };
+		// Each failed store repeats all four instructions before RET.
+		let retries = retries(&translation, &trace[..entries], 0x100c);
+		let expected_counts = if initial == 0 {
+			(5 + 4 * retries, 1 + retries, 1 + retries, 2 + 2 * retries, 0)
+		} else {
+			assert_eq!(retries, 0);
+			(3, 1, 0, 1, 0)
+		};
 		assert_eq!(
 			(
 				total.0[crate::sim::IR],
