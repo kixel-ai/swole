@@ -2661,6 +2661,42 @@ fn main() { swole::main(); }
 	);
 }
 
+/// Checkouts of one package, whose artifacts Cargo names alike in the shared fixture target, each
+/// run their own sources, even written before the other's build, and another test's are refused.
+#[test]
+fn a_shared_fixture_target_runs_each_checkouts_own_sources() {
+	let dir = scratch("shared-target");
+	let checkouts = ["one", "two"].map(|tag| {
+		let repo = dir.join(tag);
+		std::fs::create_dir(&repo).unwrap();
+		checkout(&repo, dir.name());
+		let bench = std::fs::read_to_string(repo.join("a/benches/x.rs")).unwrap();
+		std::fs::write(repo.join("a/benches/x.rs"), bench.replace("spin", tag)).unwrap();
+		(repo, format!("a/benches/x.rs::{tag}"))
+	});
+	let list = |repo: &Path, test: Option<&str>| {
+		let mut command = common::fixture();
+		if let Some(test) = test {
+			command.env("FIXTURE_TEST", test);
+		}
+		command.arg("list").current_dir(repo).output().unwrap()
+	};
+	for _ in 0..2 {
+		for (repo, name) in &checkouts {
+			let out = list(repo, None);
+			let err = String::from_utf8_lossy(&out.stderr);
+			assert!(out.status.success(), "{err}");
+			assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), name, "{err}");
+		}
+	}
+	let out = list(&checkouts[0].0, Some("another_test"));
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("name each test's packages apart"),
+		"{err}"
+	);
+}
+
 #[test]
 fn compares_a_selection_only_one_side_has() {
 	let repo = scratch("compare-select");
@@ -2678,7 +2714,7 @@ fn compares_a_selection_only_one_side_has() {
 		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "a", "x", &[]);
+	member(&repo.join("a"), "compare-select-a", "x", &[]);
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	// The head adds a package whose benchmark target needs a feature.
@@ -2687,16 +2723,14 @@ fn compares_a_selection_only_one_side_has() {
 		"[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
 	)
 	.unwrap();
-	package(&repo, "b", "y", &["f"]);
+	member(&repo.join("b"), "compare-select-b", "y", &["f"]);
 	// Compare from `dir` with the `cargo` args.
 	let sim = |dir: &Path, args: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+		common::fixture()
 			.arg("sim")
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", cache.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
 	};
@@ -2710,8 +2744,8 @@ fn compares_a_selection_only_one_side_has() {
 		&repo,
 		&[
 			"-p",
-			"a",
-			"--package=b",
+			"compare-select-a",
+			"--package=compare-select-b",
 			&manifest,
 			"HEAD",
 			"--bench",
@@ -2719,14 +2753,14 @@ fn compares_a_selection_only_one_side_has() {
 			"--bench=y",
 			"--",
 			"-F",
-			"b/f",
+			"compare-select-b/f",
 		],
 	);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
-	assert!(err.contains("HEAD has no -p b"), "{err}");
+	assert!(err.contains("HEAD has no -p compare-select-b"), "{err}");
 	assert!(err.contains("HEAD has no --bench y"), "{err}");
-	assert!(err.contains("feature b/f"), "{err}");
+	assert!(err.contains("feature compare-select-b/f"), "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
 	let row = |table: &str, name: &str| {
 		table
@@ -2739,7 +2773,7 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
 	// The head's package alone: the base selects nothing, rather than every benchmark.
-	let out = compare(&["-p", "b", "--features", "b/f"]);
+	let out = compare(&["-p", "compare-select-b", "--features", "compare-select-b/f"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has nothing the cargo args select"), "{err}");
@@ -2768,16 +2802,26 @@ fn compares_a_selection_only_one_side_has() {
 	}
 
 	// Without `-p`, the base leaves out the feature of a package it lacks.
-	let out = compare(&["--workspace", "--features", "b/f"]);
+	let out = compare(&["--workspace", "--features", "compare-select-b/f"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
-	assert!(err.contains("HEAD has no feature b/f"), "{err}");
+	assert!(err.contains("HEAD has no feature compare-select-b/f"), "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert!(!row(&table, "a").contains(" - "), "{table}");
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
 	// Beside `--benches`, a target the base lacks leaves it every other target.
-	let out = compare(&["-p", "a", "-p", "b", "--bench", "y", "--benches", "-F", "b/f"]);
+	let out = compare(&[
+		"-p",
+		"compare-select-a",
+		"-p",
+		"compare-select-b",
+		"--bench",
+		"y",
+		"--benches",
+		"-F",
+		"compare-select-b/f",
+	]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
@@ -2785,12 +2829,12 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
 	// A selector neither side has still fails.
-	let out = compare(&["-p", "a", "-p", "c"]);
+	let out = compare(&["-p", "compare-select-a", "-p", "c"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 	// Even beside a manifest only one side has.
-	let out = compare(&["--manifest-path", "b/Cargo.toml", "-p", "b", "-p", "c"]);
+	let out = compare(&["--manifest-path", "b/Cargo.toml", "-p", "compare-select-b", "-p", "c"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
@@ -3409,6 +3453,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
+			// The shared fixture target would tell the two checkouts apart by a variable of its own.
 			.env("CARGO_TARGET_DIR", cache.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");

@@ -717,15 +717,12 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	// The paired fingerprints must match each side's alone, and name the CPUs a run may use.
 	let reserved = common::Bench::reserve();
 	let bench = |args: &[&str]| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		common::clean_cargo_env(&mut command);
+		let mut command = common::fixture();
 		command
 			.arg("bench")
 			.args(args)
 			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true");
+			.env("XDG_CACHE_HOME", dir.join("cache"));
 		let out = reserved.output(command);
 		succeeded(&out);
 		out

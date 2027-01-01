@@ -7,12 +7,15 @@ pub mod callgrind;
 ))]
 pub mod mbx;
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::OnceLock;
+use std::thread::ThreadId;
 
 /// The target SwoleSim's hosts build for.
 #[cfg(swole_sim)]
@@ -28,7 +31,8 @@ pub const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 /// An empty directory under the target's tmp dir, removed when its test passes and kept when it
 /// panics, for debugging. A scratch repository left behind makes `quest worktree release` refuse
-/// the checkout. Names are unique across every test, so no test removes another's.
+/// the checkout. Names are unique across every test, so no test removes another's, nor, by naming
+/// its packages for them, builds over another's in a shared target directory.
 pub struct Scratch(PathBuf);
 
 #[cfg(all(
@@ -86,16 +90,23 @@ pub fn tmpdir() -> PathBuf {
 	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
 }
 
-/// Swole in a generated benchmark workspace. Each fixture needs distinct package names.
+/// Cargo's target directory, which outlives the scratch directories under its `tmp`.
+#[cfg(unix)]
+pub fn target_root() -> PathBuf {
+	tmpdir()
+		.parent()
+		.expect("CARGO_TARGET_TMPDIR has a target parent")
+		.to_path_buf()
+}
+
+/// Swole in a generated benchmark workspace. Each fixture needs distinct package names, which the
+/// compiler wrapper checks, and builds its own sources even beside another checkout of them.
 /// Cargo unlocks the target after building, while swole still uses the executables. The shared
 /// target lives beside `target/tmp`, so passing tests do not leave fixture artifacts in scratch.
 #[cfg(unix)]
 pub fn fixture() -> Command {
 	static BIN: OnceLock<PathBuf> = OnceLock::new();
-	let target = tmpdir()
-		.parent()
-		.expect("CARGO_TARGET_TMPDIR has a target parent")
-		.join("fixture-target");
+	let target = target_root().join("fixture-target");
 	let bin = BIN.get_or_init(|| {
 		let bin = target.join("bin");
 		std::fs::create_dir_all(&bin).unwrap();
@@ -103,10 +114,7 @@ pub fn fixture() -> Command {
 		// Apply it to workspace members alone. The dependencies all live outside the
 		// fixture, so their rustc flags (including the registry remap) can stay identical.
 		script(&bin.join("cargo"), include_str!("fixture-cargo.sh"));
-		script(
-			&bin.join("member"),
-			"#!/bin/sh\nset -efu\nIFS=$(printf '\\037')\nexec \"$@\" $FIXTURE_REMAP\n",
-		);
+		script(&bin.join("member"), include_str!("fixture-member.sh"));
 		bin
 	});
 	let path = std::env::var_os("PATH").unwrap();
@@ -118,6 +126,8 @@ pub fn fixture() -> Command {
 			std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path))).unwrap(),
 		)
 		.env("FIXTURE_PATH", path)
+		.env("FIXTURE_RUN", std::process::id().to_string())
+		.env("FIXTURE_TEST", std::thread::current().name().unwrap_or("unnamed"))
 		.env("CARGO_TARGET_DIR", &target)
 		.env("CARGO_NET_OFFLINE", "true");
 	command
@@ -166,6 +176,15 @@ fn cargo_home_without_config() -> &'static Path {
 }
 
 pub fn scratch(name: &str) -> Scratch {
+	// A test may empty its own directory, by asking for it again.
+	static OWNERS: Mutex<BTreeMap<String, ThreadId>> = Mutex::new(BTreeMap::new());
+	let test = std::thread::current().id();
+	let owner = *OWNERS
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner())
+		.entry(name.to_owned())
+		.or_insert(test);
+	assert_eq!(owner, test, "two tests name a scratch directory {name}");
 	let dir = tmpdir().join(name);
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();

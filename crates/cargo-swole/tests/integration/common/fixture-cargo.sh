@@ -27,7 +27,7 @@ if [ "$1" = bench ]; then
     else
         unset CARGO_ENCODED_RUSTFLAGS
     fi
-    export RUSTC_WORKSPACE_WRAPPER="$CARGO_TARGET_DIR/bin/member"
+    export RUSTC_WORKSPACE_WRAPPER="${0%/*}/member"
     # Keep explicitly requested base targets separate from head outputs.
     for arg do
         case "$arg" in

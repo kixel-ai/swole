@@ -862,7 +862,10 @@ fn probe_with_env(
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |since| since.as_nanos())
 	);
+	#[cfg(not(test))]
 	let mut cargo = Command::new("cargo");
+	#[cfg(test)]
+	let mut cargo = toolchain_cargo();
 	cargo
 		.args(["check", "--message-format=json-render-diagnostics", "--manifest-path"])
 		.arg(root.join("Cargo.toml"))
@@ -2657,6 +2660,15 @@ fn same_protocol(harness: Option<u32>) -> Result<(), String> {
 	))
 }
 
+/// The toolchain's own Cargo, for a unit test's disposable crate. Its path names this process, so a
+/// compiler cache that a host's `cargo` shim or `RUSTC_WRAPPER` puts in front could never reuse it.
+#[cfg(test)]
+fn toolchain_cargo() -> Command {
+	let mut cargo = Command::new(std::env::var_os("CARGO").expect("Cargo sets CARGO for tests"));
+	cargo.env_remove("RUSTC_WRAPPER");
+	cargo
+}
+
 /// Writes to `dir` a workspace of members `a`, `h`, `m`, and `o`, beside a package `ext` outside
 /// it: `a` has benchmarks, features, and renamed, `dep:`-suppressed, and outside dependencies,
 /// and `o`'s benchmark `w` requires its feature `f`, which only the proc macro `m`'s build script
@@ -3317,7 +3329,7 @@ mod tests {
 		/// The `--cfg` flags Cargo builds the crate with, in order: the oracle for what swole
 		/// merges, since Cargo is what decides which flags a build gets.
 		fn cargo_cfgs(&self, env: &BTreeMap<String, String>, args: &[&str]) -> Vec<String> {
-			let output = Command::new("cargo")
+			let output = toolchain_cargo()
 				.args(["build", "-v", "--offline"])
 				.args(args)
 				.current_dir(self.dir())
@@ -3329,7 +3341,6 @@ mod tests {
 				.unwrap();
 			let stderr = String::from_utf8_lossy(&output.stderr);
 			assert!(output.status.success(), "{stderr}");
-			// Cargo may launch rustc through the shared compiler cache.
 			let running = stderr
 				.lines()
 				.find(|line| line.trim_start().starts_with("Running `") && line.contains(" --crate-name fixture "))
@@ -3780,7 +3791,7 @@ mod tests {
 		// Disable Cargo's default net.retry backoff so the expected failed fetches fail immediately.
 		let env = fixture.env(&[("CARGO_NET_RETRY", "0")]);
 		// Online, once, to put the patch's repository in the Cargo home, then the network is gone.
-		let status = Command::new("cargo")
+		let status = toolchain_cargo()
 			.arg("check")
 			.current_dir(fixture.dir())
 			.env_clear()

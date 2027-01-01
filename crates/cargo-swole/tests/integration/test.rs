@@ -15,16 +15,13 @@ use std::process::{Command, Output};
 
 use common::{Scratch, scratch};
 
-const MANIFEST: &str = r#"[package]
-name = "fx"
-edition = "2024"
-
-[workspace]
-
-[[test]]
-name = "custom"
-harness = false
-"#;
+/// The fixture's manifest, whose library its tests call `fx` whatever `package` is named.
+fn manifest(package: &str) -> String {
+	format!(
+		"[package]\nname = \"{package}\"\nedition = \"2024\"\n\n[lib]\nname = \"fx\"\n\n[workspace]\n\n\
+		 [[test]]\nname = \"custom\"\nharness = false\n"
+	)
+}
 
 /// Tests that misbehave when their variable is set: one hangs, leaving a child in its group
 /// whose pid it appends to `FX_PIDS`, one aborts, one fails, and one passes only alone.
@@ -160,12 +157,25 @@ mod tests {
 }
 "#;
 
-/// A fresh fixture workspace named `name`, with `extra` appended to its library.
+/// The package of the fixture in the scratch directory `name`, unique as that name is. `swole test`
+/// shows a binary as `package::target`, which a filter such as `clock::` must not match, so it ends
+/// in what no filter here does.
+fn package(name: &str) -> String {
+	format!("{name}-fx")
+}
+
+/// A fresh fixture workspace whose package is named for its scratch directory `name`, so it builds
+/// in the [`shared_target`], with `extra` appended to its library.
 fn fixture(name: &str, extra: &str) -> Scratch {
+	checkout(name, &package(name), extra)
+}
+
+/// A fixture workspace of `package` in the scratch directory `name`.
+fn checkout(name: &str, package: &str, extra: &str) -> Scratch {
 	let dir = scratch(name);
 	std::fs::create_dir_all(dir.join("src")).unwrap();
 	std::fs::create_dir_all(dir.join("tests")).unwrap();
-	std::fs::write(dir.join("Cargo.toml"), MANIFEST).unwrap();
+	std::fs::write(dir.join("Cargo.toml"), manifest(package)).unwrap();
 	std::fs::write(dir.join("src/lib.rs"), format!("{LIB}{extra}")).unwrap();
 	std::fs::write(
 		dir.join("tests/it.rs"),
@@ -213,9 +223,25 @@ fn isolated(mut command: Command, dir: &Path, args: &[&str]) -> Command {
 		.current_dir(dir)
 		.env("MBX_SCHED_DISABLE", "1")
 		.env("XDG_CACHE_HOME", dir.join("target/swole-cache"))
-		.env("MBX_REMOTE_URL", "")
-		.env_remove("CARGO_TARGET_DIR");
+		.env("MBX_REMOTE_URL", "");
+	match shared_target(dir) {
+		Some(target) => command.env("CARGO_TARGET_DIR", target),
+		None => command.env_remove("CARGO_TARGET_DIR"),
+	};
 	command
+}
+
+/// The target directory that fixtures share, so each dependency compiles once, if the package
+/// around `dir` is named for its scratch directory. Cargo does not tell two workspaces' members apart
+/// by where the workspace is: under one name, it could run the other's stale binary. Any other
+/// workspace, such as two checkouts of one package, builds in a target directory of its own.
+fn shared_target(dir: &Path) -> Option<std::path::PathBuf> {
+	let root = dir.ancestors().find(|dir| dir.join("Cargo.toml").is_file())?;
+	let named = format!("[package]\nname = \"{}\"\n", package(root.file_name()?.to_str()?));
+	std::fs::read_to_string(root.join("Cargo.toml"))
+		.unwrap()
+		.starts_with(&named)
+		.then(|| common::target_root().join("test-fixture-target"))
 }
 
 fn text(out: &Output) -> String {
@@ -226,10 +252,11 @@ fn text(out: &Output) -> String {
 	)
 }
 
-/// The block swole prints for the failed test `name`, from its `FAIL` line to the next.
-fn failure<'a>(text: &'a str, name: &str) -> &'a str {
+/// The block swole prints for the failed test `name` of `dir`'s package, from its `FAIL` line to
+/// the next.
+fn failure<'a>(text: &'a str, dir: &Scratch, name: &str) -> &'a str {
 	let start = text
-		.find(&format!("] fx {name}: "))
+		.find(&format!("] {} {name}: ", package(dir.name())))
 		.unwrap_or_else(|| panic!("no failure of {name}:\n{text}"));
 	let rest = &text[start..];
 	&rest[..rest.find("\nFAIL ").unwrap_or(rest.len())]
@@ -265,13 +292,21 @@ fn runs_the_relinked_test_first_and_stops_dispatching_after_it_fails() {
 	let (passed, report) = run(&[], false);
 	assert!(passed && report.contains("2 passed"), "{report}");
 
+	let (old_failed, new_failed) = (
+		format!("{}::it old:", package(dir.name())),
+		format!("{}::new recent:", package(dir.name())),
+	);
 	std::fs::write(&new, "#[test]\nfn recent() { panic!(\"broken edit\"); }\n").unwrap();
 	for relinked in [true, false] {
 		let (passed, report) = run(&[], true);
-		assert_eq!(report.contains("Compiling fx"), relinked, "{report}");
+		assert_eq!(
+			report.contains(&format!("Compiling {} ", package(dir.name()))),
+			relinked,
+			"{report}"
+		);
 		assert!(!passed && report.contains("skipped 1 batch"), "{report}");
 		assert!(
-			report.contains("fx::new recent:") && !report.contains("fx::it old:"),
+			report.contains(&new_failed) && !report.contains(&old_failed),
 			"{report}"
 		);
 	}
@@ -280,10 +315,47 @@ fn runs_the_relinked_test_first_and_stops_dispatching_after_it_fails() {
 		!passed && report.contains("2 failed") && !report.contains("skipped 1 batch"),
 		"{report}"
 	);
-	assert!(
-		report.contains("fx::new recent:") && report.contains("fx::it old:"),
-		"{report}"
-	);
+	assert!(report.contains(&new_failed) && report.contains(&old_failed), "{report}");
+}
+
+/// Fixtures built in the shared target directory run their own binaries, even where another's of
+/// the same targets is newer than their sources. Two packages of one name there would not, so
+/// [`shared_target`] refuses them.
+#[test]
+fn a_shared_target_never_runs_another_fixtures_binary() {
+	let source = |tag: &str| format!("#[test]\nfn tagged() {{\n\tpanic!(\"built from {tag}\");\n}}\n");
+	let run = |dir: &Path, target: Option<&Path>| {
+		let mut command = swole(dir, &["--no-clippy", "tagged"]);
+		if let Some(target) = target {
+			command.env("CARGO_TARGET_DIR", target);
+		}
+		let out = command.output().unwrap();
+		assert!(!out.status.success(), "{}", text(&out));
+		text(&out)
+	};
+	// Every source is older than any build here, so file times alone tell Cargo nothing changed.
+	let one = fixture("swole-test-share-one", &source("one"));
+	let two = fixture("swole-test-share-two", &source("two"));
+	let first = checkout("swole-test-same-first", "fx", &source("first"));
+	let second = checkout("swole-test-same-second", "fx", &source("second"));
+	assert!(shared_target(&one).is_some());
+	assert_eq!(shared_target(&one), shared_target(&two));
+	for _ in 0..2 {
+		for (dir, own, other) in [(&one, "one", "two"), (&two, "two", "one")] {
+			let report = run(dir, None);
+			assert!(report.contains(&format!("built from {own}")), "{report}");
+			assert!(!report.contains(&format!("built from {other}")), "{report}");
+		}
+	}
+
+	assert_eq!((shared_target(&first), shared_target(&second)), (None, None));
+	let target = scratch("swole-test-same-target");
+	assert!(run(&first, Some(&target)).contains("built from first"));
+	// The control: Cargo takes the first package's binary for the second's.
+	let report = run(&second, Some(&target));
+	assert!(report.contains("built from first"), "{report}");
+	// Left alone, each builds its own.
+	assert!(run(&second, None).contains("built from second"));
 }
 
 #[test]
@@ -365,25 +437,28 @@ fn names_each_broken_test_and_runs_the_rest() {
 	let dir = fixture("swole-test-broken", "");
 	let pids = dir.join("pids");
 	// One batch a binary, so the leaking pair shares a process.
-	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1", "--no-fail-fast"])
-		.env("FX_PIDS", &pids)
-		.env("FX_ABORT", "1")
-		.env("FX_FAIL", "1")
-		.output()
-		.unwrap();
+	let out = swole(
+		&dir,
+		&["--no-clippy", "--timeout", "2s", "--jobs", "1", "--no-fail-fast"],
+	)
+	.env("FX_PIDS", &pids)
+	.env("FX_ABORT", "1")
+	.env("FX_FAIL", "1")
+	.output()
+	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(
-		failure(&text, "tests::b_hangs").contains("ran past 2s, so it was killed"),
+		failure(&text, &dir, "tests::b_hangs").contains("ran past 2s, so it was killed"),
 		"{text}"
 	);
 	// A test after the crash still ran, in a fresh process.
-	let aborted = failure(&text, "tests::c_aborts");
+	let aborted = failure(&text, &dir, "tests::c_aborts");
 	assert!(aborted.contains("crashed: signal 6 (SIGABRT)"), "{text}");
-	let leaked = failure(&text, "tests::e_needs_clean");
+	let leaked = failure(&text, &dir, "tests::e_needs_clean");
 	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
 	assert!(leaked.contains("an earlier test left DIRTY set"), "{text}");
-	let failed = failure(&text, "tests::f_fails");
+	let failed = failure(&text, &dir, "tests::f_fails");
 	assert!(failed.contains("it fails alone too"), "{text}");
 	assert!(
 		failed.contains("printed before failing") && failed.contains("boom"),
@@ -406,20 +481,36 @@ fn recovers_a_failures_output_a_later_crash_lost() {
 	let dir = fixture("swole-test-lost", "");
 	// f_fails fails, then h_runs_itself aborts in the same process before libtest prints f's
 	// output, after a child printed h_runs_itself passing, and z_aborts_late aborts in the next.
-	let out = swole(&dir, &["--jobs", "1", "f_fails", "h_runs_itself", "z_aborts_late"])
-		.env("FX_FAIL", "1")
-		.env("FX_LATE", "1")
-		.output()
-		.unwrap();
+	let out = swole(
+		&dir,
+		&[
+			"--no-clippy",
+			"--jobs",
+			"1",
+			"f_fails",
+			"h_runs_itself",
+			"z_aborts_late",
+		],
+	)
+	.env("FX_FAIL", "1")
+	.env("FX_LATE", "1")
+	.output()
+	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
-	let failed = failure(&text, "tests::f_fails");
+	let failed = failure(&text, &dir, "tests::f_fails");
 	assert!(
 		failed.contains("(from its run alone)") && failed.contains("boom"),
 		"{text}"
 	);
-	assert!(failure(&text, "tests::h_runs_itself").contains("crashed"), "{text}");
-	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+	assert!(
+		failure(&text, &dir, "tests::h_runs_itself").contains("crashed"),
+		"{text}"
+	);
+	assert!(
+		failure(&text, &dir, "tests::z_aborts_late").contains("crashed"),
+		"{text}"
+	);
 }
 
 #[test]
@@ -433,7 +524,10 @@ fn tells_what_a_test_whose_child_hid_its_result_did() {
 		.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
-	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+	assert!(
+		failure(&text, &dir, "tests::z_aborts_late").contains("crashed"),
+		"{text}"
+	);
 	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
 	// After d_dirties, it fails, hidden, and passes alone: still a failure, from shared state.
 	let out = swole(&dir, &["--no-clippy", "--jobs", "1", "d_dirties", "j_runs"])
@@ -442,7 +536,7 @@ fn tells_what_a_test_whose_child_hid_its_result_did() {
 		.unwrap();
 	let text = self::text(&out);
 	assert!(!out.status.success(), "{text}");
-	let hidden = failure(&text, "tests::j_runs_a_child_that_dies");
+	let hidden = failure(&text, &dir, "tests::j_runs_a_child_that_dies");
 	assert!(hidden.contains("it passes alone, so a test before it"), "{text}");
 	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
 }
@@ -507,14 +601,14 @@ fn trusts_the_exit_over_what_a_hidden_run_printed() {
 	// passes alone, so shared state broke it.
 	let (passed, text) = run(&["d_dirties", "j_runs", "k_needs_clean"]);
 	assert!(!passed, "{text}");
-	let leaked = failure(&text, "tests_late::k_needs_clean");
+	let leaked = failure(&text, &dir, "tests_late::k_needs_clean");
 	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
 	assert!(text.contains("swole: 2 passed, 1 failed, 0 ignored in "), "{text}");
 	// One aborts there instead: each passes alone, yet the batch's crash still fails the run.
 	let (passed, text) = run(&["d_dirties", "j_runs", "l_aborts_if_dirty"]);
 	assert!(!passed, "{text}");
 	assert!(
-		text.contains("] fx: its process exited with signal 6 (SIGABRT) while one of tests::j_runs_a_child_that_dies, tests_late::l_aborts_if_dirty ran"),
+		text.contains(&format!("] {}: its process exited with signal 6 (SIGABRT) while one of tests::j_runs_a_child_that_dies, tests_late::l_aborts_if_dirty ran", package(dir.name()))),
 		"{text}"
 	);
 	assert!(text.contains("swole: 3 passed, 1 failed, 0 ignored in "), "{text}");
@@ -714,7 +808,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let out = installed(
 		&installed_at,
 		&dir.join("src"),
-		&["--timeout", "2s", "a_passes", "b_hangs"],
+		&["--no-clippy", "--timeout", "2s", "a_passes", "b_hangs"],
 	)
 	.env("FX_LOG", &logs)
 	.env("FX_PIDS", dir.join("pids"))
@@ -722,7 +816,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
-	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
+	assert!(failure(&text, &dir, "tests::b_hangs").contains("ran past 2s"), "{text}");
 	assert!(text.contains("1 passed, 1 failed"), "{text}");
 	let log: String = std::fs::read_dir(&logs)
 		.unwrap()
@@ -1012,7 +1106,7 @@ mod clock {
 		.unwrap();
 		std::fs::write(
 			dir.join("Cargo.toml"),
-			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n"),
+			format!("{}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n", manifest(&package(dir.name()))),
 		)
 		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--jobs", "1", "clock::"])
@@ -1030,7 +1124,7 @@ mod clock {
 			("expired_condvar", "pthread_cond_timedwait_relative_np"),
 			("expired_park", "dispatch_semaphore_wait"),
 		] {
-			let result = failure(&report, &format!("clock::{name}"));
+			let result = failure(&report, &dir, &format!("clock::{name}"));
 			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
 		}
 		assert!(report.contains("8 passed, 8 failed"), "{report}");
@@ -1497,7 +1591,7 @@ mod clock {
 		.unwrap();
 		std::fs::write(
 			dir.join("Cargo.toml"),
-			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n"),
+			format!("{}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n", manifest(&package(dir.name()))),
 		)
 		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
@@ -1520,7 +1614,7 @@ mod clock {
 			("clock_sleep", "clock_nanosleep"),
 			("expired_semaphore", "sem_timedwait"),
 		] {
-			let result = failure(&report, &format!("clock::{name}"));
+			let result = failure(&report, &dir, &format!("clock::{name}"));
 			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
 		}
 		assert!(report.contains("6 passed, 13 failed"), "{report}");
@@ -1585,9 +1679,17 @@ mod clock {
 	#[test]
 	fn detects_an_expired_wait_that_also_submits_io() {
 		let dir = fixture("swole-test-ring", include_str!("test/ring.rs.in"));
+		std::fs::copy(
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+			dir.join("Cargo.lock"),
+		)
+		.unwrap();
 		std::fs::write(
 			dir.join("Cargo.toml"),
-			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\nio-uring = \"=0.7.17\"\n"),
+			format!(
+				"{}\n[dev-dependencies]\nlibc = \"0.2\"\nio-uring = \"=0.7.17\"\n",
+				manifest(&package(dir.name()))
+			),
 		)
 		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "ring::"])
@@ -1608,7 +1710,7 @@ mod clock {
 				"{report}"
 			);
 			assert!(
-				failure(&report, "ring::expired").contains("io_uring_enter waited on real time"),
+				failure(&report, &dir, "ring::expired").contains("io_uring_enter waited on real time"),
 				"{report}"
 			);
 		}
@@ -1780,7 +1882,8 @@ mod cached {
 "#;
 
 	fn cached_fixture(name: &str) -> Scratch {
-		let dir = fixture(name, CACHED);
+		// Checkouts of one package, which must build one binary.
+		let dir = checkout(name, "fx", CACHED);
 		std::fs::create_dir_all(dir.join("fixtures/list")).unwrap();
 		std::fs::write(dir.join("fixtures/data"), "1").unwrap();
 		std::fs::write(dir.join("fixtures/list/one"), "").unwrap();
@@ -1969,7 +2072,7 @@ mod embeds {
 		if common::sandbox_unavailable(&report) {
 			return;
 		}
-		let note = "fx holds the checkout's path";
+		let note = &format!("{} holds the checkout's path", package(dir.name()));
 		assert!(
 			out.status.success() && report.contains(note) && report.contains("1 passed"),
 			"{report}"

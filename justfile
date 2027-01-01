@@ -146,10 +146,14 @@ clippy:
 # Named target kinds, unlike `--all-targets`, honor a target's `test = false`.
 # Any argument beyond `--no-run`, such as a test filter, narrows the run to the test harnesses:
 # Cargo hands a filter to every target, and the harness-free benchmarks reject it.
+# `-p` picks the packages instead of the workspace, still linting through clippy-driver, which
+# gives the crates other artifacts than a plain `cargo test` would, so `just ci` reuses them.
 [positional-arguments]
 test *args:
-    if [[ $# -eq 0 || "$*" == --no-run ]]; then targets=(--tests --benches --examples); else targets=(--tests); fi; \
-    cargo test --color=never --locked --workspace {{lint_flags}} "${targets[@]}" "$@" 2>&1 | {{warnings}}
+    if [[ $# -eq 0 || "$*" == --no-run ]]; then select=(--tests --benches --examples); else select=(--tests); fi; \
+    workspace=(--workspace); \
+    for arg; do case "$arg" in --) break ;; -p* | --package | --package=*) workspace=() ;; esac; done; \
+    cargo test --color=never --locked {{lint_flags}} "${select[@]}" "${workspace[@]}" "$@" 2>&1 | {{warnings}}
 
 # On azure-arm, compare this pushed commit with the native ubuntu-24.04-arm runner.
 arm-compare:

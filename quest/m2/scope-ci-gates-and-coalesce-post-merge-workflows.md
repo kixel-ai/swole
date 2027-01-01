@@ -45,5 +45,4 @@ Implementation steps:
 ## Related
 
 - [costs-api-schema-and-ci-fixes](/quest/m2/costs-api-schema-and-ci-fixes.md) - also edits `justfile` (`_lint-arm`) and `.github/workflows/check.yml` (`paths-ignore`)
-- [share-test-fixture-targets-and-clippy-cache](/quest/m2/share-test-fixture-targets-and-clippy-cache.md) - cuts CPU burn inside `just ci` when Rust tests do run
 - [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - cuts `Check / aarch64-linux`'s 440s SwoleSim test runtime

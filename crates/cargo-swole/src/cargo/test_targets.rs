@@ -307,7 +307,7 @@ fn available(package: &Value, target: &[&Row<'_>], all: &[&Row<'_>], required: &
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::cargo::{Scratch, workspace_metadata};
+	use crate::cargo::{Scratch, toolchain_cargo, workspace_metadata};
 
 	#[test]
 	fn guarded_bench_selection_matches_cargo() {
@@ -404,11 +404,15 @@ required-features = ["host-only"]
 			write(&format!("{package}/benches/{name}.rs"), "");
 		}
 		let cargo_benches = |args: &[String], flags: &[String]| {
-			let mut command = vec!["test", "--no-run", "--message-format=json", "--offline"];
-			command.extend(flags.iter().map(String::as_str));
-			command.extend(args.iter().map(String::as_str));
-			let out = workspace(&dir.0, &[], &command).unwrap();
-			String::from_utf8(out)
+			let out = toolchain_cargo()
+				.args(["test", "--no-run", "--message-format=json", "--offline"])
+				.args(flags)
+				.args(args)
+				.current_dir(&dir.0)
+				.output()
+				.unwrap();
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			String::from_utf8(out.stdout)
 				.unwrap()
 				.lines()
 				.map(|line| serde_json::from_str::<Value>(line).unwrap())
