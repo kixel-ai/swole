@@ -48,7 +48,10 @@ type Snapshot = (Registers, u64, (Vectors, Zmms, Masks), Memory, u64, u64);
 type FaultState = [u64; 18];
 const FAULT_GREG_INDICES: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
-static TRANSLATED_EXECUTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod worker;
+use worker::Worker;
+
+static NATIVE_MAPPING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -369,6 +372,7 @@ impl Drop for CpuAffinity {
 
 #[cfg(target_os = "linux")]
 fn open_instructions_counter() -> std::io::Result<std::os::fd::RawFd> {
+	const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 	const PERF_TYPE_HARDWARE: u32 = 0;
 	const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
 	const DISABLED: u64 = 1 << 0;
@@ -409,7 +413,7 @@ fn open_instructions_counter() -> std::io::Result<std::os::fd::RawFd> {
 		return Err(std::io::Error::last_os_error());
 	}
 	// SAFETY: the kernel reads the complete, initialized perf_event_attr during this syscall.
-	let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, tid, cpu, -1, 0) };
+	let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC) };
 	if fd < 0 {
 		Err(std::io::Error::last_os_error())
 	} else {
@@ -460,15 +464,11 @@ fn count_native_instructions(code: *const u8, flags: u64) -> std::io::Result<u64
 }
 
 #[cfg(target_os = "linux")]
-fn perf_instruction_delta(bytes: &[u8], flags: u64) -> std::io::Result<Option<u64>> {
-	perf_instruction_delta_with_protection(bytes, flags, libc::PROT_READ | libc::PROT_EXEC)
-}
-
-#[cfg(target_os = "linux")]
+// Run in a dedicated worker. Mapping changes on other libtest threads can perturb
+// the PMU delta even when the test is pinned and the counter never multiplexes.
 fn perf_instruction_delta_with_protection(bytes: &[u8], flags: u64, protection: i32) -> std::io::Result<Option<u64>> {
-	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
 	let _affinity = CpuAffinity::pin_current()?;
-	let (block, block_len) = executable_at_guest(bytes, protection);
+	let block_len = map_code(bytes, protection);
 	let empty = executable(&[0xc3]);
 	// The parity fixtures may use the shared guest buffer for RIP-relative and vector accesses.
 	let shared = unsafe {
@@ -504,7 +504,7 @@ fn perf_instruction_delta_with_protection(bytes: &[u8], flags: u64, protection: 
 			Ok(fd) => fd,
 			Err(_) => return Ok(None),
 		};
-		let measured = count_with_counter(fd, block.cast_const(), flags);
+		let measured = count_with_counter(fd, GUEST as *const u8, flags);
 		// SAFETY: this test owns the descriptor returned above.
 		unsafe { libc::close(fd) };
 		let measured = measured?;
@@ -516,8 +516,7 @@ fn perf_instruction_delta_with_protection(bytes: &[u8], flags: u64, protection: 
 				.ok_or_else(|| std::io::Error::other("perf shim exceeded block count"))?,
 		))
 	})();
-	// SAFETY: this test owns the fixed executable page mapped above.
-	assert_eq!(unsafe { libc::munmap(block.cast(), block_len) }, 0);
+	unmap(GUEST, block_len);
 	// SAFETY: this test owns the shared page mapped above.
 	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
 	// SAFETY: this test owns the far page mapped above.
@@ -632,129 +631,10 @@ fn translated_fault_execution(signal: i32) -> FaultState {
 }
 
 fn translated_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
-	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
-	let shared = unsafe {
-		// SAFETY: this fixed page is reserved solely by this test and is unmapped before return.
-		libc::mmap(
-			SHARED as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(shared, libc::MAP_FAILED, "map shared fault state");
-	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
 	let (guest, fault_rip, handler) = block;
-	// SAFETY: this test forks before starting any child-only translator threads.
-	let pid = unsafe { libc::fork() };
-	assert!(pid >= 0, "fork fault corpus");
-	if pid == 0 {
-		thread::forked();
-		let worker = std::thread::spawn(move || {
-			let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
-			let _altstack = signal::install();
-			let mut code = mem::code().unwrap_or_else(|err| panic!("{err}"));
-			let code_len = mem::try_up(guest.len() as u64).unwrap();
-			mem::map_new(
-				GUEST,
-				code_len,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-			.unwrap();
-			// SAFETY: the guest mapping is writable and has room for the generated block.
-			unsafe { std::ptr::copy_nonoverlapping(guest.as_ptr(), GUEST as *mut u8, guest.len()) };
-			assert_eq!(
-				// SAFETY: only this child-owned mapping is made executable.
-				unsafe { libc::mprotect(GUEST as *mut _, code_len as usize, libc::PROT_READ | libc::PROT_EXEC) },
-				0
-			);
-			let stack = state::STACK_TOP - state::STACK_SIZE;
-			mem::map_new(
-				stack,
-				state::STACK_SIZE,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-			.unwrap();
-			let mut d = Dbt::new(
-				Cpuid::default(),
-				Launch::new(None, None, String::new(), true),
-				code.as_mut_ptr() as u64,
-			);
-			d.mode = 1;
-			d.sim.detail = Some(Default::default());
-			d.sigactions[signal as usize - 1] = [handler, libc::SA_ONSTACK as u64, 0, 0];
-			d.mem.insert(GUEST, GUEST + code_len, libc::PROT_READ | libc::PROT_EXEC, None);
-			d.mem.insert(stack, stack + state::STACK_SIZE, libc::PROT_READ | libc::PROT_WRITE, None);
-			d.mem.insert(SHARED, SHARED + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-			let dbt = Box::into_raw(Box::new(d));
-			// SAFETY: `state::install` installed this worker's scratch as GS.
-			let s = unsafe { &mut *state::state() };
-			s.gpr[state::reg::RSP] = stack + state::STACK_SIZE - 8;
-			s.altstack = [stack, 0, mem::PAGE];
-			s.rflags = 0x202;
-			s.enter = state::swolesim_enter as *const () as u64;
-			s.tid = 4242;
-			s.dbt = dbt;
-			Dbt::reset_trace(s);
-			// SAFETY: `dbt` remains owned by this worker until the guest exits.
-			let d = unsafe { &mut *dbt };
-			d.threads.insert(s.tid, thread::Thread::new(s, 0));
-			d.threads.insert(s.tid + 1, thread::Thread::new(s, 0));
-			d.unpark(s);
-			d.go(s, GUEST);
-			// SAFETY: the dispatcher owns the installed state for this run.
-			unsafe { state::swolesim_run() };
-			drop(scratch);
-		});
-		if let Err(payload) = worker.join() {
-			if let Some(message) = payload.downcast_ref::<&str>() {
-				eprintln!("fault oracle worker panicked: {message}");
-			}
-			// SAFETY: the child is terminating after its worker failed.
-			unsafe { libc::_exit(125) };
-		}
-		// SAFETY: the child completed its isolated fault run.
-		unsafe { libc::_exit(0) };
-	}
-	let mut status = 0;
-	// SAFETY: `pid` is the child returned by `fork`, and `status` is valid storage.
-	assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-	assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "fault child status {status}");
-	let mut recovered = [0; 18];
-	for (index, value) in recovered.iter_mut().enumerate() {
-		// SAFETY: the guest handler wrote every recovered frame slot before exit.
-		*value = unsafe { *((SHARED + index as u64 * 8) as *const u64) };
-	}
-	// SAFETY: this parent owns the shared page mapping.
-	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
+	let recovered = worker::fault(&guest, signal, Some(handler));
 	assert_eq!(recovered[0], fault_rip, "recovered guest RIP for signal {signal}");
 	recovered
-}
-
-extern "C" fn native_fault_capture(_signal: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
-	// SAFETY: the kernel supplies a writable ucontext for this SA_SIGINFO handler, and the
-	// shared page is mapped in the isolated child before the faulting block starts.
-	let g = unsafe { &(*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
-	for (slot, register) in FAULT_GREG_INDICES.into_iter().enumerate() {
-		// SAFETY: the fixed shared page is writable in this child and each slot is eight bytes.
-		unsafe { ((SHARED + (slot + 1) as u64 * 8) as *mut u64).write_volatile(g[register] as u64) };
-	}
-	// SAFETY: the kernel's RIP and RFLAGS entries are present in this ucontext frame.
-	unsafe {
-		((SHARED) as *mut u64).write_volatile(g[libc::REG_RIP as usize] as u64);
-		((SHARED + 17 * 8) as *mut u64).write_volatile(g[libc::REG_EFL as usize] as u64);
-	}
-	// SAFETY: the handler has captured the complete native frame and the child has no work left.
-	unsafe { libc::_exit(0) };
 }
 
 fn native_fault_execution(signal: i32) -> FaultState {
@@ -762,131 +642,76 @@ fn native_fault_execution(signal: i32) -> FaultState {
 }
 
 fn native_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
-	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
-	let shared = unsafe {
-		// SAFETY: this fixed page is reserved solely by this test and unmapped before return.
-		libc::mmap(
-			SHARED as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(shared, libc::MAP_FAILED, "map shared native fault state");
-	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
-	let (guest, ..) = block;
-	// SAFETY: this test forks before starting any child-only translator threads.
-	let pid = unsafe { libc::fork() };
-	assert!(pid >= 0, "fork native fault corpus");
-	if pid == 0 {
-		let code_len = mem::try_up(guest.len() as u64).unwrap();
-		mem::map_new(
-			GUEST,
-			code_len,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-			-1,
-			0,
-		)
-		.unwrap();
-		// SAFETY: the guest mapping is writable and has room for the generated block.
-		unsafe { std::ptr::copy_nonoverlapping(guest.as_ptr(), GUEST as *mut u8, guest.len()) };
-		assert_eq!(
-			// SAFETY: only this child-owned mapping is made executable.
-			unsafe { libc::mprotect(GUEST as *mut _, code_len as usize, libc::PROT_READ | libc::PROT_EXEC) },
-			0
-		);
-		let stack = state::STACK_TOP - state::STACK_SIZE;
-		mem::map_new(
-			stack,
-			state::STACK_SIZE,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-			-1,
-			0,
-		)
-		.unwrap();
-		let altstack = unsafe {
-			// SAFETY: the child owns this private alternate signal stack until it exits.
-			libc::mmap(
-				std::ptr::null_mut(),
-				64 * 1024,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-		};
-		assert_ne!(altstack, libc::MAP_FAILED, "map native fault alternate stack");
-		let alternate = libc::stack_t {
-			ss_sp: altstack,
-			ss_flags: 0,
-			ss_size: 64 * 1024,
-		};
-		// SAFETY: `alternate` points at the private mapping owned by this child.
-		assert_eq!(unsafe { libc::sigaltstack(&alternate, std::ptr::null_mut()) }, 0, "install native fault alternate stack");
-		// SAFETY: a zeroed sigaction is the valid starting representation before setting its fields.
-		let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-		action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-		action.sa_sigaction = native_fault_capture as *const () as usize;
-		// SAFETY: `action` is initialized, and its mask is valid storage for libc to fill.
-		assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
-		// SAFETY: the child installs this handler only for its own faulting block.
-		assert_eq!(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) }, 0);
-		// SAFETY: the mapped stack and guest entry remain live, and the handler exits the child
-		// instead of returning to this no-longer-needed Rust stack.
-		unsafe {
-			asm!(
-				"push 0x202",
-				"popfq",
-				"mov rsp, {stack}",
-				"jmp {entry}",
-				stack = in(reg) stack + state::STACK_SIZE - 8,
-				entry = in(reg) GUEST,
-				options(noreturn),
-			)
-		}
-	}
-	let mut status = 0;
-	// SAFETY: `pid` is the child returned by `fork`, and `status` is valid storage.
-	assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-	assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "native fault child status {status}");
-	let mut recovered = [0; 18];
-	for (index, value) in recovered.iter_mut().enumerate() {
-		// SAFETY: the native handler wrote every recovered frame slot before exiting.
-		*value = unsafe { *((SHARED + index as u64 * 8) as *const u64) };
-	}
-	// SAFETY: this parent owns the shared page mapping.
-	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
-	recovered
+	worker::fault(&block.0, signal, None)
 }
 
-fn executable_at_guest(bytes: &[u8], protection: i32) -> (*mut u8, usize) {
-	let len = mem::PAGE as usize;
-	let ptr = unsafe {
-		// SAFETY: the serialized test reserves the fixed guest page for this mapping.
+extern "C" fn native_fault_capture(_signal: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+	// SAFETY: the kernel supplies this ucontext to the SA_SIGINFO handler.
+	let g = unsafe { &(*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
+	let mut frame = [0u64; 18];
+	frame[0] = g[libc::REG_RIP as usize] as u64;
+	for (slot, register) in FAULT_GREG_INDICES.into_iter().enumerate() {
+		frame[slot + 1] = g[register] as u64;
+	}
+	frame[17] = g[libc::REG_EFL as usize] as u64;
+	let mut sent = 0;
+	while sent < size_of::<FaultState>() {
+		// SAFETY: the frame is contiguous and initialized. Only use async-signal-safe
+		// operations from here until exit, even for interrupted or short writes.
+		unsafe {
+			let n = libc::write(libc::STDOUT_FILENO, frame.as_ptr().byte_add(sent).cast(), size_of::<FaultState>() - sent);
+			if n > 0 {
+				sent += n as usize;
+			} else if n == 0 || *libc::__errno_location() != libc::EINTR {
+				libc::_exit(126);
+			}
+		}
+	}
+	// SAFETY: the complete frame is on the response pipe. Never resume the fault.
+	unsafe { libc::_exit(0) };
+}
+
+fn run_native_fault(signal: i32, stack: u64) -> ! {
+	let altstack = unsafe {
+		// SAFETY: the child owns this private alternate signal stack until it exits.
 		libc::mmap(
-			GUEST as *mut _,
-			len,
+			std::ptr::null_mut(),
+			64 * 1024,
 			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
 			-1,
 			0,
 		)
 	};
-	assert_ne!(ptr, libc::MAP_FAILED, "map fixed perf code");
-	// SAFETY: the mapping is writable and has room for the generated block.
-	unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len()) };
-	assert_eq!(
-		// SAFETY: only this test-owned page is made executable.
-		unsafe { libc::mprotect(ptr, len, protection) },
-		0,
-		"mprotect fixed perf code",
-	);
-	(ptr.cast(), len)
+	assert_ne!(altstack, libc::MAP_FAILED, "map native fault alternate stack");
+	let alternate = libc::stack_t {
+		ss_sp: altstack,
+		ss_flags: 0,
+		ss_size: 64 * 1024,
+	};
+	// SAFETY: `alternate` points at the private mapping owned by this child.
+	assert_eq!(unsafe { libc::sigaltstack(&alternate, std::ptr::null_mut()) }, 0, "install native fault alternate stack");
+	// SAFETY: a zeroed sigaction is the valid starting representation before setting its fields.
+	let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+	action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+	action.sa_sigaction = native_fault_capture as *const () as usize;
+	// SAFETY: `action` is initialized, and its mask is valid storage for libc to fill.
+	assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
+	// SAFETY: the child installs this handler only for its own faulting block.
+	assert_eq!(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) }, 0);
+	// SAFETY: the mapped stack and guest entry remain live, and the handler exits the child
+	// instead of returning to this no-longer-needed Rust stack.
+	unsafe {
+		asm!(
+			"push 0x202",
+			"popfq",
+			"mov rsp, {stack}",
+			"jmp {entry}",
+			stack = in(reg) stack + state::STACK_SIZE - 8,
+			entry = in(reg) GUEST,
+			options(noreturn),
+		)
+	}
 }
 
 fn executable(bytes: &[u8]) -> memmap2::MmapMut {
@@ -1073,9 +898,7 @@ fn prefixed_counter_branch_block(kind: u8) -> (Vec<u8>, u32) {
 	(bytes, expected)
 }
 
-/// Execute one arithmetic corpus through the real dispatcher in an isolated child. The child
-/// stores the translated register state in a shared page before the isolated guest exits, so the parent can compare the
-/// translated architectural result without allowing a guest exit to terminate the test runner.
+/// Execute through the real dispatcher without letting a guest exit terminate libtest.
 pub(crate) fn translated_execution(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
 	translated_execution_with_protection(bytes, input, flags, libc::PROT_READ | libc::PROT_EXEC)
 }
@@ -1101,244 +924,182 @@ fn translated_execution_with_counts(bytes: &[u8], input: u64, flags: u64) -> (Sn
 fn translated_execution_with_protection_and_trace(
 	bytes: &[u8], input: u64, flags: u64, protection: i32,
 ) -> (Snapshot, u64, [u64; 4]) {
-	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
-	let shared = unsafe {
-		// SAFETY: this fixed page is reserved solely by this test and is unmapped before return.
-		libc::mmap(
-			SHARED as *mut _,
-			SHARED_BYTES,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(shared, libc::MAP_FAILED, "map shared translated state");
-	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, SHARED_BYTES) };
-	let far = unsafe {
-		// SAFETY: this serialized test reserves the far relocation target page.
-		libc::mmap(
-			FAR_PAGE as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(far, libc::MAP_FAILED, "map far relocation state");
-	// SAFETY: the far page is writable and contains the seeded relocation value.
-	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
-	let addr32 = unsafe {
-		// SAFETY: the low page is reserved solely by this serialized address-size oracle.
-		libc::mmap(
-			state::MAP32 as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(addr32, libc::MAP_FAILED, "map 32-bit address-size state");
+	Worker::run(|worker| worker.translate(bytes, input, flags, protection))
+}
 
-	let body_len = terminal_return_start(bytes, GUEST);
-	let mut return_decoder = Decoder::with_ip(64, &bytes[body_len..], GUEST + body_len as u64, DecoderOptions::NONE);
-	let return_len = return_decoder.decode().len();
-	assert!(return_len != 0, "generated corpus has an empty terminal return");
-	let body_end = body_len + return_len;
-	let mut guest = bytes[..body_end].to_vec();
-	guest.extend(snapshot_suffix(GUEST + guest.len() as u64));
-	guest.extend([0xb8, libc::SYS_exit as u8, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]);
-	let snapshot_rip = GUEST + body_end as u64;
-	let mut decoder = Decoder::with_ip(64, &bytes[..body_end], GUEST, DecoderOptions::NONE);
-	let mut expected_ir = 0;
-	while decoder.can_decode() {
-		let _ = decoder.decode();
-		expected_ir += 1;
+const RESPONSE_BYTES: usize = MEMORY_BUFFER as usize + MEMORY_BYTES;
+
+// Bound each child's lifetime even for unbounded SWOLESIM_FUZZ_ITERS soaks.
+// One default corpus amortizes startup without sharing a worker between tests.
+pub(super) fn translated_cases(iters: usize, mut check: impl FnMut(usize, &mut Worker)) {
+	let mut cases = 0..iters;
+	while !cases.is_empty() {
+		Worker::run(|worker| {
+			for n in cases.by_ref().take(super::fuzz::DEFAULT_ITERS) {
+				check(n, worker);
+			}
+		});
+	}
+}
+
+impl Worker {
+	pub(super) fn execution(&mut self, bytes: &[u8], input: u64, flags: u64) -> Snapshot {
+		self.translate(bytes, input, flags, RX).0
 	}
 
-	// SAFETY: the child owns the translator process from this point and exits through the guest
-	// syscall. The shared page is inherited as MAP_SHARED and remains valid in the parent.
-	let pid = unsafe { libc::fork() };
-	assert!(pid >= 0, "fork translated corpus");
-	if pid == 0 {
-		thread::forked();
-		let worker = std::thread::spawn(move || {
-			let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
-			let _altstack = signal::install();
-			let mut code = mem::code().unwrap_or_else(|err| panic!("{err}"));
-			let code_len = mem::try_up(guest.len() as u64).unwrap();
-			mem::map_new(
-				GUEST,
-				code_len,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-			.unwrap();
-			// SAFETY: the guest mapping is writable and has room for the generated block.
-			unsafe { std::ptr::copy_nonoverlapping(guest.as_ptr(), GUEST as *mut u8, guest.len()) };
-			assert_eq!(
-				// SAFETY: the mapping is owned by this child and contains only the generated block.
-				unsafe { libc::mprotect(GUEST as *mut _, code_len as usize, protection) },
-				0
-			);
-			let stack = state::STACK_TOP - state::STACK_SIZE;
-			mem::map_new(
-				stack,
-				mem::PAGE,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-			.unwrap();
-			// SAFETY: the mapped guest stack is writable and the return slot is owned by this child.
-			unsafe { ((stack + mem::PAGE - 16) as *mut u64).write(snapshot_rip) };
-			let mut d = Dbt::new(
-				Cpuid::default(),
-				Launch::new(None, None, String::new(), true),
-				code.as_mut_ptr() as u64,
-			);
-			d.mode = 1;
-			d.sim.detail = Some(Default::default());
-			d.mem.insert(GUEST, GUEST + code_len, protection, None);
-			d.mem
-				.insert(stack, stack + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-			d.mem
-				.insert(SHARED, SHARED + SHARED_BYTES as u64, libc::PROT_READ | libc::PROT_WRITE, None);
-			d.mem.insert(FAR_PAGE, FAR_PAGE + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-			d.mem.insert(state::MAP32, state::MAP32 + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
-			let dbt = Box::into_raw(Box::new(d));
-			// SAFETY: `state::install` installed this worker's scratch as GS.
-			let s = unsafe { &mut *state::state() };
-			s.gpr[state::reg::RAX] = input;
-			s.gpr[state::reg::RSP] = stack + mem::PAGE - 16;
-			s.rflags = flags;
-			s.enter = state::swolesim_enter as *const () as u64;
-			s.tid = 4242;
-			s.dbt = dbt;
-			Dbt::reset_trace(s);
-			// SAFETY: `dbt` remains owned by this worker until it exits.
-			let d = unsafe { &mut *dbt };
-			d.threads.insert(s.tid, thread::Thread::new(s, 0));
-			d.threads.insert(s.tid + 1, thread::Thread::new(s, 0));
-			d.unpark(s);
-			d.go(s, GUEST);
-			// SAFETY: the worker owns the state, code cache, and dispatcher for its full run.
-			unsafe { state::swolesim_run() };
-			// SAFETY: `dbt` remains owned by this worker after the dispatcher returns.
-			let d = unsafe { &mut *dbt };
-			// SAFETY: the child owns the shared page and the dispatcher until it exits.
-			let ir: u64 = d.sim
-				.block_costs(&d.jit.infos)
-				.filter(|(index, _)| d.jit.infos[*index].pcs.iter().any(|&pc| (GUEST..snapshot_rip).contains(&pc)))
-				.map(|(_, costs)| costs.0[sim::IR])
-				.sum();
-			let mut counts = [0; 4];
-			for (_, costs) in d
-				.sim
-				.block_costs(&d.jit.infos)
-				.filter(|(index, _)| d.jit.infos[*index].pcs.iter().any(|&pc| (GUEST..snapshot_rip).contains(&pc)))
-			{
-				for (value, at) in counts.iter_mut().zip([sim::DR, sim::DW, sim::BC, sim::BI]) {
+	fn translate(&mut self, bytes: &[u8], input: u64, flags: u64, protection: i32) -> (Snapshot, u64, [u64; 4]) {
+		let body_len = terminal_return_start(bytes, GUEST);
+		let mut return_decoder = Decoder::with_ip(64, &bytes[body_len..], GUEST + body_len as u64, DecoderOptions::NONE);
+		let return_len = return_decoder.decode().len();
+		assert!(return_len != 0, "generated corpus has an empty terminal return");
+		let body_end = body_len + return_len;
+		let mut guest = bytes[..body_end].to_vec();
+		guest.extend(snapshot_suffix(GUEST + guest.len() as u64));
+		guest.extend([0xb8, libc::SYS_exit as u8, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]);
+		let snapshot_rip = GUEST + body_end as u64;
+		let expected_ir = decoded_instruction_count(&bytes[..body_end], GUEST);
+
+		let frame = self.snapshot(&guest, input, flags, protection, snapshot_rip);
+		let ir = word(&frame, SNAPSHOT_IR);
+		let trace_hash = word(&frame, SNAPSHOT_TRACE_HASH);
+		let counts = std::array::from_fn(|i| word(&frame, SNAPSHOT_COSTS + i as u64 * 8));
+		(decode_snapshot(&frame, ir, expected_ir), trace_hash, counts)
+	}
+}
+
+fn word(frame: &[u8], at: u64) -> u64 {
+	u64::from_ne_bytes(frame[at as usize..][..8].try_into().unwrap())
+}
+
+// Both paths use snapshot_suffix's exact byte layout. Never send the Rust tuple's padding.
+fn decode_snapshot(frame: &[u8], first: u64, second: u64) -> Snapshot {
+	let registers = std::array::from_fn(|i| word(frame, SNAPSHOT_GPRS + i as u64 * 8));
+	let flags = word(frame, SNAPSHOT_FLAGS);
+	let vectors = std::array::from_fn(|i| frame[SNAPSHOT_VECTORS as usize + i * 32..][..32].try_into().unwrap());
+	let zmms = std::array::from_fn(|i| frame[SNAPSHOT_ZMMS as usize + i * 64..][..64].try_into().unwrap());
+	let masks = std::array::from_fn(|i| word(frame, SNAPSHOT_MASKS + i as u64 * 8));
+	let memory = frame[MEMORY_BUFFER as usize..].try_into().unwrap();
+	(registers, flags, (vectors, zmms, masks), memory, first, second)
+}
+
+const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
+const RX: i32 = libc::PROT_READ | libc::PROT_EXEC;
+const STACK: u64 = state::STACK_TOP - state::STACK_SIZE;
+
+fn map(at: u64, len: u64) {
+	mem::map_new(at, len, RW, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).unwrap();
+}
+
+fn unmap(at: u64, len: u64) {
+	// SAFETY: each caller owns this entire mapping and has finished using it.
+	assert_eq!(unsafe { libc::munmap(at as *mut _, len as usize) }, 0);
+}
+
+fn map_code(bytes: &[u8], protection: i32) -> u64 {
+	let len = mem::try_up(bytes.len() as u64).unwrap();
+	map(GUEST, len);
+	// SAFETY: this private mapping covers all generated bytes, and belongs only to this run.
+	unsafe {
+		std::ptr::copy_nonoverlapping(bytes.as_ptr(), GUEST as *mut u8, bytes.len());
+		assert_eq!(libc::mprotect(GUEST as *mut _, len as usize, protection), 0);
+	}
+	len
+}
+
+fn map_snapshot() {
+	map(SHARED, SHARED_BYTES as u64);
+	map(FAR_PAGE, mem::PAGE);
+	map(state::MAP32, mem::PAGE);
+	// SAFETY: the relocation target lies in the writable far page.
+	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
+}
+
+fn unmap_snapshot() {
+	unmap(SHARED, SHARED_BYTES as u64);
+	unmap(FAR_PAGE, mem::PAGE);
+	unmap(state::MAP32, mem::PAGE);
+}
+
+fn run_translated(guest: &[u8], input: u64, flags: u64, protection: i32, target: u64, signal: Option<i32>) -> Vec<u8> {
+	let _scratch = state::install().unwrap();
+	let _altstack = signal::install();
+	let mut code = mem::code().unwrap();
+	let code_len = map_code(guest, protection);
+	let mut d = Box::new(Dbt::new(
+		Cpuid::default(),
+		Launch::new(None, None, String::new(), true),
+		code.as_mut_ptr() as u64,
+	));
+	d.mode = 1;
+	d.sim.detail = Some(Default::default());
+	d.mem.insert(GUEST, GUEST + code_len, protection, None);
+	// SAFETY: state::install installed this worker's scratch as GS.
+	let s = unsafe { &mut *state::state() };
+	let (stack_len, shared_len, reply_len) = if let Some(signal) = signal {
+		map(SHARED, mem::PAGE);
+		d.sigactions[signal as usize - 1] = [target, libc::SA_ONSTACK as u64, 0, 0];
+		s.gpr[state::reg::RSP] = state::STACK_TOP - 8;
+		s.altstack = [STACK, 0, mem::PAGE];
+		(state::STACK_SIZE, mem::PAGE, size_of::<FaultState>())
+	} else {
+		map_snapshot();
+		d.mem.insert(FAR_PAGE, FAR_PAGE + mem::PAGE, RW, None);
+		d.mem.insert(state::MAP32, state::MAP32 + mem::PAGE, RW, None);
+		s.gpr[state::reg::RSP] = STACK + mem::PAGE - 16;
+		(mem::PAGE, SHARED_BYTES as u64, RESPONSE_BYTES)
+	};
+	map(STACK, stack_len);
+	if signal.is_none() {
+		// SAFETY: the return slot lies in the guest stack page mapped above.
+		unsafe { (s.gpr[state::reg::RSP] as *mut u64).write(target) };
+	}
+	d.mem.insert(STACK, STACK + stack_len, RW, None);
+	d.mem.insert(SHARED, SHARED + shared_len, RW, None);
+	s.gpr[state::reg::RAX] = input;
+	s.rflags = flags;
+	s.enter = state::swolesim_enter as *const () as u64;
+	s.tid = 4242;
+	Dbt::reset_trace(s);
+	d.threads.insert(s.tid, thread::Thread::new(s, 0));
+	// Keep a second guest registered so SYS_exit returns to this worker via Step::Stop.
+	d.threads.insert(s.tid + 1, thread::Thread::new(s, 0));
+	let dbt = Box::into_raw(d);
+	s.dbt = dbt;
+	thread::acquire();
+	// SAFETY: this worker has the guest turn, and the dispatcher, scratch and code cache
+	// outlive guest entry. Step::Stop releases the turn before returning.
+	unsafe {
+		(*dbt).unpark(s);
+		(*dbt).go(s, GUEST);
+		state::swolesim_run();
+	}
+	// SAFETY: the guest has stopped, returning sole ownership to this worker.
+	let d = unsafe { Box::from_raw(dbt) };
+	// SAFETY: the zero-initialized guest output mapping covers the whole response.
+	let mut reply = unsafe { std::slice::from_raw_parts(SHARED as *const u8, reply_len) }.to_vec();
+	if signal.is_none() {
+		let mut counts = [0u64; 5];
+		for (index, costs) in d.sim.block_costs(&d.jit.infos) {
+			if d.jit.infos[index].pcs.iter().any(|&pc| (GUEST..target).contains(&pc)) {
+				for (value, at) in counts.iter_mut().zip([sim::IR, sim::DR, sim::DW, sim::BC, sim::BI]) {
 					*value += costs.0[at];
 				}
 			}
-			// SAFETY: the shared page is writable and inherited from the parent.
-			unsafe { ((SHARED + SNAPSHOT_IR) as *mut u64).write(ir) };
-			// SAFETY: the shared page is writable and inherited from the parent.
-			unsafe { ((SHARED + SNAPSHOT_TRACE_HASH) as *mut u64).write(d.trace_hash) };
-			for (index, value) in counts.into_iter().enumerate() {
-				// SAFETY: the shared page contains four reserved count slots after the trace hash.
-				unsafe { ((SHARED + SNAPSHOT_COSTS + index as u64 * 8) as *mut u64).write(value) };
-			}
-			drop(scratch);
-		});
-		if let Err(payload) = worker.join() {
-			if let Some(message) = payload.downcast_ref::<&str>() {
-				eprintln!("translated oracle worker panicked: {message}");
-			} else if let Some(message) = payload.downcast_ref::<String>() {
-				eprintln!("translated oracle worker panicked: {message}");
-			} else {
-				eprintln!("translated oracle worker panicked");
-			}
-			// SAFETY: the child is terminating after its worker failed.
-			unsafe { libc::_exit(125) };
 		}
-		// SAFETY: the child completed its isolated translated run.
-		unsafe { libc::_exit(0) };
+		let [ir, dr, dw, bc, bi] = counts;
+		let (slots, _) = reply[SNAPSHOT_IR as usize..].as_chunks_mut::<8>();
+		for (slot, value) in slots.iter_mut().zip([ir, d.trace_hash, dr, dw, bc, bi]) {
+			*slot = value.to_ne_bytes();
+		}
+		unmap_snapshot();
+	} else {
+		unmap(SHARED, shared_len);
 	}
-
-	let mut status = 0;
-	// SAFETY: `pid` is the child returned by `fork`, and `status` is valid storage.
-	assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-	assert!(
-		libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-		"translated child status {status}"
-	);
-	let mut registers = [0; 16];
-	for (index, register) in registers.iter_mut().enumerate() {
-		// SAFETY: the child wrote every register slot before exiting.
-		*register = unsafe { *((SHARED + index as u64 * 8) as *const u64) };
-	}
-	// SAFETY: the child wrote the flags slot before exiting.
-	let flags = unsafe { *((SHARED + 16 * 8) as *const u64) };
-	// SAFETY: the child wrote the Ir slot before exiting.
-	let ir = unsafe { *((SHARED + SNAPSHOT_IR) as *const u64) };
-	// SAFETY: the child wrote the trace hash slot before exiting.
-	let trace_hash = unsafe { *((SHARED + SNAPSHOT_TRACE_HASH) as *const u64) };
-	let mut counts = [0; 4];
-	for (index, value) in counts.iter_mut().enumerate() {
-		// SAFETY: the child wrote each requested simulated count before exiting.
-		*value = unsafe { *((SHARED + SNAPSHOT_COSTS + index as u64 * 8) as *const u64) };
-	}
-	let mut vectors = [[0; 32]; 16];
-	for (index, vector) in vectors.iter_mut().enumerate() {
-		// SAFETY: the child wrote every vector slot before exiting.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				(SHARED + SNAPSHOT_VECTORS + index as u64 * 32) as *const u8,
-				vector.as_mut_ptr(),
-				vector.len(),
-			)
-		};
-	}
-	let mut zmms = [[0; 64]; 32];
-	for (index, zmm) in zmms.iter_mut().enumerate() {
-		// SAFETY: the child wrote each ZMM snapshot into the shared mapping before exiting.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				(SHARED + SNAPSHOT_ZMMS + index as u64 * 64) as *const u8,
-				zmm.as_mut_ptr(),
-				zmm.len(),
-			)
-		};
-	}
-	let mut masks = [0; 7];
-	for (index, mask) in masks.iter_mut().enumerate() {
-		// SAFETY: the child wrote each K-register snapshot into the shared mapping before exiting.
-		*mask = unsafe { *((SHARED + SNAPSHOT_MASKS + index as u64 * 8) as *const u64) };
-	}
-	let mut memory = [0; MEMORY_BYTES];
-	// SAFETY: the child shared the target guest buffer with this parent.
-	unsafe {
-		std::ptr::copy_nonoverlapping(
-			(SHARED + MEMORY_BUFFER) as *const u8,
-			memory.as_mut_ptr(),
-			memory.len(),
-		)
-	};
-	// SAFETY: `shared` is the page mapped at the start of this function.
-	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
-	// SAFETY: `far` is the relocation target page mapped above.
-	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	// SAFETY: `addr32` is the low page mapped above for this serialized run.
-	assert_eq!(unsafe { libc::munmap(addr32, mem::PAGE as usize) }, 0);
-	((registers, flags, (vectors, zmms, masks), memory, ir, expected_ir), trace_hash, counts)
+	unmap(STACK, stack_len);
+	unmap(GUEST, code_len);
+	// mem::code returns only the writable view. Release its fixed RX alias too.
+	unmap(state::CODE, state::CODE_SIZE);
+	reply
 }
 
 pub(crate) fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot {
@@ -1350,127 +1111,21 @@ fn native_snapshot_writable_code(bytes: &[u8], input: u64, flags: u64) -> Snapsh
 }
 
 fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protection: i32) -> Snapshot {
-	let _lock = TRANSLATED_EXECUTION_LOCK.lock().unwrap();
-	let shared = unsafe {
-		// SAFETY: this fixed page is reserved solely by this test and is unmapped below.
-		libc::mmap(
-			SHARED as *mut _,
-			SHARED_BYTES,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(shared, libc::MAP_FAILED, "map native snapshot state");
-	// SAFETY: `shared` is the writable page mapped immediately above.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, SHARED_BYTES) };
-	let far = unsafe {
-		// SAFETY: this serialized test reserves the far relocation target page.
-		libc::mmap(
-			FAR_PAGE as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(far, libc::MAP_FAILED, "map far native state");
-	// SAFETY: the far page is writable and contains the seeded relocation value.
-	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
-	let addr32 = unsafe {
-		// SAFETY: the low page is reserved solely by this serialized address-size oracle.
-		libc::mmap(
-			state::MAP32 as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(addr32, libc::MAP_FAILED, "map native 32-bit address-size state");
-
+	let _lock = NATIVE_MAPPING_LOCK.lock().unwrap();
+	map_snapshot();
 	let body_len = terminal_return_start(bytes, GUEST);
 	let mut code = bytes[..body_len].to_vec();
 	code.extend(snapshot_suffix(GUEST + code.len() as u64));
 	code.push(0xc3);
-	let code_len = mem::try_up(code.len() as u64).unwrap();
-	let executable = unsafe {
-		// SAFETY: the fixed address is private to this serialized native run.
-		libc::mmap(
-			GUEST as *mut _,
-			code_len as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(executable, libc::MAP_FAILED, "map native executable corpus");
-	// SAFETY: the private mapping has enough room for the generated bytes.
-	unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), executable.cast(), code.len()) };
-	assert_eq!(
-		// SAFETY: only this test's private mapping is changed to executable.
-		unsafe { libc::mprotect(executable, code_len as usize, protection) },
-		0,
-		"mprotect native executable corpus",
-	);
+	let code_len = map_code(&code, protection);
 	// SAFETY: the mapping contains a ret-terminated generated block and the snapshot page is live.
-	let (_, _, rsp_before, rsp_after) = unsafe { native_with_rsp(executable.cast(), input, flags) };
-	let mut registers = [0; 16];
-	for (index, register) in registers.iter_mut().enumerate() {
-		// SAFETY: the generated snapshot wrote every register slot.
-		*register = unsafe { *((SHARED + SNAPSHOT_GPRS + index as u64 * 8) as *const u64) };
-	}
-	// SAFETY: the generated snapshot wrote the flags slot.
-	let flags = unsafe { *((SHARED + SNAPSHOT_FLAGS) as *const u64) };
-	let mut vectors = [[0; 32]; 16];
-	for (index, vector) in vectors.iter_mut().enumerate() {
-		// SAFETY: the generated snapshot wrote every vector slot.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				(SHARED + SNAPSHOT_VECTORS + index as u64 * 32) as *const u8,
-				vector.as_mut_ptr(),
-				vector.len(),
-			)
-		};
-	}
-	let mut zmms = [[0; 64]; 32];
-	for (index, zmm) in zmms.iter_mut().enumerate() {
-		// SAFETY: the generated snapshot wrote every ZMM slot in the shared mapping.
-		unsafe {
-			std::ptr::copy_nonoverlapping(
-				(SHARED + SNAPSHOT_ZMMS + index as u64 * 64) as *const u8,
-				zmm.as_mut_ptr(),
-				zmm.len(),
-			)
-		};
-	}
-	let mut masks = [0; 7];
-	for (index, mask) in masks.iter_mut().enumerate() {
-		// SAFETY: the generated snapshot wrote every K-register slot in the shared mapping.
-		*mask = unsafe { *((SHARED + SNAPSHOT_MASKS + index as u64 * 8) as *const u64) };
-	}
-	let mut memory = [0; MEMORY_BYTES];
-	// SAFETY: the generated block's target buffer is within the shared page.
-	unsafe {
-		std::ptr::copy_nonoverlapping(
-			(SHARED + MEMORY_BUFFER) as *const u8,
-			memory.as_mut_ptr(),
-			memory.len(),
-		)
-	};
-	// SAFETY: this executable mapping is owned by this serialized test invocation.
-	assert_eq!(unsafe { libc::munmap(executable, code_len as usize) }, 0);
-	// SAFETY: this shared mapping is owned by this serialized test invocation.
-	assert_eq!(unsafe { libc::munmap(shared, SHARED_BYTES) }, 0);
-	// SAFETY: this far mapping is owned by this serialized test invocation.
-	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	// SAFETY: `addr32` is the low page mapped above for this serialized run.
-	assert_eq!(unsafe { libc::munmap(addr32, mem::PAGE as usize) }, 0);
-	(registers, flags, (vectors, zmms, masks), memory, rsp_before, rsp_after)
+	let (_, _, rsp_before, rsp_after) = unsafe { native_with_rsp(GUEST as *const u8, input, flags) };
+	// SAFETY: the snapshot mapping is initialized and live until decode_snapshot returns.
+	let frame = unsafe { std::slice::from_raw_parts(SHARED as *const u8, RESPONSE_BYTES) };
+	let snapshot = decode_snapshot(frame, rsp_before, rsp_after);
+	unmap(GUEST, code_len);
+	unmap_snapshot();
+	snapshot
 }
 
 fn all_gpr_seeded_block(rng: &mut Rng) -> Vec<u8> {
@@ -2212,7 +1867,7 @@ fn smc_block() -> Vec<u8> {
 #[test]
 fn seeded_native_state_matches_the_independent_model_and_translator_decode() {
 	let corpus_seed = seed();
-	for n in 0..iterations() {
+	translated_cases(iterations(), |n, worker| {
 		let mut rng = Rng(corpus_seed.wrapping_add(n as u64));
 		let (bytes, initial, initial_flags, model_value, expected_flags, known_flags) = corpus(&mut rng);
 		let map = executable(&bytes);
@@ -2223,7 +1878,7 @@ fn seeded_native_state_matches_the_independent_model_and_translator_decode() {
 		assert_eq!(value, model_value, "native RAX seed {corpus_seed} iteration {n}");
 		assert_eq!(flags & known_flags, expected_flags & known_flags, "RFLAGS seed {corpus_seed} iteration {n}");
 		let (translated_registers, translated_flags, _, _, translated_ir, expected_ir) =
-			translated_execution(&bytes, initial, initial_flags);
+			worker.execution(&bytes, initial, initial_flags);
 		assert_eq!(translated_registers[0], value, "translated RAX seed {corpus_seed} iteration {n}");
 		assert_eq!(translated_flags & known_flags, flags & known_flags, "translated RFLAGS seed {corpus_seed} iteration {n}");
 
@@ -2245,7 +1900,7 @@ fn seeded_native_state_matches_the_independent_model_and_translator_decode() {
 		assert_eq!(translated_ir, expected_ir, "translated Ir seed {corpus_seed} iteration {n}");
 		assert_eq!(info.flow, Flow::Return);
 		assert!(info.events >= 1, "return stack event seed {n}");
-	}
+	});
 }
 
 #[test]
@@ -2603,19 +2258,14 @@ fn translated_faults_recover_call_return_jump_and_rep_points() {
 
 #[cfg(target_os = "linux")]
 fn assert_hardware_ir(bytes: &[u8], flags: u64, expected_ir: u64, label: &str) {
-	match perf_instruction_delta(bytes, flags) {
-		Ok(Some(instructions)) => assert_eq!(instructions, expected_ir, "{label}: hardware instructions:u versus simulated Ir"),
-		Ok(None) => eprintln!("swole oracle: skipping instructions:u parity for {label}, perf_event_open unavailable"),
-		Err(err) => panic!("{label}: perf_event_open instructions:u measurement failed after opening: {err}"),
-	}
+	assert_hardware_ir_with_protection(bytes, flags, expected_ir, label, RX);
 }
 
 #[cfg(target_os = "linux")]
 fn assert_hardware_ir_with_protection(bytes: &[u8], flags: u64, expected_ir: u64, label: &str, protection: i32) {
-	match perf_instruction_delta_with_protection(bytes, flags, protection) {
-		Ok(Some(instructions)) => assert_eq!(instructions, expected_ir, "{label}: hardware instructions:u versus simulated Ir"),
-		Ok(None) => eprintln!("swole oracle: skipping instructions:u parity for {label}, perf_event_open unavailable"),
-		Err(err) => panic!("{label}: perf_event_open instructions:u measurement failed after opening: {err}"),
+	match worker::instructions(bytes, flags, protection) {
+		Some(instructions) => assert_eq!(instructions, expected_ir, "{label}: hardware instructions:u versus simulated Ir"),
+		None => eprintln!("swole oracle: skipping instructions:u parity for {label}, perf_event_open unavailable"),
 	}
 }
 

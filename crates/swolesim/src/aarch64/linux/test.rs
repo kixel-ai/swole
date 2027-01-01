@@ -44,7 +44,7 @@ const AUX: Auxv = Auxv {
 };
 
 // Both backends use the same fixed guest addresses. Exec a fresh harness
-// for tests that need those addresses, even when x86 oracle tests fork.
+// for tests that need those addresses alongside native x86 measurements.
 fn isolated(test: impl FnOnce()) {
 	const CHILD: &str = "SWOLESIM_ARM64_TEST";
 	let thread = std::thread::current();

@@ -18,7 +18,7 @@ use crate::trace::Kind;
 use super::oracle;
 
 const DEFAULT_SEED: u64 = 0x5357_4f4c_4553_494d;
-const DEFAULT_ITERS: usize = 256;
+pub(super) const DEFAULT_ITERS: usize = 256;
 const RIP: u64 = 0x1000;
 
 #[derive(Clone, Copy)]
@@ -845,7 +845,7 @@ fn seeded_encoder_sequences_have_stable_decode_and_translation() {
 fn seeded_encoder_scalar_sequences_match_native_execution() {
 	let (seed, iters) = config();
 	let mut rng = Rng::new(seed ^ 0x5343_414c_4152_4449);
-	for _ in 0..iters {
+	oracle::translated_cases(iters, |_, worker| {
 		let (input, expected, bytes) = scalar_sequence(&mut rng);
 		assert!(translate_and_check(&bytes), "scalar corpus failed to translate");
 		let mut map = MmapMut::map_anon(4096).expect("map native scalar corpus");
@@ -856,10 +856,10 @@ fn seeded_encoder_scalar_sequences_match_native_execution() {
 		let actual = unsafe { execute_scalar(map.as_ptr(), input) };
 		assert_eq!(actual, expected, "native execution drift for {bytes:02x?}");
 		let native = oracle::native_snapshot(&bytes, input, 0x202);
-		let translated = oracle::translated_execution(&bytes, input, 0x202);
+		let translated = worker.execution(&bytes, input, 0x202);
 		assert_eq!(translated.0[0], native.0[0], "translated RAX state drift for {bytes:02x?}");
 		assert_eq!(translated.1 & 0x8d5, native.1 & 0x8d5, "translated flags drift for {bytes:02x?}");
-	}
+	});
 }
 
 #[test]
@@ -868,10 +868,10 @@ fn seeded_encoder_sequences_match_full_architectural_state() {
 	let mut rng = Rng::new(seed ^ 0x4655_4c4c_5354_4154);
 	// The architectural corpus is intentionally bounded by the caller's iteration budget, so an
 	// extended soak exercises the same state surface instead of only the decoder path.
-	for n in 0..iters {
+	oracle::translated_cases(iters, |n, worker| {
 		let (bytes, take_branch) = architectural_sequence(&mut rng);
 		let native = oracle::native_snapshot(&bytes, 0, 0x202);
-		let translated = oracle::translated_execution(&bytes, 0, 0x202);
+		let translated = worker.execution(&bytes, 0, 0x202);
 		let expected_ir = translated.5 - u64::from(take_branch);
 		assert_eq!(translated.4, expected_ir, "translated Ir drift for architectural corpus {n}");
 		for register in 0..16 {
@@ -884,5 +884,5 @@ fn seeded_encoder_sequences_match_full_architectural_state() {
 		assert_eq!(translated.2.1, native.2.1, "ZMM state drift for architectural corpus {n}");
 		assert_eq!(translated.2.2, native.2.2, "mask state drift for architectural corpus {n}");
 		assert_eq!(translated.3, native.3, "memory state drift for architectural corpus {n}");
-	}
+	});
 }
