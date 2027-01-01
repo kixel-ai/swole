@@ -4,7 +4,7 @@
 //! again whenever a reactor file changes, so a guest can reap its completion without entering.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -106,6 +106,7 @@ pub(super) struct Ring {
 
 /// The rings, then the SQEs, in one memfd, and the reactor's view of it.
 struct Memory {
+	fd: OwnedFd,
 	view: *mut u8,
 	len: usize,
 	/// The bytes of the rings region, where the SQEs start.
@@ -120,7 +121,7 @@ impl Drop for Memory {
 }
 
 impl Memory {
-	fn new(rings: u64, sqes: u64) -> (Self, OwnedFd) {
+	fn new(rings: u64, sqes: u64) -> Self {
 		let len = rings + sqes;
 		// SAFETY: a fresh descriptor this process owns, sized and mapped once.
 		unsafe {
@@ -141,14 +142,12 @@ impl Memory {
 				0,
 			);
 			assert_ne!(view, libc::MAP_FAILED, "cannot map io_uring rings");
-			(
-				Self {
-					view: view.cast(),
-					len: len as usize,
-					rings,
-				},
+			Self {
 				fd,
-			)
+				view: view.cast(),
+				len: len as usize,
+				rings,
+			}
 		}
 	}
 
@@ -330,13 +329,13 @@ impl Ring {
 		}
 	}
 
-	fn new(sq_entries: u32, cq_entries: u32, sqarray: bool) -> (Self, OwnedFd) {
+	fn new(sq_entries: u32, cq_entries: u32, sqarray: bool) -> Self {
 		let cqes_end = at::CQES + cq_entries * CQE;
 		let array = sqarray.then_some(cqes_end);
 		let rings = mem::try_up(u64::from(cqes_end) + array.map_or(0, |_| 4 * u64::from(sq_entries)))
 			.expect("io_uring ring size overflow");
 		let sqe_bytes = mem::try_up(SQE * u64::from(sq_entries)).expect("io_uring SQE size overflow");
-		let (memory, fd) = Memory::new(rings, sqe_bytes);
+		let memory = Memory::new(rings, sqe_bytes);
 		for (offset, value) in [
 			(at::SQ_MASK, sq_entries - 1),
 			(at::CQ_MASK, cq_entries - 1),
@@ -345,18 +344,15 @@ impl Ring {
 		] {
 			memory.word(offset).store(value, Ordering::Relaxed);
 		}
-		(
-			Self {
-				memory,
-				sq_entries,
-				cq_entries,
-				array,
-				requests: RefCell::default(),
-				backlog: RefCell::default(),
-				groups: RefCell::default(),
-			},
-			fd,
-		)
+		Self {
+			memory,
+			sq_entries,
+			cq_entries,
+			array,
+			requests: RefCell::default(),
+			backlog: RefCell::default(),
+			groups: RefCell::default(),
+		}
 	}
 
 	fn word(&self, offset: u32) -> &AtomicU32 {
@@ -530,10 +526,10 @@ impl Ring {
 					ioprio & !allowed == 0,
 					"unsupported io_uring send or receive flags {ioprio:#x}"
 				);
-				let Some(desc) = Reactor::get(d, fd) else {
+				let Some(file) = super::get(d, fd) else {
 					d.unsupported(format_args!("io_uring request on host descriptor {fd}"))
 				};
-				let file = desc.file.clone();
+				let file = file.clone();
 				let inet = match &file.kind {
 					Kind::Inet(socket) => Some(socket.datagram()),
 					Kind::Stream(_) => None,
@@ -646,15 +642,15 @@ impl Ring {
 }
 
 impl Reactor {
-	/// The backing offset of a guest ring mapping, or None for any other descriptor.
-	pub fn region(d: &Dbt, fd: i32, offset: u64, len: u64) -> Option<Result<u64, i64>> {
-		let Kind::Uring(ring) = &Self::get(d, fd)?.file.kind else {
+	/// The host descriptor and offset behind a guest ring mapping, or None for any other descriptor.
+	pub fn region(d: &Dbt, fd: i32, offset: u64, len: u64) -> Option<Result<(i32, u64), i64>> {
+		let Kind::Uring(ring) = &super::get(d, fd)?.kind else {
 			return None;
 		};
 		let memory = &ring.memory;
 		Some(match offset {
-			OFF_SQ_RING | OFF_CQ_RING if len <= memory.rings => Ok(0),
-			OFF_SQES if len <= memory.len as u64 - memory.rings => Ok(memory.rings),
+			OFF_SQ_RING | OFF_CQ_RING if len <= memory.rings => Ok((memory.fd.as_raw_fd(), 0)),
+			OFF_SQES if len <= memory.len as u64 - memory.rings => Ok((memory.fd.as_raw_fd(), memory.rings)),
 			_ => Err(INVALID),
 		})
 	}
@@ -663,9 +659,9 @@ impl Reactor {
 /// Every ring the guest holds a descriptor to, once each.
 fn rings(d: &Dbt) -> Vec<Rc<File>> {
 	let mut rings: Vec<Rc<File>> = Vec::new();
-	for desc in d.reactor.files.values() {
-		if matches!(desc.file.kind, Kind::Uring(_)) && !rings.iter().any(|ring| Rc::ptr_eq(ring, &desc.file)) {
-			rings.push(desc.file.clone());
+	for file in d.fds.reactors() {
+		if matches!(file.kind, Kind::Uring(_)) && !rings.iter().any(|ring| Rc::ptr_eq(ring, file)) {
+			rings.push(file.clone());
 		}
 	}
 	rings
@@ -789,7 +785,11 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	} else {
 		2 * sq
 	};
-	let (ring, fd) = Ring::new(sq, cq, flags & SETUP_NO_SQARRAY == 0);
+	let fd = match d.fds.vacant(0, d.launch.nofile_soft) {
+		Ok(fd) => fd,
+		Err(e) => return e,
+	};
+	let ring = Ring::new(sq, cq, flags & SETUP_NO_SQARRAY == 0);
 	let mut put = |offset: usize, value: u32| p[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
 	put(0, sq);
 	put(4, cq);
@@ -824,21 +824,17 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	if inet::store(d, params, &p) < 0 {
 		return -(libc::EFAULT as i64);
 	}
-	// The guest owns the memfd itself, so a ring takes one descriptor even across dup and close.
-	let file = Rc::new(File {
-		kind: Kind::Uring(ring),
-		nonblock: Cell::new(false),
-	});
-	d.reactor.insert(fd.into_raw_fd(), libc::O_CLOEXEC, file) as i64
+	super::insert(d, fd, Kind::Uring(ring), libc::O_CLOEXEC);
+	i64::from(fd)
 }
 
 /// The ring `fd` names, or Linux's error for another reactor descriptor.
 fn ring(d: &Dbt, fd: i32, call: &str) -> Result<Rc<File>, i64> {
-	let Some(desc) = Reactor::get(d, fd) else {
+	let Some(file) = super::get(d, fd) else {
 		d.unsupported(format_args!("{call} on host descriptor {fd}"))
 	};
-	match desc.file.kind {
-		Kind::Uring(_) => Ok(desc.file.clone()),
+	match file.kind {
+		Kind::Uring(_) => Ok(file.clone()),
 		_ => Err(-(libc::EOPNOTSUPP as i64)),
 	}
 }

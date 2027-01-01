@@ -33,6 +33,7 @@ macro_rules! with_legacy {
 
 mod body;
 mod dispatch;
+mod fds;
 mod heap;
 #[cfg(target_arch = "x86_64")]
 mod jit;
@@ -44,7 +45,7 @@ mod mem;
 mod observe;
 mod process;
 #[doc(hidden)]
-pub use process::{Launch, Pin, Pipe};
+pub use process::{Launch, Pin};
 mod reactor;
 mod signal;
 mod state;
@@ -57,6 +58,7 @@ use std::ffi::{CString, OsStr};
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[doc(hidden)]
 pub use body::ReturnKind;
@@ -71,7 +73,7 @@ use serde::{Deserialize, Serialize};
 #[doc(hidden)]
 pub const WORKER: &str = "__swolesim";
 #[doc(hidden)]
-pub const BACKEND: &str = "SwoleSim v6";
+pub const BACKEND: &str = "SwoleSim v7";
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
@@ -116,7 +118,23 @@ pub fn cpu() -> String {
 static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Where this image's failure is recorded, so a program's shell that carries on past the failed
 /// process still fails the run.
-static FAILED: std::sync::OnceLock<Failed> = std::sync::OnceLock::new();
+static FAILED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// The guest's id for this process, and how many images it ran before this one.
+static VPID: AtomicU64 = AtomicU64::new(0);
+static RAN: AtomicU32 = AtomicU32::new(0);
+
+/// Names this process's image in its reports, as a fork or an exec starts it.
+pub(crate) fn identify(vpid: u64, image: u32) {
+	VPID.store(vpid, Ordering::Relaxed);
+	RAN.store(image, Ordering::Relaxed);
+}
+
+/// What this image's report or failure is called: in the order of the guest's ids, which repeat
+/// every run, and unique by the host's, as two processes' descendants can share one.
+pub(crate) fn report_name(kind: &str) -> String {
+	let (vpid, image) = (VPID.load(Ordering::Relaxed), RAN.load(Ordering::Relaxed));
+	format!("{vpid:07}-{:07}-{image:05}.{kind}", std::process::id())
+}
 
 const NATIVE: &str = "run this benchmark natively with `swole bench`";
 const SETUP: &str = "move host environment/file reads (and lazy static initialization) into #[bench(setup = ...)], or time natively with `swole bench`";
@@ -141,7 +159,11 @@ fn image_name() -> &'static str {
 fn fail(message: &str) -> ! {
 	use std::io::Write as _;
 	if let Some(failed) = FAILED.get() {
-		let _ = std::fs::write(failed.path(), message);
+		// The host may have no descriptor left, which is itself a refusal to record. The worker
+		// reads its request before the guest runs, and nothing after.
+		// SAFETY: the process only writes its failure and ends.
+		unsafe { libc::close(0) };
+		let _ = std::fs::write(failed.join(report_name("failed")), message);
 	}
 	let _ = writeln!(std::io::stderr(), "swole: {message}");
 	// SAFETY: neither a refusal nor a translator bug may unwind across the context switch.
@@ -172,25 +194,11 @@ fn install_panic_hook() {
 	}));
 }
 
-struct Failed {
-	reports: PathBuf,
-	image: u32,
-}
-
 /// Installs the report destination for a zygote child before it resumes the guest. Keeping this
 /// in the worker module makes refusals from a child use the same `.failed` contract as a fresh
 /// worker.
-pub(crate) fn child_failed(reports: PathBuf, image: u32) {
-	let _ = FAILED.set(Failed { reports, image });
-}
-
-impl Failed {
-	/// The file this image, in the calling process, records its failure in.
-	fn path(&self) -> PathBuf {
-		self.reports
-			// SAFETY: getpid has no preconditions.
-			.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
-	}
+pub(crate) fn child_failed(reports: PathBuf) {
+	let _ = FAILED.set(reports);
 }
 
 #[derive(Serialize, Deserialize)]
@@ -249,6 +257,23 @@ pub struct Dump {
 	pub detail: Vec<(Name, Vec<Instr>)>,
 }
 
+/// Takes every descriptor the host allows. The guest's own limit is virtual, and one the host's
+/// cannot hold fails the run rather than answer `EMFILE`.
+fn raise_descriptor_limit() {
+	let mut limit = libc::rlimit {
+		rlim_cur: 0,
+		rlim_max: 0,
+	};
+	// SAFETY: reads, then raises to its hard limit, this process's own soft limit.
+	let raised = unsafe {
+		libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && {
+			limit.rlim_cur = limit.rlim_max;
+			libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0
+		}
+	};
+	assert!(raised, "cannot raise the descriptor limit: {}", std::io::Error::last_os_error());
+}
+
 #[doc(hidden)]
 pub fn worker() -> Result<(), String> {
 	#[repr(C)]
@@ -285,7 +310,7 @@ pub fn worker() -> Result<(), String> {
 		program,
 		args,
 		env,
-		mut launch,
+		launch,
 	} = serde_json::from_slice(&packet).map_err(|e| format!("cannot decode guest launch: {e}"))?;
 	let strings = |items: Vec<Vec<u8>>| {
 		items
@@ -298,6 +323,8 @@ pub fn worker() -> Result<(), String> {
 	let envp = strings(env)?;
 	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
 	let _ = IMAGE.set(program.clone());
+	identify(launch.pid, launch.image);
+	raise_descriptor_limit();
 	if let Some(path) = std::env::var_os("SWOLE_ZYGOTE_FILE") {
 		let spec = std::fs::read_to_string(&path)
 			.map_err(|error| format!("cannot read SwoleSim zygote batch {}: {error}", path.to_string_lossy()))?;
@@ -306,14 +333,10 @@ pub fn worker() -> Result<(), String> {
 	if let Some(reports) = &launch.reports
 		&& std::env::var_os("SWOLE_ZYGOTE_FILE").is_none()
 	{
-		let _ = FAILED.set(Failed {
-			reports: reports.clone(),
-			image: launch.image,
-		});
+		let _ = FAILED.set(reports.clone());
 	}
 
 	let altstack = signal::install();
-	launch.ignored |= signal::host_ignored();
 	let exec = launch.image > 0;
 	let sigmask = launch.sigmask;
 	let ignored = launch.ignored;
@@ -344,7 +367,7 @@ pub fn worker() -> Result<(), String> {
 	if d.launch.detail {
 		d.sim.detail = Some(Default::default());
 	}
-	signal::ignore(&mut d, ignored);
+	signal::start(&mut d, ignored);
 	// A parent shell may ignore this exit, so record a rejected image like any guest refusal.
 	let loaded = loader::load(&program, &argv, &envp, aux, d.launch.pin.as_ref(), &mut d.mem)
 		.unwrap_or_else(|err| refuse(&err, None, NATIVE));
@@ -355,6 +378,7 @@ pub fn worker() -> Result<(), String> {
 		d.observe.library(exe, exe);
 	}
 	d.exe = process::Pin::show(d.launch.pin.as_ref(), &loaded.exe).to_owned();
+	d.image = loaded.exe.clone();
 	d.cmdline = argv.iter().flat_map(|arg| arg.as_bytes_with_nul()).copied().collect();
 	d.dynamic = loaded.interpreter_path.is_some();
 	if let Some(path) = loaded.interpreter_path {
@@ -385,7 +409,6 @@ pub fn worker() -> Result<(), String> {
 	s.tid = d.vpid();
 	s.sigmask = sigmask;
 	s.altstack = [0, libc::SS_DISABLE as u64, 0];
-	d.next_tid = d.vpid() + 1;
 	d.threads.insert(s.tid, thread::Thread::new(s, 0));
 	Dbt::reset_trace(s);
 	thread::acquire();

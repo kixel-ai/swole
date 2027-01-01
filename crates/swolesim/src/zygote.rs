@@ -54,12 +54,10 @@ pub(crate) fn install(spec: &str, env: &[CString]) -> Result<(), String> {
 }
 
 /// Tells the runner to retry every case with fresh workers. Its status alone says so: the reason
-/// is for people, and is never written to a stream the guest put there.
-fn fall_back(d: &Dbt, reason: &str) -> ! {
+/// is for people, on the worker's own standard error, which the guest's descriptors never replace.
+fn fall_back(reason: &str) -> ! {
 	use std::io::Write as _;
-	if !d.stdio_changed {
-		let _ = writeln!(std::io::stderr(), "SWOLE_ZYGOTE_FALLBACK: {reason}");
-	}
+	let _ = writeln!(std::io::stderr(), "SWOLE_ZYGOTE_FALLBACK: {reason}");
 	// SAFETY: this worker has not resumed guest code and is being replaced by fresh workers.
 	unsafe { libc::_exit(124) }
 }
@@ -72,7 +70,7 @@ fn obstacle(d: &Dbt, s: &State, zygote: &Zygote) -> Option<&'static str> {
 		(d.launch.image != 0, "the guest replaced its image"),
 		(d.forked, "the guest forked"),
 		(
-			d.threads.len() != 1 || s.tid != d.vpid() || d.next_tid != s.tid + 1,
+			d.threads.len() != 1 || s.tid != d.vpid() || d.launch.next != s.tid + 1,
 			"the guest started a thread",
 		),
 		(d.has_counted(), "the guest counted before choosing a benchmark"),
@@ -84,7 +82,6 @@ fn obstacle(d: &Dbt, s: &State, zygote: &Zygote) -> Option<&'static str> {
 			signal::discards_children(d),
 			"the guest discards its children's exit statuses",
 		),
-		(!d.reactor.is_empty(), "the guest holds a reactor descriptor"),
 		(
 			!d.file_descriptors_are_safe_for_zygote(),
 			"the guest changed its descriptors",
@@ -128,11 +125,11 @@ pub(crate) fn barrier(d: &mut Dbt, s: &mut State) {
 		return;
 	}
 	if let Some(reason) = obstacle(d, s, zygote) {
-		fall_back(d, reason);
+		fall_back(reason);
 	}
 	let batch = &zygote.batch;
 	if let Err(error) = std::fs::write(&batch.ready, b"ready") {
-		fall_back(d, &format!("cannot write {}: {error}", batch.ready.display()));
+		fall_back(&format!("cannot write {}: {error}", batch.ready.display()));
 	}
 	match schedule(&mut Children(batch), batch.cases.len(), &batch.cpus) {
 		Scheduled::Child { case, cpu } => fork_case(d, s, zygote, case, cpu),
@@ -276,15 +273,16 @@ fn fork_case(d: &mut Dbt, s: &mut State, zygote: &Zygote, case: usize, cpu: usiz
 			.and_then(|file| redirect(file, fd))
 			.unwrap_or_else(|error| panic!("cannot open zygote {name}: {error}"));
 	}
+	d.fds.restream();
 	let reports = dir.join("swolesim");
 	d.launch.reports = Some(reports.clone());
-	super::child_failed(reports, 0);
+	super::child_failed(reports);
 	pin(cpu).unwrap_or_else(|error| panic!("cannot pin SwoleSim zygote child: {error}"));
 	// SAFETY: getpid has no preconditions and identifies this forked worker.
 	d.threads.get_mut(&s.tid).expect("barrier thread").host = unsafe { libc::getpid() };
 	Dbt::reset_trace(s);
 	#[cfg(target_arch = "x86_64")]
-d.jit.isolate();
+	d.jit.isolate();
 	let selector = &zygote.selectors[case];
 	let mut value = selector.as_bytes_with_nul().to_vec();
 	// Leave nothing of a longer name the launch put there.

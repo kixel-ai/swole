@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -59,17 +59,9 @@ pub struct Observations {
 	pub lookup: Option<Lookup>,
 }
 
+/// The path behind host descriptor `fd`.
 pub fn fd_path(fd: i32) -> PathBuf {
 	std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_else(|_| format!("fd:{fd}").into())
-}
-
-/// The path behind `fd`, or `?` for a stream the worker launched with: the runner captures those
-/// with pipes for a fresh worker and per-case files for a zygote child, and neither is an input.
-pub fn launch_fd_path(d: &super::dispatch::Dbt, fd: i32) -> PathBuf {
-	if d.owns_launch_stream(fd) {
-		return PathBuf::from("?");
-	}
-	fd_path(fd)
 }
 
 pub fn pseudo(path: &Path) -> bool {
@@ -129,7 +121,7 @@ impl Observations {
 			std::env::current_dir().expect("cannot resolve the guest working directory")
 		} else {
 			// A descriptor with no path, such as a pipe, is `?`.
-			Some(launch_fd_path(d, dir))
+			Some(d.fd_path(dir))
 				.filter(|path| path.is_absolute())
 				.unwrap_or_else(|| PathBuf::from("?"))
 		};
@@ -445,13 +437,10 @@ impl Observations {
 		});
 	}
 
-	pub fn open(&mut self, call: &str, result: i64, flags: i32, path: &Path, resolved: &Path) {
-		if result < 0 {
-			self.file(call, result, flags, path, Detail::None);
-			return;
-		}
-		// SAFETY: the guest still owns fd. This File borrows it without closing it.
-		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(result as i32) });
+	/// Records an open that returned `host`.
+	pub fn open(&mut self, call: &str, host: &OwnedFd, flags: i32, path: &Path, resolved: &Path) {
+		// SAFETY: `host` stays open past this File, which borrows it without closing it.
+		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(host.as_raw_fd()) });
 		let stamp = match file.metadata() {
 			Ok(_) if pseudo(resolved) => Stamp::Path,
 			// Setup's own unnamed file, or a fixture unlinked since the open found it.
@@ -462,7 +451,7 @@ impl Observations {
 		};
 		self.file(
 			call,
-			result,
+			0,
 			flags,
 			path,
 			Detail::Open {

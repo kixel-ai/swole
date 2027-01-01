@@ -26,9 +26,9 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let ring = (flags & libc::MAP_ANONYMOUS == 0)
 		.then(|| reactor::Reactor::region(d, fd, off, len))
 		.flatten();
-	let off = match ring {
-		None => off,
-		Some(Ok(offset)) => offset,
+	let (host, off) = match ring {
+		None => (None, off),
+		Some(Ok((host, offset))) => (Some(host), offset),
 		Some(Err(e)) => return e,
 	};
 	require!(
@@ -39,23 +39,26 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let anon = flags & libc::MAP_ANONYMOUS != 0 || ring.is_some();
 	// A writable descriptor would let mprotect upgrade a shared mapping later.
 	let readonly_shared =
-		flags & libc::MAP_TYPE == libc::MAP_SHARED && prot == libc::PROT_READ && !d.written_fds.contains(&fd);
+		flags & libc::MAP_TYPE == libc::MAP_SHARED && prot == libc::PROT_READ && !d.fds.writes(fd);
 	require!(
 		d,
 		anon || flags & libc::MAP_TYPE == libc::MAP_PRIVATE || readonly_shared,
 		"unsupported shared file mapping"
 	);
+	let mut host = host.unwrap_or(-1);
 	if !anon {
-		setup_only!(d, "its measured call mapped {}", observe::launch_fd_path(d, fd).display());
-	};
-	if !anon {
-		let path = observe::launch_fd_path(d, fd);
+		let path = d.fd_path(fd);
+		setup_only!(d, "its measured call mapped {}", path.display());
+		if d.fds.get(fd).is_none() {
+			return -(libc::EBADF as i64);
+		}
 		require!(
 			d,
-			d.file_fds.contains(&fd),
+			d.fds.reads(fd),
 			"mmap of an unobserved guest descriptor {fd}"
 		);
 		require!(d, !observe::pseudo(&path), "unpinned guest mmap of {}", path.display());
+		host = d.fds.host(fd).expect("a host file").0.as_raw_fd();
 	}
 	if !anon && off.checked_add(len).is_none() {
 		return -(libc::EOVERFLOW as i64);
@@ -138,7 +141,7 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		libc::MAP_FIXED_NOREPLACE
 	};
 	// SAFETY: [at, at + len) is the guest's, free unless the guest asked for MAP_FIXED.
-	let got = unsafe { libc::mmap(at as *mut _, len as usize, prot & !libc::PROT_EXEC, f, fd, off as i64) };
+	let got = unsafe { libc::mmap(at as *mut _, len as usize, prot & !libc::PROT_EXEC, f, host, off as i64) };
 	if got == libc::MAP_FAILED {
 		for range in reservations {
 			// SAFETY: each range was reserved above and remains ours after mmap failed.
@@ -147,7 +150,7 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		return errno();
 	}
 	assert_eq!(got as u64, at, "mmap landed elsewhere");
-	let file = (!anon).then(|| (observe::launch_fd_path(d, fd).to_string_lossy().into_owned(), off));
+	let file = (!anon).then(|| (d.fd_path(fd).to_string_lossy().into_owned(), off));
 	let vma_flags = if flags & libc::MAP_SHARED != 0 {
 		guest_mem::VmaFlags::SHARED
 	} else {
@@ -159,7 +162,7 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		if prot & libc::PROT_EXEC != 0 {
 			d.observe.library(
 				std::path::Path::new(path),
-				std::path::Path::new(&format!("/proc/self/fd/{fd}")),
+				std::path::Path::new(&format!("/proc/self/fd/{host}")),
 			);
 		}
 		d.note_map(at);

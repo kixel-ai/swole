@@ -206,13 +206,12 @@ pub(crate) fn batch(
 	request.launch.reports = None;
 	let output = send(worker, request)?;
 	let _ = std::fs::remove_file(&spec_path);
-	// The reason goes to the guest's stderr, which it may have closed, so the status alone decides
-	// while nothing has forked. A guest that exits so by itself does it again in a fresh worker.
+	// The status alone decides while nothing has forked. A guest that exits so by itself, which
+	// leaves no reason, does it again in a fresh worker.
 	if output.status.code() == Some(124) && !spec.ready.exists() {
 		let reason = String::from_utf8_lossy(&output.stderr);
 		let reason = match reason.trim() {
-			// The worker writes nothing to a stream the guest put there.
-			"" => "the guest changed its standard streams",
+			"" => "the guest exited before its SWOLE_BENCH barrier",
 			reason => reason,
 		};
 		eprintln!("swole: zygote fallback: {reason}");

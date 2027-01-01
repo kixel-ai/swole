@@ -277,6 +277,9 @@ three callers from the guest stack, skipping libc, the dynamic loader and Rust l
 
 Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
 which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.
+SwoleSim numbers the guest's descriptors itself, each the lowest free one, so neither the host's
+`ulimit -n` nor a descriptor the launcher left open moves a number or an `EMFILE`. A host with no
+descriptor left for one the guest's limit allows fails the run.
 Its address space and data limits read as unlimited, whatever the host's.
 The `sysinfo` call reports the same pinned 16 GiB guest memory, and `pidfd_open` returns
 `ENOSYS`, so Tokio's process wait falls back to its signal reaper.
@@ -304,8 +307,9 @@ naming it.
 
 The GStreamer plugin scanner uses blocking pipes. Rust's `Command` uses a `SOCK_SEQPACKET`
 socket pair to learn of a child's failed exec. Both stay on the host so processes can share
-them. A measured call may read neither. Writes through duplicated inherited standard streams
-remain supported. Creating a nonblocking pipe or changing an inherited standard stream's
+them. A measured call may read neither. It may write only to these and to the standard output and
+error the program started with, through any duplicate of them, never to a file that took their
+number. Standard input is an empty pipe, which refuses writes. Creating a nonblocking pipe or changing an inherited standard stream's
 nonblocking flag fails the run.
 
 Loopback sockets, rings, Unix stream socket pairs, and `epoll`, `eventfd`, and `inotify` files
@@ -313,6 +317,14 @@ stay with the process that opened them. A forked child may close its copy of eac
 or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
 close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
+
+A program starts with every signal at its default action and none blocked, whatever its launcher
+ignores or blocks. Its process id is 4242, and its threads and children count on from there, 4243
+first, the same every run. A forked child's own take ids its own picks, above 65536.
+`kill`, `wait4`, and `waitid` know a process's parent and children by these ids, and no other
+process. A `vfork` or `posix_spawn` child runs on a copy of its parent's memory as the parent waits
+for it to run another program. One that ends without doing so, such as a spawn of a missing
+program, fails the run, since the error it left in its copy would never reach its parent.
 
 `poll` and `ppoll` answer for these sockets, `eventfd`s, and `inotify` files from
 their readiness in memory (a closed one reads as invalid, as Linux reports it), and for the host's
@@ -429,7 +441,14 @@ filesystem or the file is another user's. SwoleSim shows the guest one fixed pat
 and command line, so a benchmark that compares, hashes, or parses its own path counts the same
 on every run whatever its checkout's or target directory's path. `/proc/self/maps`, which glibc
 reads into the heap as a Rust program starts, names each mapped file by its file name alone.
-Opening `/proc/<its pid>/maps` is unsupported, so it never falls through to a host process.
+SwoleSim walks each path the guest names before it answers, so every spelling of one of these files
+gets the same answer: through `.` or `..`, a directory descriptor, a symlink, `/proc/thread-self`, or
+the guest's own process or thread id. A path to another process's `/proc` entry, or to a thread's
+file that differs from its process's, fails the run, as does listing a directory under `/proc`,
+`/sys`, or `/dev`, whose entries are the host's. The guest has no terminal, so opening
+`/dev/tty` fails as Linux does without one. Opening its own executable to write fails with
+`ETXTBSY` under any name outside the fixed directory below, where any write fails the run.
+A measured call may open one of the files below only by a path that no link outside `/proc` leads to.
 The guest's reads of a path under that fixed directory (`open` to read, `access`, the `stat` and
 `statfs` calls, `readlink`, and `inotify_add_watch`) and its `execve` of one reach the same path
 in the launch's own directory, so `realpath` of its own path returns the fixed one, and any other
@@ -466,9 +485,9 @@ limit: its allocations still come from the host, which may have less.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
 already holds. The runner's own launch's first is `/tmp/swole-0000000000000000/<name>` on every run, and an
-`execve`d image's is what its caller passed; any other process's `/proc/<pid>` stays the host's, and reading it
-fails the run.
-The synthesized files, including the `cgroup` files, may be opened and read inside a measured call too,
+`execve`d image's is what its caller passed.
+The synthesized files open as Linux opens a file the user may only read: a write fails with `EACCES`,
+and `O_DIRECTORY` with `ENOTDIR`. All but `maps` may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
@@ -546,7 +565,7 @@ the guest process and fail the run inside a measured call or into the pinned lau
 SwoleSim observes system calls directly, including glibc's internal calls and raw `syscall`.
 It records `getcwd`, any errors, and link targets, naming paths relative to the directory swole
 runs in when under it. A process's look at itself, under
-`/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
+`/proc/self`, is recorded by the guest's own ids and descriptor numbers, which repeat. It also marks, without a path or result, that the benchmark forked a
 process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
 inside a measured call costs instructions that move with the host: glibc's `getenv` scans the
 environment in order, so another variable before it moves the count, and a file's contents are

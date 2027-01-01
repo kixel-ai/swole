@@ -2,14 +2,17 @@
 //! [`State`], to translate and link, run a pinned instruction, a syscall, or a client request,
 //! and deliver the guest's signals before it resumes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::io::{BufWriter, Write};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use super::fds::{self, Pipe};
 #[cfg(target_arch = "x86_64")]
 use super::jit;
 use super::jit::Jit;
@@ -19,7 +22,6 @@ use super::jit::{Exit, Special};
 mod arm;
 use super::mem::Mem;
 use super::observe::{self, Observations};
-use super::process::Pipe;
 use super::sim::{Costs, Sim};
 use super::state::{self, State};
 #[cfg(target_arch = "x86_64")]
@@ -36,15 +38,15 @@ use super::{Dump, Report, ReturnKind, Scope, process, reactor, signal};
 use crate::inputs::Detail;
 
 mod mem;
+mod path;
 mod syscall;
 mod vfile;
 
 use super::mem as guest_mem;
 use mem::{brk, mmap, mremap, unmap_guest};
-pub use syscall::path_bytes;
+pub use syscall::executable;
 pub(crate) use syscall::syscall;
-use syscall::{errno, raw};
-use vfile::{VirtualFile, own_cmdline, own_maps, pinned_file};
+use syscall::{admitted, errno, raw};
 
 /// One SWOLE_BENCH_FN request through its named dump. Only the requesting thread
 /// crosses the boundaries, though all threads count between them.
@@ -73,18 +75,13 @@ pub struct Dbt {
 	#[cfg(target_arch = "x86_64")]
 	pub cpuid: Cpuid,
 	pub exe: String,
+	/// The path of that image on the host.
+	pub image: String,
 	/// What `/proc/self/cmdline` holds: the image's `argv` as launched, each NUL-terminated.
 	pub cmdline: Vec<u8>,
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
-	file_fds: HashSet<i32>,
-	/// Descriptors setup opened to write, which only it writes.
-	written_fds: HashSet<i32>,
-	/// `AF_UNIX` sockets, which only setup binds or connects, and nothing reads or writes.
-	socket_fds: HashSet<i32>,
-	virtual_fds: HashMap<i32, VirtualFile>,
-	/// Whether the guest ever closed or replaced a standard stream.
-	pub(crate) stdio_changed: bool,
+	pub fds: fds::Table,
 	/// The process's launch, which an `execve` passes on with its own image.
 	pub launch: process::Launch,
 	dumps: Vec<Dump>,
@@ -100,7 +97,14 @@ pub struct Dbt {
 	pub xsave_size: u64,
 	/// Each live guest thread, by id.
 	pub threads: BTreeMap<u64, Thread>,
-	pub next_tid: u64,
+	/// The host threads of ended guest threads, which may still be tearing down.
+	pub retired: Vec<std::thread::JoinHandle<()>>,
+	/// The guest id of each reaped child, by its host id, for another thread's wait that the host
+	/// answered before the child went.
+	pub reaped: BTreeMap<i32, u64>,
+	/// In a `vfork` child that has not run another image, what its waiting parent holds the other
+	/// end of.
+	pub vfork: Option<OwnedFd>,
 	/// Whether another guest thread was live during the count, even if it never took a turn.
 	threaded: bool,
 	/// Whether the process started a thread since the last dump: one a setup started and joined
@@ -140,7 +144,7 @@ pub enum Step {
 /// What a guest thread waits for without the lock.
 pub enum Blocked {
 	Io(reactor::Wait),
-	Poll(reactor::Poll),
+	Poll(Box<reactor::Poll>),
 	/// Only other threads' turns, then continue the guest at `key`.
 	Yield {
 		key: u64,
@@ -150,9 +154,19 @@ pub enum Blocked {
 		nr: i64,
 		args: [u64; 6],
 		next: u64,
+		held: Held,
 		/// The host's deadline, for a `futex` wait the guest timed, and the guest clock's.
 		deadline: Option<(libc::timespec, u64)>,
 	},
+}
+
+/// What a host call keeps alive while it waits.
+pub enum Held {
+	None,
+	/// The file it reads or writes, as Linux holds it past another thread's close.
+	File(#[expect(dead_code, reason = "held only to keep it open")] Rc<OwnedFd>),
+	/// Where a `wait` call reports its child, which the guest sees under its virtual id.
+	Child(Box<process::Reaped>),
 }
 
 impl Blocked {
@@ -185,7 +199,7 @@ pub enum Outcome {
 impl Dbt {
 	pub fn new(
 		#[cfg(target_arch = "x86_64")] cpuid: Cpuid,
-		launch: process::Launch,
+		mut launch: process::Launch,
 		#[cfg(target_arch = "x86_64")] writable: u64,
 		#[cfg(target_arch = "aarch64")] jit: Jit,
 	) -> Self {
@@ -210,14 +224,14 @@ impl Dbt {
 			#[cfg(target_arch = "x86_64")]
 			cpuid,
 			exe: String::new(),
+			image: String::new(),
 			cmdline: Vec::new(),
 			dynamic: false,
 			allocator_reaches: None,
-			file_fds: HashSet::new(),
-			written_fds: HashSet::new(),
-			socket_fds: HashSet::new(),
-			virtual_fds: HashMap::new(),
-			stdio_changed: false,
+			fds: match launch.fds.take() {
+				Some(kept) => fds::Table::inherit(kept),
+				None => fds::Table::launch(),
+			},
 			dumps: Vec::new(),
 			rng: 0x5157_0e51_7e57_0000,
 			tsc: launch.tsc,
@@ -228,7 +242,9 @@ impl Dbt {
 			#[cfg(target_arch = "x86_64")]
 			xsave_size,
 			threads: BTreeMap::new(),
-			next_tid: 0,
+			retired: Vec::new(),
+			reaped: BTreeMap::new(),
+			vfork: None,
 			threaded: false,
 			spawned: false,
 			forked: false,
@@ -315,24 +331,31 @@ impl Dbt {
 		Some(CString::new(real.into_os_string().into_vec()).expect("a guest path has no NUL"))
 	}
 
+	/// How the guest sees a path the host names: one in the launch's real directory is under the
+	/// directory SwoleSim shows for it, which `launched` undoes.
+	pub fn shown(&self, path: PathBuf) -> PathBuf {
+		let Some(pin) = &self.launch.pin else { return path };
+		let [shown, real] = [&pin.shown, &pin.real].map(|path| Path::new(path).parent().expect("a file's directory"));
+		match path.strip_prefix(real) {
+			Ok(rest) if rest.as_os_str().is_empty() => shown.to_owned(),
+			Ok(rest) => shown.join(rest),
+			Err(_) => path,
+		}
+	}
+
 	/// The guest's process id, the same every run.
 	pub fn vpid(&self) -> u64 {
 		self.launch.pid
 	}
 
 	/// Whether the guest's descriptors are as the worker launched it with: the standard streams
-	/// alone, never closed, replaced, or marked close-on-exec. Each zygote child gets its own output
-	/// files over them, while any other descriptor shares its offset or contents with the siblings.
+	/// alone, never closed, copied, replaced, or marked close-on-exec. Each zygote child gets its own
+	/// output files over them, while any other shares its offset or contents with the siblings.
 	pub(crate) fn file_descriptors_are_safe_for_zygote(&self) -> bool {
-		self.file_fds.is_empty()
-			&& self.written_fds.is_empty()
-			&& self.socket_fds.is_empty()
-			&& self.virtual_fds.is_empty()
-			&& self.launch.pipes.is_empty()
-			&& !self.stdio_changed
-			&& self.launch.outputs.iter().eq(&[0, 1, 2])
-			// SAFETY: F_GETFD reads a descriptor's flags.
-			&& (0..=2).all(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == 0)
+		self.fds.iter().map(|(fd, _)| fd).eq(0..=2)
+			&& self.fds.iter().all(|(fd, entry)| {
+				!entry.cloexec && matches!(entry.target, fds::Target::Host(_, fds::Object::Stream(n)) if n == fd)
+			})
 	}
 
 	/// Whether the guest has asked for or finished a count.
@@ -341,11 +364,53 @@ impl Dbt {
 	}
 
 	pub(crate) fn owns_launch_stream(&self, fd: i32) -> bool {
-		self.launch.outputs.contains(&fd)
-			&& !self.file_fds.contains(&fd)
-			&& !self.written_fds.contains(&fd)
-			&& !self.socket_fds.contains(&fd)
-			&& !self.virtual_fds.contains_key(&fd)
+		matches!(self.fds.object(fd), Some(fds::Object::Stream(_)))
+	}
+
+	/// The path behind guest descriptor `fd`, or `?` for one of the launch's streams: the runner
+	/// captures those with pipes for a fresh worker and per-case files for a zygote child, and
+	/// neither is an input.
+	pub fn fd_path(&self, fd: i32) -> PathBuf {
+		match self.fds.host(fd) {
+			Some((_, fds::Object::Stream(_))) => "?".into(),
+			Some((_, fds::Object::Virtual { path, .. })) => path.into(),
+			Some((host, _)) => self.own_proc(observe::fd_path(host.as_raw_fd())),
+			None => format!("fd:{fd}").into(),
+		}
+	}
+
+	/// A path the host names, with the translator's process and thread ids under `/proc` as the
+	/// guest knows them.
+	fn own_proc(&self, path: PathBuf) -> PathBuf {
+		let Ok(rest) = path.strip_prefix(format!("/proc/{}", std::process::id())) else {
+			return path;
+		};
+		let own = Path::new("/proc/self");
+		for (tid, thread) in &self.threads {
+			if let Ok(rest) = rest.strip_prefix(format!("task/{}", thread.host)) {
+				return own.join(format!("task/{tid}")).join(rest);
+			}
+		}
+		if rest.as_os_str().is_empty() { own.to_owned() } else { own.join(rest) }
+	}
+
+	/// The next id of the guest's threads and children, the same every run.
+	pub fn next_id(&mut self) -> u64 {
+		let id = self.launch.next;
+		self.launch.next = process::following(id);
+		id
+	}
+
+	/// The two lowest free descriptors, which a pair takes in order.
+	pub fn vacant_pair(&self) -> Result<[i32; 2], i64> {
+		let limit = self.launch.nofile_soft;
+		let first = self.fds.vacant(0, limit)?;
+		Ok([first, self.fds.vacant(first + 1, limit)?])
+	}
+
+	/// Opens `fd` on a host descriptor the guest just made.
+	fn install(&mut self, fd: i32, host: OwnedFd, object: fds::Object, cloexec: bool) {
+		self.fds.insert(fd, cloexec, fds::Target::Host(Rc::new(host), object));
 	}
 
 	fn next_random(&mut self) -> u64 {
@@ -893,33 +958,23 @@ impl Dbt {
 		functions.into_iter().collect()
 	}
 
-	/// Drops what the dispatcher knew of a descriptor the guest closed or replaced.
-	fn forget(&mut self, fd: i32) {
-		self.stdio_changed |= (0..=2).contains(&fd);
-		reactor::forget(self, fd);
-		self.file_fds.remove(&fd);
-		self.written_fds.remove(&fd);
-		self.socket_fds.remove(&fd);
-		self.virtual_fds.remove(&fd);
-		self.launch.pipes.remove(&fd);
-		self.launch.outputs.remove(&fd);
+	/// Closes guest descriptor `fd`, which another may still share the file of.
+	fn close(&mut self, fd: i32) {
+		if let Some(entry) = self.fds.remove(fd)
+			&& let fds::Target::Reactor(file) = entry.target
+		{
+			reactor::release(self, file);
+		}
 	}
 
-	/// Tracks `new` as the copy of `old` the host just made, sharing its open file.
-	fn duplicated(&mut self, old: i32, new: i32, flags: i32) {
-		self.forget(new);
-		reactor::Reactor::duplicate(self, old, new, flags);
-		if let Some(&pipe) = self.launch.pipes.get(&old) {
-			self.launch.pipes.insert(new, pipe);
+	/// Makes guest descriptor `new` a copy of the open `old`, sharing its open file.
+	fn duplicate(&mut self, old: i32, new: i32, cloexec: bool) {
+		let target = self.fds.get(old).expect("an open descriptor").target.clone();
+		if let fds::Target::Forked(_) = target {
+			reactor::get(self, old);
 		}
-		for set in [&mut self.file_fds, &mut self.written_fds, &mut self.socket_fds] {
-			if set.contains(&old) {
-				set.insert(new);
-			}
-		}
-		if self.launch.outputs.contains(&old) {
-			self.launch.outputs.insert(new);
-		}
+		self.close(new);
+		self.fds.insert(new, cloexec, target);
 	}
 
 	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
@@ -927,7 +982,8 @@ impl Dbt {
 	pub fn forked(&mut self) {
 		// The sole survivor is the child process leader, even for a fork from a worker.
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
-		me.host = self.launch.pid as i32;
+		// SAFETY: getpid has no preconditions.
+		me.host = unsafe { libc::getpid() };
 		#[cfg(target_arch = "x86_64")]
 		self.jit.unshare(me.state as u64);
 		#[cfg(target_arch = "aarch64")]
@@ -946,8 +1002,7 @@ impl Dbt {
 	/// Writes this image's report, as the process ends or replaces it.
 	pub fn report(&mut self) {
 		let Some(dir) = &self.launch.reports else { return };
-		// SAFETY: getpid has no preconditions.
-		let path = dir.join(format!("{}-{}.json", unsafe { libc::getpid() }, self.launch.image));
+		let path = dir.join(super::report_name("json"));
 		let result = std::fs::File::create(&path).expect("cannot create SwoleSim result");
 		let mut result = BufWriter::new(result);
 		serde_json::to_writer(
@@ -974,6 +1029,7 @@ impl Dbt {
 	}
 
 	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {
+		self.check_vfork();
 		self.drain(s);
 		self.report();
 		if std::env::var_os("SWOLESIM_STATS").is_some() {
@@ -989,10 +1045,25 @@ impl Dbt {
 		unsafe { libc::_exit(code) }
 	}
 
+	/// A `vfork` child shares its parent's memory, where it leaves why its exec failed, as
+	/// `posix_spawn`'s does. SwoleSim's is a copy, so a child that ends without running another
+	/// image would let its parent take the failure for success.
+	pub(crate) fn check_vfork(&self) {
+		require!(
+			self,
+			self.vfork.is_none(),
+			"a vfork or posix_spawn child ended without running a program, whose error its parent cannot see"
+		);
+	}
+
 	/// Ends the calling guest thread, and the process with the last.
 	pub(crate) fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
 		self.park(s, None);
-		let thread = self.threads.remove(&s.tid).expect("a registered guest thread");
+		let mut thread = self.threads.remove(&s.tid).expect("a registered guest thread");
+		for host in self.retired.extract_if(.., |host| host.is_finished()) {
+			host.join().expect("a guest thread's host thread");
+		}
+		self.retired.extend(thread.join.take());
 		if self.threads.is_empty() {
 			self.finish(s, code);
 		}
@@ -1153,6 +1224,7 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 			args,
 			next,
 			deadline,
+			held,
 		} => {
 			if ret == -(libc::EINTR as i64) {
 				match signal::restarts(d, s) {
@@ -1163,6 +1235,7 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 							args,
 							next,
 							deadline,
+							held,
 						});
 					}
 					Some(true) => {
@@ -1177,6 +1250,10 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 			{
 				d.clock = d.clock.max(guest);
 			}
+			let ret = match held {
+				Held::Child(child) if ret >= 0 => child.reap(d, ret),
+				_ => ret,
+			};
 			returned(d, s, ret, next)
 		}
 	}
@@ -1552,17 +1629,26 @@ fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 			return tid;
 		}
 	}
-	// A vfork child that shares memory until it execs is a fork that copies it: the parent
-	// cannot see what the child writes, as only a failed exec's error would show.
+	// A vfork child that shares memory until it execs is a fork that copies it, whose parent waits
+	// for the exec as Linux's does, and which must not end without one.
 	let vfork = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
 	let allowed = vfork | (libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64 | 0xff;
 	require!(
 		d,
-		flags & !allowed == 0 && matches!(flags & vfork, 0 | 0x4100) && flags & 0xff == libc::SIGCHLD as u64,
+		flags & !allowed == 0 && (flags & vfork == 0 || flags & vfork == vfork) && flags & 0xff == libc::SIGCHLD as u64,
 		"unsupported clone flags {flags:#x}"
 	);
-	let settid = flags & libc::CLONE_CHILD_SETTID as u64 != 0;
-	process::fork(d, s, clone.stack, settid.then_some(clone.child_tid))
+	let id = |flag: i32| (flags & flag as u64 != 0).then_some(clone.child_tid);
+	process::fork(
+		d,
+		s,
+		&process::Fork {
+			stack: clone.stack,
+			set_tid: id(libc::CLONE_CHILD_SETTID),
+			clear_tid: id(libc::CLONE_CHILD_CLEARTID).unwrap_or(0),
+			vfork: flags & vfork != 0,
+		},
+	)
 }
 
 /// A guest deadline paired with the absolute host time to use across interrupted waits.
@@ -1673,6 +1759,7 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 				nr: libc::SYS_futex,
 				args,
 				next,
+				held: Held::None,
 				deadline,
 			})
 		}

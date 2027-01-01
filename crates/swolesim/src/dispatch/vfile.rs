@@ -1,12 +1,5 @@
 use super::*;
 
-pub(super) struct VirtualFile {
-	pub(super) path: &'static str,
-	pub(super) len: usize,
-	/// Whether its contents are the same on every host, so a measured call may read it too.
-	pub(super) pinned: bool,
-}
-
 /// The filesystems the guest's kernel registers, a stock x86-64 Linux's, in place of the host's,
 /// whose modules and configuration differ.
 const PROC_FILESYSTEMS: &[u8] =
@@ -90,66 +83,99 @@ DirectMap1G:           0 kB
 
 pub(super) const GUEST_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// The reported path and fixed contents of a kernel file SwoleSim supplies to the guest.
-pub(super) fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
-	Some(match name {
-		b"/proc/self/cgroup" | b"/proc/thread-self/cgroup" => ("/proc/self/cgroup", b""),
+/// A kernel file SwoleSim supplies to the guest.
+pub(super) struct KernelFile {
+	pub(super) path: &'static str,
+	contents: Vec<u8>,
+	/// Whether its contents are the same on every host, so a measured call may read it too.
+	pub(super) pinned: bool,
+}
+
+/// The kernel file at `guest` that SwoleSim supplies, if it does.
+pub(super) fn kernel_file(d: &Dbt, guest: &path::GuestPath) -> Option<KernelFile> {
+	let (path, contents) = match guest.bytes() {
+		b"/proc/self/maps" => {
+			return Some(KernelFile {
+				path: "/proc/self/maps",
+				contents: d.mem.proc_maps().into_bytes(),
+				pinned: false,
+			});
+		}
+		// The image's own argv, which its stack already holds.
+		b"/proc/self/cmdline" => ("/proc/self/cmdline", &d.cmdline[..]),
+		b"/proc/self/cgroup" => ("/proc/self/cgroup", &b""[..]),
 		b"/proc/filesystems" => ("/proc/filesystems", PROC_FILESYSTEMS),
 		b"/proc/meminfo" => ("/proc/meminfo", PROC_MEMINFO),
 		b"/proc/stat" => ("/proc/stat", PROC_STAT),
-		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n"),
-		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n"),
-		b"/sys/devices/system/cpu/possible" => ("/sys/devices/system/cpu/possible", b"0\n"),
+		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n".as_slice()),
+		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n".as_slice()),
+		b"/sys/devices/system/cpu/possible" => ("/sys/devices/system/cpu/possible", b"0\n".as_slice()),
 		_ => return None,
+	};
+	Some(KernelFile {
+		path,
+		contents: contents.to_vec(),
+		pinned: true,
 	})
 }
 
-/// Whether `name` is the guest's own command line, by `self`, `thread-self`, or its process id
-/// `pid`. Another process's stays the host's, which fails loudly as any other `/proc` read.
-pub(super) fn own_cmdline(name: &[u8], pid: u64) -> bool {
-	let Some(rest) = name
-		.strip_prefix(b"/proc/")
-		.and_then(|rest| rest.strip_suffix(b"/cmdline"))
-	else {
-		return false;
-	};
-	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()
+impl KernelFile {
+	/// Opens it as Linux opens a file only root may write, whose every descriptor only reads.
+	pub(super) fn open(self, d: &mut Dbt, flags: i32, directory: bool) -> Result<i64, i64> {
+		use std::io::Seek as _;
+		use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+		let fd = d.fds.vacant(0, d.launch.nofile_soft)?;
+		let only = flags & libc::O_PATH != 0;
+		if !only && flags & (libc::O_CREAT | libc::O_EXCL) == libc::O_CREAT | libc::O_EXCL {
+			return Err(-(libc::EEXIST as i64));
+		}
+		if directory || flags & libc::O_DIRECTORY != 0 {
+			return Err(-(libc::ENOTDIR as i64));
+		}
+		if !only && flags & (libc::O_ACCMODE | libc::O_TRUNC) != 0 {
+			return Err(-(libc::EACCES as i64));
+		}
+		// SAFETY: a NUL-terminated name for a new private descriptor.
+		let memfd = unsafe { libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC) };
+		admitted(d, i64::from(memfd));
+		assert!(memfd >= 0, "cannot create {}", self.path);
+		// SAFETY: we own this fresh descriptor.
+		let mut file = unsafe { std::fs::File::from_raw_fd(memfd) };
+		file.write_all(&self.contents)
+			.unwrap_or_else(|e| panic!("cannot write {}: {e}", self.path));
+		file.rewind().expect("cannot rewind virtual file");
+		// The guest's own open of it, so the kernel holds every use to the access it asked for.
+		let name = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).expect("no NUL");
+		let access = flags & !(libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY) | libc::O_CLOEXEC;
+		let host = raw(
+			libc::SYS_openat as u64,
+			[
+				libc::AT_FDCWD as u64,
+				name.as_ptr() as u64,
+				access as u64,
+				0,
+				0,
+				0,
+			],
+		);
+		admitted(d, host);
+		if host < 0 {
+			return Err(host);
+		}
+		let object = fds::Object::Virtual {
+			path: self.path.to_owned(),
+			len: self.contents.len(),
+			pinned: self.pinned,
+		};
+		// SAFETY: the open returned this fresh descriptor.
+		let host = unsafe { OwnedFd::from_raw_fd(host as i32) };
+		d.install(fd, host, object, flags & libc::O_CLOEXEC != 0);
+		Ok(i64::from(fd))
+	}
 }
 
-pub(super) fn own_maps(name: &[u8], pid: u64) -> bool {
-	let Some(rest) = name
-		.strip_prefix(b"/proc/")
-		.and_then(|rest| rest.strip_suffix(b"/maps"))
-	else {
-		return false;
-	};
-	rest == pid.to_string().as_bytes()
-}
-
-pub(super) fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
-	use std::io::Seek;
-	use std::os::fd::{FromRawFd, IntoRawFd};
-	// SAFETY: a NUL-terminated name for a new private descriptor.
-	let fd = unsafe { libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC) };
-	assert!(fd >= 0, "cannot create {path}");
-	// SAFETY: we own this fresh descriptor until handing it to the guest.
-	let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-	file.write_all(contents)
-		.unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
-	file.rewind().expect("cannot rewind virtual file");
-	fds.insert(
-		fd,
-		VirtualFile {
-			path,
-			len: contents.len(),
-			pinned,
-		},
-	);
-	i64::from(file.into_raw_fd())
-}
-
-pub(super) fn virtual_stat(file: &VirtualFile, output: u64, extended: bool) -> i64 {
-	fixed_stat(output, extended, libc::S_IFREG | 0o444, file.len as u64)
+pub(super) fn virtual_stat(len: usize, output: u64, extended: bool) -> i64 {
+	fixed_stat(output, extended, libc::S_IFREG | 0o444, len as u64)
 }
 
 /// The one shape every stream the worker launched with shows the guest, whether the runner

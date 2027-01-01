@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn invalid_sqe_is_dropped_once_and_the_next_slot_runs() {
 	let (_code, mut d) = crate::dispatch::test_dbt();
-	let (ring, _fd) = Ring::new(2, 4, true);
+	let ring = Ring::new(2, 4, true);
 	let array = ring.array.unwrap();
 	ring.word(array).store(2, Ordering::Relaxed);
 	ring.word(at::SQ_TAIL).store(2, Ordering::Release);
@@ -37,7 +37,7 @@ fn guest_pointer_faults_are_errno_results() {
 #[test]
 fn io_uring_futex_pointer_fault_posts_efault() {
 	let (_code, mut d) = crate::dispatch::test_dbt();
-	let (ring, _fd) = Ring::new(2, 4, false);
+	let ring = Ring::new(2, 4, false);
 	let mut sqe = [0u8; SQE as usize];
 	sqe[0] = OP_FUTEX_WAIT;
 	sqe[4..8].copy_from_slice(&((FUTEX2_SIZE_U32 | FUTEX2_PRIVATE) as u32).to_le_bytes());
@@ -83,13 +83,13 @@ fn io_uring_futex_wait_completes_when_thread_exit_wakes_clear_tid() {
 	d.threads.insert(1, crate::thread::Thread::new(exiting, clear_tid_addr));
 	d.threads.insert(2, crate::thread::Thread::new(survivor, 0));
 
-	let (ring, fd) = Ring::new(2, 4, false);
+	let ring = Ring::new(2, 4, false);
 	let ring = Rc::new(File {
 		nonblock: Cell::new(false),
 		kind: Kind::Uring(ring),
 	});
-	let fd = fd.into_raw_fd();
-	d.reactor.insert(fd, libc::O_CLOEXEC, ring.clone());
+	let fd = d.fds.vacant(0, 1024).unwrap();
+	d.fds.insert(fd, true, crate::fds::Target::Reactor(ring.clone()));
 	let Kind::Uring(ring) = &ring.kind else { unreachable!() };
 	let mut sqe = [0u8; SQE as usize];
 	sqe[0] = OP_FUTEX_WAIT;

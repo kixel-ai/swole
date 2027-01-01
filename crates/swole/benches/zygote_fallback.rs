@@ -31,7 +31,7 @@ fn main() {
 	} else {
 		None
 	};
-	// Closing stderr also hides the reason for the fallback, which the runner must not need.
+	// Closing stderr must not hide the reason for the fallback.
 	#[cfg(unix)]
 	let closed = std::env::var_os("SWOLE_ZYGOTE_STDERR").is_some();
 	#[cfg(unix)]

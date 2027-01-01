@@ -1,6 +1,9 @@
 //! A reactor change interrupts the same host wait that watches the guest's pipes.
 
-use super::{Blocked, Dbt, File, INPUT, INVALID, Kind, OUTPUT, Outcome, State, poll_args, signal};
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::rc::Rc;
+
+use super::{Blocked, Dbt, File, INPUT, INVALID, Kind, OUTPUT, Outcome, State, get, poll_args, signal};
 use crate::dispatch::deadline;
 
 pub struct Poll {
@@ -8,11 +11,12 @@ pub struct Poll {
 	pub original: u64,
 	addr: u64,
 	deadline: Option<(libc::timespec, u64)>,
-	// Only pipe numbers reach the kernel. Negative slots preserve guest order.
+	// Only pipes' host numbers reach the kernel. Negative slots preserve guest order.
 	fds: Vec<libc::pollfd>,
+	/// The pipes among them, held open past another thread's close.
+	held: Vec<Rc<OwnedFd>>,
 	/// The slots the reactor answers, by number: its files, and numbers no descriptor holds.
 	reactor: Vec<(usize, i32)>,
-	pipes: bool,
 }
 
 pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
@@ -40,15 +44,15 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 		deadline: span.map(|ns| deadline(d.clock, d.clock.saturating_add(ns))),
 		fds: Vec::with_capacity(count as usize),
 		reactor: Vec::new(),
-		pipes: false,
+		held: Vec::new(),
 	};
 	for i in 0..count as usize {
 		// SAFETY: the entire guest array was checked above.
 		let mut p = unsafe { (addr as *const libc::pollfd).add(i).read_unaligned() };
 		p.revents = 0;
 		if p.fd >= 0 {
-			if d.reactor.owns(p.fd) {
-				let kind = &super::Reactor::get(d, p.fd).expect("a reactor descriptor").file.kind;
+			if d.fds.reactor(p.fd) {
+				let kind = &get(d, p.fd).expect("a reactor descriptor").kind;
 				require!(
 					d,
 					!matches!(kind, Kind::Poll(_) | Kind::Uring(_)),
@@ -58,11 +62,12 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 				);
 				poll.reactor.push((i, p.fd));
 				p.fd = -1;
-			} else if d.launch.pipes.contains_key(&p.fd) {
+			} else if d.fds.pipe(p.fd).is_some() {
 				setup_only!(d, "its measured call polled a pipe");
-				poll.pipes = true;
-			// SAFETY: F_GETFD only reads the descriptor table.
-			} else if unsafe { libc::fcntl(p.fd, libc::F_GETFD) } < 0 {
+				let (host, _) = d.fds.host(p.fd).expect("a pipe");
+				p.fd = host.as_raw_fd();
+				poll.held.push(host.clone());
+			} else if d.fds.get(p.fd).is_none() {
 				// A number no descriptor holds, which reads as invalid, as the reactor's closed ones do.
 				poll.reactor.push((i, p.fd));
 				p.fd = -1;
@@ -85,7 +90,7 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 impl Poll {
 	/// A pipe can become ready even when every guest thread is asleep.
 	pub fn can_finish(&self) -> bool {
-		self.pipes || self.deadline.is_some()
+		!self.held.is_empty() || self.deadline.is_some()
 	}
 
 	pub fn run(&mut self, before: u64) -> i64 {
@@ -117,7 +122,7 @@ impl Poll {
 
 	pub fn resume(mut self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
 		// Sample both sources under the dispatcher lock, including after a wake.
-		if self.pipes {
+		if !self.held.is_empty() {
 			// SAFETY: the private array stays live and writable throughout the call.
 			let n = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, 0) };
 			assert!(n >= 0, "host poll failed: {}", std::io::Error::last_os_error());
@@ -125,19 +130,19 @@ impl Poll {
 		for &(i, fd) in &self.reactor {
 			let p = &mut self.fds[i];
 			// Linux looks each number up again on every scan, and reports one closed meanwhile.
-			p.revents = match super::Reactor::get(d, fd) {
-				Some(desc) => readiness(d, &desc.file) & (p.events | libc::POLLERR | libc::POLLHUP),
+			p.revents = match get(d, fd) {
+				Some(file) => readiness(d, file) & (p.events | libc::POLLERR | libc::POLLHUP),
 				None => libc::POLLNVAL,
 			};
 		}
 		let ready = self.fds.iter().filter(|p| p.revents != 0).count();
 		if ready == 0 {
 			if let Some((_, limit)) = self.deadline
-				&& (expired || (!self.pipes && d.threads.len() == 1 && signal::restarts(d, s).is_none()))
+				&& (expired || (self.held.is_empty() && d.threads.len() == 1 && signal::restarts(d, s).is_none()))
 			{
 				d.clock = d.clock.max(limit);
 			} else {
-				return Outcome::Block(Blocked::Poll(self));
+				return Outcome::Block(Blocked::Poll(Box::new(self)));
 			}
 		}
 		let len = self.fds.len() * size_of::<libc::pollfd>();

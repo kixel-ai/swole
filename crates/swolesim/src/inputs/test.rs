@@ -12,7 +12,7 @@ fn entry(call: &str, errno: i32, path: &str) -> Entry {
 }
 
 #[test]
-fn leaves_out_the_harness_and_the_process_itself() {
+fn leaves_out_the_harness_and_keeps_every_file() {
 	let mut trace = Trace::default();
 	for name in ["SWOLE_BENCH", "CARGO_MANIFEST_DIR", "LD_PRELOAD", "OUT_DIR"] {
 		trace.variable(name, Some("0000000000000001".into()));
@@ -21,7 +21,7 @@ fn leaves_out_the_harness_and_the_process_itself() {
 	trace.variable("RUST_MIN_STACK", None);
 	trace.variable("RUST_LOG", None);
 	trace.variable("RUST_LOG", Some("0000000000000005".into()));
-	trace.file(entry("getdents64", 0, "/proc/self/task"));
+	trace.file(entry("readlink", 0, "/proc/self/cwd"));
 	trace.file(entry("open", 0, "/work/fixtures/a b.bin"));
 
 	assert_eq!(
@@ -40,6 +40,6 @@ fn leaves_out_the_harness_and_the_process_itself() {
 	);
 	assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 	assert!(!trace.first.contains_key("LD_PRELOAD"));
-	assert!(!trace.files.iter().any(|entry| entry.path == "/proc/self/task"));
+	assert!(trace.files.iter().any(|entry| entry.path == "/proc/self/cwd"));
 	assert!(trace.files.iter().any(|entry| entry.path == "/work/fixtures/a b.bin"));
 }

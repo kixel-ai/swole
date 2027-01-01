@@ -167,26 +167,6 @@ fn host_action(signal: i32, handler: usize, flags: i32) {
 	assert_eq!(ret, 0, "cannot set the host's action for signal {signal}");
 }
 
-/// The signals the host ignores, which a new guest starts out ignoring.
-pub fn host_ignored() -> u64 {
-	(1..=WAKE)
-		.filter(|&signal| {
-			let mut action = [0u64; 4];
-			// SAFETY: queries the disposition without changing it.
-			let ret = unsafe {
-				libc::syscall(
-					libc::SYS_rt_sigaction,
-					signal,
-					std::ptr::null::<u64>(),
-					action.as_mut_ptr(),
-					8,
-				)
-			};
-			ret == 0 && action[0] == libc::SIG_IGN as u64
-		})
-		.fold(0, |mask, signal| mask | bit(signal))
-}
-
 /// `rt_sigaction`: the guest's disposition of `signal`, which the host mirrors unless a fault
 /// raises it.
 pub fn action(d: &mut Dbt, signal: u64, new: Option<[u64; 4]>) -> Result<[u64; 4], i64> {
@@ -222,25 +202,42 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 		} else {
 			0
 		};
+		// The host's own default for a broken pipe would end the guest before it reports what it
+		// measured, so the guest's next boundary takes that default instead.
+		let taken = handler > 1 || signal == libc::SIGPIPE && handler == libc::SIG_DFL as u64;
 		host_action(
 			signal,
-			if handler <= 1 {
-				handler as usize
-			} else {
+			if taken {
 				caught as *const () as usize
+			} else {
+				handler as usize
 			},
 			keep,
 		);
 	}
 }
 
-/// Starts ignoring each signal in `ignored`, as a new guest inherits.
-pub fn ignore(d: &mut Dbt, ignored: u64) {
-	for signal in (1..=WAKE).filter(|&signal| ignored & bit(signal) != 0) {
-		if !matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
-			set(d, signal, [libc::SIG_IGN as u64, 0, 0, 0]);
-		}
+/// Starts a guest image, which ignores the signals in `ignored` that the image before it did and
+/// defaults the rest, whatever the worker inherited: a launcher's `nohup`, or the `SIGPIPE` std
+/// ignores as the worker starts.
+pub fn start(d: &mut Dbt, ignored: u64) {
+	for signal in (1..=WAKE).filter(|&signal| !matches!(signal, libc::SIGKILL | libc::SIGSTOP)) {
+		let handler = if ignored & bit(signal) != 0 { libc::SIG_IGN } else { libc::SIG_DFL };
+		set(d, signal, [handler as u64, 0, 0, 0]);
 	}
+	// A signal the launcher blocked would never reach the guest, whose own mask is virtual.
+	let none = 0u64;
+	// SAFETY: the kernel reads one x86-64 signal mask.
+	let ret = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&none,
+			std::ptr::null::<u64>(),
+			8,
+		)
+	};
+	assert_eq!(ret, 0);
 }
 
 /// The signals the guest ignores, which an `execve` keeps.
@@ -446,6 +443,7 @@ fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Op
 pub(super) fn die(d: &mut Dbt, s: &mut State, signal: i32, rip: u64, addr: Option<u64>) -> ! {
 	let addr = addr.map_or_else(String::new, |addr| format!(" accessing {addr:#x}"));
 	eprintln!("swole: SwoleSim's guest died of signal {signal} at {rip:#x}{addr}");
+	d.check_vfork();
 	// What it measured before still counts, as Callgrind's dumps outlive a process a program
 	// kills.
 	d.drain(s);

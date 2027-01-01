@@ -1,5 +1,5 @@
-//! Process-local readiness for mio. The kernel reserves descriptor numbers only. The
-//! counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
+//! Process-local readiness for mio. The guest's descriptor table names each file, which has no
+//! host descriptor. The counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
 
 mod inet;
 mod uring;
@@ -7,11 +7,11 @@ mod uring;
 pub use uring::{futex_wake, futex_watched, syscall as uring};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::IntoRawFd;
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 use super::dispatch::{Blocked, Dbt, Outcome};
+use super::fds;
 use super::signal;
 use super::state::State;
 
@@ -27,22 +27,9 @@ const AGAIN: i64 = -(libc::EAGAIN as i64);
 // A fixed capacity keeps backpressure independent of net.core.wmem_default.
 const CAPACITY: usize = 1 << 16;
 
-/// The guest owns each raw placeholder. Its close or dup2/dup3 releases the
-/// number in the kernel before the dispatcher forgets the old description.
 #[derive(Default)]
 pub struct Reactor {
-	files: BTreeMap<i32, Descriptor>,
-	/// The descriptors a fork left this child process, whose files stayed with its parent.
-	forked: BTreeMap<i32, Forked>,
 	driving: Drive,
-}
-
-/// A reactor descriptor a forked child holds, closed to it: its file's state stays in its
-/// parent, which the child could neither see nor change through it. The child may only close
-/// or replace it, or set whether an exec closes it, as a spawn does before its exec.
-struct Forked {
-	cloexec: bool,
-	kind: &'static str,
 }
 
 /// Whether io_uring requests are being retried, so a change they cause retries again
@@ -55,12 +42,7 @@ enum Drive {
 	Again,
 }
 
-struct Descriptor {
-	cloexec: bool,
-	file: Rc<File>,
-}
-
-struct File {
+pub struct File {
 	nonblock: Cell<bool>,
 	kind: Kind,
 }
@@ -139,6 +121,10 @@ impl Kind {
 }
 
 impl File {
+	pub fn name(&self) -> &'static str {
+		self.kind.name()
+	}
+
 	fn stream(&self) -> Option<Stream> {
 		match &self.kind {
 			Kind::Stream(stream) => Some(stream.clone()),
@@ -161,139 +147,98 @@ impl File {
 	}
 }
 
-impl Reactor {
-	pub(crate) fn is_empty(&self) -> bool { self.files.is_empty() && self.forked.is_empty() }
-	pub fn owns(&self, fd: i32) -> bool {
-		self.files.contains_key(&fd) || self.forked.contains_key(&fd)
+/// The reactor file of descriptor `fd`, which fails the run if a fork left it closed to this
+/// process.
+pub fn get(d: &Dbt, fd: i32) -> Option<&Rc<File>> {
+	match &d.fds.get(fd)?.target {
+		fds::Target::Reactor(file) => Some(file),
+		fds::Target::Forked(kind) => d.unsupported(format_args!(
+			"unsupported use of {kind} descriptor {fd} in a forked child, which shares it with its parent"
+		)),
+		fds::Target::Host(..) => None,
 	}
+}
 
-	/// The descriptor `fd`, which fails the run if a fork left it closed to this process.
-	fn get(d: &Dbt, fd: i32) -> Option<&Descriptor> {
-		if let Some(forked) = d.reactor.forked.get(&fd) {
-			d.unsupported(format_args!(
-				"unsupported use of {} descriptor {fd} in a forked child, which shares it with its parent",
-				forked.kind
-			));
+/// Fails an exec that would keep a reactor file open, whose state the new image could not reach.
+pub fn check_exec(d: &Dbt) {
+	for (fd, entry) in d.fds.iter().filter(|(_, entry)| !entry.cloexec) {
+		let kind = match &entry.target {
+			fds::Target::Reactor(file) => file.name(),
+			fds::Target::Forked(kind) => kind,
+			fds::Target::Host(..) => continue,
+		};
+		d.unsupported(format_args!(
+			"unsupported exec inheriting guest reactor {kind} descriptor {fd}"
+		));
+	}
+}
+
+/// Opens the guest's next descriptor on a new file, by its `O_CLOEXEC` and `O_NONBLOCK` flags.
+fn open(d: &mut Dbt, kind: Kind, flags: i32) -> Result<i32, i64> {
+	let fd = d.fds.vacant(0, d.launch.nofile_soft)?;
+	insert(d, fd, kind, flags);
+	Ok(fd)
+}
+
+fn insert(d: &mut Dbt, fd: i32, kind: Kind, flags: i32) {
+	let file = Rc::new(File {
+		kind,
+		nonblock: Cell::new(flags & libc::O_NONBLOCK != 0),
+	});
+	d.fds
+		.insert(fd, flags & libc::O_CLOEXEC != 0, fds::Target::Reactor(file));
+}
+
+fn opened(opened: Result<i32, i64>) -> i64 {
+	opened.map_or_else(|err| err, i64::from)
+}
+
+fn control(d: &Dbt, [ep, op, fd, ptr, ..]: [u64; 6]) -> Result<i64, i64> {
+	let fd = fd as i32;
+	let Kind::Poll(watches) = &get(d, ep as i32).expect("a reactor descriptor").kind else {
+		return Ok(INVALID);
+	};
+	if d.fds.get(fd).is_none() {
+		return Ok(-(libc::EBADF as i64));
+	}
+	let Some(target) = get(d, fd) else {
+		d.unsupported(format_args!("epoll_ctl on host descriptor {fd}"))
+	};
+	require!(
+		d,
+		!matches!(target.kind, Kind::Poll(_)),
+		"unsupported nested epoll"
+	);
+	let mut watches = watches.borrow_mut();
+	let file = Rc::downgrade(target);
+	let index = watches.iter().position(|w| w.fd == fd && w.file.ptr_eq(&file));
+	match (op as i32, index) {
+		(libc::EPOLL_CTL_ADD, Some(_)) => return Ok(-(libc::EEXIST as i64)),
+		(libc::EPOLL_CTL_DEL | libc::EPOLL_CTL_MOD, None) => return Ok(-(libc::ENOENT as i64)),
+		(libc::EPOLL_CTL_DEL, Some(i)) => {
+			watches.remove(i);
 		}
-		d.reactor.files.get(&fd)
-	}
-
-	/// In a forked child: closes every reactor descriptor to it, leaving each only to close or
-	/// to pass to an exec that closes it.
-	pub fn forked(&mut self) {
-		let files = std::mem::take(&mut self.files);
-		self.forked.extend(files.into_iter().map(|(fd, desc)| {
-			let forked = Forked {
-				cloexec: desc.cloexec,
-				kind: desc.file.kind.name(),
+		(libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD, _) => {
+			check(d, ptr, size_of::<libc::epoll_event>())?;
+			// SAFETY: a packed epoll_event in the guest mapping.
+			let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
+			let supported = INPUT | OUTPUT | HUP | ERR | RDHUP | EDGE | ONCE | libc::EPOLLPRI as u32;
+			require!(d, event.events & !supported == 0, "unsupported epoll interests");
+			let watch = Watch {
+				fd,
+				file,
+				event,
+				armed: true,
 			};
-			(fd, forked)
-		}));
-	}
-
-	/// Every reactor descriptor this process holds.
-	pub fn fds(&self) -> impl Iterator<Item = i32> + '_ {
-		self.files.keys().chain(self.forked.keys()).copied()
-	}
-
-	/// Marks each reactor descriptor `which` selects close-on-exec, as `close_range` does.
-	pub fn close_on_exec(&mut self, which: impl Fn(i32) -> bool) {
-		let files = self.files.iter_mut().map(|(&fd, desc)| (fd, &mut desc.cloexec));
-		let forked = self.forked.iter_mut().map(|(&fd, forked)| (fd, &mut forked.cloexec));
-		for (_, cloexec) in files.chain(forked).filter(|&(fd, _)| which(fd)) {
-			*cloexec = true;
-		}
-	}
-
-	pub fn check_exec(&self, d: &Dbt) {
-		let kept = self
-			.files
-			.iter()
-			.map(|(&fd, desc)| (fd, desc.cloexec, desc.file.kind.name()));
-		let forked = self
-			.forked
-			.iter()
-			.map(|(&fd, forked)| (fd, forked.cloexec, forked.kind));
-		if let Some((fd, _, kind)) = kept.chain(forked).find(|&(_, cloexec, _)| !cloexec) {
-			d.unsupported(format_args!(
-				"unsupported exec inheriting guest reactor {kind} descriptor {fd}"
-			));
-		}
-	}
-
-	fn insert(&mut self, number: i32, flags: i32, file: Rc<File>) -> i32 {
-		let descriptor = Descriptor {
-			cloexec: flags & libc::O_CLOEXEC != 0,
-			file,
-		};
-		assert!(self.files.insert(number, descriptor).is_none());
-		number
-	}
-
-	fn open(&mut self, kind: Kind, flags: i32) -> i32 {
-		let file = Rc::new(File {
-			kind,
-			nonblock: Cell::new(flags & libc::O_NONBLOCK != 0),
-		});
-		self.insert(
-			std::fs::File::open("/dev/null")
-				.expect("reserve guest descriptor")
-				.into_raw_fd(),
-			flags,
-			file,
-		)
-	}
-
-	pub fn duplicate(d: &mut Dbt, old: i32, new: i32, flags: i32) {
-		if let Some(desc) = Self::get(d, old) {
-			d.reactor.insert(new, flags, desc.file.clone());
-		}
-	}
-
-	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> Result<i64, i64> {
-		let fd = fd as i32;
-		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
-			return Ok(INVALID);
-		};
-		let Some(target) = Self::get(d, fd) else {
-			d.unsupported(format_args!("epoll_ctl on host descriptor {fd}"))
-		};
-		require!(
-			d,
-			!matches!(target.file.kind, Kind::Poll(_)),
-			"unsupported nested epoll"
-		);
-		let mut watches = watches.borrow_mut();
-		let file = Rc::downgrade(&target.file);
-		let index = watches.iter().position(|w| w.fd == fd && w.file.ptr_eq(&file));
-		match (op as i32, index) {
-			(libc::EPOLL_CTL_ADD, Some(_)) => return Ok(-(libc::EEXIST as i64)),
-			(libc::EPOLL_CTL_DEL | libc::EPOLL_CTL_MOD, None) => return Ok(-(libc::ENOENT as i64)),
-			(libc::EPOLL_CTL_DEL, Some(i)) => {
-				watches.remove(i);
+			if let Some(i) = index {
+				watches[i] = watch;
+			} else {
+				watches.push_back(watch);
 			}
-			(libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD, _) => {
-				check(d, ptr, size_of::<libc::epoll_event>())?;
-				// SAFETY: a packed epoll_event in the guest mapping.
-				let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
-				let supported = INPUT | OUTPUT | HUP | ERR | RDHUP | EDGE | ONCE | libc::EPOLLPRI as u32;
-				require!(d, event.events & !supported == 0, "unsupported epoll interests");
-				let watch = Watch {
-					fd,
-					file,
-					event,
-					armed: true,
-				};
-				if let Some(i) = index {
-					watches[i] = watch;
-				} else {
-					watches.push_back(watch);
-				}
-			}
-			_ => return Ok(INVALID),
 		}
-		Ok(0)
+		_ => return Ok(INVALID),
 	}
+	Ok(0)
 }
 
 fn check(d: &Dbt, addr: u64, len: usize) -> Result<(), i64> {
@@ -314,25 +259,26 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 			if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
 				return INVALID;
 			}
-			d.reactor.open(Kind::Inotify(Inotify::default()), flags) as i64
+			opened(open(d, Kind::Inotify(Inotify::default()), flags))
 		}
 		libc::SYS_epoll_create1 => {
 			if a[0] as i32 & !libc::EPOLL_CLOEXEC != 0 {
 				return INVALID;
 			}
-			d.reactor.open(Kind::Poll(RefCell::default()), a[0] as i32) as i64
+			opened(open(d, Kind::Poll(RefCell::default()), a[0] as i32))
 		}
 		libc::SYS_eventfd2 => {
 			if flags & !(libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE) != 0 {
 				return INVALID;
 			}
-			d.reactor.open(
+			opened(open(
+				d,
 				Kind::Event {
 					count: Cell::new(a[0] as u32 as u64),
 					semaphore: flags & libc::EFD_SEMAPHORE != 0,
 				},
 				flags,
-			) as i64
+			))
 		}
 		libc::SYS_socket => inet::socket(d, a),
 		libc::SYS_socketpair => {
@@ -346,7 +292,13 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 			if let Err(e) = d.prepare_output(a[3], 8) {
 				return e;
 			}
-			let pair = Stream::pair().map(|stream| d.reactor.open(Kind::Stream(stream), flags));
+			let pair = match d.vacant_pair() {
+				Ok(pair) => pair,
+				Err(e) => return e,
+			};
+			for (fd, stream) in pair.into_iter().zip(Stream::pair()) {
+				insert(d, fd, Kind::Stream(stream), flags);
+			}
 			// SAFETY: two guest ints in the checked output buffer.
 			unsafe { (a[3] as *mut [i32; 2]).write_unaligned(pair) };
 			0
@@ -356,7 +308,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 }
 
 fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
-	let file = &Reactor::get(d, fd)?.file;
+	let file = get(d, fd)?;
 	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
 }
 
@@ -403,20 +355,15 @@ pub fn rm_watch(d: &mut Dbt, fd: i32, wd: i32) -> i64 {
 	0
 }
 
-fn fcntl(d: &mut Dbt, fd: i32, op: i32, arg: i32) -> i64 {
-	let desc = &d.reactor.files[&fd];
+/// The status flags of a reactor file, which every descriptor of it shares.
+fn fcntl(d: &Dbt, file: &File, op: i32, arg: i32) -> i64 {
 	match op {
-		libc::F_GETFD => i64::from(desc.cloexec),
-		libc::F_SETFD => {
-			d.reactor.files.get_mut(&fd).unwrap().cloexec = arg & libc::FD_CLOEXEC != 0;
-			0
-		}
 		libc::F_GETFL => {
-			let access = match &desc.file.kind {
+			let access = match &file.kind {
 				Kind::Inotify(_) => libc::O_RDONLY,
 				_ => libc::O_RDWR,
 			};
-			(access | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64
+			(access | (libc::O_NONBLOCK * i32::from(file.nonblock.get()))) as i64
 		}
 		libc::F_SETFL => {
 			require!(
@@ -424,43 +371,15 @@ fn fcntl(d: &mut Dbt, fd: i32, op: i32, arg: i32) -> i64 {
 				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK) == 0,
 				"unsupported reactor status flags"
 			);
-			desc.file.nonblock.set(arg & libc::O_NONBLOCK != 0);
+			file.nonblock.set(arg & libc::O_NONBLOCK != 0);
 			0
-		}
-		libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => {
-			if arg < 0 {
-				return INVALID;
-			}
-			if u64::try_from(arg).is_ok_and(|arg| arg >= d.launch.nofile_soft) {
-				return -(libc::EINVAL as i64);
-			}
-			let file = desc.file.clone();
-			// SAFETY: fd is a live placeholder and the argument is a lower bound.
-			let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg) };
-			if copy < 0 {
-				d.unsupported(format_args!("host could not reserve duplicate reactor descriptor: {}", std::io::Error::last_os_error()));
-			}
-			if u64::try_from(copy).is_ok_and(|copy| copy >= d.launch.nofile_soft) {
-				// SAFETY: `copy` is the fresh descriptor returned by fcntl above.
-				unsafe { libc::close(copy) };
-				return -(libc::EMFILE as i64);
-			}
-			d.reactor
-				.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
 		}
 		_ => d.unsupported(format_args!("unsupported reactor fcntl {op}")),
 	}
 }
 
-pub fn forget(d: &mut Dbt, fd: i32) {
-	d.reactor.forked.remove(&fd);
-	if let Some(desc) = d.reactor.files.remove(&fd) {
-		release(d, desc.file);
-	}
-}
-
 /// A blocked syscall or ring request can outlive the last descriptor for its socket.
-fn release(d: &mut Dbt, file: Rc<File>) {
+pub fn release(d: &mut Dbt, file: Rc<File>) {
 	let Some(file) = Rc::into_inner(file) else { return };
 	let peers = match file.kind {
 		Kind::Inet(socket) => socket.peers(),
@@ -479,8 +398,8 @@ fn release(d: &mut Dbt, file: Rc<File>) {
 // Each eventfd write can wake an edge-triggered reader, even if the previous
 // count was never drained. mio relies on this when waking its selector.
 fn changed(d: &mut Dbt, interest: u32, affected: impl Fn(&File) -> bool) {
-	for descriptor in d.reactor.files.values() {
-		let Kind::Poll(watches) = &descriptor.file.kind else {
+	for file in d.fds.reactors() {
+		let Kind::Poll(watches) = &file.kind else {
 			continue;
 		};
 		watches.borrow_mut().retain_mut(|watch| {
@@ -1127,21 +1046,9 @@ fn stream_socket(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 
 pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
 	let fd = a[0] as i32;
-	if nr == libc::SYS_fcntl
-		&& let Some(forked) = d.reactor.forked.get_mut(&fd)
-	{
-		match a[1] as i32 {
-			libc::F_GETFD => return Outcome::Return(i64::from(forked.cloexec)),
-			libc::F_SETFD => {
-				forked.cloexec = a[2] as i32 & libc::FD_CLOEXEC != 0;
-				return Outcome::Return(0);
-			}
-			_ => {}
-		}
-	}
-	let file = Reactor::get(d, fd).expect("a reactor descriptor").file.clone();
-		let op = match nr {
-		libc::SYS_fcntl => return Outcome::Return(fcntl(d, fd, a[1] as i32, a[2] as i32)),
+	let file = get(d, fd).expect("a reactor descriptor").clone();
+	let op = match nr {
+		libc::SYS_fcntl => return Outcome::Return(fcntl(d, &file, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
 			let value = match d.read_guest::<i32>(a[2]) {
 				Ok(value) => value,
@@ -1156,7 +1063,7 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 			{
 				return Outcome::Return(-(libc::EFAULT as i64));
 			}
-			let ret = match d.reactor.control(a, d) {
+			let ret = match control(d, a) {
 				Ok(ret) => ret,
 				Err(e) => e,
 			};

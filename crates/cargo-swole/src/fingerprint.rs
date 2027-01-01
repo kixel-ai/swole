@@ -639,12 +639,15 @@ mod tests {
 
 	#[test]
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-	fn function_counts_start_a_new_series() {
-		let mut previous = Fingerprint::fixture();
-		previous.backend = "SwoleSim v4";
-		let mut current = previous.clone();
-		current.backend = crate::swolesim::BACKEND;
-		assert_ne!(current.label(), previous.label());
+	fn changed_counts_start_a_new_series() {
+		// Each changed what some guest counts.
+		for backend in ["SwoleSim v4", "SwoleSim v6"] {
+			let mut previous = Fingerprint::fixture();
+			previous.backend = backend;
+			let mut current = previous.clone();
+			current.backend = crate::swolesim::BACKEND;
+			assert_ne!(current.label(), previous.label());
+		}
 	}
 
 	#[test]

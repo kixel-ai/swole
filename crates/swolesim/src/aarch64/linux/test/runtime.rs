@@ -48,10 +48,10 @@ fn dynamic_guest() {
 			.unwrap()
 			.write_all(&serde_json::to_vec(&request).unwrap())
 			.unwrap();
-		let pid = child.id();
-		(pid, child.wait_with_output().unwrap())
+		let report = format!("{:07}-{:07}-00000", request.launch.pid, child.id());
+		(root.join(report), child.wait_with_output().unwrap())
 	};
-	let (pid, output) = run(None);
+	let (report, output) = run(None);
 	assert!(
 		output.status.success(),
 		"guest {} failed: {}\n{}\n{}",
@@ -60,7 +60,7 @@ fn dynamic_guest() {
 		String::from_utf8_lossy(&output.stdout),
 		String::from_utf8_lossy(&output.stderr)
 	);
-	let report: Report = serde_json::from_slice(&std::fs::read(root.join(format!("{pid}-0.json"))).unwrap()).unwrap();
+	let report: Report = serde_json::from_slice(&std::fs::read(report.with_extension("json")).unwrap()).unwrap();
 	assert!(
 		report
 			.inputs
@@ -108,14 +108,14 @@ fn dynamic_guest() {
 		("env", "measured call read the environment"),
 		("thread", "unsupported AArch64 thread clone"),
 	] {
-		let (pid, output) = run(Some(arg));
+		let (report, output) = run(Some(arg));
 		assert_eq!(
 			output.status.code(),
 			Some(125),
 			"{arg}: {}",
 			String::from_utf8_lossy(&output.stderr)
 		);
-		let message = std::fs::read_to_string(root.join(format!("{pid}-0.failed"))).unwrap();
+		let message = std::fs::read_to_string(report.with_extension("failed")).unwrap();
 		assert!(message.contains(diagnostic), "{arg}: {message}");
 	}
 	std::fs::remove_dir_all(root).unwrap();

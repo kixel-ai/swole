@@ -49,7 +49,8 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 			"unsupported internet socket flags {flags} protocol {protocol}"
 		)),
 	};
-	d.reactor.open(
+	super::opened(super::open(
+		d,
 		Kind::Inet(Socket {
 			ip,
 			port: Cell::new(None),
@@ -57,7 +58,7 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 			options: RefCell::default(),
 		}),
 		flags,
-	) as i64
+	))
 }
 
 pub(super) fn load<const N: usize>(d: &Dbt, addr: u64) -> Result<[u8; N], i64> {
@@ -198,15 +199,15 @@ impl Socket {
 
 	fn lookup(&self, d: &Dbt, port: u16) -> Option<Rc<File>> {
 		let udp = self.datagram();
-		d.reactor.files.values().find_map(|desc| {
-			let Kind::Inet(other) = &desc.file.kind else {
+		d.fds.reactors().find_map(|file| {
+			let Kind::Inet(other) = &file.kind else {
 				return None;
 			};
 			(other.ip == self.ip
 				&& other.port.get() == Some(port)
 				&& other.datagram() == udp
 				&& !matches!(&*other.state.borrow(), State::Connected(_)))
-			.then(|| desc.file.clone())
+			.then(|| file.clone())
 		})
 	}
 
@@ -217,12 +218,11 @@ impl Socket {
 		let udp = self.datagram();
 		let reuse = self.option(libc::SOL_SOCKET, libc::SO_REUSEADDR) != 0
 			|| self.option(libc::SOL_SOCKET, libc::SO_REUSEPORT) != 0;
-	let occupied: BTreeSet<_> = d
-			.reactor
-			.files
-			.values()
-			.filter_map(|desc| {
-				let Kind::Inet(other) = &desc.file.kind else {
+		let occupied: BTreeSet<_> = d
+			.fds
+			.reactors()
+			.filter_map(|file| {
+				let Kind::Inet(other) = &file.kind else {
 					return None;
 				};
 				(other.ip == self.ip
@@ -310,6 +310,11 @@ impl Socket {
 		let State::Listening { pending, .. } = &mut *state else {
 			return INVALID;
 		};
+		// Linux takes the descriptor before it looks for a connection.
+		let fd = match d.fds.vacant(0, d.launch.nofile_soft) {
+			Ok(fd) => fd,
+			Err(e) => return e,
+		};
 		let Some(c) = pending.front() else { return AGAIN };
 		if addr != 0 {
 			let e = name(d, addr, len, self.ip, c.peer);
@@ -319,7 +324,9 @@ impl Socket {
 		}
 		let c = pending.pop_front().expect("pending connection checked above");
 		super::wake(d);
-		d.reactor.open(
+		super::insert(
+			d,
+			fd,
 			Kind::Inet(Socket {
 				ip: self.ip,
 				port: self.port.clone(),
@@ -327,7 +334,8 @@ impl Socket {
 				options: self.options.clone(),
 			}),
 			flags,
-		) as i64
+		);
+		i64::from(fd)
 	}
 
 	fn option(&self, level: i32, option: i32) -> i32 {
@@ -580,13 +588,13 @@ impl Batch {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use crate::reactor::Reactor;
+	use crate::reactor::get;
 
 	#[test]
 	fn tcp_rebind_with_reuseaddr_ignores_a_connected_socket() {
 		let (_code, mut d) = crate::dispatch::test_dbt();
 		let listener_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
-		let listener_file = Reactor::get(&d, listener_fd as i32).unwrap().file.clone();
+		let listener_file = get(&d, listener_fd as i32).unwrap().clone();
 		let Kind::Inet(listener) = &listener_file.kind else { unreachable!() };
 		listener.options.borrow_mut().insert((libc::SOL_SOCKET, libc::SO_REUSEADDR), 1);
 		let port = 45_678;
@@ -597,16 +605,16 @@ mod test {
 		};
 
 		let client_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
-		let client_file = Reactor::get(&d, client_fd as i32).unwrap().file.clone();
+		let client_file = get(&d, client_fd as i32).unwrap().clone();
 		let Kind::Inet(client) = &client_file.kind else { unreachable!() };
 		assert_eq!(client.connect(&mut d, &client_file, port), 0);
 		let accepted_fd = listener.accept(&mut d, 0, 0, 0);
 		assert!(accepted_fd >= 0);
 
 		// The listener is gone, but its accepted connection still owns the port.
-		d.reactor.files.remove(&(listener_fd as i32));
+		d.fds.remove(listener_fd as i32);
 		let replacement_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
-		let replacement_file = Reactor::get(&d, replacement_fd as i32).unwrap().file.clone();
+		let replacement_file = get(&d, replacement_fd as i32).unwrap().clone();
 		let Kind::Inet(replacement) = &replacement_file.kind else { unreachable!() };
 		replacement
 			.options
@@ -614,9 +622,9 @@ mod test {
 			.insert((libc::SOL_SOCKET, libc::SO_REUSEADDR), 1);
 		assert_eq!(replacement.bind(&d, port), Ok(port));
 
-		let _ = d.reactor.files.remove(&(client_fd as i32));
-		let _ = d.reactor.files.remove(&(accepted_fd as i32));
-		let _ = d.reactor.files.remove(&(replacement_fd as i32));
+		d.fds.remove(client_fd as i32);
+		d.fds.remove(accepted_fd as i32);
+		d.fds.remove(replacement_fd as i32);
 	}
 }
 

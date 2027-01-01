@@ -64,12 +64,9 @@ impl Trace {
 		self.env.entry(name.to_owned()).or_default().insert(value);
 	}
 
-	/// Records a file observation, ignoring the process's own proc entries.
+	/// Records a file observation.
 	pub fn file(&mut self, entry: Entry) {
-		let path = entry.path.to_string_lossy();
-		if !path.starts_with("/proc/self/") && !path.starts_with("/proc/thread-self/") {
-			self.files.insert(entry);
-		}
+		self.files.insert(entry);
 	}
 }
 

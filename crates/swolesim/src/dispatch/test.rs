@@ -458,9 +458,7 @@ fn unsupported_and_setup_only_calls_fail_with_a_hint() {
 	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
 	// SAFETY: this test owns the thread's scratch.
 	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
-	let mut page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
-	let maps = format!("/proc/{}/maps ", d.vpid());
-	page[64..64 + maps.len()].copy_from_slice(maps.as_bytes());
+	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
 	let out = page.as_ptr() as u64;
 	d.mem
 		.insert(out, out + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
@@ -476,11 +474,16 @@ fn unsupported_and_setup_only_calls_fail_with_a_hint() {
 		.custom_flags(libc::O_TMPFILE)
 		.open(".")
 		.unwrap();
-	let written = std::os::fd::AsRawFd::as_raw_fd(&file) as u64;
-	d.written_fds.insert(written as i32);
+	let written = d.fds.vacant(0, 1024).unwrap();
+	let object = fds::Object::File {
+		read: false,
+		write: true,
+	};
+	d.install(written, file.into(), object, false);
+	let written = written as u64;
 	let copy = call(&mut d, s, libc::SYS_dup, [1, 0, 0, 0, 0, 0]);
 	assert!(copy >= 0);
-	assert!(d.launch.outputs.contains(&(copy as i32)));
+	assert!(d.owns_launch_stream(copy as i32));
 	assert_eq!(call(&mut d, s, libc::SYS_close, [copy as u64, 0, 0, 0, 0, 0]), 0);
 	let peek = libc::MSG_PEEK as u64;
 	let measured = "its measured call";
@@ -542,7 +545,6 @@ fn unsupported_and_setup_only_calls_fail_with_a_hint() {
 			"unsupported recvfrom",
 		),
 		(1, libc::SYS_recvfrom, [exec[0], out, 8, 0, 0, 0], measured),
-		(0, libc::SYS_open, [out + 64, 0, 0, 0, 0, 0], "unsupported read of"),
 	] {
 		d.mode = mode;
 		let failure =
@@ -593,7 +595,7 @@ fn fork_detaches_translations_and_registers_the_surviving_host_thread() {
 	d.forked();
 	// SAFETY: only this test owns the fixed RX mapping from mem::code.
 	unsafe { libc::munmap(state::CODE as *mut _, state::CODE_SIZE as usize) };
-	assert_eq!(d.threads[&pid].host, pid as i32);
+	assert_eq!(d.threads[&pid].host, std::process::id() as i32);
 	assert!(d.jit.blocks[0].is_empty());
 	// SAFETY: the tag is still mapped.
 	assert_eq!(unsafe { tag.read() }, state::ibl_empty(0));
@@ -915,25 +917,6 @@ fn reallocarray_updates_live_allocation_tracking() {
 	d.heap.returned(ret, s.sp(), s.result(), &d.mem).unwrap();
 	assert!(!d.heap.contains(0x7000));
 	assert!(d.heap.contains(0x8000));
-}
-
-#[test]
-fn serves_only_its_own_command_line() {
-	for own in [
-		&b"/proc/self/cmdline"[..],
-		b"/proc/thread-self/cmdline",
-		b"/proc/42/cmdline",
-	] {
-		assert!(own_cmdline(own, 42), "{}", String::from_utf8_lossy(own));
-	}
-	for other in [
-		&b"/proc/1/cmdline"[..],
-		b"/proc/420/cmdline",
-		b"/proc/self/environ",
-		b"/proc/42/task/42/cmdline",
-	] {
-		assert!(!own_cmdline(other, 42), "{}", String::from_utf8_lossy(other));
-	}
 }
 
 #[test]

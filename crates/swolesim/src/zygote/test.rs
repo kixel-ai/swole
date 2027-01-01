@@ -142,10 +142,10 @@ fn each_unsafe_guest_state_falls_back_before_forking() {
 		selectors: vec![c"SWOLE_BENCH=second".to_owned()],
 	};
 	type Change = fn(&mut Dbt, &mut State);
-	let changes: [(&str, Change); 17] = [
+	let changes: [(&str, Change); 18] = [
 		("image", |d, _| d.launch.image = 1),
 		("forked", |d, _| d.forked = true),
-		("thread", |d, _| d.next_tid += 1),
+		("thread", |d, _| d.launch.next += 1),
 		("counted", |d, _| d.sim.events = 1),
 		("counted", |d, _| d.mode = 1),
 		("allocator", |d, _| {
@@ -163,10 +163,12 @@ fn each_unsafe_guest_state_falls_back_before_forking() {
 			d.sigactions[libc::SIGCHLD as usize - 1][1] = libc::SA_NOCLDWAIT as u64;
 		}),
 		("descriptors", |d, _| {
-			d.launch.outputs.remove(&0);
+			d.fds.remove(0);
 		}),
+		("descriptors", |d, _| d.fds.get_mut(1).unwrap().cloexec = true),
 		("descriptors", |d, _| {
-			d.launch.pipes.insert(7, super::super::process::Pipe::Bytes);
+			let copy = d.fds.get(1).unwrap().target.clone();
+			d.fds.insert(3, false, copy);
 		}),
 		("fork shares", |d, _| {
 			let flags = super::super::mem::VmaFlags::SHARED;
@@ -190,7 +192,6 @@ fn each_unsafe_guest_state_falls_back_before_forking() {
 		// SAFETY: page-aligned zeroed scratch this closure owns for as long as the state is used.
 		let s = unsafe { &mut *memory.as_mut_ptr().cast::<State>() };
 		s.tid = d.vpid();
-		d.next_tid = s.tid + 1;
 		d.threads.insert(s.tid, thread::Thread::new(s, 0));
 		d.mem.insert(at, at + state::ENV_STRIDE, rw, None);
 		// A shared file mapping the guest cannot write is the same in every process.

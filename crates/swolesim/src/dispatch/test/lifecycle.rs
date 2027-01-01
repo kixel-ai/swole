@@ -1,8 +1,6 @@
 //! A hook lives exactly as long as the mapping holding its code, whatever the ELF's type, and a
 //! function is named by the image mapped where it runs.
 
-use std::os::fd::AsRawFd as _;
-
 use super::*;
 
 const ET_EXEC: u16 = 2;
@@ -104,9 +102,12 @@ fn guest(d: &mut Dbt, s: &mut State, nr: i64, args: [u64; 6]) -> i64 {
 }
 
 fn map(d: &mut Dbt, s: &mut State, path: &str, at: u64, len: u64, prot: i32, offset: u64) {
-	let file = std::fs::File::open(path).unwrap();
-	let fd = file.as_raw_fd();
-	d.file_fds.insert(fd);
+	let fd = d.fds.vacant(0, 1024).unwrap();
+	let object = fds::Object::File {
+		read: true,
+		write: false,
+	};
+	d.install(fd, std::fs::File::open(path).unwrap().into(), object, false);
 	let flags = (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64;
 	// Executable mappings hash a library's identity, which the fixture has no build ID for.
 	let args = [at, len, (prot & !libc::PROT_EXEC) as u64, flags, fd as u64, offset];
@@ -115,7 +116,7 @@ fn map(d: &mut Dbt, s: &mut State, path: &str, at: u64, len: u64, prot: i32, off
 		d.mem.protect(at, at + len, prot);
 		d.drop_translations();
 	}
-	d.forget(fd);
+	d.close(fd);
 }
 
 #[test]

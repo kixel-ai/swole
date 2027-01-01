@@ -234,14 +234,15 @@ impl Batch {
 	/// Checks it forked nothing, for `reason`, and told the runner so.
 	fn fell_back(&self, mode: &str, reason: &str) {
 		assert_eq!(self.output.status.code(), Some(124), "{mode}: {}", self.stderr);
-		// The worker shares the guest's stderr, so it gives no reason once the guest closed or
-		// replaced a stream, and the runner must not need one.
-		let replaced = ["closed-std", "file-std"].iter().any(|prefix| mode.starts_with(prefix));
-		if replaced || matches!(mode, "broken-stderr" | "joined-output") {
-			assert_eq!(self.stderr, "", "{mode}: wrote to a stream the guest replaced");
-		} else {
-			assert!(self.stderr.contains(reason), "{mode}: {}", self.stderr);
-		}
+		// The guest's descriptors are not the worker's, so whatever the guest did to its own
+		// streams, the reason reaches the worker's stderr and nothing else does.
+		assert!(
+			self.stderr.starts_with("SWOLE_ZYGOTE_FALLBACK: ") && self.stderr.contains(reason),
+			"{mode}: {}",
+			self.stderr
+		);
+		assert_eq!(self.stderr.lines().count(), 1, "{mode}: {}", self.stderr);
+		assert!(self.output.stdout.is_empty(), "{mode}: {:?}", self.output.stdout);
 		assert!(!self.dir.join("ready").exists(), "{mode}: reached the forks");
 		for index in 0..CASES.len() {
 			assert!(

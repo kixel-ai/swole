@@ -304,6 +304,7 @@ fn fixture() {
 		}
 		"command=1" => runtime::spawn(),
 		"memory=1" => memory::faults(),
+		case if case.starts_with("kernel-") => return kernel::fixture(case),
 		case if case.starts_with("uring-") => return uring::refuse(case),
 		case if case.starts_with("order-") => return case["order-".len()..].bytes().for_each(ordered),
 		case if case.starts_with("fork-reactor") => return fork_reactor(case),
@@ -6091,7 +6092,7 @@ fn swolesim_zygote_returns_a_target_that_closed_its_stderr_to_fresh_workers() {
 	assert!(out.status.success(), "{stderr}");
 	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
 	assert!(
-		stderr.contains("swole: zygote fallback: the guest changed its standard streams"),
+		stderr.contains("swole: zygote fallback: SWOLE_ZYGOTE_FALLBACK: the guest changed its descriptors"),
 		"{stderr}"
 	);
 	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
@@ -6201,6 +6202,7 @@ fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 	}
 }
 
+mod kernel;
 mod memory;
 mod reactor;
 mod repeatability;

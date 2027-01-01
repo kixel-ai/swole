@@ -77,6 +77,8 @@ pub struct Thread {
 	pub clear_tid: u64,
 	/// Interrupted calls, innermost last, plus this thread's current calls while parked.
 	pub saved: Vec<Calls>,
+	/// Its host thread's handle, which the process's first thread has none of.
+	pub join: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -102,6 +104,7 @@ impl Thread {
 			host: unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t },
 			clear_tid,
 			saved: Vec::new(),
+			join: None,
 		}
 	}
 }
@@ -160,8 +163,8 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	if clone.flags & libc::CLONE_SETTLS as u64 != 0 && clone.tls >= state::TASK_SIZE_MAX {
 		return -(libc::EINVAL as i64);
 	}
-	let tid = d.next_tid;
-	d.next_tid += 1;
+	require!(d, d.vfork.is_none(), "unsupported thread in a vfork child");
+	let tid = d.next_id();
 	let mut gpr = s.gpr;
 	gpr[reg::RAX] = 0;
 	gpr[reg::RSP] = clone.stack;
@@ -190,15 +193,16 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	// The parent still owns the lock. Publish the child's scratch before clone returns,
 	// so it can receive signals and counts as live even if the parent exits immediately.
 	let (ready, registered) = std::sync::mpsc::sync_channel(0);
-	if std::thread::Builder::new()
+	let Ok(join) = std::thread::Builder::new()
 		.name(format!("guest-{tid}"))
 		.stack_size(8 << 20)
 		.spawn(move || run(start, ready))
-		.is_err()
-	{
+	else {
 		return -(libc::EAGAIN as i64);
-	}
-	d.threads.insert(tid, registered.recv().expect("guest thread setup"));
+	};
+	let mut thread = registered.recv().expect("guest thread setup");
+	thread.join = Some(join);
+	d.threads.insert(tid, thread);
 	for (set, at) in [
 		(flag(libc::CLONE_PARENT_SETTID), clone.parent_tid),
 		(flag(libc::CLONE_CHILD_SETTID), clone.child_tid),
