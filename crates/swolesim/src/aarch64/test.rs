@@ -194,9 +194,6 @@ fn memory_event_widths_follow_each_aarch64_encoding_class() {
 		decode_one(0xf980_0020, 0x1000, "prfm").unwrap().kind,
 		InstructionKind::Prefetch
 	));
-	assert_eq!(decode_one(0x08_207c82, 0x1000, "casp").unwrap().memory_size, 8);
-	assert_eq!(decode_one(0xc8a0_7c41, 0x1000, "cas").unwrap().memory_size, 8);
-	assert_eq!(decode_one(0x4820_7c82, 0x1000, "casp_x").unwrap().memory_size, 16);
 	assert!(matches!(
 		decode_one(0xc87f_8440, 0x1000, "ldxp").unwrap().kind,
 		InstructionKind::Exclusive { load: true, .. }
@@ -271,6 +268,25 @@ fn decoder_rejects_unallocated_and_unsupported_op0_encodings() {
 	}
 }
 
+/// No host runs an atomic the pinned guest CPU lacks, nor mistakes it for the load or store whose
+/// encoding space it shares.
+#[test]
+fn atomics_past_the_baseline_are_refused() {
+	for (word, name) in [
+		(0xc8a0_7c41, "cas x0, x1, [x2]"),
+		(0x88e0_fc41, "casal w0, w1, [x2]"),
+		(0x0820_7c82, "casp w0, w1, w2, w3, [x4]"),
+		(0x4820_7c82, "casp x0, x1, x2, x3, [x4]"),
+		(0xb821_0020, "ldadd w1, w0, [x1]"),
+		(0xf8e3_0024, "ldaddal x3, x4, [x1]"),
+		(0xf820_803f, "swp x0, xzr, [x1]"),
+		(0xf8bf_c020, "ldapr x0, [x1]"),
+	] {
+		let error = decode_one(word, 0x1000, name).unwrap_err();
+		assert!(error.reason.contains("outside the Armv8.0-A baseline"), "{error}");
+	}
+}
+
 /// LDURSW's offset of -4 fills LDAPR's fixed field, and PRFM's offset may be extended or scaled.
 #[test]
 fn neighbours_of_ldapr_and_prefetch_keep_their_own_kinds() {
@@ -303,10 +319,6 @@ fn decoder_classifies_prefetch_structure_and_clrex() {
 	));
 	assert_eq!(decode_one(0x4c40_7000, 0x1000, "ld1").unwrap().memory_size, 16);
 	assert_eq!(decode_one(0x4c40_8000, 0x1000, "ld2").unwrap().memory_size, 32);
-	assert!(matches!(
-		decode_one(0xf8bf_c020, 0x1000, "ldapr").unwrap().kind,
-		InstructionKind::OrderedLoadStore { load: true }
-	));
 	assert!(matches!(
 		decode_one(0xd503_305f, 0x1000, "clrex").unwrap().kind,
 		InstructionKind::Clrex
@@ -650,4 +662,63 @@ fn call_return_blocks_emit_stack_events_for_shared_shadow_matching() {
 	// A return is no indirect branch, to the predictor or the counts.
 	assert!(translation.events.iter().all(|event| event.kind != Kind::Indirect));
 	assert!(translation.blocks.iter().all(|block| block.indirects == 0));
+}
+
+/// The test of a traced CBZ or TBZ skips the zero it would otherwise run into, to the word past it.
+#[test]
+fn traced_compare_and_test_branches_skip_the_whole_zero() {
+	for word in [
+		0x3400_0041u32, // cbz w1, +8
+		0xb500_0041,    // cbnz x1, +8
+		0x3618_0041,    // tbz w1, #3, +8
+		0xb7f8_0041,    // tbnz x1, #63, +8
+		0xb400_005c,    // cbz x28, +8
+		0x3700_005e,    // tbnz w30, #0, +8
+	] {
+		let branch = decode_one(word, 0x1000, "branch").unwrap();
+		for swap in [None, Some(11)] {
+			let code = conditional_value(&branch, 9, 10, swap);
+			let zero = mov_imm(9, 0);
+			let at = code.len() - zero.len() - 1;
+			assert_eq!(code[at + 1..], zero, "{word:#x}");
+			let end = code.len() as u64 * WORD_SIZE;
+			let copy = decode_one(code[at], at as u64 * WORD_SIZE, "copy").unwrap();
+			let expected = match branch.kind {
+				InstructionKind::CompareBranch { nonzero, width, .. } => InstructionKind::CompareBranch {
+					nonzero,
+					register: 10,
+					width,
+					target: end,
+				},
+				InstructionKind::TestBranch {
+					nonzero, bit, width, ..
+				} => InstructionKind::TestBranch {
+					nonzero,
+					register: 10,
+					bit,
+					width,
+					target: end,
+				},
+				_ => unreachable!(),
+			};
+			assert_eq!(copy.kind, expected, "{word:#x}");
+		}
+	}
+}
+
+#[test]
+fn a_structure_post_index_register_is_an_operand() {
+	for (word, name) in [
+		(0x4cde_7380u32, "ld1 {v0.16b}, [x28], x30"),
+		(0x0d9e_0380, "st1 {v0.b}[0], [x28], x30"),
+	] {
+		let uses = decode_one(word, 0x1000, name).unwrap().uses;
+		assert!(uses.contains(&RegisterUse::general(30, false, 16)), "{name}");
+		assert!(uses.contains(&RegisterUse::general(28, true, 5)), "{name}");
+	}
+	// ld1 {v0.16b}, [x28], #16 names no register, and neither does the form without writeback.
+	for word in [0x4cdf_7380u32, 0x4c40_7380] {
+		let uses = decode_one(word, 0x1000, "ld1").unwrap().uses;
+		assert!(uses.iter().all(|usage| usage.shift != 16), "{word:#x}");
+	}
 }

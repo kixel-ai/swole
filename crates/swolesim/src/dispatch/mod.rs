@@ -731,7 +731,7 @@ impl Dbt {
 			}
 			self.drain(s);
 			self.unpark(s);
-			self.sim.jump(rsp);
+			self.sim.jump_from_handler(rsp);
 			self.heap.pending = self.heap.pending.take().filter(|p| rsp < p.rsp);
 			self.observe.lookup = self.observe.lookup.take().filter(|p| rsp < p.rsp);
 		}
@@ -1758,5 +1758,5 @@ pub(crate) fn test_dbt() -> (Option<memmap2::MmapMut>, Dbt) {
 		(Some(code), d)
 	}
 	#[cfg(target_arch = "aarch64")]
-	(None, Dbt::new(launch, Jit::new().unwrap()))
+	(None, Dbt::new(launch, Jit::new(state::CODE_SIZE as usize).unwrap()))
 }

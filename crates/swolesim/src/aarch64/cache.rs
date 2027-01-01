@@ -62,11 +62,14 @@ impl CodeCache {
 	pub fn cursor(&self) -> usize {
 		self.cursor
 	}
+	pub fn fits(&self, bytes: usize) -> bool {
+		bytes <= self.capacity - self.cursor
+	}
 	pub fn write(&mut self, bytes: &[u8]) -> Result<*const u8, String> {
 		if !bytes.len().is_multiple_of(4) || !self.cursor.is_multiple_of(4) {
 			return Err("AArch64 code-cache writes must be 4-byte aligned".to_owned());
 		}
-		if bytes.len() > self.capacity.saturating_sub(self.cursor) {
+		if !self.fits(bytes.len()) {
 			return Err("AArch64 code cache is full".to_owned());
 		}
 		let start = self.cursor;

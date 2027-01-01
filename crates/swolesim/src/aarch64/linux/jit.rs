@@ -23,9 +23,9 @@ pub struct Jit {
 }
 
 impl Jit {
-	pub fn new() -> Result<Self, String> {
+	pub fn new(capacity: usize) -> Result<Self, String> {
 		Ok(Self {
-			cache: CodeCache::new(crate::state::CODE_SIZE as usize)?,
+			cache: CodeCache::new(capacity)?,
 			blocks: HashMap::new(),
 			prefixes: HashMap::new(),
 			infos: Vec::new(),
@@ -100,7 +100,9 @@ impl Jit {
 		None
 	}
 
-	pub fn translate(&mut self, pc: u64, bytes: &[u8], name: &str) -> Result<(), String> {
+	/// Translates the block at `pc`, or returns false, leaving everything as it was, if the cache is
+	/// too full for it. A translation is made for its address, so a flush needs another.
+	pub fn translate(&mut self, pc: u64, bytes: &[u8], name: &str) -> Result<bool, String> {
 		let t = aarch64::translate_block(bytes, pc, self.next_address(), name).map_err(|e| e.to_string())?;
 		if let Some(i) = t.instructions.iter().find(|i| !aarch64::linux::baseline::has(i)) {
 			return Err(format!(
@@ -108,7 +110,11 @@ impl Jit {
 				i.word, i.pc
 			));
 		}
-		self.install(t)
+		if !self.cache.fits(t.code.len() * 4) {
+			return Ok(false);
+		}
+		self.install(t)?;
+		Ok(true)
 	}
 
 	pub fn next_address(&self) -> u64 {

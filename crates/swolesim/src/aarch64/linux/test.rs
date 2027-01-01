@@ -413,7 +413,7 @@ fn system_registers_are_pinned_and_unknown_reads_refuse() {
 			Ok(expected)
 		);
 	}
-	assert_eq!(read_system_register(&state, DcZva, 42, &mut seed), Ok(64));
+	assert!(read_system_register(&state, DcZva, 42, &mut seed).is_err());
 	assert!(read_system_register(&state, SystemRegister::from_encoding(0xc000), 42, &mut seed).is_err());
 	assert_eq!(seed, 7);
 	let stream = |mut seed| [Rndr, Rndrrs].map(|r| read_system_register(&state, r, 42, &mut seed).unwrap());

@@ -35,10 +35,6 @@ fn is_clrex(word: u32) -> bool {
 fn is_structure(word: u32) -> bool {
 	matches!(word & 0x3f00_0000, 0x0c00_0000 | 0x0d00_0000)
 }
-fn is_ldapr(word: u32) -> bool {
-	// Bit 21 tells it from LDURSB, LDURSH and LDURSW, whose offset of -4 fills the same field.
-	(word & 0x3fff_fc00) == 0x38bf_c000
-}
 fn is_prefetch(word: u32) -> bool {
 	(word & 0xffe0_0000) == 0xf880_0000
 		|| (word & 0xffe0_4c00) == 0xf8a0_4800 // any extension and scale of the register offset
@@ -93,25 +89,12 @@ fn is_ordered(word: u32) -> Option<bool> {
 		None
 	}
 }
-fn is_lse(word: u32) -> Option<LseOperation> {
-	if (word & 0x3f20_7c00) == 0x0820_7c00 && (word & (1 << 23) != 0 || word & (1 << 31) == 0) {
-		return Some(LseOperation::Cas);
-	}
-	if (word & 0x3f20_0c00) != 0x3820_0000 {
-		return None;
-	}
-	Some(match (word >> 12) & 0xf {
-		0 => LseOperation::Ldadd,
-		1 => LseOperation::Ldclr,
-		2 => LseOperation::Ldeor,
-		3 => LseOperation::Ldset,
-		4 => LseOperation::Ldsmax,
-		5 => LseOperation::Ldsmin,
-		6 => LseOperation::Ldumax,
-		7 => LseOperation::Ldumin,
-		8 => LseOperation::Swp,
-		_ => LseOperation::Unknown,
-	})
+/// Armv8.1 LSE atomics, CAS and CASP included, and Armv8.3 LDAPR.
+fn is_atomic(word: u32) -> bool {
+	// LDXP and STXP share CASP's fields, but for bit 31.
+	(word & 0x3f20_7c00) == 0x0820_7c00 && (word & (1 << 23) != 0 || word & (1 << 31) == 0)
+		// Bit 21 tells these from LDURSB, LDURSH and LDURSW, whose offset may fill the same field.
+		|| (word & 0x3f20_0c00) == 0x3820_0000
 }
 fn is_exclusive(word: u32) -> Option<(bool, bool, bool)> {
 	if (word & 0x3f00_0000) != 0x0800_0000 || word & (1 << 23) != 0 {
@@ -200,22 +183,9 @@ fn memory_size(word: u32, kind: InstructionKind) -> u8 {
 			(3, false, _) => 8,    // PRFM is an eight-byte prefetch operand.
 			_ => 0,
 		},
-		InstructionKind::Exclusive { .. }
-		| InstructionKind::OrderedLoadStore { .. }
-		| InstructionKind::LseAtomic { .. } => {
+		InstructionKind::Exclusive { .. } | InstructionKind::OrderedLoadStore { .. } => {
 			let scalar = 1u8 << ((word >> 30) & 3);
-			let pair = matches!(kind, InstructionKind::Exclusive { .. }) && word & (1 << 21) != 0
-				|| matches!(
-					kind,
-					InstructionKind::LseAtomic {
-						operation: LseOperation::Cas
-					}
-				) && word & (1 << 23) == 0;
-			if matches!(kind, InstructionKind::LseAtomic { .. }) && pair {
-				// CASP encodes W-pairs with size=00 and X-pairs with
-				// size=01.  Each pair therefore spans 8 or 16 bytes.
-				8u8 << ((word >> 30) & 1)
-			} else if pair {
+			if matches!(kind, InstructionKind::Exclusive { .. }) && word & (1 << 21) != 0 {
 				scalar * 2
 			} else {
 				scalar
@@ -260,7 +230,6 @@ fn memory_access(word: u32, kind: InstructionKind) -> MemoryAccess {
 		InstructionKind::Exclusive { load: false, .. } | InstructionKind::OrderedLoadStore { load: false } => {
 			MemoryAccess::Write
 		}
-		InstructionKind::LseAtomic { .. } => MemoryAccess::ReadWrite,
 		InstructionKind::IntegerLoadStore => {
 			let load = if is_pair(word) {
 				word & (1 << 22) != 0
@@ -315,7 +284,9 @@ fn memory_uses(word: u32, vector_kind: bool) -> Vec<RegisterUse> {
 		&& word & (1 << 21) != 0
 		&& word & (1 << 11) != 0
 		&& word & (1 << 10) == 0;
-	if register_offset {
+	// A structure's post-index is a register, but for 31, which means its size.
+	let register_post_index = is_structure(word) && writeback && (word >> 16) & 31 != 31;
+	if register_offset || register_post_index {
 		uses.push(gpr(word, 16, false));
 	}
 	uses
@@ -377,7 +348,7 @@ fn fp_neon_uses(word: u32, scalar: bool) -> Vec<RegisterUse> {
 		return vec![gpr(word, 0, true), vector(word, 5, false)];
 	}
 	// INS and DUP forms with a general-register operand.
-	if matches!(opcode, 0x0e00_0c00 | 0x4e00_1400 | 0x4e00_1c00 | 0x4e00_0c00) {
+	if matches!(opcode, 0x0e00_0c00 | 0x4e00_1c00 | 0x4e00_0c00) {
 		return vec![vector(word, 0, true), gpr(word, 5, false)];
 	}
 
@@ -499,25 +470,6 @@ fn uses_for(word: u32, kind: InstructionKind) -> Vec<RegisterUse> {
 				u
 			}
 		}
-		InstructionKind::LseAtomic { operation } => {
-			if matches!(operation, LseOperation::Cas) {
-				// CAS reads and writes Rs, while Rt supplies the replacement value.
-				let mut u = vec![
-					gpr(word, 16, false),
-					gpr(word, 16, true),
-					gpr(word, 0, false),
-					gpr(word, 5, false),
-				];
-				if word & (1 << 23) == 0 {
-					// CASP writes the adjacent destination pair.  Its compare
-					// pair is encoded in the adjacent source fields as well.
-					u.push(gpr(word, 10, true));
-				}
-				u
-			} else {
-				vec![gpr(word, 0, true), gpr(word, 16, false), gpr(word, 5, false)]
-			}
-		}
 		InstructionKind::Alu => alu_uses(word),
 		InstructionKind::FpNeon { scalar } => fp_neon_uses(word, scalar),
 		InstructionKind::System { write, .. } => vec![gpr(word, 0, !write)],
@@ -622,18 +574,14 @@ fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, De
 		}
 	} else if is_clrex(word) {
 		InstructionKind::Clrex
-	} else if is_ldapr(word) {
-		InstructionKind::OrderedLoadStore { load: true }
 	} else if let Some(load) = is_ordered(word) {
 		InstructionKind::OrderedLoadStore { load }
-	} else if let Some(operation) = is_lse(word) {
-		if matches!(operation, LseOperation::Unknown) {
-			return Err(DecodeError::new(function, pc, "unsupported LSE atomic operation"));
-		}
-		if matches!(operation, LseOperation::Cas) && word & (1 << 23) == 0 && ((word >> 30) & 3) > 1 {
-			return Err(DecodeError::new(function, pc, "unallocated CASP width"));
-		}
-		InstructionKind::LseAtomic { operation }
+	} else if is_atomic(word) {
+		return Err(DecodeError::new(
+			function,
+			pc,
+			"LSE atomics and LDAPR are outside the Armv8.0-A baseline",
+		));
 	} else if let Some((load, acquire, release)) = is_exclusive(word) {
 		InstructionKind::Exclusive { load, acquire, release }
 	} else if is_svc(word) {

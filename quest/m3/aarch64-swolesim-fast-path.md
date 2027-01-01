@@ -42,6 +42,5 @@ Implementation steps:
 
 ## Required
 
-- [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator correctness bugs before optimizing codegen
 - [arm64-crypto-sim](/quest/m2/arm64-crypto-sim.md) - enables hardware Armv8.0 crypto paths on `azure-arm` so Step 1 baselines `rind` `sha2`/`aes_gcm` accurately
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `aarch64/mod.rs` and `dispatch`/`signal` arch modules cleanly before modifying codegen and dispatch

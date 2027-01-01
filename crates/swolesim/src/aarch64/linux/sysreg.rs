@@ -24,7 +24,7 @@ pub fn read_system_register(
 		SystemRegister::Fpcr => state.fpcr as u64,
 		SystemRegister::Fpsr => state.fpsr as u64,
 		SystemRegister::Nzcv => state.nzcv as u64,
-		SystemRegister::DcZva => 64,
+		SystemRegister::DcZva => return Err("DC ZVA is no readable system register".to_owned()),
 		SystemRegister::Other(value) => return Err(format!("unsupported AArch64 MRS system register {value:#x}")),
 	})
 }

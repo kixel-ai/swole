@@ -205,27 +205,318 @@ fn differential() {
 			("undefined", &[0xab1e_039c, 0x1234], libc::SIGILL),
 		];
 		for &(name, words, sig) in cases {
-			protect(&mut d, RW);
-			d.copy_to_guest(PC - 8, &bytes(&[0xf940_7b9e, 0xf940_739c])).unwrap();
-			d.copy_to_guest(PC, &bytes(words)).unwrap();
-			protect(&mut d, RX);
-			let memory = [0xa5; PAGE as usize];
-			d.copy_to_guest(BSS, &memory).unwrap();
-			let expected = native();
+			let expected = compare(&mut d, &mut s, name, words);
 			assert_eq!(expected.signal, sig, "{name}");
 			if name == "division" {
 				assert_eq!(&expected.state.x[3..5], &[0, 0]);
 			}
-			let after = read::<{ PAGE as usize }>(&d.mem, BSS).unwrap();
-			d.copy_to_guest(BSS, &memory).unwrap();
-			s.cpu.guest = initial();
-			s.next = PC;
-			s.sigmask = 0;
-			let got = translated(&mut d, &mut s, words.len());
-			assert_eq!(got, expected, "{name}");
-			assert_eq!(read(&d.mem, BSS), Some(after), "{name}");
-			d.unpark(&s);
 		}
+	});
+}
+
+/// Runs `words` natively and translated from the same state, up to the trap they end in, and
+/// compares every register, flag, vector, and byte of memory they leave.
+fn compare(d: &mut Dbt, s: &mut State, name: &str, words: &[u32]) -> Trap {
+	protect(d, RW);
+	d.copy_to_guest(PC - 8, &bytes(&[0xf940_7b9e, 0xf940_739c])).unwrap();
+	d.copy_to_guest(PC, &bytes(words)).unwrap();
+	protect(d, RX);
+	let memory = [0xa5; PAGE as usize];
+	d.copy_to_guest(BSS, &memory).unwrap();
+	let expected = native();
+	let after = read::<{ PAGE as usize }>(&d.mem, BSS).unwrap();
+	d.copy_to_guest(BSS, &memory).unwrap();
+	s.cpu.guest = initial();
+	s.next = PC;
+	s.sigmask = 0;
+	let got = translated(d, s, words.len());
+	assert_eq!(got, expected, "{name}");
+	assert_eq!(read(&d.mem, BSS), Some(after), "{name}");
+	d.unpark(s);
+	expected
+}
+
+/// Every structure load and store with x28 and x30, which the translator keeps in memory, as its
+/// base, its post-index, or both.
+#[test]
+fn structure_post_index() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		let forms = [
+			("ld1 {v5.16b}", 0x4cc0_7005u32),
+			("st1 {v5.16b}", 0x4c80_7005),
+			("ld1 {v5.16b-v8.16b}", 0x4cc0_2005),
+			("st4 {v5.16b-v8.16b}", 0x4c80_0005),
+			("ld3 {v5.16b-v7.16b}", 0x4cc0_4005),
+			("ld1 {v5.b}[0]", 0x0dc0_0005),
+			("st1 {v5.b}[0]", 0x0d80_0005),
+			("ld4r {v5.16b-v8.16b}", 0x4de0_e005),
+		];
+		for (base, index) in [
+			(28, 30),
+			(30, 28),
+			(1, 28),
+			(1, 30),
+			(28, 3),
+			(30, 3),
+			(28, 31),
+			(30, 31),
+		] {
+			for (name, form) in forms {
+				let mut words = vec![0x3d80_0020]; // str q0,[x1], so that a load sees more than one byte
+				if base != 1 {
+					words.push(0xaa01_03e0 | base); // mov base,x1
+				}
+				if index != 31 {
+					words.push(0xd280_0600 | index); // mov index,#48
+				}
+				let form = form | index << 16 | base << 5;
+				words.extend([form, form, BRK]);
+				let name = format!("{name}, [x{base}], x{index}");
+				let trap = compare(&mut d, &mut s, &name, &words);
+				assert_eq!(
+					(trap.signal, trap.pc),
+					(libc::SIGTRAP, PC + 4 * (words.len() as u64 - 1))
+				);
+			}
+		}
+	});
+}
+
+/// Compare-and-swap loops whose mismatch branches to the next one's LDAXR, to code past the longest
+/// block, or from a window with nothing but the branch.
+#[test]
+fn adjacent_exclusive_windows() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		let match0 = 0xb940_0022; // ldr w2,[x1]
+		let match1 = 0xb940_00c7; // ldr w7,[x6]
+		let second = 0x9101_0026; // add x6,x1,#64
+		let pair = [
+			0x885f_fc20, // 1: ldaxr w0,[x1]
+			0x6b02_001f, // cmp w0,w2
+			0x5400_0061, // b.ne 2f
+			0x8803_fc24, // stlxr w3,w4,[x1]
+			0x35ff_ff83, // cbnz w3,1b
+			0x885f_fcc5, // 2: ldaxr w5,[x6]
+			0x6b07_00bf, // cmp w5,w7
+			0x5400_0061, // b.ne 3f
+			0x8808_fcc9, // stlxr w8,w9,[x6]
+			0x35ff_ff88, // cbnz w8,2b
+			BRK,         // 3:
+		];
+		for (name, setup) in [
+			("neither", [second, NOP, NOP]),
+			("first", [second, match0, NOP]),
+			("second", [second, NOP, match1]),
+			("both", [second, match0, match1]),
+		] {
+			let trap = compare(&mut d, &mut s, name, &[&setup[..], &pair].concat());
+			assert_eq!(trap.signal, libc::SIGTRAP, "{name}");
+		}
+		for (name, load, branch) in [
+			("cbnz", 0x885f_fc20u32, 0x3500_0060u32), // ldaxr w0,[x1]; cbnz w0,2f
+			("cbz", 0x885f_fc20, 0x3400_0060),
+			("tbnz", 0x885f_fc20, 0x3700_0060),
+			("tbz", 0x885f_fc20, 0x3600_0060),
+			("cbnz x28", 0x885f_fc3c, 0x3500_007c), // ldaxr w28,[x1]; cbnz w28,2f
+			("tbz x28", 0x885f_fc3c, 0x3608_007c),
+			("cbnz x30", 0x885f_fc3e, 0x3500_007e), // ldaxr w30,[x1]; cbnz w30,2f
+			("cbz x30", 0x885f_fc3e, 0x3400_007e),
+			("tbnz x30", 0x885f_fc3e, 0x3700_007e),
+			("tbz x30", 0x885f_fc3e, 0x3600_007e),
+			("cbnz x28 x30", 0x885f_fc3c, 0xb500_007e), // ldaxr w28,[x1]; cbnz x30,2f
+			("cbz x28 x30", 0x885f_fc3c, 0xb400_007e),
+			("tbnz x28 x30", 0x885f_fc3c, 0x3708_007e),
+			("tbz x28 x30", 0x885f_fc3c, 0x3608_007e),
+		] {
+			for (value, set) in [
+				("as is", NOP),
+				("zero word", 0xb900_003f), // str wzr,[x1]
+				("zero x30", 0xd280_001e),  // mov x30,#0
+			] {
+				let prefix = [second, set];
+				let near = [load, branch, 0x8803_fc24, 0x35ff_ffa3];
+				// The same branch past every instruction a block could hold.
+				let mut far = [load, branch + (64 << 5), 0x8803_fc24, 0x35ff_ffa3].to_vec();
+				far.resize(68, NOP);
+				// An LDAXR as a plain load, its branch over nothing.
+				let bare = [load, (branch & !(0x3fff << 5)) | 1 << 5];
+				for (form, window, rest) in [
+					("near", &near[..], &pair[5..]),
+					("far", &far, &[BRK]),
+					("bare", &bare, &pair[5..]),
+				] {
+					let name = format!("{form} {name}, {value}");
+					let words = [&prefix, window, rest].concat();
+					assert_eq!(compare(&mut d, &mut s, &name, &words).signal, libc::SIGTRAP, "{name}");
+				}
+			}
+		}
+	});
+}
+
+/// Runs the instructions at `PC` instrumented until they return, as a caller of them would.
+fn measure(d: &mut Dbt, s: &mut State, limit: usize) {
+	s.cpu.guest = initial();
+	s.cpu.guest.x[30] = HANDLER;
+	s.next = PC;
+	d.mode = 1;
+	for _ in 0..limit {
+		d.execute(s);
+		if s.next == HANDLER {
+			return;
+		}
+	}
+	panic!("no return at {:#x}", s.next);
+}
+
+#[test]
+fn adjacent_exclusive_windows_count_every_instruction() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		let words = [
+			0x9101_0026, // add x6,x1,#64
+			0x885f_fc20, // 1: ldaxr w0,[x1]
+			0x6b02_001f, // cmp w0,w2
+			0x5400_0061, // b.ne 2f, which x2 = 0 takes
+			0x8803_fc24, // stlxr w3,w4,[x1]
+			0x35ff_ff83, // cbnz w3,1b
+			0x885f_fcc5, // 2: ldaxr w5,[x6]
+			0x6b02_00bf, // cmp w5,w2, which the zeroed page matches
+			0x5400_0061, // b.ne 3f
+			0x8808_fcc9, // stlxr w8,w9,[x6]
+			0x35ff_ff88, // cbnz w8,2b
+			RET,         // 3:
+		];
+		d.copy_to_guest(PC, &bytes(&words)).unwrap();
+		d.write_guest(BSS, 1u32).unwrap();
+		protect(&mut d, RX);
+		measure(&mut d, &mut s, words.len());
+		let counts = costs(&mut d, &mut s).0;
+		assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [10, 2, 1, 3, 0]);
+	});
+}
+
+/// Calls, a PLT stub, a tail call, and a `longjmp` past two calls, which leaves the stack pointer
+/// where the first of them found it.
+#[test]
+fn indirect_jumps_unwind_the_shadow_stack() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		const MAIN: u32 = 0;
+		const F: u32 = 1;
+		const LONGJMP: u32 = 2;
+		const H: u32 = 3;
+		const TAIL: u32 = 4;
+		const PLT: u32 = 5;
+		let functions: [(u32, &[u32]); 6] = [
+			(
+				MAIN,
+				&[
+					0xaa1e_03eb, // mov x11,x30
+					0xd100_43ff, // sub sp,sp,#16
+					0x9100_03e9, // mov x9,sp
+					0x1000_006a, // adr x10,1f
+					0x9400_000c, // bl f
+					BRK,
+					0x9100_0400, // 1: add x0,x0,#1
+					0x9400_0019, // bl h
+					0x9400_0020, // bl tail
+					0x9400_0027, // bl plt
+					0x9100_43ff, // add sp,sp,#16
+					0xd65f_0160, // ret x11
+				],
+			),
+			(F, &[0xf81f_0ffe, 0x9400_0007]),       // str x30,[sp,#-16]!; bl longjmp
+			(LONGJMP, &[0x9100_013f, 0xd61f_0140]), // mov sp,x9; br x10
+			(H, &[NOP, RET]),
+			(TAIL, &[0x10ff_ff0c, 0xd61f_0180]), // adr x12,h; br x12
+			(PLT, &[0x10ff_fe10, 0xd61f_0200]),  // adr x16,h; br x16
+		];
+		let at = |function: u32| PC + [0, 64, 96, 128, 160, 192][function as usize];
+		for (function, words) in functions {
+			d.copy_to_guest(at(function), &bytes(words)).unwrap();
+		}
+		protect(&mut d, RX);
+		measure(&mut d, &mut s, 64);
+		d.sim.places = d
+			.jit
+			.infos
+			.iter()
+			.map(|info| {
+				let (function, _) = functions.into_iter().rfind(|&(f, _)| at(f) <= info.addr).unwrap();
+				crate::Place {
+					function,
+					entry: info.addr == at(function),
+					skip: function == PLT,
+				}
+			})
+			.collect();
+		d.drain(&mut s);
+		let mut calls: Vec<_> = d
+			.sim
+			.calls
+			.iter()
+			.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.0[IR])))
+			.collect();
+		calls.sort_unstable();
+		assert_eq!(
+			calls,
+			[
+				((MAIN, F), (1, 4)),
+				((MAIN, H), (2, 4)),
+				((MAIN, TAIL), (1, 4)),
+				((F, LONGJMP), (1, 2)),
+				((TAIL, H), (1, 2)),
+			]
+		);
+		assert_eq!(d.sim.stack(), [MAIN]);
+		let counts = costs(&mut d, &mut s).0;
+		assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [25, 0, 1, 0, 3]);
+	});
+}
+
+/// A cache too small for the program flushes and retranslates, changing neither its state nor counts.
+#[test]
+fn a_full_code_cache_flushes_and_retries() {
+	isolated(|| {
+		let (mut d, mut s) = machine();
+		let words = [
+			0xd280_0064, // mov x4,#3
+			0xf900_0024, // 1: str x4,[x1]
+			0x1400_0002, // b 2f
+			NOP,
+			0xf940_003c, // 2: ldr x28,[x1]
+			0x3600_005c, // tbz w28,#0,3f
+			0xab1c_03de, // adds x30,x30,x28
+			0xd100_0484, // 3: sub x4,x4,#1
+			0xb5ff_ff24, // cbnz x4,1b
+			BRK,
+		];
+		let compare = |d: &mut Dbt, s: &mut State| {
+			let trap = compare(d, s, "loop", &words);
+			assert_eq!(trap.signal, libc::SIGTRAP);
+			let counts = costs(d, s);
+			let largest = d.jit.blocks.values().map(|block| block.bytes).max().unwrap();
+			(counts.0, d.jit.translated, largest)
+		};
+		d.mode = 1;
+		let (expected, translated, largest) = compare(&mut d, &mut s);
+
+		let (mut small, mut s) = {
+			drop(d);
+			for (at, len) in [(TEXT, PAGE), (BSS, PAGE), (ANON, PAGE), (STACK - 2 * PAGE, 3 * PAGE)] {
+				// SAFETY: the dropped machine mapped these pages, and nothing else refers to them.
+				assert_eq!(unsafe { libc::munmap(at as *mut _, len as usize) }, 0);
+			}
+			machine()
+		};
+		small.jit = crate::jit::Jit::new(largest).unwrap();
+		small.mode = 1;
+		let (counts, retranslated, _) = compare(&mut small, &mut s);
+		assert_eq!(counts, expected);
+		assert!(retranslated > translated, "{retranslated} {translated}");
 	});
 }
 

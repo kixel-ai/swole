@@ -110,7 +110,7 @@ include!("cpuid.rs");
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
 pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
-	512-entry BTB, and one access per memory instruction, AArch64 v1";
+	512-entry BTB, and one access per memory instruction, AArch64 v2";
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
 pub const POLICY: &str = "pinned Armv8.0-A with FP and Advanced SIMD alone, every other HWCAP hidden, EL0 system \
@@ -369,7 +369,7 @@ pub fn worker() -> Result<(), String> {
 			return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 		}
 		let aux = aarch64::linux::AUXV;
-		(aux, Dbt::new(launch, jit::Jit::new()?))
+		(aux, Dbt::new(launch, jit::Jit::new(state::CODE_SIZE as usize)?))
 	};
 	if d.launch.detail {
 		d.sim.detail = Some(Default::default());

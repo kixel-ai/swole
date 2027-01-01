@@ -287,6 +287,16 @@ struct Block {
 	skip: bool,
 	flow: Flow,
 	rsp: u64,
+	/// The link register of an AArch64 call or return, whose stack pointer is its caller's.
+	link: Option<u64>,
+}
+
+/// An AArch64 call that returns to `link`, or that return.
+fn linked(link: u64, block: Block) -> Block {
+	Block {
+		link: Some(link),
+		..block
+	}
 }
 
 fn block(function: u32, flow: Flow, rsp: u64) -> Block {
@@ -296,6 +306,7 @@ fn block(function: u32, flow: Flow, rsp: u64) -> Block {
 		skip: false,
 		flow,
 		rsp,
+		link: None,
 	}
 }
 
@@ -313,6 +324,11 @@ fn stacked(flow: Flow) -> bool {
 
 /// Runs `order`, by index into `blocks`, returning the simulator.
 fn run(blocks: &[Block], order: &[usize]) -> Sim {
+	run_interrupted(blocks, order, None, &[])
+}
+
+/// Runs `before`, then `after` from where a signal handler jumped with the stack pointer `landing`.
+fn run_interrupted(blocks: &[Block], before: &[usize], landing: Option<u64>, after: &[usize]) -> Sim {
 	let infos: Vec<BlockInfo> = blocks
 		.iter()
 		.enumerate()
@@ -333,22 +349,29 @@ fn run(blocks: &[Block], order: &[usize]) -> Sim {
 		})
 		.collect();
 	// Each block's BLOCK event, then its STACK one, whether or not it has one.
-	let events: Vec<Event> = (0..blocks.len())
-		.flat_map(|b| {
-			[Kind::Block, Kind::Stack].map(|kind| Event {
+	let events: Vec<Event> = blocks
+		.iter()
+		.enumerate()
+		.flat_map(|(b, block)| {
+			let stack = block.link.map_or(Kind::Stack, |_| Kind::StackLink);
+			[Kind::Block, stack].map(|kind| Event {
 				kind,
 				block: b as u32,
 				instr: 0,
 			})
 		})
 		.collect();
-	let trace: Vec<u64> = order
-		.iter()
-		.flat_map(|&b| {
-			let block = &blocks[b];
-			std::iter::once(2 * b as u64).chain(stacked(block.flow).then_some(block.rsp))
-		})
-		.collect();
+	let trace = |order: &[usize]| -> Vec<u64> {
+		order
+			.iter()
+			.flat_map(|&b| {
+				let block = &blocks[b];
+				std::iter::once(2 * b as u64)
+					.chain(stacked(block.flow).then_some(block.rsp))
+					.chain(block.link)
+			})
+			.collect()
+	};
 	let mut sim = Sim::new();
 	sim.places = blocks
 		.iter()
@@ -358,7 +381,11 @@ fn run(blocks: &[Block], order: &[usize]) -> Sim {
 			skip: block.skip,
 		})
 		.collect();
-	sim.process(&trace, &events, &infos);
+	sim.process(&trace(before), &events, &infos);
+	if let Some(rsp) = landing {
+		sim.jump_from_handler(rsp);
+	}
+	sim.process(&trace(after), &events, &infos);
 	sim
 }
 
@@ -478,6 +505,61 @@ fn a_longjmp_past_frames_closes_them_as_it_lands() {
 	let sim = run(&blocks, &[0, 1, 2, 3, 4, 5]);
 	// The second call of F is an outer call again, not a recursion of the abandoned one.
 	assert_eq!(calls(&sim), [((MAIN, F), (2, 3)), ((F, G), (1, 1))]);
+	assert!(sim.shadow.frames.is_empty());
+}
+
+/// As above where a call leaves the stack pointer alone, so the landing is level with the frame.
+#[test]
+fn a_longjmp_past_a_link_register_call_closes_it_as_it_lands() {
+	let blocks = [
+		linked(0x10, block(MAIN, Flow::Call, IN_MAIN)),
+		linked(0x20, block(F, Flow::Call, IN_F)),
+		body(G, Flow::IndirectJump, IN_MAIN),
+		linked(0x30, body(MAIN, Flow::Call, IN_MAIN)),
+		linked(0x30, block(F, Flow::Return, IN_MAIN)),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3, 4, 5]);
+	assert_eq!(calls(&sim), [((MAIN, F), (2, 3)), ((F, G), (1, 1))]);
+	assert!(sim.shadow.frames.is_empty());
+}
+
+/// As above from the handler of a signal that interrupted the innermost call.
+#[test]
+fn a_siglongjmp_past_a_link_register_call_closes_it_as_it_lands() {
+	let blocks = [
+		linked(0x10, block(MAIN, Flow::Call, IN_MAIN)),
+		block(F, Flow::Other, 0),
+		linked(0x30, body(MAIN, Flow::Call, IN_MAIN)),
+		linked(0x30, block(F, Flow::Return, IN_MAIN)),
+		body(MAIN, Flow::Other, 0),
+		body(F, Flow::Other, 0),
+		linked(0x10, body(F, Flow::Return, IN_MAIN)),
+	];
+	let sim = run_interrupted(&blocks, &[0, 1], Some(IN_MAIN), &[2, 3, 4]);
+	assert_eq!(calls(&sim), [((MAIN, F), (2, 2))]);
+	assert!(sim.shadow.frames.is_empty());
+	// A landing in the interrupted function itself leaves its call open.
+	let sim = run_interrupted(&blocks, &[0, 1], Some(IN_MAIN), &[5, 6, 4]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 3))]);
+	assert!(sim.shadow.frames.is_empty());
+}
+
+#[test]
+fn a_link_register_call_returns_through_plt_stubs_jump_tables_and_tail_calls() {
+	let mut plt = block(3, Flow::IndirectJump, IN_MAIN);
+	plt.skip = true;
+	let blocks = [
+		linked(0x10, block(MAIN, Flow::Call, IN_MAIN)),
+		plt,
+		// A jump table in F before it grows its frame, then a tail call of G.
+		block(F, Flow::IndirectJump, IN_MAIN),
+		body(F, Flow::IndirectJump, IN_MAIN),
+		linked(0x10, block(G, Flow::Return, IN_MAIN)),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3, 4, 5]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 3)), ((F, G), (1, 1))]);
 	assert!(sim.shadow.frames.is_empty());
 }
 

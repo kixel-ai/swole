@@ -1,5 +1,7 @@
 //! AArch64 encoders and the x28 state-register emitter.
 
+use std::mem::offset_of;
+
 use super::{DecodedInstruction, GuestState, RegisterClass};
 
 /// State shared by translated code and its dispatcher. x28 points at this value while guest code runs.
@@ -37,25 +39,18 @@ impl Default for ThreadState {
 	}
 }
 
-pub const GUEST_X28: u16 = 28 * 8;
-pub const GUEST_X30: u16 = 30 * 8;
-pub const EXIT_TRAMPOLINE: u16 = 808;
-pub const EXIT_ID: u16 = 824;
-pub const TRACE_PTR: u16 = 832;
-pub const TRACE_END: u16 = 840;
-pub const SCRATCH0: u16 = 856;
-pub const SCRATCH1: u16 = 864;
-pub const SCRATCH2: u16 = 872;
-pub const SCRATCH3: u16 = 880;
-pub const DEFERRED0: u16 = 888;
-pub const DEFERRED1: u16 = 896;
-
-const _: () = {
-	assert!(std::mem::offset_of!(ThreadState, scratch) == SCRATCH0 as usize);
-	assert!(std::mem::offset_of!(ThreadState, deferred) == DEFERRED0 as usize);
-	assert!(std::mem::offset_of!(ThreadState, deferred) + std::mem::size_of::<u64>() == DEFERRED1 as usize);
-	assert!(std::mem::size_of::<ThreadState>() >= DEFERRED1 as usize + std::mem::size_of::<u64>());
-};
+pub const GUEST_X28: u16 = offset_of!(ThreadState, guest.x) as u16 + 28 * 8;
+pub const GUEST_X30: u16 = offset_of!(ThreadState, guest.x) as u16 + 30 * 8;
+pub const EXIT_TRAMPOLINE: u16 = offset_of!(ThreadState, exit_trampoline) as u16;
+pub const EXIT_ID: u16 = offset_of!(ThreadState, exit_id) as u16;
+pub const TRACE_PTR: u16 = offset_of!(ThreadState, trace_ptr) as u16;
+pub const TRACE_END: u16 = offset_of!(ThreadState, trace_end) as u16;
+pub const SCRATCH0: u16 = offset_of!(ThreadState, scratch) as u16;
+pub const SCRATCH1: u16 = SCRATCH0 + 8;
+pub const SCRATCH2: u16 = SCRATCH0 + 16;
+pub const SCRATCH3: u16 = SCRATCH0 + 24;
+pub const DEFERRED0: u16 = offset_of!(ThreadState, deferred) as u16;
+pub const DEFERRED1: u16 = DEFERRED0 + 8;
 
 #[allow(dead_code, reason = "encoder helpers are exercised by architecture-specific tests")]
 pub fn stp_gpr(rt: u8, rt2: u8, offset: impl Into<i32>) -> u32 {
@@ -158,19 +153,6 @@ pub fn free_gpr(instruction: &DecodedInstruction, extra: &[u8]) -> Option<u8> {
 	})
 }
 
-/// Rewrite every general-register field naming x28 to `temp`.
-#[allow(dead_code, reason = "legacy field-rewrite helper is retained for encoder tests")]
-pub fn remap_x28(word: u32, instruction: &DecodedInstruction, temp: u8) -> (u32, bool) {
-	let mut mapped = word;
-	let mut written = false;
-	for usage in &instruction.uses {
-		if usage.class == RegisterClass::General && usage.number == 28 {
-			mapped = (mapped & !(31 << usage.shift)) | (u32::from(temp) << usage.shift);
-			written |= usage.write;
-		}
-	}
-	(mapped, written)
-}
 /// A placeholder exit sequence used only while a dispatcher assigns the final exit id.
 /// It writes no guest stack and branches through the state-owned trampoline.
 pub fn exit_stub(id: u32) -> Vec<u32> {

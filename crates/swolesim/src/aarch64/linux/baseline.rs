@@ -28,7 +28,6 @@ pub fn has(instruction: &DecodedInstruction) -> bool {
 		| Kind::Adr { .. }
 		| Kind::Clrex => true,
 		Kind::Barrier => field(word, 5, 3) != 7, // SB
-		Kind::LseAtomic { .. } => false,
 		Kind::Exclusive { .. } | Kind::OrderedLoadStore { .. } => exclusive(word),
 		Kind::LiteralLoad { .. } => field(word, 30, 2) != 3,
 		Kind::IntegerLoadStore | Kind::NeonLoadStore => memory(word),

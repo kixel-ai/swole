@@ -1,8 +1,24 @@
 //! Full-state AArch64 trampoline. x28 is the only translator-owned register.
 
 use std::arch::global_asm;
+use std::mem::offset_of;
 
 use super::ThreadState;
+
+/// The assembly below names these fields by number, and steps through each array by its elements.
+const _: () = {
+	assert!(offset_of!(ThreadState, guest.x) == 0);
+	assert!(offset_of!(ThreadState, guest.sp) == 248);
+	assert!(offset_of!(ThreadState, guest.nzcv) == 256);
+	assert!(offset_of!(ThreadState, guest.fpcr) == 260);
+	assert!(offset_of!(ThreadState, guest.fpsr) == 264);
+	assert!(offset_of!(ThreadState, guest.v) == 272);
+	assert!(offset_of!(ThreadState, host_sp) == 800);
+	assert!(offset_of!(ThreadState, exit_trampoline) == 808);
+	assert!(offset_of!(ThreadState, next_code) == 816);
+	assert!(offset_of!(ThreadState, exit_id) == 824);
+	assert!(offset_of!(ThreadState, scratch) == 856);
+};
 
 global_asm!(
 	r#"
@@ -54,7 +70,6 @@ swolesim_aarch64_run:
     ldp x25, x26, [x28, #200]
     ldr x27, [x28, #216]
     ldr x29, [x28, #232]
-    ldr x30, [x28, #240]
     ldp q0, q1, [x28, #272]
     ldp q2, q3, [x28, #304]
     ldp q4, q5, [x28, #336]
@@ -93,7 +108,6 @@ swolesim_aarch64_exit:
     str x2, [x28, #880]
     mrs x2, nzcv
     str x2, [x28, #872]
-    ldr x2, [x28, #880]
     ldr w2, [x28, #824]
     cmn w2, #1
     b.eq 0f

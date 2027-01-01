@@ -38,7 +38,6 @@ Implementation steps:
 
 ## Related
 
-- [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator bugs first
 - [arm64-crypto-sim](/quest/m2/arm64-crypto-sim.md) - adds Armv8.0 crypto instructions to cover when host supports them
 - [simplify-x86-oracle-isolation-and-pmu](/quest/m3/simplify-x86-oracle-isolation-and-pmu.md) - aligns PMU helper structure and fail-closed diagnostics across x86-64 and AArch64
 - [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - adds `mode == 0` and block chaining whose `Ir` parity this suite guards

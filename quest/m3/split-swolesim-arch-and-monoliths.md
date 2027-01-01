@@ -34,10 +34,6 @@ Implementation steps:
 - x86_64
 - aarch64
 
-## Required
-
-- [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator bugs in `aarch64/mod.rs` first
-
 ## Related
 
 - [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - follows this split on `aarch64/` and `dispatch/arm.rs`

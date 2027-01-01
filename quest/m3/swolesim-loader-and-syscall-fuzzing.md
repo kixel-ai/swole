@@ -37,5 +37,4 @@ Implementation steps:
 
 ## Related
 
-- [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator/runtime soundness bugs first
 - [simplify-x86-oracle-isolation-and-pmu](/quest/m3/simplify-x86-oracle-isolation-and-pmu.md) - provides shared lightweight `isolated()` test helper

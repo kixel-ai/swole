@@ -145,6 +145,9 @@ pub struct Shadow {
 	rsp: u64,
 	/// The link register paired with the most recent StackLink event.
 	link: Option<u64>,
+	/// The function a signal interrupted, once its handler jumps back to this chain, until the
+	/// block it lands in.
+	interrupted: Option<u32>,
 }
 
 impl Shadow {
@@ -226,6 +229,7 @@ impl Sim {
 			self.shadow.running[frame.callee as usize] -= 1;
 		}
 		self.shadow.prev = None;
+		self.shadow.interrupted = None;
 	}
 
 	#[cfg(all(
@@ -293,7 +297,7 @@ impl Sim {
 		}
 	}
 
-	/// A nonlocal jump, including one from a handler on a separate stack.
+	/// A return or nonlocal jump, which closes each call the stack pointer has risen past.
 	pub fn jump(&mut self, rsp: u64) {
 		self.shadow.prev = None;
 		while self.shadow.frames.last().is_some_and(|frame| frame.rsp < rsp) {
@@ -311,6 +315,29 @@ impl Sim {
 		}
 	}
 
+	/// A jump to this chain out of the handler of a signal that interrupted it.
+	pub fn jump_from_handler(&mut self, rsp: u64) {
+		let interrupted = self.shadow.prev.map(|b| self.places[b as usize].function);
+		self.jump(rsp);
+		self.shadow.rsp = rsp;
+		self.shadow.interrupted = interrupted;
+	}
+
+	/// An indirect jump into the body of `function`, as a `longjmp` or unwind ends. A call that
+	/// leaves its return address in a register enters with its caller's stack pointer, so only
+	/// its caller tells that the jump left it.
+	fn resume(&mut self, function: u32) {
+		let Shadow { frames, rsp, .. } = &self.shadow;
+		let left = frames
+			.iter()
+			.rev()
+			.take_while(|frame| frame.rsp == *rsp && frame.link.is_some())
+			.position(|frame| frame.caller == Some(function));
+		for _ in 0..left.map_or(0, |n| n + 1) {
+			self.pop();
+		}
+	}
+
 	/// Follows the control transfer into block `b` from the last block that had a function, as
 	/// Callgrind does: a call pushes a frame, a return or indirect jump pops every frame the stack
 	/// pointer has risen past (a `longjmp` or unwind included), and any other transfer to another
@@ -320,6 +347,12 @@ impl Sim {
 		if place.skip {
 			return;
 		}
+		if let Some(from) = self.shadow.interrupted.take()
+			&& !place.entry
+			&& place.function != from
+		{
+			self.resume(place.function);
+		}
 		if let Some(prev) = self.shadow.prev {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
@@ -327,7 +360,13 @@ impl Sim {
 					let link = self.shadow.link.take();
 					self.push(self.shadow.rsp, link, Some(from), place.function)
 				}
-				Flow::Return | Flow::IndirectJump => self.jump(self.shadow.rsp),
+				Flow::Return => self.jump(self.shadow.rsp),
+				Flow::IndirectJump => {
+					self.jump(self.shadow.rsp);
+					if !place.entry && place.function != from {
+						self.resume(place.function);
+					}
+				}
 				Flow::Other => {}
 			}
 			let tail = !matches!(infos[prev as usize].flow, Flow::Call | Flow::Return);
@@ -582,7 +621,10 @@ impl trace::Visit for Walk<'_> {
 	#[inline(always)]
 	fn stack(&mut self, rsp: u64) {
 		self.sim.shadow.rsp = rsp;
-		self.sim.shadow.link = None;
+		// A PLT stub passes its caller's link on, as the call it stands for.
+		if !self.sim.places[self.b].skip {
+			self.sim.shadow.link = None;
+		}
 	}
 
 	#[inline(always)]

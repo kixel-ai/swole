@@ -22,6 +22,14 @@ impl Dbt {
 	}
 
 	fn translate(&mut self, pc: u64) {
+		if !self.try_translate(pc) {
+			self.flush_code();
+			assert!(self.try_translate(pc), "a single block fits in an empty cache");
+		}
+	}
+
+	/// Translates the block at `pc`, unless the code cache is too full for it.
+	fn try_translate(&mut self, pc: u64) -> bool {
 		let (_, map) = self.mem.find(pc).expect("validated instruction fetch");
 		// Never translate a store together with subsequent writable code
 		// it could replace. Only the five register-only request words may
@@ -41,13 +49,18 @@ impl Dbt {
 		let bytes = self.mem.read_guest(pc, end - pc).expect("checked code mapping");
 		let start = self.jit.infos.len();
 		let name = self.syms.resolve(&self.mem, pc).unwrap_or_else(|| self.exe.clone());
-		self.jit
+		if !self
+			.jit
 			.translate(pc, bytes, &name)
-			.unwrap_or_else(|err| self.refuse_at(pc, &err, crate::ISA));
+			.unwrap_or_else(|err| self.refuse_at(pc, &err, crate::ISA))
+		{
+			return false;
+		}
 		self.mem.protect_code(pc, end);
 		for info in &self.jit.infos[start..] {
 			self.sim.places.push(self.syms.place(&self.mem, info.addr));
 		}
+		true
 	}
 
 	pub(crate) fn execute(&mut self, s: &mut State) -> Step {

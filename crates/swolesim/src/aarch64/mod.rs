@@ -28,6 +28,10 @@ const WORD_SIZE: u64 = 4;
 const MAX_FUNCTION_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_INSTRS: usize = 48;
 pub(crate) const MAX_ENTRIES: usize = 64;
+/// The entries of an indirect call, which records the most and, as every branch does, ends its block.
+const MAX_BRANCH_ENTRIES: usize = Kind::StackLink.entries() + Kind::Indirect.entries();
+// A block's marker, then a memory access for each instruction but the branch that ends it.
+const _: () = assert!(MAX_INSTRS + MAX_BRANCH_ENTRIES <= MAX_ENTRIES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisterUse {
@@ -67,7 +71,6 @@ pub enum MemoryAccess {
 	None,
 	Read,
 	Write,
-	ReadWrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +120,6 @@ pub enum InstructionKind {
 		acquire: bool,
 		release: bool,
 	},
-	LseAtomic {
-		operation: LseOperation,
-	},
 	Alu,
 	FpNeon {
 		scalar: bool,
@@ -140,21 +140,6 @@ pub enum InstructionKind {
 	Prefetch,
 	Nop,
 	ClientRequest,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LseOperation {
-	Cas,
-	Swp,
-	Ldadd,
-	Ldclr,
-	Ldeor,
-	Ldset,
-	Ldsmax,
-	Ldsmin,
-	Ldumax,
-	Ldumin,
-	Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,14 +488,8 @@ fn block_info(instructions: &[DecodedInstruction], first_event: u32) -> BlockInf
 		flow,
 		lines,
 		last: last.pc + (u64::from(last.instruction_count) - 1) * WORD_SIZE,
-		reads: instructions
-			.iter()
-			.filter(|i| matches!(i.memory, MemoryAccess::Read | MemoryAccess::ReadWrite))
-			.count() as u32,
-		writes: instructions
-			.iter()
-			.filter(|i| matches!(i.memory, MemoryAccess::Write | MemoryAccess::ReadWrite))
-			.count() as u32,
+		reads: instructions.iter().filter(|i| i.memory == MemoryAccess::Read).count() as u32,
+		writes: instructions.iter().filter(|i| i.memory == MemoryAccess::Write).count() as u32,
 		conds: instructions
 			.iter()
 			.filter(|i| {
@@ -562,6 +541,29 @@ fn needs_fallthrough_exit(instructions: &[DecodedInstruction], local: bool) -> b
 	) || !is_block_end(last.kind)
 }
 
+/// What `instruction` records, in order, each of which [`trace_event_code`] emits.
+fn trace_kinds(instruction: &DecodedInstruction) -> [Option<Kind>; 3] {
+	let size = u32::from(instruction.memory_size);
+	let memory = match instruction.memory {
+		MemoryAccess::Read => Some(Kind::Read(size)),
+		MemoryAccess::Write => Some(Kind::Write(size)),
+		MemoryAccess::None => None,
+	};
+	let (stack, flow) = match instruction.kind {
+		InstructionKind::ConditionalBranch { .. }
+		| InstructionKind::CompareBranch { .. }
+		| InstructionKind::TestBranch { .. } => (None, Some(Kind::Cond)),
+		InstructionKind::Branch { link: true, .. } => (Some(Kind::StackLink), None),
+		InstructionKind::IndirectBranch { link: true, .. } => (Some(Kind::StackLink), Some(Kind::Indirect)),
+		// The CPU's return stack predicts a return, so it is no indirect branch, as on x86-64.
+		InstructionKind::IndirectBranch { return_: true, .. } => (Some(Kind::StackLink), None),
+		// A tail call or a nonlocal jump, which the shadow stack tells apart by the stack pointer.
+		InstructionKind::IndirectBranch { .. } => (Some(Kind::Stack), Some(Kind::Indirect)),
+		_ => (None, None),
+	};
+	[memory, stack, flow]
+}
+
 fn blocks_and_events(
 	instructions: &[DecodedInstruction],
 	monitor: &[bool],
@@ -599,52 +601,7 @@ fn blocks_and_events(
 		let natural_end = (start + 1..=instructions.len())
 			.find(|&index| starts[index])
 			.unwrap_or(instructions.len());
-		let mut end = natural_end.min(start + MAX_INSTRS);
-		let mut entries = 0usize;
-		for item in &instructions[start..end] {
-			entries += match item.memory {
-				MemoryAccess::ReadWrite => 2,
-				MemoryAccess::None => 0,
-				_ => 1,
-			};
-			entries += match item.kind {
-				InstructionKind::ConditionalBranch { .. }
-				| InstructionKind::CompareBranch { .. }
-				| InstructionKind::TestBranch { .. }
-				| InstructionKind::IndirectBranch { .. } => 1,
-				_ => 0,
-			};
-			if matches!(
-				item.kind,
-				InstructionKind::Branch { link: true, .. } | InstructionKind::IndirectBranch { link: true, .. }
-			) {
-				entries += 1;
-			}
-		}
-		while end > start + 1 && entries > MAX_ENTRIES {
-			end -= 1;
-			entries = 0;
-			for item in &instructions[start..end] {
-				entries += match item.memory {
-					MemoryAccess::ReadWrite => 2,
-					MemoryAccess::None => 0,
-					_ => 1,
-				};
-				entries += match item.kind {
-					InstructionKind::ConditionalBranch { .. }
-					| InstructionKind::CompareBranch { .. }
-					| InstructionKind::TestBranch { .. }
-					| InstructionKind::IndirectBranch { .. } => 1,
-					_ => 0,
-				};
-				if matches!(
-					item.kind,
-					InstructionKind::Branch { link: true, .. } | InstructionKind::IndirectBranch { link: true, .. }
-				) {
-					entries += 1;
-				}
-			}
-		}
+		let end = natural_end.min(start + MAX_INSTRS);
 		let block_id = blocks.len() as u32;
 		let first_event = events.len() as u32;
 		events.push(Event {
@@ -661,55 +618,12 @@ fn blocks_and_events(
 			let suppressed = monitor[index]
 				&& !matches!(instruction.kind, InstructionKind::Exclusive { load: true, .. })
 				&& !monitor_end[index];
-			let index = guest_index;
-			let memory = if suppressed {
-				None
-			} else {
-				match instruction.memory {
-					MemoryAccess::Read => Some(Kind::Read(u32::from(instruction.memory_size))),
-					MemoryAccess::Write => Some(Kind::Write(u32::from(instruction.memory_size))),
-					MemoryAccess::ReadWrite => Some(Kind::Read(u32::from(instruction.memory_size))),
-					MemoryAccess::None => None,
-				}
-			};
-			if let Some(kind) = memory {
-				events.push(Event {
+			if !suppressed {
+				events.extend(trace_kinds(instruction).into_iter().flatten().map(|kind| Event {
 					kind,
 					block: block_id,
-					instr: index,
-				});
-				if instruction.memory == MemoryAccess::ReadWrite {
-					events.push(Event {
-						kind: Kind::Write(u32::from(instruction.memory_size)),
-						block: block_id,
-						instr: index,
-					});
-				}
-			}
-			let flow = if suppressed {
-				None
-			} else {
-				match instruction.kind {
-					InstructionKind::ConditionalBranch { .. }
-					| InstructionKind::CompareBranch { .. }
-					| InstructionKind::TestBranch { .. } => Some(Kind::Cond),
-					// The CPU's return stack predicts a return, so it is no indirect branch, as on x86-64.
-					InstructionKind::IndirectBranch { return_: false, .. } => Some(Kind::Indirect),
-					_ => None,
-				}
-			};
-			let linked = matches!(
-				instruction.kind,
-				InstructionKind::Branch { link: true, .. }
-					| InstructionKind::IndirectBranch { link: true, .. }
-					| InstructionKind::IndirectBranch { return_: true, .. }
-			) && !suppressed;
-			for kind in [linked.then_some(Kind::StackLink), flow].into_iter().flatten() {
-				events.push(Event {
-					kind,
-					block: block_id,
-					instr: index,
-				});
+					instr: guest_index,
+				}));
 			}
 			guest_index = guest_index.saturating_add(u16::from(instruction.instruction_count));
 		}
@@ -1018,37 +932,6 @@ fn is_structure_word(word: u32) -> bool {
 	matches!(word & 0x3f00_0000, 0x0c00_0000 | 0x0d00_0000)
 }
 
-fn trace_conditional_value(out: &mut Vec<u32>, instruction: &DecodedInstruction, a: u8, b: u8) {
-	match instruction.kind {
-		InstructionKind::ConditionalBranch { condition, .. } => {
-			// CSET Wd, cond is CSINC Wd, WZR, WZR, invert(cond).
-			out.push(0x1a9f_07e0 | (u32::from(condition ^ 1) << 12) | u32::from(a));
-		}
-		InstructionKind::CompareBranch { register, .. } => {
-			trace_guest_register(out, b, register);
-			out.extend(mov_imm(a, 1));
-			let skip = 4 * mov_imm(a, 0).len() as u32;
-			let mut branch = instruction.word & !31;
-			branch |= u32::from(b);
-			branch = (branch & !(0x7ffff << 5)) | ((skip / 4) << 5);
-			out.push(branch);
-			out.extend(mov_imm(a, 0));
-		}
-		InstructionKind::TestBranch { register, bit, .. } => {
-			trace_guest_register(out, b, register);
-			out.extend(mov_imm(a, 1));
-			let skip = 4 * mov_imm(a, 0).len() as u32;
-			let mut branch = instruction.word & !31;
-			branch |= u32::from(b);
-			branch = (branch & !(0x3fff << 5)) | ((skip / 4) << 5);
-			branch = (branch & !(0x1f << 19)) | (u32::from(bit & 31) << 19);
-			out.push(branch);
-			out.extend(mov_imm(a, 0));
-		}
-		_ => unreachable!(),
-	}
-}
-
 fn trace_event_code(instruction: &DecodedInstruction, kind: Kind, a: u8, b: u8) -> Vec<u32> {
 	let mut out = trace_begin(a, b);
 	match kind {
@@ -1057,7 +940,7 @@ fn trace_event_code(instruction: &DecodedInstruction, kind: Kind, a: u8, b: u8) 
 			out.extend(trace_write(a, b));
 		}
 		Kind::Cond => {
-			trace_conditional_value(&mut out, instruction, a, b);
+			out.extend(conditional_value(instruction, a, b, None));
 			out.extend(trace_write(a, b));
 		}
 		Kind::Indirect => {
@@ -1066,6 +949,10 @@ fn trace_event_code(instruction: &DecodedInstruction, kind: Kind, a: u8, b: u8) 
 				_ => unreachable!(),
 			};
 			trace_guest_register(&mut out, a, register);
+			out.extend(trace_write(a, b));
+		}
+		Kind::Stack => {
+			out.push(add_imm(a, 31, 0));
 			out.extend(trace_write(a, b));
 		}
 		Kind::StackLink => {
@@ -1147,95 +1034,32 @@ fn monitor_literal_is_far(instruction: &DecodedInstruction, new_pc: u64) -> bool
 	}
 }
 
-fn monitor_exit_targets(
-	instruction: &DecodedInstruction,
-	index: usize,
-	instructions: &[DecodedInstruction],
-	monitor: &[bool],
-) -> (Option<u64>, Option<u64>) {
-	let target = match instruction.kind {
-		InstructionKind::ConditionalBranch { target, .. }
-		| InstructionKind::CompareBranch { target, .. }
-		| InstructionKind::TestBranch { target, .. } => target,
-		_ => return (None, None),
-	};
-	let target_exit = instructions
-		.iter()
-		.position(|candidate| candidate.pc == target)
-		.filter(|&target_index| !monitor[target_index])
-		.map(|_| target);
-	let fallthrough = (index + 1 < instructions.len()).then_some(instruction.pc + WORD_SIZE);
-	let fallthrough_exit = fallthrough.filter(|pc| {
-		instructions
-			.iter()
-			.position(|candidate| candidate.pc == *pc)
-			.is_some_and(|target_index| !monitor[target_index])
-	});
-	(target_exit, fallthrough_exit)
-}
-
-fn monitor_conditional_to(
-	instruction: &DecodedInstruction,
-	new_pc: u64,
-	target: u64,
-	function: &str,
-) -> Result<Vec<u32>, DecodeError> {
-	match instruction.kind {
+/// Leaves 1 in `a` if the conditional branch is taken and 0 if not, preserving NZCV. `b` is
+/// clobbered, and `swap` names the register that points to the state while x28 holds the guest's
+/// value.
+fn conditional_value(instruction: &DecodedInstruction, a: u8, b: u8, swap: Option<u8>) -> Vec<u32> {
+	let (register, mut branch, mask) = match instruction.kind {
 		InstructionKind::ConditionalBranch { condition, .. } => {
-			relocate_conditional(instruction.word, new_pc, target, condition)
+			// CSET Wd, cond is CSINC Wd, WZR, WZR, invert(cond), which does not modify NZCV.
+			return vec![0x1a9f_07e0 | (u32::from(condition ^ 1) << 12) | u32::from(a)];
 		}
-		InstructionKind::CompareBranch { .. } => relocate_compare_branch(instruction.word, new_pc, target),
-		InstructionKind::TestBranch { .. } => relocate_test_branch(instruction.word, new_pc, target),
-		_ => Err(DecodeError::new(
-			function,
-			instruction.pc,
-			"monitor exit is not conditional",
-		)),
-	}
-}
-
-fn deferred_conditional_value(instruction: &DecodedInstruction, a: u8, b: u8, swapped: bool) -> Vec<u32> {
-	match instruction.kind {
-		InstructionKind::ConditionalBranch { condition, .. } => {
-			// CSET is an alias of CSINC and does not modify NZCV, so the
-			// original B.cond still observes the guest flags.
-			vec![0x1a9f_07e0 | (u32::from(condition ^ 1) << 12) | u32::from(a)]
-		}
-		InstructionKind::CompareBranch { register, .. } => {
-			let mut out = Vec::new();
-			if swapped && register == 28 {
-				out.push(mov_reg(b, 28));
-			} else {
-				trace_guest_register(&mut out, b, register);
-			}
-			out.extend(mov_imm(a, 1));
-			let skip = 4 * mov_imm(a, 0).len() as u32;
-			let mut branch = instruction.word & !31;
-			branch |= u32::from(b);
-			branch = (branch & !(0x7ffff << 5)) | ((skip / 4) << 5);
-			out.push(branch);
-			out.extend(mov_imm(a, 0));
-			out
-		}
-		InstructionKind::TestBranch { register, bit, .. } => {
-			let mut out = Vec::new();
-			if swapped && register == 28 {
-				out.push(mov_reg(b, 28));
-			} else {
-				trace_guest_register(&mut out, b, register);
-			}
-			out.extend(mov_imm(a, 1));
-			let skip = 4 * mov_imm(a, 0).len() as u32;
-			let mut branch = instruction.word & !31;
-			branch |= u32::from(b);
-			branch = (branch & !(0x3fff << 5)) | ((skip / 4) << 5);
-			branch = (branch & !(0x1f << 19)) | (u32::from(bit & 31) << 19);
-			out.push(branch);
-			out.extend(mov_imm(a, 0));
-			out
-		}
+		InstructionKind::CompareBranch { register, .. } => (register, instruction.word, 0x7ffff),
+		InstructionKind::TestBranch { register, .. } => (register, instruction.word, 0x3fff),
 		_ => unreachable!(),
+	};
+	let mut out = Vec::new();
+	match (swap, register) {
+		(Some(_), 28) => out.push(mov_reg(b, 28)),
+		(Some(state), 30) => out.push(ldr_x(b, state, GUEST_X30)),
+		_ => trace_guest_register(&mut out, b, register),
 	}
+	out.extend(mov_imm(a, 1));
+	let zero = mov_imm(a, 0);
+	// The same test of `b`, over the zero.
+	branch = (branch & !(mask << 5 | 31)) | ((1 + zero.len() as u32) << 5) | u32::from(b);
+	out.push(branch);
+	out.extend(zero);
+	out
 }
 
 fn deferred_conditional_trace(value: u8, scratch: u8) -> Vec<u32> {
@@ -1253,31 +1077,6 @@ fn deferred_register_restore(a: u8, b: u8) -> Vec<u32> {
 	vec![ldr_x(a, 28, DEFERRED0), ldr_x(b, 28, DEFERRED1)]
 }
 
-fn monitor_jump_to(
-	instruction: &DecodedInstruction,
-	new_pc: u64,
-	target: u64,
-	cache_pc: u64,
-	offsets: &[usize],
-	instructions: &[DecodedInstruction],
-	function: &str,
-) -> Result<Vec<u32>, DecodeError> {
-	let jump = DecodedInstruction {
-		pc: instruction.pc,
-		word: 0x1400_0000,
-		kind: InstructionKind::Branch { link: false, target },
-		uses: Vec::new(),
-		memory: MemoryAccess::None,
-		memory_size: 0,
-		instruction_count: 1,
-	};
-	relocate_word(&jump, new_pc, cache_pc, offsets, instructions, function)
-}
-
-/// Emit a conditional monitor edge without writing the trace while the local
-/// exclusive monitor is active.  The condition executes in the window, and
-/// each edge that leaves it restores x28, records the deferred condition, and
-/// then transfers to the original guest target.
 struct MonitorExitContext<'a> {
 	cache_pc: u64,
 	offsets: &'a [usize],
@@ -1286,6 +1085,11 @@ struct MonitorExitContext<'a> {
 	function: &'a str,
 }
 
+/// Emit a conditional branch out of a monitor window without writing the trace while the local
+/// exclusive monitor is active. `deferred` holds the condition, computed in the window, and each edge that leaves
+/// it restores x28 and records the deferred condition. The planner refuses a branch into the
+/// window, so the taken edge always leaves: for its target, or through the dispatcher exit
+/// `exit` names if that is outside the translation.
 fn monitor_exit_branch_code(
 	instruction: &DecodedInstruction,
 	index: usize,
@@ -1293,6 +1097,7 @@ fn monitor_exit_branch_code(
 	context: MonitorExitContext<'_>,
 	swap: Option<u8>,
 	deferred: (u8, u8),
+	exit: Option<u32>,
 ) -> Result<Vec<u32>, DecodeError> {
 	let MonitorExitContext {
 		cache_pc,
@@ -1301,115 +1106,56 @@ fn monitor_exit_branch_code(
 		monitor,
 		function,
 	} = context;
-	let (target_exit, fallthrough_exit) = monitor_exit_targets(instruction, index, instructions, monitor);
-	let restore = swap
-		.map(|register| {
-			vec![
-				str_x(28, register, GUEST_X28),
-				mov_reg(28, register),
-				ldr_x(register, 28, SCRATCH2),
-			]
-		})
-		.unwrap_or_default();
-	let trace = deferred_conditional_trace(deferred.0, deferred.1);
-	let saved = deferred_register_restore(deferred.0, deferred.1);
-	let stub_len = |jump_len: usize| restore.len() + trace.len() + saved.len() + jump_len;
-	let mut out = Vec::new();
-	match (target_exit, fallthrough_exit) {
-		(Some(target), Some(fallthrough)) => {
-			let target_jump_pc = new_pc + (2 + restore.len() + trace.len() + saved.len()) as u64 * WORD_SIZE;
-			let target_jump = monitor_jump_to(
-				instruction,
-				target_jump_pc,
-				target,
-				cache_pc,
-				offsets,
-				instructions,
-				function,
-			)?;
-			let target_len = stub_len(target_jump.len());
-			let fall_jump_pc = new_pc + (2 + target_len + restore.len() + trace.len() + saved.len()) as u64 * WORD_SIZE;
-			let fall_jump = monitor_jump_to(
-				instruction,
-				fall_jump_pc,
-				fallthrough,
-				cache_pc,
-				offsets,
-				instructions,
-				function,
-			)?;
-			let target_len = stub_len(target_jump.len());
-			let fall_offset = 2 + target_len;
-			out.extend(monitor_conditional_to(instruction, new_pc, new_pc + 8, function)?);
-			out.extend(monitor_jump_to(
-				instruction,
-				new_pc + 4,
-				new_pc + (fall_offset as u64) * WORD_SIZE,
-				cache_pc,
-				offsets,
-				instructions,
-				function,
-			)?);
-			out.extend(&restore);
-			out.extend(&trace);
-			out.extend(&saved);
-			out.extend(target_jump);
-			out.extend(&restore);
-			out.extend(&trace);
-			out.extend(&saved);
-			out.extend(fall_jump);
+	let mut leave = Vec::new();
+	if let Some(register) = swap {
+		leave.extend([
+			str_x(28, register, GUEST_X28),
+			mov_reg(28, register),
+			ldr_x(register, 28, SCRATCH2),
+		]);
+	}
+	leave.extend(deferred_conditional_trace(deferred.0, deferred.1));
+	leave.extend(deferred_register_restore(deferred.0, deferred.1));
+
+	let mut taken = leave.clone();
+	if let Some(id) = exit {
+		taken.extend(exit_stub(id));
+		if index + 1 == instructions.len() {
+			// Both edges leave the translation, and the dispatcher reads which from the trace.
+			return Ok(taken);
 		}
-		(Some(target), None) => {
-			let jump_pc = new_pc + (2 + restore.len() + trace.len() + saved.len()) as u64 * WORD_SIZE;
-			let jump = monitor_jump_to(instruction, jump_pc, target, cache_pc, offsets, instructions, function)?;
-			let total = 2 + stub_len(jump.len());
-			out.extend(monitor_conditional_to(instruction, new_pc, new_pc + 8, function)?);
-			out.extend(monitor_jump_to(
-				instruction,
-				new_pc + 4,
-				new_pc + total as u64 * WORD_SIZE,
-				cache_pc,
-				offsets,
-				instructions,
-				function,
-			)?);
-			out.extend(&restore);
-			out.extend(&trace);
-			out.extend(&saved);
-			out.extend(jump);
-		}
-		(None, Some(fallthrough)) => {
-			let target = match instruction.kind {
-				InstructionKind::ConditionalBranch { target, .. }
-				| InstructionKind::CompareBranch { target, .. }
-				| InstructionKind::TestBranch { target, .. } => target,
-				_ => unreachable!(),
-			};
-			let internal_target = instructions
-				.iter()
-				.position(|candidate| candidate.pc == target)
-				.map(|target_index| cache_pc + offsets[target_index] as u64 * WORD_SIZE)
-				.expect("monitor branch target must be in the decoded function");
-			let condition = monitor_conditional_to(instruction, new_pc, internal_target, function)?;
-			let jump_pc = new_pc + (condition.len() + restore.len() + trace.len() + saved.len()) as u64 * WORD_SIZE;
-			let jump = monitor_jump_to(
-				instruction,
-				jump_pc,
-				fallthrough,
-				cache_pc,
-				offsets,
-				instructions,
-				function,
-			)?;
-			out.extend(condition);
-			out.extend(&restore);
-			out.extend(&trace);
-			out.extend(&saved);
-			out.extend(jump);
-		}
-		(None, None) => {
-			return relocate_word(instruction, new_pc, cache_pc, offsets, instructions, function);
-		}
+	} else {
+		let (InstructionKind::ConditionalBranch { target, .. }
+		| InstructionKind::CompareBranch { target, .. }
+		| InstructionKind::TestBranch { target, .. }) = instruction.kind
+		else {
+			unreachable!("only a conditional branch leaves a monitor window");
+		};
+		let jump = DecodedInstruction {
+			word: 0x1400_0000,
+			kind: InstructionKind::Branch { link: false, target },
+			uses: Vec::new(),
+			..instruction.clone()
+		};
+		let jump_pc = new_pc + (2 + taken.len()) as u64 * WORD_SIZE;
+		taken.extend(relocate_word(
+			&jump,
+			jump_pc,
+			cache_pc,
+			offsets,
+			instructions,
+			function,
+		)?);
+	}
+	let mut out = vec![
+		// cbnz on the value the trace records, over the next word. The guest's register may be
+		// one that only the state holds.
+		0x3500_0000 | 2 << 5 | u32::from(deferred.0),
+		0x1400_0000 | (1 + taken.len() as u32), // b, over the taken edge
+	];
+	out.extend(taken);
+	if monitor.get(index + 1) != Some(&true) {
+		out.extend(leave);
 	}
 	Ok(out)
 }
@@ -1448,8 +1194,6 @@ pub(crate) fn translate_block(
 	}
 	let mut len = 0;
 	let mut exclusive = false;
-	let mut forward_exit = None;
-	let mut closed = false;
 	for word in bytes.as_chunks::<4>().0 {
 		let pc = guest_pc + len as u64;
 		if starts_request(&bytes[len..]) {
@@ -1468,23 +1212,12 @@ pub(crate) fn translate_block(
 		}
 		len += 4;
 		if exclusive {
-			// A failed compare can branch over STXR and its retry. Include
-			// that exit instruction so the monitor planner can route both
-			// edges without any trampoline call between LDXR and STXR.
-			if !closed
-				&& let InstructionKind::ConditionalBranch { target, .. }
-				| InstructionKind::CompareBranch { target, .. }
-				| InstructionKind::TestBranch { target, .. } = i.kind
-			{
-				forward_exit = Some(target);
-			}
+			// The window ends with its store. A branch over that leaves through a dispatcher exit,
+			// wherever it goes, so no trampoline call comes between LDXR and STXR.
 			if matches!(
 				i.kind,
 				InstructionKind::Exclusive { load: false, .. } | InstructionKind::Clrex
 			) {
-				closed = true;
-			}
-			if closed && forward_exit.is_none_or(|target| pc >= target) {
 				break;
 			}
 		} else if is_block_end(i.kind) {
@@ -1562,7 +1295,7 @@ fn translate(
 				.map(|(a, b)| deferred_register_save(a, b).len())
 				.unwrap_or(0);
 			let deferred_len = deferred_temps[index]
-				.map(|(a, b)| deferred_conditional_value(instruction, a, b, monitor_swap[index].is_some()).len())
+				.map(|(a, b)| conditional_value(instruction, a, b, monitor_swap[index]).len())
 				.unwrap_or(0)
 				+ deferred_save;
 			let monitor_marker_len = if monitor_end[index]
@@ -1577,7 +1310,7 @@ fn translate(
 			};
 			let len = if let Some((_, words)) = store.filter(|(i, _)| *i == index) {
 				words.len()
-			} else if let Some(exit) = this_exit {
+			} else if let Some(exit) = this_exit.filter(|_| !deferred_monitor_exit) {
 				let link = matches!(exit, DispatcherExit::Branch { link: true, .. })
 					|| matches!(exit, DispatcherExit::Indirect { link: true, register, .. } if register != 30);
 				usize::from(link) * 7 + exit_stub(0).len()
@@ -1595,6 +1328,7 @@ fn translate(
 					},
 					monitor_swap[index],
 					deferred_temps[index].expect("monitor branch has deferred condition registers"),
+					this_exit.map(|_| 0),
 				)?
 				.len()
 			} else {
@@ -1718,17 +1452,26 @@ fn translate(
 			code.extend([str_x(swap, 28, SCRATCH2), mov_reg(swap, 28), ldr_x(28, swap, GUEST_X28)]);
 		}
 		if let Some((a, b)) = deferred_temps[index] {
-			code.extend(deferred_conditional_value(
-				instruction,
-				a,
-				b,
-				monitor_swap[index].is_some(),
-			));
+			code.extend(conditional_value(instruction, a, b, monitor_swap[index]));
 		}
 		let internal = local && is_internal(instruction, &instructions);
 		let dispatch = terminal_exit(instruction, internal);
 		let cache_offset = code.len();
-		let restore_before_exit = dispatch.is_some() && monitor_swap[index].is_some() && monitor_end[index];
+		let exit_id = exits
+			.iter()
+			.filter(|site| !matches!(site.kind, DispatcherExit::Flush { .. }))
+			.count() as u32;
+		if let Some(kind) = dispatch {
+			exits.push(ExitSite {
+				id: exit_id,
+				cache_offset,
+				guest_pc: instruction.pc,
+				next_pc: next_pc(kind, instruction.pc, instruction.instruction_count),
+				block: block as u32,
+				kind,
+			});
+			last_exit = Some(kind);
+		}
 		let deferred_monitor_exit = monitor_end[index]
 			&& matches!(
 				instruction.kind,
@@ -1736,13 +1479,15 @@ fn translate(
 					| InstructionKind::CompareBranch { .. }
 					| InstructionKind::TestBranch { .. }
 			);
+		let restore_before_exit =
+			dispatch.is_some() && monitor_swap[index].is_some() && monitor_end[index] && !deferred_monitor_exit;
 		if restore_before_exit {
 			let swap = monitor_swap[index].unwrap();
 			code.extend([str_x(28, swap, GUEST_X28), mov_reg(28, swap), ldr_x(swap, 28, SCRATCH2)]);
 		}
 		if let Some((_, words)) = store.filter(|(i, _)| *i == index) {
 			code.extend(words);
-		} else if let Some(kind) = dispatch {
+		} else if let Some(kind) = dispatch.filter(|_| !deferred_monitor_exit) {
 			if matches!(kind, DispatcherExit::Branch { link: true, .. })
 				|| matches!(kind, DispatcherExit::Indirect { link: true, register, .. } if register != 30)
 			{
@@ -1751,21 +1496,7 @@ fn translate(
 				code.push(str_x(16, 28, GUEST_X30));
 				code.push(ldr_x(16, 28, SCRATCH0));
 			}
-			let id = exits
-				.iter()
-				.filter(|site| !matches!(site.kind, DispatcherExit::Flush { .. }))
-				.count() as u32;
-			code.extend(exit_stub(id));
-			let site = ExitSite {
-				id,
-				cache_offset,
-				guest_pc: instruction.pc,
-				next_pc: next_pc(kind, instruction.pc, instruction.instruction_count),
-				block: block as u32,
-				kind,
-			};
-			exits.push(site);
-			last_exit = Some(kind);
+			code.extend(exit_stub(exit_id));
 		} else if deferred_monitor_exit {
 			let new_pc = cache_pc + code.len() as u64 * WORD_SIZE;
 			code.extend(monitor_exit_branch_code(
@@ -1781,6 +1512,7 @@ fn translate(
 				},
 				monitor_swap[index],
 				deferred_temps[index].expect("monitor branch has deferred condition registers"),
+				dispatch.map(|_| exit_id),
 			)?);
 		} else {
 			let new_pc = cache_pc + code.len() as u64 * WORD_SIZE;
@@ -2070,7 +1802,7 @@ fn monitor_plan(instructions: &[DecodedInstruction], function: &str) -> Result<M
 				}
 				_ => {}
 			}
-			if matches!(instruction.memory, MemoryAccess::Write | MemoryAccess::ReadWrite) {
+			if instruction.memory == MemoryAccess::Write {
 				return Err(DecodeError::new(
 					function,
 					instruction.pc,
@@ -2090,26 +1822,6 @@ fn monitor_plan(instructions: &[DecodedInstruction], function: &str) -> Result<M
 				));
 			}
 			let mut leaves_window = false;
-			if matches!(
-				instruction.kind,
-				InstructionKind::ConditionalBranch { .. }
-					| InstructionKind::CompareBranch { .. }
-					| InstructionKind::TestBranch { .. }
-			) {
-				let target = match instruction.kind {
-					InstructionKind::ConditionalBranch { target, .. }
-					| InstructionKind::CompareBranch { target, .. }
-					| InstructionKind::TestBranch { target, .. } => target,
-					_ => unreachable!(),
-				};
-				if !instructions.iter().any(|candidate| candidate.pc == target) {
-					return Err(DecodeError::new(
-						function,
-						instruction.pc,
-						"external conditional exit inside an exclusive monitor window",
-					));
-				}
-			}
 			let mut terminators = Vec::new();
 			for &successor in &successors[index] {
 				collect_terminators(
