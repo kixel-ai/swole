@@ -142,8 +142,8 @@ impl Emit {
 	}
 
 	/// Places a guest memory operand at its original address, even far from this code cache,
-	/// returning the register it borrowed, whose guest value [`Emit::store`] kept in S0 + 4.
-	fn relocated(&mut self, mut i: Instruction, used: &[iced_x86::UsedRegister]) -> Option<usize> {
+	/// returning the register it borrowed and the code address from which S4 holds its guest value.
+	fn relocated(&mut self, mut i: Instruction, used: &[iced_x86::UsedRegister]) -> Option<(usize, u64)> {
 		if !i.is_ip_rel_memory_operand() {
 			self.ins(i);
 			return None;
@@ -172,15 +172,15 @@ impl Emit {
 				&& used.iter().all(|r| r.register().full_register() != *reg)
 		})
 		.unwrap_or_else(|| panic!("no register to relocate {:?} at {:#x}", i.code(), i.ip()));
-		let saved = SCRATCH_S4;
-		self.store(saved, reg_num(reg));
+		self.store(SCRATCH_S4, reg_num(reg));
+		let spilled = self.ip();
 		self.ins(Instruction::with2(Code::Mov_r64_imm64, reg, address as i64).unwrap());
 		i.set_memory_base(reg);
 		i.set_memory_displacement64(0);
 		i.set_memory_displ_size(0);
 		self.ins(i);
-		self.load(reg_num(reg), saved);
-		Some(reg_num(reg))
+		self.load(reg_num(reg), SCRATCH_S4);
+		Some((reg_num(reg), spilled))
 	}
 
 	fn rex(reg: usize) -> u8 {
@@ -486,23 +486,15 @@ fn evex_masked(i: &Instruction, rw: Rw) -> Result<Kind, &'static str> {
 	})
 }
 
-/// The single fail-closed legality gate for guest instructions. Translation and the mechanical
-/// planner tests call this before emitting or interpreting any instruction-specific metadata.
-pub(crate) fn validate_instruction(
+/// The single fail-closed legality gate for guest instructions. [`plan_with_features`] calls this
+/// before interpreting any instruction-specific metadata. `bytes` start at `i`, as iced drops the
+/// prefixes an Intel processor ignores.
+fn validate_instruction(
 	i: &Instruction,
 	info: &InstructionInfo,
+	bytes: &[u8],
 	avx512f: bool,
 	avx512bw: bool,
-) -> Result<(), &'static str> {
-	validate_instruction_with_prefix(i, info, avx512f, avx512bw, false)
-}
-
-fn validate_instruction_with_prefix(
-	i: &Instruction,
-	info: &InstructionInfo,
-	avx512f: bool,
-	avx512bw: bool,
-	operand_size_16: bool,
 ) -> Result<(), &'static str> {
 	if i.code().is_jmp_far()
 		|| i.code().is_call_far()
@@ -527,7 +519,11 @@ fn validate_instruction_with_prefix(
 	if i.op0_kind() == OpKind::NearBranch16 {
 		return Err("16-bit near control flow");
 	}
-	if operand_size_16 && matches!(i.code(), Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq | Code::Retnq_imm16) {
+	if matches!(
+		i.code(),
+		Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq | Code::Retnq_imm16
+	) && has_effective_operand_size_16(bytes)
+	{
 		return Err("16-bit near control flow");
 	}
 	if matches!(
@@ -597,8 +593,10 @@ fn validate_instruction_with_prefix(
 	if i.mnemonic() == Mnemonic::Xlatb {
 		return Err("XLAT with an 8-bit index is not traceable");
 	}
-	if (i.encoding() == EncodingKind::EVEX && !(avx512f && avx512bw))
-		|| (i.mnemonic() == Mnemonic::Kmovq && !avx512bw)
+	// The guest's CPUID hides all of AVX-512 unless the host has both, including the mask
+	// instructions of AVX-512F and AVX-512DQ.
+	if (i.encoding() == EncodingKind::EVEX || (0..i.op_count()).any(|op| i.op_register(op).is_k()))
+		&& !(avx512f && avx512bw)
 	{
 		return Err("AVX-512 requires a host with AVX-512F and AVX-512BW");
 	}
@@ -635,27 +633,16 @@ fn validate_instruction_with_prefix(
 	Ok(())
 }
 
+/// The events that record `i`'s memory accesses, or why it cannot be translated. `bytes` start at
+/// `i`'s encoding.
 pub(crate) fn plan_with_features(
 	i: &Instruction,
 	info: &InstructionInfo,
+	bytes: &[u8],
 	avx512f: bool,
 	avx512bw: bool,
 ) -> Result<Vec<Planned>, &'static str> {
-	plan_with_features_and_prefix(i, info, avx512f, avx512bw, false)
-}
-
-pub(crate) fn plan_with_features_and_prefix(
-	i: &Instruction,
-	info: &InstructionInfo,
-	avx512f: bool,
-	avx512bw: bool,
-	operand_size_16: bool,
-) -> Result<Vec<Planned>, &'static str> {
-	if operand_size_16 {
-		validate_instruction_with_prefix(i, info, avx512f, avx512bw, true)?;
-	} else {
-		validate_instruction(i, info, avx512f, avx512bw)?;
-	}
+	validate_instruction(i, info, bytes, avx512f, avx512bw)?;
 	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
 	let byte = |n: usize| u8::try_from(n).unwrap();
 	if let [m] = used.as_slice() {
@@ -784,14 +771,19 @@ fn reg_num(r: Register) -> usize {
 	r.full_register().number() - Register::RAX.number()
 }
 
-pub(crate) fn has_effective_operand_size_16(bytes: &[u8]) -> bool {
+/// Only a REX prefix immediately before the opcode counts: a later REX overrides it, and a later
+/// legacy prefix voids it.
+fn has_effective_operand_size_16(bytes: &[u8]) -> bool {
 	let mut operand_size = false;
 	let mut rex_w = false;
 	for &byte in bytes {
 		match byte {
-			0x66 => operand_size = true,
-			0x40..=0x4f => rex_w |= byte & 8 != 0,
-			0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x67 => {}
+			0x66 => {
+				operand_size = true;
+				rex_w = false;
+			}
+			0x40..=0x4f => rex_w = byte & 8 != 0,
+			0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x67 => rex_w = false,
 			_ => break,
 		}
 	}
@@ -962,8 +954,8 @@ impl Jit {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn test_points(&self) -> impl Iterator<Item = &Point> {
-		self.points.values()
+	pub(crate) fn test_points(&self) -> impl Iterator<Item = (&u64, &Point)> {
+		self.points.iter()
 	}
 
 	#[cfg(test)]
@@ -1021,23 +1013,13 @@ impl Jit {
 			}
 			// Both modes trace accesses, including setup reads of the environment.
 			let info = self.info.info(&i);
-			let offset = usize::try_from(i.ip() - rip).expect("decoded instruction before block");
-			let plan = if has_effective_operand_size_16(&bytes[offset..]) {
-				plan_with_features_and_prefix(
-					&i,
-					info,
-					std::is_x86_feature_detected!("avx512f"),
-					std::is_x86_feature_detected!("avx512bw"),
-					true,
-				)
-			} else {
-				plan_with_features(
-					&i,
-					info,
-					std::is_x86_feature_detected!("avx512f"),
-					std::is_x86_feature_detected!("avx512bw"),
-				)
-			}
+			let plan = plan_with_features(
+				&i,
+				info,
+				&bytes[(i.ip() - rip) as usize..],
+				std::is_x86_feature_detected!("avx512f"),
+				std::is_x86_feature_detected!("avx512bw"),
+			)
 			.map_err(|reason| {
 				(
 					i.ip(),
@@ -1113,24 +1095,23 @@ impl Jit {
 			if special(i).is_none() {
 				self.emit_accesses(&mut e, i, plan, block, k as u16);
 			}
-			let mut point = Point {
+			let point = Point {
 				rip: i.ip(),
 				undo: Undo::default(),
 				entries: e.entries,
 			};
+			self.points.insert(at, point);
 			if terminal {
-				self.points.insert(at, point);
 				self.emit_terminal(&mut e, i, mode, block, k as u16, point);
 			} else {
 				if i.is_ip_rel_memory_operand() {
-					let saved = e.relocated(*i, self.info.info(i).used_registers());
-					point.undo.regs[0] = saved.map(|reg| (reg, SCRATCH_S4));
+					if let Some((reg, spilled)) = e.relocated(*i, self.info.info(i).used_registers()) {
+						self.undo_from(spilled, point, 0, [Some((reg, SCRATCH_S4)), None]);
+					}
 				} else {
-					// SAFETY: the decoder just read these bytes from the mapped guest code.
 					e.buf
-						.extend(unsafe { std::slice::from_raw_parts(i.ip() as *const u8, i.len()) });
+						.extend_from_slice(&bytes[(i.ip() - rip) as usize..][..i.len()]);
 				}
-				self.points.insert(at, point);
 				Self::emit_rep_after(&mut e, i, plan);
 			}
 		}
@@ -1286,6 +1267,18 @@ impl Jit {
 		}
 	}
 
+	/// Refines `point` from `code` on, which runs only once `regs`' slots hold their guest values
+	/// and the guest's push moved its stack pointer down by `rsp`.
+	fn undo_from(&mut self, code: u64, point: Point, rsp: u64, regs: [Option<(usize, u64)>; 2]) {
+		self.points.insert(
+			code,
+			Point {
+				undo: Undo { rsp, regs },
+				..point
+			},
+		);
+	}
+
 	/// `point` is the guest instruction's, which a push or a load that can fault refines.
 	fn emit_terminal(&mut self, e: &mut Emit, i: &Instruction, mode: usize, block: u32, instr: u16, point: Point) {
 		use state::reg::*;
@@ -1362,17 +1355,27 @@ impl Jit {
 			}
 			FlowControl::Call => {
 				let target = i.near_branch_target();
-				self.points.insert(
-					e.ip(),
-					Point {
-						undo: Undo {
-							rsp: 8,
-							regs: [Some((RAX, SCRATCH_S0)), None],
-						},
-						..point
-					},
+				// `call`'s push of the guest return address, without touching the flags.
+				e.store(SCRATCH_S0, RAX);
+				e.ins(
+					Instruction::with2(
+						Code::Lea_r64_m,
+						Register::RSP,
+						MemoryOperand::with_base_displ(Register::RSP, -8),
+					)
+					.unwrap(),
 				);
-				push_return(e, i.next_ip());
+				self.undo_from(e.ip(), point, 8, [Some((RAX, SCRATCH_S0)), None]);
+				e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RAX, i.next_ip()).unwrap());
+				e.ins(
+					Instruction::with2(
+						Code::Mov_rm64_r64,
+						MemoryOperand::with_base(Register::RSP),
+						Register::RAX,
+					)
+					.unwrap(),
+				);
+				e.load(RAX, SCRATCH_S0);
 				if instrumented {
 					self.stack_event(e, block, instr);
 				}
@@ -1381,11 +1384,9 @@ impl Jit {
 				self.new_exit(Exit::Direct { target, stub, mode });
 			}
 			FlowControl::IndirectBranch | FlowControl::IndirectCall => {
-				let start = e.ip();
-				let mut load = point;
-				load.undo.regs[0] = Some((RAX, SCRATCH_S0));
-				self.points.insert(start, load);
 				e.store(SCRATCH_S0, RAX);
+				let rax = Some((RAX, SCRATCH_S0));
+				self.undo_from(e.ip(), point, 0, [rax, None]);
 				// mov rax, <operand>, evaluated before any push.
 				let mut m = *i;
 				match i.op0_kind() {
@@ -1401,24 +1402,14 @@ impl Jit {
 						m.set_op0_register(Register::RAX);
 						m.set_op1_kind(OpKind::Memory);
 						m.set_has_repne_prefix(false);
-						if let Some(reg) = e.relocated(m, self.info.info(&m).used_registers()) {
-							load.undo.regs[1] = Some((reg, SCRATCH_S4));
-							self.points.insert(start, load);
+						if let Some((reg, spilled)) = e.relocated(m, self.info.info(&m).used_registers()) {
+							self.undo_from(spilled, point, 0, [rax, Some((reg, SCRATCH_S4))]);
 						}
 					}
 					k => panic!("indirect branch operand {k:?} at {:#x}", i.ip()),
 				}
 				if i.flow_control() == FlowControl::IndirectCall {
-					self.points.insert(
-						e.ip(),
-						Point {
-							undo: Undo {
-								rsp: 8,
-								regs: [Some((RAX, SCRATCH_S0)), Some((RCX, SCRATCH_S1))],
-							},
-							..point
-						},
-					);
+					e.store(SCRATCH_S1, RCX);
 					e.ins(
 						Instruction::with2(
 							Code::Lea_r64_m,
@@ -1427,7 +1418,7 @@ impl Jit {
 						)
 						.unwrap(),
 					);
-					e.store(SCRATCH_S1, RCX);
+					self.undo_from(e.ip(), point, 8, [rax, Some((RCX, SCRATCH_S1))]);
 					e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, i.next_ip()).unwrap());
 					e.ins(
 						Instruction::with2(
@@ -1454,10 +1445,8 @@ impl Jit {
 				}
 			}
 			FlowControl::Return => {
-				let mut load = point;
-				load.undo.regs[0] = Some((RAX, SCRATCH_S0));
-				self.points.insert(e.ip(), load);
 				e.store(SCRATCH_S0, RAX);
+				self.undo_from(e.ip(), point, 0, [Some((RAX, SCRATCH_S0)), None]);
 				e.ins(
 					Instruction::with2(
 						Code::Mov_r64_rm64,
@@ -1483,30 +1472,6 @@ impl Jit {
 			f => panic!("cannot translate {:?} ({f:?}) at {:#x}", i.code(), i.ip()),
 		}
 	}
-}
-
-/// `call`'s push of the guest return address, without touching the flags.
-fn push_return(e: &mut Emit, ret: u64) {
-	use state::reg::*;
-	e.ins(
-		Instruction::with2(
-			Code::Lea_r64_m,
-			Register::RSP,
-			MemoryOperand::with_base_displ(Register::RSP, -8),
-		)
-		.unwrap(),
-	);
-	e.store(SCRATCH_S0, RAX);
-	e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RAX, ret).unwrap());
-	e.ins(
-		Instruction::with2(
-			Code::Mov_rm64_r64,
-			MemoryOperand::with_base(Register::RSP),
-			Register::RAX,
-		)
-		.unwrap(),
-	);
-	e.load(RAX, SCRATCH_S0);
 }
 
 fn is_string(i: &Instruction) -> bool {

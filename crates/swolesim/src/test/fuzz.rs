@@ -4,48 +4,25 @@
 //! enough for the normal test suite, and the two environment variables make a reproducer or a
 //! longer soak run possible without changing the test binary.
 
-use std::arch::asm;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use iced_x86::{Code, CodeSize, CpuidFeature, Decoder, DecoderOptions, Encoder, EncodingKind, Instruction, InstructionInfoFactory, MemoryOperand, Register};
+use iced_x86::{
+	Code, CpuidFeature, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
+	MemoryOperand, Mnemonic, OpKind, Register,
+};
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use memmap2::MmapMut;
 
 use super::*;
-use crate::jit::{has_effective_operand_size_16, plan_with_features, plan_with_features_and_prefix, Jit, Planned};
+use super::oracle::{self, assert_snapshot_eq, CodeCache, Rng};
+use crate::jit::{plan_with_features, Planned, Point};
 use crate::mem::Mem;
+use crate::state::{self, slot};
 use crate::trace::Kind;
-use super::oracle;
 
 const DEFAULT_SEED: u64 = 0x5357_4f4c_4553_494d;
 pub(super) const DEFAULT_ITERS: usize = 256;
 const RIP: u64 = 0x1000;
-
-#[derive(Clone, Copy)]
-struct Rng(u64);
-
-impl Rng {
-	fn new(seed: u64) -> Self {
-		Self(seed)
-	}
-
-	fn next(&mut self) -> u64 {
-		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-		let mut z = self.0;
-		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-		z ^ (z >> 31)
-	}
-
-	fn range(&mut self, end: usize) -> usize {
-		assert!(end != 0);
-		(self.next() as usize) % end
-	}
-
-	fn byte(&mut self) -> u8 {
-		self.next() as u8
-	}
-}
 
 fn config() -> (u64, usize) {
 	let seed = std::env::var("SWOLESIM_FUZZ_SEED")
@@ -209,6 +186,7 @@ fn encoded_random_control_flow(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn encoded_bytes(rng: &mut Rng) -> Vec<u8> {
+	static MASKS: std::sync::LazyLock<Vec<Instruction>> = std::sync::LazyLock::new(oracle::vex_mask_encodings);
 	let mut bytes = Vec::new();
 	let index_registers = [
 		Register::RAX,
@@ -228,7 +206,7 @@ fn encoded_bytes(rng: &mut Rng) -> Vec<u8> {
 	];
 	for _ in 0..2 + rng.range(12) {
 		let at = RIP + bytes.len() as u64;
-		let instruction = match rng.range(13) {
+		let instruction = match rng.range(14) {
 			0 => Instruction::with2(Code::Mov_r64_imm64, random_gpr(rng), rng.next()).unwrap(),
 			1 => Instruction::with2(Code::Add_rm64_imm32, random_gpr(rng), rng.next() as i32).unwrap(),
 			2 => Instruction::with2(Code::Xor_r64_rm64, random_gpr(rng), random_gpr(rng)).unwrap(),
@@ -318,6 +296,11 @@ fn encoded_bytes(rng: &mut Rng) -> Vec<u8> {
 				i.set_op_mask(Register::K1 + rng.range(7) as u32);
 				i
 			}
+			13 if std::arch::is_x86_feature_detected!("avx512bw")
+				&& std::arch::is_x86_feature_detected!("avx512dq") =>
+			{
+				MASKS[rng.range(MASKS.len())]
+			}
 			_ => Instruction::with(Code::Nopd),
 		};
 		bytes.extend(encode(instruction, at));
@@ -355,15 +338,14 @@ fn random_gpr(rng: &mut Rng) -> Register {
 	Register::RAX + rng.range(16) as u32
 }
 
-fn plan_instruction(instruction: &Instruction, bytes: &[u8], avx512f: bool) -> Result<Vec<Planned>, &'static str> {
-	let mut factory = InstructionInfoFactory::new();
-	let offset = usize::try_from(instruction.ip() - RIP).expect("generated instruction before corpus");
-	plan_with_features_and_prefix(
+/// The plan for an instruction of `bytes`, which start at `base`, on this host.
+fn plan_instruction(instruction: &Instruction, bytes: &[u8], base: u64) -> Result<Vec<Planned>, &'static str> {
+	plan_with_features(
 		instruction,
-		factory.info(instruction),
-		avx512f,
+		InstructionInfoFactory::new().info(instruction),
+		&bytes[(instruction.ip() - base) as usize..],
+		std::is_x86_feature_detected!("avx512f"),
 		std::is_x86_feature_detected!("avx512bw"),
-		has_effective_operand_size_16(&bytes[offset..]),
 	)
 }
 
@@ -371,62 +353,6 @@ fn assert_plan_policy(instruction: &Instruction, plan: &[Planned]) {
 	for planned in plan {
 		assert!(planned.kind.entries() > 0, "zero-entry plan for {instruction:?}");
 	}
-}
-
-fn independently_unsupported(instruction: &Instruction, info: &iced_x86::InstructionInfo, bytes: &[u8], base: u64) -> bool {
-	let offset = usize::try_from(instruction.ip() - base).expect("generated instruction before corpus");
-	instruction.code().is_jmp_far()
-		|| instruction.code().is_call_far()
-		|| instruction.op0_kind() == iced_x86::OpKind::NearBranch16
-		|| matches!(
-			instruction.code(),
-			Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq_imm16 | Code::Retnq
-		) && has_effective_operand_size_16(&bytes[offset..])
-		|| matches!(
-			instruction.code(),
-			Code::Call_rm16
-				| Code::Jmp_rm16
-				| Code::Retnw_imm16
-				| Code::Retnw
-				| Code::Retfw_imm16
-				| Code::Retfd_imm16
-				| Code::Retfq_imm16
-				| Code::Retfw
-				| Code::Retfd
-				| Code::Retfq
-		)
-		|| instruction.segment_prefix() == Register::GS
-		|| info.used_registers().iter().any(|r| r.register() == Register::GS || r.register().is_tmm())
-		|| matches!(
-			instruction.mnemonic(),
-			iced_x86::Mnemonic::Rdgsbase
-				| iced_x86::Mnemonic::Wrgsbase
-				| iced_x86::Mnemonic::Swapgs
-				| iced_x86::Mnemonic::Wrfsbase
-				| iced_x86::Mnemonic::Lfs
-				| iced_x86::Mnemonic::Lgs
-				| iced_x86::Mnemonic::Rdpmc
-				| iced_x86::Mnemonic::Rdpid
-				| iced_x86::Mnemonic::Xsetbv
-				| iced_x86::Mnemonic::Xsave
-				| iced_x86::Mnemonic::Xsave64
-				| iced_x86::Mnemonic::Fxsave
-				| iced_x86::Mnemonic::Fxsave64
-				| iced_x86::Mnemonic::Fnstenv
-				| iced_x86::Mnemonic::Fnsave
-				| iced_x86::Mnemonic::Fstenv
-				| iced_x86::Mnemonic::Fsave
-				| iced_x86::Mnemonic::Xsaveopt
-				| iced_x86::Mnemonic::Xsaveopt64
-				| iced_x86::Mnemonic::Xsavec
-				| iced_x86::Mnemonic::Xsavec64
-		)
-		|| instruction.is_privileged()
-		|| (instruction.mnemonic() == iced_x86::Mnemonic::Enter && instruction.immediate8_2nd() & 0x1f == 31)
-		|| info.used_memory().iter().any(|m| m.vsib_size() != 0 && m.address_size() != CodeSize::Code64)
-		|| (instruction.encoding() == EncodingKind::EVEX
-			&& instruction.has_op_mask()
-			&& matches!(instruction.code(), Code::EVEX_Vinserti32x4_zmm_k1z_zmm_xmmm128_imm8))
 }
 
 fn emitted_feature_available(feature: CpuidFeature) -> bool {
@@ -442,135 +368,180 @@ fn emitted_feature_available(feature: CpuidFeature) -> bool {
 	}
 }
 
-fn assert_emitted_isa_policy(cache: &[u8], code: u64, end: u64) {
-	let offset = usize::try_from(code - crate::state::CODE).expect("translated code below cache");
-	let mut decoder = Decoder::with_ip(64, &cache[offset..], code, DecoderOptions::NONE);
-	for _ in 0..4096 {
-		if !decoder.can_decode() || decoder.ip() >= end {
-			break;
+/// Checks what the translator emitted for a block, whatever it accepted: only valid instructions
+/// that run unattended, GS only to reach the translator's own slots, and no branch out of the
+/// cache. An unsupported guest instruction that was copied through breaks one of these.
+fn assert_emitted_policy(emitted: &[Instruction], cache: std::ops::Range<u64>, guest_features_available: bool) {
+	for instruction in emitted {
+		// A guest instruction is copied through, so do not mistake one this host cannot run for
+		// translator output.
+		assert!(
+			!guest_features_available
+				|| instruction.cpuid_features().iter().all(|&feature| emitted_feature_available(feature)),
+			"emitted unsupported instruction {instruction:?}"
+		);
+		assert!(!instruction.is_privileged(), "emitted privileged instruction {instruction:?}");
+		assert!(
+			!matches!(
+				instruction.mnemonic(),
+				Mnemonic::Cpuid
+					| Mnemonic::Xgetbv | Mnemonic::Rdtsc
+					| Mnemonic::Rdtscp | Mnemonic::Rdrand
+					| Mnemonic::Rdseed | Mnemonic::Rdpmc
+					| Mnemonic::Rdpid
+			),
+			"emitted a host-dependent read {instruction:?}"
+		);
+		let gs_slot = instruction.memory_segment() == Register::GS
+			&& instruction.memory_base() == Register::None
+			&& instruction.memory_index() == Register::None
+			&& (slot::FS * 8..(slot::S0 + 8) * 8).contains(&instruction.memory_displacement64());
+		let uses_gs = instruction.segment_prefix() == Register::GS
+			|| (0..instruction.op_count()).any(|op| {
+				instruction.op_kind(op) == OpKind::Register && instruction.op_register(op) == Register::GS
+			});
+		assert!(!uses_gs || gs_slot, "emitted a guest GS access {instruction:?}");
+		match instruction.flow_control() {
+			FlowControl::Next => {}
+			FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => assert!(
+				matches!(
+					instruction.op0_kind(),
+					OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+				) && cache.contains(&instruction.near_branch_target()),
+				"emitted branch escaped code cache: {instruction:?}"
+			),
+			FlowControl::IndirectBranch => assert!(gs_slot, "emitted a guest branch {instruction:?}"),
+			_ => panic!("emitted unattended control flow {instruction:?}"),
 		}
-		let instruction = decoder.decode();
-		if instruction.is_invalid() {
-			break;
-		}
-		assert!(instruction.cpuid_features().iter().all(|feature| emitted_feature_available(*feature)), "emitted unsupported instruction {instruction:?}");
 	}
 }
 
-fn translate_and_check(bytes: &[u8]) -> bool {
-	let mut guest = MmapMut::map_anon(4096).expect("map guest encoding");
-	guest[..bytes.len()].copy_from_slice(bytes);
-	let rip = guest.as_ptr() as u64;
-	let instructions = decode(bytes, rip);
+/// A point may only restore what the emitted code before it has already saved: each register from
+/// the last value stored in its slot, and RSP once the guest's push moved it. Each other point
+/// restores nothing.
+fn assert_points_follow_their_spills(emitted: &[Instruction], points: &[(u64, Point)]) {
+	let mut start = points[0];
+	for &(code, point) in points {
+		if point.rip != start.1.rip {
+			start = (code, point);
+		}
+		assert!(
+			start.1.undo.rsp == 0 && start.1.undo.regs == [None; 2],
+			"guest instruction {:#x} starts with something to undo",
+			point.rip
+		);
+		let before = || emitted.iter().filter(|i| (start.0..code).contains(&i.ip()));
+		for (register, slot) in point.undo.regs.into_iter().flatten() {
+			let stored = before()
+				.rfind(|i| {
+					i.code() == Code::Mov_rm64_r64
+						&& i.segment_prefix() == Register::GS
+						&& i.memory_displacement64() == slot * 8
+				})
+				.unwrap_or_else(|| panic!("point {code:#x} restores a slot its instruction never stored"));
+			assert_eq!(
+				stored.op1_register(),
+				Register::RAX + register as u32,
+				"point {code:#x} restores another register's value"
+			);
+		}
+		let pushed = before()
+			.filter(|i| i.code() == Code::Lea_r64_m && i.op0_register() == Register::RSP)
+			.map(|i| i.memory_displacement64().wrapping_neg())
+			.fold(0, u64::wrapping_add);
+		assert_eq!(point.undo.rsp, pushed, "point {code:#x} undoes a push that has not run");
+	}
+}
+
+/// Translates `bytes` in both modes and checks every invariant of what came out, returning whether
+/// the block was supported.
+fn translate_and_check(cache: &mut CodeCache, bytes: &[u8]) -> bool {
+	let instructions = decode(bytes, RIP);
 	if instructions.is_empty() {
 		return false;
 	}
-	let mut factory = InstructionInfoFactory::new();
-	// Guest instructions are copied into the translated block.  Do not let the emitted-ISA
-	// assertion mistake a guest feature that this host cannot execute for translator output.
-	let guest_features_available = !instructions.iter().any(|instruction| {
-		instruction.cpuid_features().iter().any(|feature| !emitted_feature_available(*feature))
-	});
-	let mut cache = MmapMut::map_anon(state::CODE_SIZE as usize).expect("map translation cache");
-	let mut jit = Jit::new(cache.as_mut_ptr() as u64);
-	let translated = catch_unwind(AssertUnwindSafe(|| jit.translate(rip, rip, 1, bytes, None)))
+	let [setup, counted] = [0, 1].map(|mode| translate_mode_and_check(cache, mode, bytes, &instructions));
+	assert_eq!(setup, counted, "the translation modes support different encodings: {bytes:02x?}");
+	counted
+}
+
+fn translate_mode_and_check(cache: &mut CodeCache, mode: usize, bytes: &[u8], instructions: &[Instruction]) -> bool {
+	let (jit, translated) = catch_unwind(AssertUnwindSafe(|| cache.translate(RIP, mode, bytes)))
 		.unwrap_or_else(|_| panic!("translator panicked on generated encoding {bytes:02x?}, instructions {instructions:?}"));
-	if let Ok(Some(_)) = translated {
-		let instrs = jit.infos.first().map_or(0, |info| info.instrs as usize);
-		assert!(
-			!instructions
-				.iter()
-				.take(instrs)
-				.any(|instruction| independently_unsupported(instruction, factory.info(instruction), bytes, rip)),
-			"unsupported encoding was accepted: {instructions:?}"
-		);
-	}
-	let Ok(Some((code, _))) = translated else {
+	let Ok(translated) = translated else {
 		return false;
 	};
-	let cache_bytes = &cache[..];
-	if guest_features_available {
-		assert_emitted_isa_policy(cache_bytes, code, jit.test_code_end(1));
-	}
+	let (code, _) = translated.expect("one block fits an empty cache");
 	let info = &jit.infos[0];
-	let mut expected = vec![Kind::Block];
-	for instruction in instructions.iter().take(info.instrs as usize) {
-		let offset = usize::try_from(instruction.ip() - rip).expect("translated instruction before guest");
-		let planned = plan_with_features_and_prefix(
-			instruction,
-			factory.info(instruction),
-			std::is_x86_feature_detected!("avx512f"),
-			std::is_x86_feature_detected!("avx512bw"),
-			has_effective_operand_size_16(&bytes[offset..]),
-		)
-			.expect("translated instruction was not plannable");
-		expected.extend(planned.into_iter().map(|planned| planned.kind));
+	let guest = &instructions[..info.instrs as usize];
+	let guest_has = |feature: fn(CpuidFeature) -> bool| {
+		guest.iter().any(|instruction| instruction.cpuid_features().iter().any(|&f| feature(f)))
+	};
+	assert!(
+		std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
+			|| !guest_has(|feature| format!("{feature:?}").starts_with("AVX512")),
+		"AVX-512 accepted without AVX-512F and BW: {guest:?}"
+	);
+
+	let end = jit.test_code_end(mode);
+	let mut decoder = Decoder::with_ip(64, cache.emitted(code), code, DecoderOptions::NONE);
+	let mut emitted = Vec::new();
+	while decoder.ip() < end {
+		let instruction = decoder.decode();
+		assert!(!instruction.is_invalid(), "emitted invalid code at {:#x} for {bytes:02x?}", instruction.ip());
+		emitted.push(instruction);
 	}
-	let actual = &jit.events[info.first_event as usize..][..expected.len()];
+	let cache_start = state::CODE + mode as u64 * state::CODE_SIZE / 2;
+	assert_emitted_policy(&emitted, cache_start..end, !guest_has(|feature| !emitted_feature_available(feature)));
+
+	let mut events = vec![Kind::Block];
+	// Each instruction's entries by the time it can fault.
+	let mut entries = std::collections::HashMap::new();
+	let mut total = 1u64;
+	for instruction in guest {
+		let plan = plan_instruction(instruction, bytes, RIP).expect("translated instruction was not plannable");
+		let added = plan.iter().map(|planned| planned.kind.entries() as u64).sum::<u64>();
+		// A REP records its operands once it stopped.
+		let rep = plan.iter().any(|planned| matches!(planned.kind, Kind::Rep { .. }));
+		entries.insert(instruction.ip(), total + if rep { 0 } else { added });
+		total += added;
+		events.extend(plan.into_iter().map(|planned| planned.kind));
+	}
+	if mode == 1 {
+		events.extend_from_slice(terminal_events(guest.last().unwrap()));
+	}
 	assert_eq!(
-		actual.iter().map(|event| event.kind).collect::<Vec<_>>(),
-		expected,
+		jit.events[info.first_event as usize..].iter().map(|event| event.kind).collect::<Vec<_>>(),
+		events,
 		"trace event stream does not match planned encoding"
 	);
-	for event in actual {
-		assert!(event.kind.entries() > 0, "zero-entry trace event for {bytes:02x?}");
+	assert!(events.iter().all(|kind| kind.entries() > 0), "zero-entry trace event for {bytes:02x?}");
+
+	let points: Vec<_> = jit.test_points().map(|(&code, &point)| (code, point)).collect();
+	let mut rips: Vec<_> = points.iter().map(|(_, point)| point.rip).collect();
+	rips.dedup();
+	assert!(
+		rips.iter().copied().eq(guest.iter().map(Instruction::ip)),
+		"fault points do not follow the guest instructions: {rips:x?}"
+	);
+	for (_, point) in &points {
+		assert_eq!(point.entries, entries[&point.rip], "trace entry delta drift at {:#x}", point.rip);
 	}
-	let guest_instructions = &instructions[..info.instrs as usize];
-	let points: Vec<_> = jit.test_points().copied().collect();
-	assert!(points.len() >= guest_instructions.len(), "translator dropped a fault point");
-	let mut entries = 1u64;
-	let mut expected_points = std::collections::HashMap::new();
-	for instruction in guest_instructions {
-		let plan = plan_with_features(instruction, factory.info(instruction), std::is_x86_feature_detected!("avx512f"), std::is_x86_feature_detected!("avx512bw"))
-			.expect("translated instruction was not plannable");
-		let added = plan.iter().map(|planned| planned.kind.entries() as u64).sum::<u64>();
-		let expected = if plan.iter().any(|planned| matches!(planned.kind, Kind::Rep { .. })) {
-			entries
-		} else {
-			entries + added
-		};
-		expected_points.insert(instruction.ip(), expected);
-		entries += added;
-	}
-	for point in &points {
-		let expected = expected_points
-			.get(&point.rip)
-			.unwrap_or_else(|| panic!("point has no decoded guest instruction: {:#x}", point.rip));
-		assert_eq!(point.entries, *expected, "trace entry delta drift at {:#x}", point.rip);
-	}
-	let cache_offset = usize::try_from(code - crate::state::CODE).expect("translated code below cache");
-	let mut emitted = Decoder::with_ip(64, &cache_bytes[cache_offset..], code, DecoderOptions::NONE);
-	while emitted.can_decode() && emitted.ip() < jit.test_code_end(1) {
-		let instruction = emitted.decode();
-		if instruction.is_invalid() {
-			break;
-		}
-		if matches!(instruction.flow_control(), iced_x86::FlowControl::ConditionalBranch | iced_x86::FlowControl::UnconditionalBranch)
-			&& matches!(instruction.op0_kind(), iced_x86::OpKind::NearBranch16 | iced_x86::OpKind::NearBranch32 | iced_x86::OpKind::NearBranch64)
-		{
-			let cache_start = crate::state::CODE + crate::state::CODE_SIZE / 2;
-			assert!((cache_start..jit.test_code_end(1)).contains(&instruction.near_branch_target()), "emitted branch escaped code cache: {instruction:?}");
-		}
-	}
+	assert_points_follow_their_spills(&emitted, &points);
 	true
 }
 
-/// Execute the scalar subset generated below.  The model and the native block are independent
-/// implementations, while `translate_and_check` runs the same bytes through SwoleSim's planner.
-unsafe fn execute_scalar(code: *const u8, input: u64) -> u64 {
-	let result: u64;
-	// SAFETY: `code` points at a private, RX mapping containing only a ret-terminated scalar block.
-	unsafe {
-		asm!(
-			"mov rax, rsi",
-			"call rdx",
-			out("rax") result,
-			in("rsi") input,
-			in("rdx") code,
-			clobber_abi("C"),
-		);
+/// What counted mode records of a block's last instruction beyond its memory accesses.
+fn terminal_events(instruction: &Instruction) -> &'static [Kind] {
+	if crate::jit::special(instruction).is_some() {
+		return &[];
 	}
-	result
+	match instruction.flow_control() {
+		FlowControl::ConditionalBranch => &[Kind::Cond],
+		FlowControl::Call | FlowControl::Return => &[Kind::Stack],
+		FlowControl::IndirectCall | FlowControl::IndirectBranch => &[Kind::Stack, Kind::Indirect],
+		_ => &[],
+	}
 }
 
 fn scalar_sequence(rng: &mut Rng) -> (u64, u64, Vec<u8>) {
@@ -717,8 +688,9 @@ fn architectural_sequence(rng: &mut Rng) -> (Vec<u8>, bool) {
 #[test]
 fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 	let (seed, iters) = config();
-	let mut rng = Rng::new(seed);
+	let mut rng = Rng(seed);
 	let mut translated_blocks = 0;
+	let mut cache = CodeCache::new();
 	for n in 0..iters {
 		let mut bytes = match n % 3 {
 			0 => encoded_bytes(&mut rng),
@@ -732,7 +704,7 @@ fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 		let instructions = decode(&bytes, RIP);
 		for instruction in &instructions {
 			let planned = catch_unwind(AssertUnwindSafe(|| {
-				plan_instruction(instruction, &bytes, std::is_x86_feature_detected!("avx512f"))
+				plan_instruction(instruction, &bytes, RIP)
 			}))
 			.expect("planner panicked on a generated encoding");
 			if let Ok(ref plan) = planned {
@@ -742,7 +714,7 @@ fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 				assert!(planned.is_err(), "EVEX accepted without AVX-512F: {instruction:?}");
 			}
 		}
-		translated_blocks += usize::from(translate_and_check(&bytes));
+		translated_blocks += usize::from(translate_and_check(&mut cache, &bytes));
 		let classified = classify(&bytes);
 		assert!(matches!(classified, ReturnKind::Empty | ReturnKind::Constant | ReturnKind::Work));
 	}
@@ -751,19 +723,23 @@ fn seeded_arbitrary_encodings_decode_and_plan_fail_closed() {
 
 #[test]
 fn encoded_control_flow_and_prefix_corpus_translates_without_truncating_points() {
+	let mut cache = CodeCache::new();
 	for bytes in encoded_control_flow_prefix_corpus() {
-		assert!(translate_and_check(&bytes), "corpus did not translate: {bytes:02x?}");
+		assert!(translate_and_check(&mut cache, &bytes), "corpus did not translate: {bytes:02x?}");
 	}
 }
 
 #[test]
 fn unsupported_control_flow_is_rejected_independently() {
+	let mut cache = CodeCache::new();
 	for bytes in [
 		&[0xcb][..],
 		&[0xff, 0x1b][..],
 		&[0xff, 0x2b][..],
+		&[0x48, 0x66, 0xff, 0xd0][..],       // call ax, its REX void
+		&[0x66, 0x48, 0x40, 0xff, 0xe0][..], // jmp ax, its REX.W overridden
 	] {
-		assert!(!translate_and_check(bytes), "unsupported control flow was translated: {bytes:02x?}");
+		assert!(!translate_and_check(&mut cache, bytes), "unsupported control flow was translated: {bytes:02x?}");
 	}
 	for bytes in [
 		&[0x66, 0x74, 0, 0xc3][..],
@@ -771,7 +747,7 @@ fn unsupported_control_flow_is_rejected_independently() {
 		&[0x66, 0xe3, 0, 0xc3][..],
 		&[0x66, 0xe2, 0, 0xc3][..],
 	] {
-		assert!(translate_and_check(bytes), "valid short control flow was rejected: {bytes:02x?}");
+		assert!(translate_and_check(&mut cache, bytes), "valid short control flow was rejected: {bytes:02x?}");
 	}
 }
 
@@ -783,11 +759,23 @@ fn planner_feature_matrix_refuses_avx512_without_required_bits() {
 		MemoryOperand::with_base(Register::RAX),
 	)
 	.unwrap();
-	let kmovq = Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1).unwrap();
-	let mut factory = InstructionInfoFactory::new();
-	assert!(plan_with_features(&evex, factory.info(&evex), false, false).is_err());
-	assert!(plan_with_features(&evex, factory.info(&evex), true, false).is_err());
-	assert!(plan_with_features(&kmovq, factory.info(&kmovq), true, false).is_err());
+	let mut encodings = oracle::vex_mask_encodings();
+	encodings.push(evex);
+	// The guest's CPUID shows AVX-512 only when the host has both F and BW. Without them neither an
+	// EVEX form nor any of the VEX mask instructions may run, those of F and DQ included.
+	for instruction in encodings {
+		let mut factory = InstructionInfoFactory::new();
+		let bytes = encode(instruction, RIP);
+		let mut plan = |f, bw| plan_with_features(&instruction, factory.info(&instruction), &bytes, f, bw).err();
+		for (f, bw) in [(false, false), (true, false), (false, true)] {
+			assert_eq!(
+				plan(f, bw),
+				Some("AVX-512 requires a host with AVX-512F and AVX-512BW"),
+				"{instruction:?} with avx512f {f} and avx512bw {bw}"
+			);
+		}
+		assert_eq!(plan(true, true), None, "{instruction:?}");
+	}
 }
 
 #[test]
@@ -796,13 +784,13 @@ fn planner_refuses_untraceable_architectural_forms() {
 	for bytes in [&[0xd7][..], &[0x67, 0xf3, 0xa4][..]] {
 		let instruction = decode(bytes, RIP).into_iter().next().expect("known unsupported encoding");
 		assert!(
-			plan_with_features(&instruction, factory.info(&instruction), true, true).is_err(),
+			plan_with_features(&instruction, factory.info(&instruction), bytes, true, true).is_err(),
 			"unsupported encoding was accepted: {instruction:?}"
 		);
 	}
 
 	let tile = Instruction::with1(Code::VEX_Ldtilecfg_m512, MemoryOperand::with_base(Register::RAX)).unwrap();
-	assert!(plan_with_features(&tile, factory.info(&tile), true, true).is_err());
+	assert!(plan_with_features(&tile, factory.info(&tile), &encode(tile, RIP), true, true).is_err());
 
 	let mut gather = Instruction::with2(
 		Code::EVEX_Vpgatherdd_zmm_k1_vm32z,
@@ -811,14 +799,15 @@ fn planner_refuses_untraceable_architectural_forms() {
 	)
 	.unwrap();
 	gather.set_op_mask(Register::K1);
-	assert!(plan_with_features(&gather, factory.info(&gather), true, true).is_err());
+	assert!(plan_with_features(&gather, factory.info(&gather), &encode(gather, RIP), true, true).is_err());
 }
 
 #[test]
 fn seeded_encoder_sequences_have_stable_decode_and_translation() {
 	let (seed, iters) = config();
-	let mut rng = Rng::new(seed ^ 0x454e_434f_4445_5253);
+	let mut rng = Rng(seed ^ 0x454e_434f_4445_5253);
 	let mut evex_blocks = 0;
+	let mut cache = CodeCache::new();
 	let mut translated_evex_blocks = 0;
 	for _ in 0..iters {
 		let bytes = encoded_bytes(&mut rng);
@@ -828,11 +817,11 @@ fn seeded_encoder_sequences_have_stable_decode_and_translation() {
 		let has_evex = first.iter().any(|instruction| instruction.encoding() == iced_x86::EncodingKind::EVEX);
 		evex_blocks += usize::from(has_evex);
 		for instruction in &first {
-			if let Ok(plan) = plan_instruction(instruction, &bytes, std::is_x86_feature_detected!("avx512f")) {
+			if let Ok(plan) = plan_instruction(instruction, &bytes, RIP) {
 				assert_plan_policy(instruction, &plan);
 			}
 		}
-		let translated = translate_and_check(&bytes);
+		let translated = translate_and_check(&mut cache, &bytes);
 		translated_evex_blocks += usize::from(has_evex && translated);
 	}
 	if std::arch::is_x86_feature_detected!("avx512f") {
@@ -844,45 +833,30 @@ fn seeded_encoder_sequences_have_stable_decode_and_translation() {
 #[test]
 fn seeded_encoder_scalar_sequences_match_native_execution() {
 	let (seed, iters) = config();
-	let mut rng = Rng::new(seed ^ 0x5343_414c_4152_4449);
+	let mut rng = Rng(seed ^ 0x5343_414c_4152_4449);
+	let mut cache = CodeCache::new();
 	oracle::translated_cases(iters, |_, worker| {
 		let (input, expected, bytes) = scalar_sequence(&mut rng);
-		assert!(translate_and_check(&bytes), "scalar corpus failed to translate");
-		let mut map = MmapMut::map_anon(4096).expect("map native scalar corpus");
-		map[..bytes.len()].copy_from_slice(&bytes);
-		// SAFETY: this test owns the page and has populated only the ret-terminated block.
-		assert_eq!(unsafe { libc::mprotect(map.as_mut_ptr().cast(), map.len(), PROT_READ | PROT_EXEC) }, 0);
-		// SAFETY: the generated block contains only the three scalar operations above and ret.
-		let actual = unsafe { execute_scalar(map.as_ptr(), input) };
-		assert_eq!(actual, expected, "native execution drift for {bytes:02x?}");
+		assert!(translate_and_check(&mut cache, &bytes), "scalar corpus failed to translate");
 		let native = oracle::native_snapshot(&bytes, input, 0x202);
+		assert_eq!(native.gprs[state::reg::RAX], expected, "native execution drift for {bytes:02x?}");
 		let translated = worker.execution(&bytes, input, 0x202);
-		assert_eq!(translated.0[0], native.0[0], "translated RAX state drift for {bytes:02x?}");
-		assert_eq!(translated.1 & 0x8d5, native.1 & 0x8d5, "translated flags drift for {bytes:02x?}");
+		assert_snapshot_eq(&translated.state, &native, format_args!("scalar corpus {bytes:02x?}"));
 	});
 }
 
 #[test]
 fn seeded_encoder_sequences_match_full_architectural_state() {
 	let (seed, iters) = config();
-	let mut rng = Rng::new(seed ^ 0x4655_4c4c_5354_4154);
+	let mut rng = Rng(seed ^ 0x4655_4c4c_5354_4154);
 	// The architectural corpus is intentionally bounded by the caller's iteration budget, so an
 	// extended soak exercises the same state surface instead of only the decoder path.
 	oracle::translated_cases(iters, |n, worker| {
 		let (bytes, take_branch) = architectural_sequence(&mut rng);
 		let native = oracle::native_snapshot(&bytes, 0, 0x202);
 		let translated = worker.execution(&bytes, 0, 0x202);
-		let expected_ir = translated.5 - u64::from(take_branch);
-		assert_eq!(translated.4, expected_ir, "translated Ir drift for architectural corpus {n}");
-		for register in 0..16 {
-			if register != crate::state::reg::RSP {
-				assert_eq!(translated.0[register], native.0[register], "GPR {register} drift for architectural corpus {n}");
-			}
-		}
-		assert_eq!(translated.1 & 0x8d5, native.1 & 0x8d5, "flags drift for architectural corpus {n}");
-		assert_eq!(translated.2.0, native.2.0, "YMM state drift for architectural corpus {n}");
-		assert_eq!(translated.2.1, native.2.1, "ZMM state drift for architectural corpus {n}");
-		assert_eq!(translated.2.2, native.2.2, "mask state drift for architectural corpus {n}");
-		assert_eq!(translated.3, native.3, "memory state drift for architectural corpus {n}");
+		let expected_ir = translated.expected_ir - u64::from(take_branch);
+		assert_eq!(translated.ir, expected_ir, "translated Ir drift for architectural corpus {n}");
+		assert_snapshot_eq(&translated.state, &native, format_args!("architectural corpus {n}"));
 	});
 }

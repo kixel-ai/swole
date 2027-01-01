@@ -31,7 +31,3 @@ Implementation steps:
 
 - linux
 - x86_64
-
-## Required
-
-- [x86-jit-and-fuzz-soundness](/quest/m2/x86-jit-and-fuzz-soundness.md) - fixes x86-64 JIT, fuzz, and `oracle.rs` architectural-state checks first

@@ -37,6 +37,5 @@ Implementation steps:
 
 ## Related
 
-- [x86-jit-and-fuzz-soundness](/quest/m2/x86-jit-and-fuzz-soundness.md) - fixes x86-64 translator fuzzer blind spots first
 - [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator/runtime soundness bugs first
 - [simplify-x86-oracle-isolation-and-pmu](/quest/m3/simplify-x86-oracle-isolation-and-pmu.md) - provides shared lightweight `isolated()` test helper

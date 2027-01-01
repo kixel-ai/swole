@@ -1,4 +1,4 @@
-//! Private, same-binary protocol. Each request is six native-endian words followed by
+//! Private, same-binary protocol. Each request is seven native-endian words followed by
 //! the generated block. Each reply starts with its exact byte count and ends at that
 //! boundary, including the native signal handler's fixed-size frame.
 use super::*;
@@ -122,17 +122,17 @@ impl Worker {
 		result
 	}
 
-	pub(super) fn snapshot(&mut self, guest: &[u8], input: u64, flags: u64, protection: i32, rip: u64) -> Vec<u8> {
-		self.request(guest, [SNAPSHOT, input, flags, protection as u64, rip], RESPONSE_BYTES)
+	pub(super) fn snapshot(&mut self, guest: &[u8], mode: u64, input: u64, flags: u64, protection: i32, rip: u64) -> Vec<u8> {
+		self.request(guest, [SNAPSHOT, mode, input, flags, protection as u64, rip], RESPONSE_BYTES)
 	}
 
-	fn request(&mut self, guest: &[u8], params: [u64; 5], len: usize) -> Vec<u8> {
+	fn request(&mut self, guest: &[u8], params: [u64; 6], len: usize) -> Vec<u8> {
 		assert!((1..=MAX_CODE).contains(&guest.len()));
 		self.exchange(guest, params, len)
 			.unwrap_or_else(|err| panic!("{}", self.finish(Err(err)).unwrap_err()))
 	}
 
-	fn exchange(&mut self, guest: &[u8], params: [u64; 5], len: usize) -> io::Result<Vec<u8>> {
+	fn exchange(&mut self, guest: &[u8], params: [u64; 6], len: usize) -> io::Result<Vec<u8>> {
 		let mut request: Vec<_> = std::iter::once(guest.len() as u64)
 			.chain(params)
 			.flat_map(u64::to_ne_bytes)
@@ -239,17 +239,17 @@ impl Drop for Worker {
 
 pub(super) fn fault(guest: &[u8], signal: i32, handler: Option<u64>) -> FaultState {
 	Worker::run(|worker| {
-		let op = if handler.is_some() {
-			TRANSLATED_FAULT
-		} else {
-			NATIVE_FAULT
+		let mut run = |params| {
+			let frame = worker.request(guest, params, size_of::<FaultState>());
+			std::array::from_fn(|i| word(&frame, i as u64 * 8))
 		};
-		let frame = worker.request(
-			guest,
-			[op, signal as u64, 0, 0, handler.unwrap_or(0)],
-			size_of::<FaultState>(),
-		);
-		std::array::from_fn(|i| word(&frame, i as u64 * 8))
+		let Some(handler) = handler else {
+			return run([NATIVE_FAULT, 0, signal as u64, 0, 0, 0]);
+		};
+		let [setup, counted]: [FaultState; 2] =
+			[0, 1].map(|mode| run([TRANSLATED_FAULT, mode, signal as u64, 0, 0, handler]));
+		assert_eq!(setup, counted, "recovered state in setup versus counted mode");
+		counted
 	})
 }
 
@@ -313,7 +313,7 @@ pub(super) fn instructions(guest: &[u8], flags: u64, protection: i32) -> Option<
 	Worker::run(|worker| {
 		let frame = worker.request(
 			guest,
-			[INSTRUCTIONS, 0, flags, protection as u64, 0],
+			[INSTRUCTIONS, 0, 0, flags, protection as u64, 0],
 			size_of::<InstructionReply>(),
 		);
 		decode_instructions(std::array::from_fn(|i| word(&frame, i as u64 * 8)))
@@ -352,12 +352,12 @@ fn serve() {
 	let mut input_pipe = io::stdin().lock();
 	let mut output = io::stdout().lock();
 	loop {
-		let mut header = [0; 48];
+		let mut header = [0; 56];
 		if input_pipe.read(&mut header[..1]).unwrap() == 0 {
 			return;
 		}
 		input_pipe.read_exact(&mut header[1..]).unwrap();
-		let [len, op, input, flags, protection, target] = std::array::from_fn(|i| word(&header, i as u64 * 8));
+		let [len, op, mode, input, flags, protection, target] = std::array::from_fn(|i| word(&header, i as u64 * 8));
 		assert!((1..=MAX_CODE as u64).contains(&len));
 		let mut guest = vec![0; len as usize];
 		input_pipe.read_exact(&mut guest).unwrap();
@@ -369,9 +369,9 @@ fn serve() {
 			// on the retiring thread. Each guest needs a fresh non-leader thread.
 			SNAPSHOT | TRANSLATED_FAULT => std::thread::spawn(move || {
 				if op == SNAPSHOT {
-					run_translated(&guest, input, flags, protection as i32, target, None)
+					run_translated(&guest, mode as usize, input, flags, protection as i32, target, None)
 				} else {
-					run_translated(&guest, 0, 0x202, RX, target, Some(input as i32))
+					run_translated(&guest, mode as usize, 0, 0x202, RX, target, Some(input as i32))
 				}
 			})
 			.join()
@@ -443,7 +443,7 @@ fn child_failure_diagnostics() {
 		("extra", "oracle pipe/protocol: trailing bytes"),
 	] {
 		let mut worker = Worker::spawn(probe).unwrap();
-		let result = worker.exchange(&[0], [0; 5], 1);
+		let result = worker.exchange(&[0], [0; 6], 1);
 		let err = worker.finish(result.map(drop)).unwrap_err();
 		assert!(err.contains(expected), "{probe}: {err}");
 		if probe == "panic" {
@@ -455,7 +455,7 @@ fn child_failure_diagnostics() {
 #[test]
 fn worker_inherits_only_its_pipes() {
 	let mut worker = Worker::spawn("fds").unwrap();
-	assert_eq!(worker.request(&[0], [0; 5], 1), b"!");
+	assert_eq!(worker.request(&[0], [0; 6], 1), b"!");
 	worker.finish(Ok(())).unwrap();
 }
 
@@ -464,7 +464,7 @@ fn deadline_kills_and_reaps_a_hung_child() {
 	let mut worker = Worker::spawn("hang").unwrap();
 	let pid = worker.child.id() as libc::pid_t;
 	// Wait for the child to enter the hang before expiring its deadline. No timing race.
-	assert_eq!(worker.request(&[0], [0; 5], 1), b"!");
+	assert_eq!(worker.request(&[0], [0; 6], 1), b"!");
 	worker.deadline = Instant::now();
 	let err = worker.finish(Ok(())).unwrap_err();
 	assert!(err.contains("oracle timeout"), "{err}");
@@ -488,8 +488,8 @@ fn parallel_translations_faults_and_counters() {
 							0 => {
 								let input = signal as u64;
 								let snapshot = translated_execution(&[0x48, 0xff, 0xc0, 0xc3], input, 0x202);
-								assert_eq!(snapshot.0[0], input + 1);
-								assert_eq!(snapshot.4, 2);
+								assert_eq!(snapshot.state.gprs[0], input + 1);
+								assert_eq!(snapshot.ir, 2);
 							}
 							1 => assert_eq!(translated_fault_execution(signal)[0], fault_block(signal).1),
 							2 => assert_eq!(native_fault_execution(signal)[0], fault_block(signal).1),
@@ -505,20 +505,20 @@ fn parallel_translations_faults_and_counters() {
 #[test]
 fn batch_resets_guest_memory_registers_and_code() {
 	Worker::run(|worker| {
-		let baseline = worker.execution(&[0xc3], 0, 0x202);
+		let baseline = worker.execution(&[0xc3], 0, 0x202).state;
 		let mut dirty = seed_register(3, 0xfeed);
 		dirty.extend(store_rip(3, TEST_MEMORY_BASE, GUEST + dirty.len() as u64));
 		dirty.push(0xc3);
-		let changed = worker.execution(&dirty, 0, 0x202);
-		assert_eq!(changed.0[3], 0xfeed);
-		assert_ne!(changed.3, baseline.3);
-		assert_eq!(worker.execution(&[0xc3], 0, 0x202), baseline);
+		let changed = worker.execution(&dirty, 0, 0x202).state;
+		assert_eq!(changed.gprs[3], 0xfeed);
+		assert_ne!(changed.memory, baseline.memory);
+		assert_snapshot_eq(&worker.execution(&[0xc3], 0, 0x202).state, &baseline, "after a dirty block");
 
 		// A previous guest's exit must not leave SIGSEGV blocked in the next guest.
 		let (guest, rip, handler) = fault_block(libc::SIGSEGV);
 		let frame = worker.request(
 			&guest,
-			[TRANSLATED_FAULT, libc::SIGSEGV as u64, 0, 0, handler],
+			[TRANSLATED_FAULT, 1, libc::SIGSEGV as u64, 0, 0, handler],
 			size_of::<FaultState>(),
 		);
 		assert_eq!(word(&frame, 0), rip);

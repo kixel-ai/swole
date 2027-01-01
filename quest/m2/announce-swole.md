@@ -36,7 +36,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Required
 
-- [x86-jit-and-fuzz-soundness](/quest/m2/x86-jit-and-fuzz-soundness.md) - close confirmed x86-64 JIT UB and fuzz blind spots before release
 - [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - close confirmed AArch64 register-corruption and runtime soundness bugs before release
 - [costs-api-schema-and-ci-fixes](/quest/m2/costs-api-schema-and-ci-fixes.md) - ship the breaking `inspect --json` `schema_version` `2 → 3` bump before public announcement
 

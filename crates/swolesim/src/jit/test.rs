@@ -14,30 +14,15 @@ fn plan_bytes(bytes: &[u8]) -> Vec<Planned> {
 }
 
 fn try_plan(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
-	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	if i.is_invalid() {
-		return Err("invalid instruction");
-	}
-	let mut info = InstructionInfoFactory::new();
-	plan_with_features_and_prefix(&i, info.info(&i), true, true, super::has_effective_operand_size_16(bytes))
+	try_plan_on(bytes, true, true)
 }
 
-fn try_plan_without_avx512(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
+/// A refusal case must decode, or it would pass without reaching the legality gate.
+fn try_plan_on(bytes: &[u8], avx512f: bool, avx512bw: bool) -> Result<Vec<Planned>, &'static str> {
 	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	if i.is_invalid() {
-		return Err("invalid instruction");
-	}
+	assert!(!i.is_invalid(), "invalid test encoding {bytes:02x?}");
 	let mut info = InstructionInfoFactory::new();
-	plan_with_features_and_prefix(&i, info.info(&i), false, false, super::has_effective_operand_size_16(bytes))
-}
-
-fn try_plan_with_avx512f_without_bw(bytes: &[u8]) -> Result<Vec<Planned>, &'static str> {
-	let i = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
-	if i.is_invalid() {
-		return Err("invalid instruction");
-	}
-	let mut info = InstructionInfoFactory::new();
-	plan_with_features_and_prefix(&i, info.info(&i), true, false, super::has_effective_operand_size_16(bytes))
+	plan_with_features(&i, info.info(&i), bytes, avx512f, avx512bw)
 }
 
 fn kinds(plan: &[Planned]) -> Vec<Kind> {
@@ -109,42 +94,106 @@ fn rep_with_a_32_bit_address_size_fails() {
 }
 
 #[test]
-fn legality_gate_rejects_16_bit_control_flow_and_deep_enter() {
-	for bytes in [
-		&[0x66, 0xff, 0xd0][..], // call ax
-		&[0x66, 0xff, 0xe1][..], // jmp cx
-		&[0x66, 0xff, 0x10][..], // call word ptr [rax]
-		&[0x66, 0xff, 0x20][..], // jmp word ptr [rax]
-		&[0x66, 0xc3][..],       // retw
-		&[0x66, 0xc2, 0, 0][..], // retw imm16
-		&[0x66, 0xe8, 0, 0][..], // call rel16
-		&[0x66, 0xe9, 0, 0][..], // jmp rel16
-		&[0xc8, 0, 0, 31][..],   // enter imm16, 31
+fn legality_gate_refuses_each_unsupported_class() {
+	for (reason, encodings) in [
+		(
+			"far control flow",
+			&[
+				&[0xcb][..],             // retf
+				&[0xca, 0, 0],           // retf imm16
+				&[0xff, 0x18],           // call far [rax]
+				&[0xff, 0x28],           // jmp far [rax]
+				&[0x48, 0xff, 0x28],     // jmp far m16:64
+			][..],
+		),
+		(
+			"guest segment register access",
+			&[
+				&[0x65, 0x8b, 0x00],             // mov eax, gs:[rax]
+				&[0x8e, 0xe8],                   // mov gs, eax
+				&[0x0f, 0xa8],                   // push gs
+				&[0xf3, 0x0f, 0xae, 0xc8],       // rdgsbase eax
+				&[0xf3, 0x0f, 0xae, 0xd8],       // wrgsbase eax
+				&[0xf3, 0x0f, 0xae, 0xd0],       // wrfsbase eax
+				&[0x0f, 0xb4, 0x00],             // lfs eax, [rax]
+			],
+		),
+		(
+			"unvirtualized processor state",
+			&[
+				&[0xf4],                   // hlt
+				&[0x0f, 0x33],             // rdpmc
+				&[0xf3, 0x0f, 0xc7, 0xf8], // rdpid rax
+				&[0x0f, 0x01, 0xd1],       // xsetbv
+			],
+		),
+		("ENTER nesting depth exceeds trace budget", &[&[0xc8, 0, 0, 31]]),
+		("XLAT with an 8-bit index is not traceable", &[&[0xd7]]),
+		("MMX masked store", &[&[0x0f, 0xf7, 0xc1]]),
 	] {
-		assert!(try_plan(bytes).is_err(), "accepted unsupported bytes {bytes:02x?}");
+		for bytes in encodings {
+			assert_eq!(try_plan(bytes).err(), Some(reason), "{bytes:02x?}");
+		}
 	}
 }
 
 #[test]
 fn operand_size_prefix_rejects_only_16_bit_indirect_control_flow() {
-	for bytes in [
-		&[0x66, 0xff, 0xd0][..], // call ax
-		&[0x66, 0xff, 0xe1][..], // jmp cx
-		&[0x66, 0xff, 0x10][..], // call word ptr [rax]
-		&[0x66, 0xff, 0x20][..], // jmp word ptr [rax]
-		&[0x66, 0xc3][..],       // retw
-		&[0x66, 0xc2, 0, 0][..], // retw imm16
-	] {
-		assert!(try_plan(bytes).is_err(), "accepted unsupported bytes {bytes:02x?}");
+	let targets = [
+		&[0xff, 0xd0][..], // call ax
+		&[0xff, 0xe1],     // jmp cx
+		&[0xff, 0x10],     // call word ptr [rax]
+		&[0xff, 0x20],     // jmp word ptr [rax]
+		&[0xc3],           // retw
+		&[0xc2, 0, 0],     // retw imm16
+	];
+	for target in targets {
+		for (prefixes, refused) in [
+			(&[0x66][..], true),
+			(&[0x48, 0x66], true),             // a REX before a legacy prefix is void
+			(&[0x66, 0x48, 0x40], true),       // the last REX wins
+			(&[0x66, 0x48, 0x2e], true),       // any legacy prefix voids it
+			(&[0x66, 0x48, 0x66], true),
+			(&[0x66, 0x48], false),            // REX.W overrides 66
+			(&[0x66, 0x40, 0x48], false),
+			(&[0x48, 0x66, 0x48], false),
+			(&[0x48], false),
+			(&[], false),
+		] {
+			let bytes = [prefixes, target].concat();
+			let expected = refused.then_some("16-bit near control flow");
+			assert_eq!(try_plan(&bytes).err(), expected, "{bytes:02x?}");
+		}
 	}
 	for bytes in [
-		&[0x66, 0x48, 0xff, 0x15, 0, 0, 0, 0][..], // REX.W overrides 66
-		&[0x66, 0x74, 0][..],                         // jcc rel8
-		&[0x66, 0xeb, 0][..],                         // jmp rel8
-		&[0x66, 0xe3, 0][..],                         // jrcxz rel8
-		&[0x66, 0xe2, 0][..],                         // loop rel8
+		&[0x66, 0x74, 0][..], // jcc rel8
+		&[0x66, 0xeb, 0],     // jmp rel8
+		&[0x66, 0xe3, 0],     // jrcxz rel8
+		&[0x66, 0xe2, 0],     // loop rel8
 	] {
 		assert!(try_plan(bytes).is_ok(), "rejected valid bytes {bytes:02x?}");
+	}
+}
+
+/// Translation reads only the bytes it was given. `rip` is where the guest runs them.
+#[test]
+fn translate_reads_only_the_bytes_it_was_given() {
+	let bytes = [
+		0x48, 0x89, 0xd8, // mov rax, rbx
+		0x48, 0x83, 0xc0, 0x07, // add rax, 7
+		0x0f, 0xa2, // cpuid, a terminal that copies nothing
+	];
+	for mode in 0..2 {
+		let mut cache = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+		let mut jit = Jit::new(cache.as_mut_ptr() as u64);
+		// The first page is never mapped.
+		let (code, end) = jit.translate(0x100, 0x100, mode, &bytes, None).unwrap().unwrap();
+		assert_eq!(end, 0x100 + bytes.len() as u64);
+		let at = (code - state::CODE) as usize;
+		let emitted = &cache[at..(jit.test_code_end(mode) - state::CODE) as usize];
+		for copied in [&bytes[..3], &bytes[3..7]] {
+			assert!(emitted.windows(copied.len()).any(|w| w == copied), "{copied:02x?} was not copied");
+		}
 	}
 }
 
@@ -156,7 +205,7 @@ fn legality_gate_rejects_unvirtualized_fpu_and_xsave_state() {
 		&[0x0f, 0xae, 0x30][..], // xsaveopt [rax]
 		&[0x0f, 0xc7, 0x20][..], // xsavec [rax]
 	] {
-		assert!(try_plan(bytes).is_err(), "accepted unvirtualized state bytes {bytes:02x?}");
+		assert_eq!(try_plan(bytes).err(), Some("unvirtualized processor state"), "{bytes:02x?}");
 	}
 }
 
@@ -205,7 +254,16 @@ fn rip_relocation_checks_both_ends_of_the_encoded_instruction() {
 		base,
 	};
 	instruction.set_memory_displacement64(base + i32::MAX as u64 + 1);
-	assert!(far_emit.relocated(instruction, &[]).is_some());
+	let (reg, spilled) = far_emit.relocated(instruction, &[]).expect("a far operand borrows a register");
+	// The guest value is in S4 exactly from the end of the spill, which comes first.
+	let mut spill = Emit {
+		entries: 0,
+		buf: Vec::new(),
+		base,
+	};
+	spill.store(SCRATCH_S4, reg);
+	assert_eq!(spilled, spill.ip());
+	assert!(far_emit.buf.starts_with(&spill.buf));
 	instruction.set_memory_displacement64(base - i32::MAX as u64 + 14);
 	let mut lower_emit = Emit {
 		entries: 0,
@@ -279,7 +337,7 @@ fn evex_planning_refuses_without_avx512f() {
 	)
 	.unwrap();
 	assert!(matches!(
-		try_plan_without_avx512(&e.take_buffer()),
+		try_plan_on(&e.take_buffer(), false, false),
 		Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
 	));
 }
@@ -298,36 +356,9 @@ fn avx512f_without_bw_refuses_before_emitting_kmovq() {
 	)
 	.unwrap();
 	assert!(matches!(
-		try_plan_with_avx512f_without_bw(&e.take_buffer()),
+		try_plan_on(&e.take_buffer(), true, false),
 		Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
 	));
-}
-
-#[test]
-fn kmovq_refuses_without_avx512bw() {
-	for instruction in [
-		Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1).unwrap(),
-		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
-		Instruction::with2(
-			Code::VEX_Kmovq_kr_km64,
-			Register::K1,
-			MemoryOperand::with_base(Register::RAX),
-		)
-		.unwrap(),
-		Instruction::with2(
-			Code::VEX_Kmovq_m64_kr,
-			MemoryOperand::with_base(Register::RAX),
-			Register::K1,
-		)
-		.unwrap(),
-	] {
-		let mut e = Encoder::new(64);
-		e.encode(&instruction, 0x1000).unwrap();
-		assert!(matches!(
-			try_plan_with_avx512f_without_bw(&e.take_buffer()),
-			Err("AVX-512 requires a host with AVX-512F and AVX-512BW")
-		));
-	}
 }
 
 #[test]

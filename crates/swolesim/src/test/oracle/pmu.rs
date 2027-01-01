@@ -180,8 +180,8 @@ impl Counters {
 		}))
 	}
 
-	fn measure(&mut self, code: *const u8, flags: u64) -> io::Result<Reading> {
-		count_with_counter(self.leader.as_raw_fd(), code, flags)?;
+	fn measure(&mut self, code: *const u8, entry: &Entry) -> io::Result<Reading> {
+		count_with_counter(self.leader.as_raw_fd(), code, entry)?;
 		read_interval(&self.leader, self.witness.is_some(), &mut self.totals)
 	}
 }
@@ -248,10 +248,10 @@ fn perf_ioctl(fd: RawFd, request: u64) -> i64 {
 
 // Both entries must execute the same compiled shim, including in optimized tests.
 #[inline(never)]
-fn count_with_counter(fd: RawFd, code: *const u8, flags: u64) -> io::Result<()> {
+fn count_with_counter(fd: RawFd, code: *const u8, entry: &Entry) -> io::Result<()> {
 	let enable = perf_ioctl(fd, 0x2400); // PERF_EVENT_IOC_ENABLE
 	// SAFETY: both callers supply an executable, ret-terminated block owned by the worker.
-	unsafe { native_with_rsp(code, 0, flags) };
+	unsafe { native_enter(code, entry) };
 	let disable = perf_ioctl(fd, 0x2401); // PERF_EVENT_IOC_DISABLE
 	for result in [enable, disable] {
 		if result != 0 {
@@ -350,18 +350,19 @@ pub(super) fn perf_instruction_delta_with_protection(
 		return Ok(None);
 	};
 	let empty = executable(&[0xc3]);
+	let entry = Entry::new(0, flags);
 	first_clean(|| {
 		// Map afresh for every pair, as a guest may modify its own code and data.
 		let block_len = map_code(bytes, protection);
 		map_snapshot();
 		// SAFETY: touch the writable snapshot before counting so guest stores do not fault.
 		unsafe { std::ptr::write_bytes(SHARED as *mut u8, 0, SHARED_BYTES) };
-		let pair = counters.measure(GUEST as *const u8, flags).and_then(|measured| {
+		let pair = counters.measure(GUEST as *const u8, &entry).and_then(|measured| {
 			Ok(Measurement {
 				cpu: affinity.cpu,
 				rejected: 0,
 				measured,
-				overhead: counters.measure(empty.as_ptr(), flags)?,
+				overhead: counters.measure(empty.as_ptr(), &entry)?,
 			})
 		});
 		unmap_snapshot();
