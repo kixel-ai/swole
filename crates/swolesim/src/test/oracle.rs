@@ -48,6 +48,7 @@ type Snapshot = (Registers, u64, (Vectors, Zmms, Masks), Memory, u64, u64);
 type FaultState = [u64; 18];
 const FAULT_GREG_INDICES: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
+mod pmu;
 mod worker;
 use worker::Worker;
 
@@ -296,232 +297,6 @@ unsafe fn native_with_rsp(code: *const u8, input: u64, flags: u64) -> (u64, u64,
 		);
 	}
 	(result, output_flags, rsp_before, rsp_after)
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct PerfEventAttr {
-	type_: u32,
-	size: u32,
-	config: u64,
-	sample_period: u64,
-	sample_type: u64,
-	read_format: u64,
-	flags: u64,
-	wakeup_events: u32,
-	breakpoint: u32,
-	config1: u64,
-	config2: u64,
-	branch_sample_type: u64,
-	sample_regs_user: u64,
-	sample_stack_user: u32,
-	clockid: i32,
-	sample_regs_intr: u64,
-	aux_watermark: u32,
-	sample_max_stack: u16,
-	__reserved_2: u16,
-	aux_sample_size: u32,
-	__reserved_3: u32,
-	__reserved_4: u64,
-}
-
-#[cfg(target_os = "linux")]
-struct CpuAffinity {
-	old: libc::cpu_set_t,
-}
-
-#[cfg(target_os = "linux")]
-impl CpuAffinity {
-	fn pin_current() -> std::io::Result<Self> {
-		// SAFETY: `sched_getcpu` has no pointer arguments and returns this thread's CPU.
-		let cpu = unsafe { libc::sched_getcpu() };
-		if cpu < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		let size = std::mem::size_of::<libc::cpu_set_t>();
-		// SAFETY: `cpu_set_t` is an integer bitset and zero is an empty set.
-		let mut old = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
-		// SAFETY: `old` is valid storage for the kernel's current-thread affinity mask.
-		if unsafe { libc::sched_getaffinity(0, size, (&raw mut old).cast()) } != 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		// SAFETY: `cpu_set_t` is an integer bitset whose bytes can be addressed for one bit.
-		let mut selected = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
-		// SAFETY: `selected` is a live bitset with exactly `size` bytes.
-		let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut selected).cast::<u8>(), size) };
-		let index = usize::try_from(cpu).expect("sched_getcpu returned a negative CPU") / 8;
-		if index >= bytes.len() {
-			return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU affinity set is too small"));
-		}
-		bytes[index] |= 1 << (cpu as usize % 8);
-		// SAFETY: `selected` is a valid single-CPU mask for this thread.
-		if unsafe { libc::sched_setaffinity(0, size, (&raw const selected).cast()) } != 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		Ok(Self { old })
-	}
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for CpuAffinity {
-	fn drop(&mut self) {
-		// SAFETY: `old` was returned by sched_getaffinity for this thread.
-		assert_eq!(unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&self.old), (&raw const self.old).cast()) }, 0);
-	}
-}
-
-#[cfg(target_os = "linux")]
-fn open_instructions_counter() -> std::io::Result<std::os::fd::RawFd> {
-	const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
-	const PERF_TYPE_HARDWARE: u32 = 0;
-	const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-	const DISABLED: u64 = 1 << 0;
-	const EXCLUDE_KERNEL: u64 = 1 << 5;
-	const EXCLUDE_HV: u64 = 1 << 6;
-	let attr = PerfEventAttr {
-		type_: PERF_TYPE_HARDWARE,
-		size: std::mem::size_of::<PerfEventAttr>() as u32,
-		config: PERF_COUNT_HW_INSTRUCTIONS,
-		sample_period: 0,
-		sample_type: 0,
-		read_format: (1 << 0) | (1 << 1),
-		flags: DISABLED | EXCLUDE_KERNEL | EXCLUDE_HV,
-		wakeup_events: 0,
-		breakpoint: 0,
-		config1: 0,
-		config2: 0,
-		branch_sample_type: 0,
-		sample_regs_user: 0,
-		sample_stack_user: 0,
-		clockid: 0,
-		sample_regs_intr: 0,
-		aux_watermark: 0,
-		sample_max_stack: 0,
-		__reserved_2: 0,
-		aux_sample_size: 0,
-		__reserved_3: 0,
-		__reserved_4: 0,
-	};
-	// SAFETY: `sched_getcpu` has no pointer arguments and returns this thread's CPU.
-	let cpu = unsafe { libc::sched_getcpu() };
-	if cpu < 0 {
-		return Err(std::io::Error::last_os_error());
-	}
-	// SAFETY: `gettid` has no pointer arguments and identifies this test thread.
-	let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-	if tid < 0 {
-		return Err(std::io::Error::last_os_error());
-	}
-	// SAFETY: the kernel reads the complete, initialized perf_event_attr during this syscall.
-	let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC) };
-	if fd < 0 {
-		Err(std::io::Error::last_os_error())
-	} else {
-		Ok(fd as std::os::fd::RawFd)
-	}
-}
-
-#[cfg(target_os = "linux")]
-fn read_instruction_counter(fd: std::os::fd::RawFd) -> std::io::Result<u64> {
-	let mut values = [0u64; 3];
-	// SAFETY: `fd` is an open perf event and `values` is writable storage for the configured read.
-	let read = unsafe { libc::read(fd, values.as_mut_ptr().cast(), std::mem::size_of_val(&values)) };
-	if read != std::mem::size_of_val(&values) as isize {
-		return if read < 0 {
-			Err(std::io::Error::last_os_error())
-		} else {
-			Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short perf counter read"))
-		};
-	}
-	if values[2] != values[1] {
-		return Err(std::io::Error::other(format!("perf instructions:u counter was multiplexed ({}/{} ns)", values[2], values[1])));
-	}
-	Ok(values[0])
-}
-
-#[cfg(target_os = "linux")]
-fn count_with_counter(fd: std::os::fd::RawFd, code: *const u8, flags: u64) -> std::io::Result<u64> {
-	// SAFETY: the descriptor is an open perf event, and ioctl's argument is the documented zero.
-	if unsafe { libc::ioctl(fd, 0x2400_u64, 0) } != 0 {
-		return Err(std::io::Error::last_os_error());
-	}
-	// SAFETY: `code` points at an executable, ret-terminated block owned by this test.
-	unsafe { native_with_rsp(code, 0, flags) };
-	// SAFETY: as above, this stops the same counter before it is read.
-	if unsafe { libc::ioctl(fd, 0x2401_u64, 0) } != 0 {
-		return Err(std::io::Error::last_os_error());
-	}
-	read_instruction_counter(fd)
-}
-
-#[cfg(target_os = "linux")]
-fn count_native_instructions(code: *const u8, flags: u64) -> std::io::Result<u64> {
-	let fd = open_instructions_counter()?;
-	let value = count_with_counter(fd, code, flags);
-	// SAFETY: this test owns the descriptor returned above.
-	unsafe { libc::close(fd) };
-	value
-}
-
-#[cfg(target_os = "linux")]
-// Run in a dedicated worker. Mapping changes on other libtest threads can perturb
-// the PMU delta even when the test is pinned and the counter never multiplexes.
-fn perf_instruction_delta_with_protection(bytes: &[u8], flags: u64, protection: i32) -> std::io::Result<Option<u64>> {
-	let _affinity = CpuAffinity::pin_current()?;
-	let block_len = map_code(bytes, protection);
-	let empty = executable(&[0xc3]);
-	// The parity fixtures may use the shared guest buffer for RIP-relative and vector accesses.
-	let shared = unsafe {
-		// SAFETY: this serialized test owns the fixed page for the duration of the counter run.
-		libc::mmap(
-			SHARED as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(shared, libc::MAP_FAILED, "map shared perf state");
-	// SAFETY: zeroes the mapped page before the measured block, avoiding a first-touch artifact.
-	unsafe { std::ptr::write_bytes(shared.cast::<u8>(), 0, mem::PAGE as usize) };
-	let far = unsafe {
-		// SAFETY: this serialized test reserves the relocation target page for native parity runs.
-		libc::mmap(
-			FAR_PAGE as *mut _,
-			mem::PAGE as usize,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(far, libc::MAP_FAILED, "map far perf state");
-	// SAFETY: the far page is writable and contains the seeded relocation value.
-	unsafe { (FAR_TARGET as *mut u64).write(FAR_VALUE) };
-	let result = (|| {
-		let fd = match open_instructions_counter() {
-			Ok(fd) => fd,
-			Err(_) => return Ok(None),
-		};
-		let measured = count_with_counter(fd, GUEST as *const u8, flags);
-		// SAFETY: this test owns the descriptor returned above.
-		unsafe { libc::close(fd) };
-		let measured = measured?;
-		let overhead = count_native_instructions(empty.as_ptr(), flags)?;
-		Ok(Some(
-			measured
-				.checked_sub(overhead)
-				.and_then(|value| value.checked_add(1))
-				.ok_or_else(|| std::io::Error::other("perf shim exceeded block count"))?,
-		))
-	})();
-	unmap(GUEST, block_len);
-	// SAFETY: this test owns the shared page mapped above.
-	assert_eq!(unsafe { libc::munmap(shared, mem::PAGE as usize) }, 0);
-	// SAFETY: this test owns the far page mapped above.
-	assert_eq!(unsafe { libc::munmap(far, mem::PAGE as usize) }, 0);
-	result
 }
 
 fn rip_qword_load_reg(register: u8, target: u64, rip: u64) -> [u8; 7] {
@@ -2256,27 +2031,25 @@ fn translated_faults_recover_call_return_jump_and_rep_points() {
 	}
 }
 
-#[cfg(target_os = "linux")]
+fn assert_exact_ir(sample: &pmu::Measurement, expected_ir: u64, label: &str) {
+	assert_eq!(
+		sample.instructions(),
+		expected_ir,
+		"{label}: hardware instructions:u versus simulated Ir: {sample}"
+	);
+}
+
 fn assert_hardware_ir(bytes: &[u8], flags: u64, expected_ir: u64, label: &str) {
 	assert_hardware_ir_with_protection(bytes, flags, expected_ir, label, RX);
 }
 
-#[cfg(target_os = "linux")]
 fn assert_hardware_ir_with_protection(bytes: &[u8], flags: u64, expected_ir: u64, label: &str, protection: i32) {
 	match worker::instructions(bytes, flags, protection) {
-		Some(instructions) => assert_eq!(instructions, expected_ir, "{label}: hardware instructions:u versus simulated Ir"),
+		Some(sample) => assert_exact_ir(&sample, expected_ir, label),
 		None => eprintln!("swole oracle: skipping instructions:u parity for {label}, perf_event_open unavailable"),
 	}
 }
 
-
-#[cfg(not(target_os = "linux"))]
-fn assert_hardware_ir(_bytes: &[u8], _flags: u64, _expected_ir: u64, _label: &str) {}
-
-#[cfg(not(target_os = "linux"))]
-fn assert_hardware_ir_with_protection(_bytes: &[u8], _flags: u64, _expected_ir: u64, _label: &str, _protection: i32) {}
-
-#[cfg(target_os = "linux")]
 #[test]
 fn hardware_instructions_user_counter_matches_simulated_ir_when_available() {
 	let mut rng = Rng(seed());

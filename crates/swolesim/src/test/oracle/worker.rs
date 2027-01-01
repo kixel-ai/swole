@@ -253,15 +253,82 @@ pub(super) fn fault(guest: &[u8], signal: i32, handler: Option<u64>) -> FaultSta
 	})
 }
 
-pub(super) fn instructions(guest: &[u8], flags: u64, protection: i32) -> Option<u64> {
-	Worker::run(|worker| {
-		let frame = worker.request(guest, [INSTRUCTIONS, 0, flags, protection as u64, 0], 16);
-		match (word(&frame, 0), word(&frame, 8)) {
-			(0, 0) => None,
-			(1, count) => Some(count),
-			_ => panic!("oracle pipe/protocol: invalid PMU result"),
-		}
+// 0 unavailable, 1 without a far-branch witness or 2 with one, then the CPU, the
+// rejected pairs, and the instructions, times and far branches of both intervals.
+type InstructionReply = [u64; 11];
+
+fn encode_instructions(result: Option<pmu::Measurement>) -> InstructionReply {
+	let Some(pmu::Measurement {
+		cpu,
+		rejected,
+		measured: m,
+		overhead: o,
+	}) = result
+	else {
+		return [0; 11];
+	};
+	let (tag, [mf, of]) = match (m.far_branches, o.far_branches) {
+		(None, None) => (1, [0; 2]),
+		(Some(m), Some(o)) => (2, [m, o]),
+		_ => panic!("only one interval has a far-branch witness"),
+	};
+	[
+		tag,
+		cpu as u64,
+		rejected,
+		m.instructions,
+		m.enabled,
+		m.running,
+		mf,
+		o.instructions,
+		o.enabled,
+		o.running,
+		of,
+	]
+}
+
+fn decode_instructions(reply: InstructionReply) -> Option<pmu::Measurement> {
+	let [tag, cpu, rejected, m, me, mr, mf, o, oe, or, of] = reply;
+	let witnessed = match (tag, mf, of) {
+		(0, ..) if reply == [0; 11] => return None,
+		(1, 0, 0) => false,
+		(2, ..) => true,
+		_ => panic!("oracle pipe/protocol: invalid PMU result"),
+	};
+	let reading = |instructions, enabled, running, far_branches: u64| pmu::Reading {
+		instructions,
+		enabled,
+		running,
+		far_branches: witnessed.then_some(far_branches),
+	};
+	Some(pmu::Measurement {
+		cpu: cpu as usize,
+		rejected,
+		measured: reading(m, me, mr, mf),
+		overhead: reading(o, oe, or, of),
 	})
+}
+
+pub(super) fn instructions(guest: &[u8], flags: u64, protection: i32) -> Option<pmu::Measurement> {
+	Worker::run(|worker| {
+		let frame = worker.request(
+			guest,
+			[INSTRUCTIONS, 0, flags, protection as u64, 0],
+			size_of::<InstructionReply>(),
+		);
+		decode_instructions(std::array::from_fn(|i| word(&frame, i as u64 * 8)))
+	})
+}
+
+#[test]
+fn instruction_reply_preserves_both_intervals() {
+	for reply in [
+		[1, 17, 0, 60, 130, 130, 0, 24, 92, 92, 0],
+		[2, 17, 3, 60, 130, 130, 1, 24, 92, 92, 1],
+	] {
+		assert_eq!(encode_instructions(decode_instructions(reply)), reply);
+	}
+	assert_eq!(decode_instructions(encode_instructions(None)), None);
 }
 
 #[test]
@@ -319,9 +386,9 @@ fn serve() {
 				run_native_fault(input as i32, STACK);
 			}
 			INSTRUCTIONS => {
-				let count = perf_instruction_delta_with_protection(&guest, flags, protection as i32)
-					.expect("perf_event_open instructions:u measurement failed after opening");
-				[u64::from(count.is_some()), count.unwrap_or_default()]
+				let result = pmu::perf_instruction_delta_with_protection(&guest, flags, protection as i32)
+					.expect("instructions:u measurement failed");
+				encode_instructions(result)
 					.into_iter()
 					.flat_map(u64::to_ne_bytes)
 					.collect()
