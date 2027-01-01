@@ -98,9 +98,8 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 		.args(["--", "-p", "swole", "--bench", "fixture"])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// The target directory the count tests build the fixture in, apart from this test's own.
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
-		.output()
-		.unwrap()
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"));
+	common::non_timing(command)
 }
 
 #[test]
@@ -715,20 +714,24 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		&(spins(1000, "gone") + &timer_cases("wall_to_own", "own_to_wall", "own_gone", 2)),
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
-	let run = |args: &[&str]| {
+	// The paired fingerprints must match each side's alone, and name the CPUs a run may use.
+	let reserved = common::Bench::reserve();
+	let bench = |args: &[&str]| {
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 		common::clean_cargo_env(&mut command);
-		let out = command
+		command
 			.arg("bench")
 			.args(args)
-			.args(["--out", "metrics.json", "--report", "report.json"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap();
+			.env("CARGO_NET_OFFLINE", "true");
+		let out = reserved.output(command);
 		succeeded(&out);
+		out
+	};
+	let run = |args: &[&str]| {
+		let out = bench(&[args, &["--out", "metrics.json", "--report", "report.json"]].concat());
 		let metrics = read(&repo.join("metrics.json"));
 		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		(metrics, report, out)
@@ -920,34 +923,22 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_eq!(head_report["mode"], "bench");
 	assert!(head_report.get("base").is_none());
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
-	let (_, json_report, json_out) = run(&["HEAD", "--json", selected[0], selected[1]]);
-	assert_eq!(json_out.stdout, std::fs::read(repo.join("report.json")).unwrap());
+	// Paired, `--json` alone reports in full: no `--report` asks for the executables' digests.
+	let json_out = bench(&["HEAD", "--json", selected[0], selected[1], "--out", "metrics-json.json"]);
+	let json_report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
 	assert_eq!(json_report["schema_version"], 6);
 	assert_eq!(json_report["base"], base);
 	assert_eq!(json_report["benchmarks"][&work]["change"]["unit"], "head/base");
-	let mut no_file = Command::new(env!("CARGO_BIN_EXE_swole"));
-	common::clean_cargo_env(&mut no_file);
-	let no_file = no_file
-		.args([
-			"bench",
-			"HEAD",
-			"--json",
-			selected[0],
-			selected[1],
-			"--out",
-			"metrics-json.json",
-		])
-		.current_dir(&repo)
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
-	succeeded(&no_file);
-	let no_file_report: Value = serde_json::from_slice(&no_file.stdout).unwrap();
 	for side in ["base", "head"] {
-		assert!(no_file_report["benchmarks"][&work]["executable_blake3"][side].is_string());
+		assert!(json_report["benchmarks"][&work]["executable_blake3"][side].is_string());
 	}
+	assert_eq!(
+		read(&repo.join("metrics-json.json"))["samples"]
+			.as_array()
+			.unwrap()
+			.len(),
+		2
+	);
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert_eq!(report["schema_version"], 6);
@@ -1245,14 +1236,14 @@ fn reports_windows_and_unresolved_verdicts_end_to_end() {
 
 	// Standalone run records windows and call reasons with no Drop stderr warning.
 	let run = |args: &[&str]| {
-		let out = common::fixture()
+		let mut command = common::fixture();
+		command
 			.arg("bench")
 			.args(args)
 			.args(["--report", "report.json"])
 			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.output()
-			.unwrap();
+			.env("XDG_CACHE_HOME", dir.join("cache"));
+		let out = common::non_timing(command);
 		succeeded(&out);
 		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		(report, out)
@@ -1420,18 +1411,22 @@ fn lifecycle_interrupts_live_benchmarks_and_removes_launches() {
 		let mut reader = BufReader::new(File::open(repo.join("ready")).unwrap());
 		let mut runner = Command::new(env!("CARGO_BIN_EXE_swole"));
 		common::clean_cargo_env(&mut runner);
-		let mut runner = runner
+		runner
 			.args(args)
 			.args(["--", "--offline", "--bench", "spin"])
 			.current_dir(&repo)
-			.stderr(writer)
-			.spawn()
-			.unwrap();
+			.stderr(writer);
+		let reserved = (args[0] == "bench").then(common::Bench::reserve);
+		if let Some(reserved) = &reserved {
+			reserved.isolate(&mut runner);
+		}
+		let mut child = runner.spawn().unwrap();
+		drop(runner);
 		let mut log = String::new();
 		while !log.ends_with("started\n") {
 			assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{args:?}: {log}");
 		}
-		let pid = runner.id();
+		let pid = child.id();
 		let children: Vec<_> = fs::read_dir(format!("/proc/{pid}/task"))
 			.unwrap()
 			.flat_map(|task| {
@@ -1451,7 +1446,7 @@ fn lifecycle_interrupts_live_benchmarks_and_removes_launches() {
 			.collect();
 		// SAFETY: only our unreaped runner receives the signal. It must stop the worker itself.
 		assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
-		assert_eq!(runner.wait().unwrap().signal(), Some(signal), "{log}");
+		assert_eq!(child.wait().unwrap().signal(), Some(signal), "{log}");
 		assert!(!children.is_empty(), "{args:?}: {log}");
 		for child in children {
 			assert!(!Path::new(&format!("/proc/{child}")).exists(), "{args:?}: {child}");

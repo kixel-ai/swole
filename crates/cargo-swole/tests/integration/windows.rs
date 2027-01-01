@@ -11,6 +11,11 @@ use common::scratch;
 
 use serde_json::Value;
 
+/// Where both tests of the harness's fixture build it, apart from this test's own target.
+fn harness_target() -> std::path::PathBuf {
+	common::tmpdir().join("harness-target")
+}
+
 #[test]
 fn times_the_harness_fixture_alone() {
 	let dir = scratch("windows-wall");
@@ -18,13 +23,11 @@ fn times_the_harness_fixture_alone() {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
 	let out = command
-		.args(["bench", "--report"])
+		.args(["bench", "--filter", "::alone", "--report"])
 		.arg(&path)
 		.args(["--", "-p", "swole", "--bench", "fixture"])
 		.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
-		// The target directory the other tests build the harness's fixtures in, apart from this
-		// test's own.
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
+		.env("CARGO_TARGET_DIR", harness_target())
 		.output()
 		.unwrap();
 	assert!(
@@ -54,11 +57,14 @@ fn times_the_harness_fixture_alone() {
 fn times_a_paired_harness_fixture() {
 	let dir = scratch("windows-paired");
 	let report = dir.join("paired.json");
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["bench", "HEAD", "--report"])
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	common::clean_cargo_env(&mut command);
+	let out = command
+		.args(["bench", "HEAD", "--filter", "::alone", "--report"])
 		.arg(&report)
 		.args(["--", "-p", "swole", "--bench", "fixture"])
 		.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
+		.env("CARGO_TARGET_DIR", harness_target())
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

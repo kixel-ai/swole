@@ -42,6 +42,5 @@ Implementation steps:
 
 ## Related
 
-- [parallelize-bench-integration-and-trim-fixtures](/quest/m2/parallelize-bench-integration-and-trim-fixtures.md) - complementary integration-suite speedup for `bench::*` and `windows::*`
 - [revert-swolesim-zygote](/quest/m2/revert-swolesim-zygote.md) - removes `zygote_fallback.rs` bench and zygote integration tests
 - [simplify-x86-oracle-isolation-and-pmu](/quest/m3/simplify-x86-oracle-isolation-and-pmu.md) - cuts x86-64 oracle self-exec and mapping overhead in `swolesim`

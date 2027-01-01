@@ -227,13 +227,48 @@ pub fn script(path: &Path, text: &str) {
 #[cfg(target_os = "linux")]
 mod bench_lock;
 
-/// Only for tests that make no assertions about wall-clock differences. Mixed tests still
-/// run their list, sim and inspect commands as usual.
+/// Runs `bench` commands beside other tests' on Linux, timing on a CPU no other test's `bench`
+/// uses until this drops. Counters, clock ticks, CPU use, and changes far past any load's hold
+/// there, but the host's other processes still share the CPU, so no test may assert on a small
+/// wall-clock difference.
+#[cfg(unix)]
+pub struct Bench {
+	#[cfg(target_os = "linux")]
+	reservation: Option<bench_lock::Reservation>,
+}
+
+#[cfg(unix)]
+impl Bench {
+	pub fn reserve() -> Self {
+		Self {
+			#[cfg(target_os = "linux")]
+			reservation: bench_lock::Reservation::take(),
+		}
+	}
+
+	pub fn output(&self, mut command: Command) -> std::process::Output {
+		#[cfg(target_os = "linux")]
+		if let Some(reservation) = &self.reservation {
+			return reservation.output(command);
+		}
+		command.output().unwrap()
+	}
+
+	/// Isolates a `command` the test spawns itself, just before it does.
+	#[cfg(swole_sim)]
+	pub fn isolate(&self, command: &mut Command) {
+		if let Some(reservation) = &self.reservation {
+			reservation.isolate(command);
+		}
+	}
+}
+
+/// Runs `command`, a `bench` on a [`Bench`] of its own. Runs whose fingerprints a test compares
+/// need one between them. Mixed tests still run their list, sim and inspect commands as usual.
 #[cfg(unix)]
 pub fn non_timing(mut command: Command) -> std::process::Output {
-	#[cfg(target_os = "linux")]
 	if command.get_args().next().is_some_and(|arg| arg == "bench") {
-		return bench_lock::output(command);
+		return Bench::reserve().output(command);
 	}
 	command.output().unwrap()
 }
