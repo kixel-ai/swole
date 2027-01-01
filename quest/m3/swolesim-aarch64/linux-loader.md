@@ -1,25 +1,19 @@
-# [M] Add AArch64 Linux ELF loader, syscall dispatcher, and allocator hooks
+# [M] Run AArch64 Linux guests through SwoleSim's shared runtime
 
 ## Goal
 
-Implement the Linux-specific AArch64 runtime layer in `crates/swolesim`: `EM_AARCH64` ELF64 loading, deterministic `TPIDR_EL0` guest TLS and initial stack synthesis, ARM64 Linux syscall interception and pinned `MRS` handling, and AAPCS64 heap allocator hooks, keeping the OS layer cleanly isolated from the shared ARM64 translator core.
-
-Non-goals: Apple Silicon Mach-O/dyld loading, widening `cargo-swole`'s `sim`/`inspect` CLI gates, or emulating general Linux subsystems outside Rust benchmarks and `moq`'s existing reactor.
+Run a compiled, dynamically linked AArch64 glibc guest from the fixed ELF entry through the real dynamic linker, allocator and benchmark windows to process exit. Build on the [Linux ABI foundations](https://github.com/kixel-ai/swole/pull/586) and keep CLI enablement and the differential oracle in their own quests.
 
 ## Plan
 
-Follows the Linux ABI boundary in [docs/sim-aarch64.md](/docs/sim-aarch64.md):
+1. Share the production Linux runtime in `crates/swolesim/src`. Move OS plumbing in `mem.rs`, `loader.rs`, `heap.rs`, `observe.rs`, `symbols.rs`, `reactor.rs`, `reactor/*` and `dispatch/*` out of the x86_64-only gate in `lib.rs`. Unify `aarch64/linux/{mem,elf,heap}.rs` with those paths so both backends use the same `Mem`, `Reactor`, `Observations`, `Heap` and `Dbt`. Keep ISA-specific register conventions and signal layouts at the boundary.
+2. Translate and dispatch AArch64 blocks on demand with `aarch64::CodeCache` and `trampoline::run`. Resolve PCs and trace metadata across the interpreter, executable and shared libraries. Invalidate translations on `munmap`, `mprotect` and self-modifying code. Route `SVC` (number in `x8`, arguments in `x0`–`x5`, result in `x0`), pinned `MRS`, `ClientRequest`, `BRK`, fault signals and `rt_sigreturn` through the dispatcher. Refuse unsupported requests and unobserved host inputs.
+3. Match `dispatch/mod.rs` exactly for `SWOLE_BENCH_FN` and `DUMP_STATS_AT` windows. Preserve live allocations across setup and measured calls, match AAPCS64 allocator returns by `x30` and `sp`, and return `heap.contains(ptr)` for `HEAP_CONTAINS` (`0x5357_0004`).
+4. On native `azure-arm`, prove a compiled `aarch64-unknown-linux-gnu` guest runs from `load` through the real `ld-linux-aarch64.so.1`, loads `libc.so.6` via guest `openat` and `mmap`, reaches `main`, tracks real glibc `malloc` and `free`, and calls `exit_group`. Verify the measurement boundaries, `eventfd`, loopback `connect`/`accept`/`read`/`write` through EOF, `io_uring`, `futex` and full guest state across faults and `rt_sigreturn`. Pass `just ci` on aarch64 and x86_64 Linux.
 
-1. **ELF64 loader and guest startup:**
-   - Support `EM_AARCH64` `ET_EXEC` and `ET_DYN` images with fixed `PT_LOAD` placement and guest dynamic-linker (`PT_INTERP`) launch (letting the guest loader apply its own AArch64 relocations).
-   - Synthesize the deterministic initial stack, `AT_PLATFORM`, `AT_HWCAP`, `AT_HWCAP2`, `AT_RANDOM`, and fixed-address mappings, and initialize deterministic guest `TPIDR_EL0` TLS. Refuse unsupported host page sizes fail-closed if the page-size mapping path is not proved for them.
-2. **ARM64 Linux syscall dispatcher and `MRS` pinning:**
-   - Intercept `SVC` using the ARM64 Linux syscall ABI (`x8` syscall number, `x0`–`x5` args, `x0` return) for `getrandom`, `clock_gettime`, `mmap`, `brk`, file/env observation hooks, and the existing Tokio/`io_uring`/loopback/GStreamer reactor syscalls.
-   - Pin or fail-closed on CPU/timer/random `MRS` instructions (`CNTVCT_EL0`, `RNDR`, `RNDRRS`, `CTR_EL0`, `DCZID_EL0`, CPU ID registers). Never allow an unimplemented `SVC` or `MRS` to fall through to the host kernel.
-3. **AAPCS64 allocator hooks and ARM64 signal delivery:**
-   - Add an AArch64 path in `Heap::enter` and `Heap::returned` using `x30` (return address) and `x0`–`x2` (arguments/results) without mutating `sp` or corrupting caller-saved/callee-saved state, preserving the measured live allocation map across setup and measured windows.
-   - Implement ARM64 guest signal frame recovery and `rt_sigreturn` handling in the dispatcher/undo path so translated faults (`SIGSEGV`, `SIGILL`, `SIGTRAP`) restore exact architectural guest state (`x0`–`x30`, `sp`, `pc`, `pstate`).
-4. **Verification:** Loader, syscall refusal, `MRS` pinning, signal-frame recovery, and glibc allocator hook tests on `aarch64-unknown-linux-gnu`; `just ci` passes on `aarch64` and `x86_64` Linux.
+## Required
+
+- [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - reuse the corrected ELF load bias, hook lifetime and fork boundary
 
 ## Hosts
 

@@ -3,6 +3,8 @@
 mod cache;
 mod decode;
 mod emit;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
 mod native_test;
 #[cfg(test)]
@@ -172,7 +174,7 @@ pub enum SystemRegister {
 }
 
 impl SystemRegister {
-	fn from_encoding(encoding: u16) -> Self {
+	pub fn from_encoding(encoding: u16) -> Self {
 		match encoding {
 			0xde82 => Self::TpidrEl0,
 			0xdf02 => Self::CntvctEl0,
@@ -246,6 +248,9 @@ pub struct GuestState {
 	pub fpsr: u32,
 	pub v: [u128; 32],
 	pub tpidr_el0: u64,
+	/// User-mode PSTATE bits restored by an AArch64 Linux signal frame.  NZCV remains separately
+	/// available to the translator emitter for its fast flag path.
+	pub pstate: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
