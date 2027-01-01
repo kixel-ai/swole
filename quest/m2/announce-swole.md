@@ -24,7 +24,7 @@ Decided 2026-12-28 (afk, /quest-afk): ✅ gate announcement on the five pre-anno
 
 Decided 2026-12-29 (maintainer, `/quest-plan` after 24h PR audit): ✅ gate announcement on the two pre-`v0.5.0` cleanup quests ([bench-verdict-and-clock-probe-fixes](https://github.com/kixel-ai/swole/pull/558) and [swolesim-boundary-and-release-gate](https://github.com/kixel-ai/swole/pull/557)) before publishing `swolesim` and `v0.5.0` (rejected: leaving announcement and `v0.5.0` unblocked; reverting `#522`; dropping).
 
-Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate [publish-swolesim-initial](/quest/m2/publish-swolesim-initial.md) and announcement on the remaining memory-safety, zygote, and cache-poisoning quests ([swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md), [swolesim-guest-memory-and-syscall-safety](https://github.com/kixel-ai/swole/pull/587), and test-cache-and-sandbox-soundness), after `swolesim-jit-soundness-and-oracle` lands and following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
+Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ gate [publish-swolesim-initial](/quest/m2/publish-swolesim-initial.md) and announcement on the remaining memory-safety, zygote, and cache-poisoning quests ([swolesim-zygote-and-lifecycle-safety](https://github.com/kixel-ai/swole/pull/600), [swolesim-guest-memory-and-syscall-safety](https://github.com/kixel-ai/swole/pull/587), and test-cache-and-sandbox-soundness), after `swolesim-jit-soundness-and-oracle` lands and following the 2026-12-25 and 2026-12-29 policy against releasing known memory-safety bugs, while keeping the remaining four `m2` hardening quests and `m3` unblocked (rejected: leaving `v0.5.0` and announcement unblocked; gating on all nine `m2` quests).
 
 When upgrading downstream pins after the protocol 3 release, move `push` in
 `moq/rs/moq-json/benches/window.rs` to `each`. Add `self_timed` and consume `Iterations`
@@ -45,10 +45,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (`cargo binstall` finds them from `v0.3.1`, whose release PR is [kixel-ai/swole#433](https://github.com/kixel-ai/swole/pull/433)).
-
-## Required
-
-- [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - fix `#574` zygote `EINTR`/`SIGCHLD`/`dup2`/fd-0/hybrid-CPU bugs and stale ELF hook lifecycle before announcing
 
 ## Waiting
 

@@ -2,6 +2,8 @@ use super::*;
 use super::super::mem;
 use crate::sim::{D1MR, IR};
 
+mod lifecycle;
+
 fn dbt(code: &mut [u8]) -> Dbt {
 	// Exercise signal delivery and return on 8 KiB stacks even on hosts without AMX.
 	let mut leaves = vec![[0; 4]; 19];

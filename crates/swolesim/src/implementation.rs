@@ -519,13 +519,9 @@ pub fn worker() -> Result<(), String> {
 	if let Some(path) = loaded.interpreter_path {
 		d.observe.library(Path::new(&path), Path::new(&path));
 	}
-	for (start, map) in &d.mem.maps {
-		if let Some((path, off)) = &map.file
-			&& let Some(file) = d.syms.note_map(path, *start, *off)
-		{
-			d.heap.note_map(&file, *start);
-			d.observe.note_map(&file, *start);
-		}
+	let starts: Vec<u64> = d.mem.maps.keys().copied().collect();
+	for start in starts {
+		d.note_map(start);
 	}
 	// SAFETY: scratch is installed on this thread and starts zeroed.
 	let s = unsafe { &mut *state::state() };

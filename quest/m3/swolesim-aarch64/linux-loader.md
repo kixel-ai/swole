@@ -11,10 +11,6 @@ Run a compiled, dynamically linked AArch64 glibc guest from the fixed ELF entry 
 3. Match `dispatch/mod.rs` exactly for `SWOLE_BENCH_FN` and `DUMP_STATS_AT` windows. Preserve live allocations across setup and measured calls, match AAPCS64 allocator returns by `x30` and `sp`, and return `heap.contains(ptr)` for `HEAP_CONTAINS` (`0x5357_0004`).
 4. On native `azure-arm`, prove a compiled `aarch64-unknown-linux-gnu` guest runs from `load` through the real `ld-linux-aarch64.so.1`, loads `libc.so.6` via guest `openat` and `mmap`, reaches `main`, tracks real glibc `malloc` and `free`, and calls `exit_group`. Verify the measurement boundaries, `eventfd`, loopback `connect`/`accept`/`read`/`write` through EOF, `io_uring`, `futex` and full guest state across faults and `rt_sigreturn`. Pass `just ci` on aarch64 and x86_64 Linux.
 
-## Required
-
-- [swolesim-zygote-and-lifecycle-safety](/quest/m2/swolesim-zygote-and-lifecycle-safety.md) - reuse the corrected ELF load bias, hook lifetime and fork boundary
-
 ## Hosts
 
 - linux

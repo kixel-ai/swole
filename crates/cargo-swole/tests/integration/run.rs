@@ -49,6 +49,9 @@ fn fixture() {
 		std::env::var_os("SWOLE_TIME").is_none(),
 		"the program inherited SWOLE_TIME"
 	);
+	if let Some(mode) = list.strip_prefix("zygote-") {
+		return zygote::fixture(mode);
+	}
 	match list.as_str() {
 		"measured-kernel" => {
 			use std::io::Read as _;
@@ -977,7 +980,17 @@ exec "$@"
 	let paced_report = dir.join("paced.json");
 	let out = target(
 		"fixture",
-		&["sim", "--filter", "alone", "--report", paced_report.to_str().unwrap()],
+		&[
+			"sim",
+			"--jobs",
+			"2",
+			"--filter",
+			"alone",
+			"--filter",
+			"borrowed",
+			"--report",
+			paced_report.to_str().unwrap(),
+		],
 	)
 	.env("PATH", &path)
 	.env("SWOLE_MBX_LOG", &log)
@@ -986,10 +999,13 @@ exec "$@"
 	.output()
 	.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("swole: zygote"));
 	let log = std::fs::read_to_string(log).unwrap();
 	assert!(
-		log.lines().any(|line| line.starts_with("reserve --cpus 1 -- ")),
-		"{log}"
+		log.lines()
+			.filter(|line| line.starts_with("reserve --cpus 1 -- "))
+			.count() >= 2,
+		"each case reserves its own CPU: {log}"
 	);
 	let bypass_report = dir.join("bypass.json");
 	let out = target(
@@ -6041,6 +6057,28 @@ fn swolesim_zygote_returns_a_prebarrier_fork_target_to_fresh_workers() {
 }
 
 #[test]
+fn swolesim_zygote_returns_a_target_that_closed_its_stderr_to_fresh_workers() {
+	let out = target(
+		"zygote_fallback",
+		&[
+			"sim", "--json", "--jobs", "1", "--filter", "first", "--filter", "second",
+		],
+	)
+	.env("SWOLE_ZYGOTE_STDERR", "1")
+	.env("MBX_SCHED_DISABLE", "1")
+	.output()
+	.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{stderr}");
+	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
+	assert!(
+		stderr.contains("swole: zygote fallback: the guest changed its standard streams"),
+		"{stderr}"
+	);
+	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
+}
+
+#[test]
 fn swolesim_zygote_cutoff_returns_remaining_threaded_cases_to_fresh_workers() {
 	let out = target(
 		"fixture",
@@ -6150,6 +6188,7 @@ mod repeatability;
 mod runtime;
 mod throughput;
 mod uring;
+mod zygote;
 
 /// Waits as `libc::epoll_wait` does, but through interruptions: Linux never restarts a wait that a
 /// signal or a thread's own io_uring work interrupts.

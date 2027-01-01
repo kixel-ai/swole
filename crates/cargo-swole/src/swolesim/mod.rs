@@ -167,11 +167,6 @@ pub(crate) fn batch(
 	policy: &str,
 ) -> Result<BatchResult, String> {
 	debug_assert!(jobs.len() >= 2 && jobs.iter().all(|(_, job)| job.watched()));
-	// A reservation wrapper clears its environment when it re-enters the helper. Keep mbx runs on
-	// the existing fresh-worker path until the reservation protocol can carry a zygote descriptor.
-	if crate::mbx::scheduler().is_some() {
-		return Err("zygote fallback".to_owned());
-	}
 	let first = jobs[0].1;
 	if jobs
 		.iter()
@@ -211,11 +206,16 @@ pub(crate) fn batch(
 	request.launch.reports = None;
 	let output = send(worker, request)?;
 	let _ = std::fs::remove_file(&spec_path);
-	if output.status.code() == Some(124) && String::from_utf8_lossy(&output.stderr).contains("SWOLE_ZYGOTE_FALLBACK") {
-		eprintln!(
-			"swole: zygote fallback: {}",
-			String::from_utf8_lossy(&output.stderr).trim()
-		);
+	// The reason goes to the guest's stderr, which it may have closed, so the status alone decides
+	// while nothing has forked. A guest that exits so by itself does it again in a fresh worker.
+	if output.status.code() == Some(124) && !spec.ready.exists() {
+		let reason = String::from_utf8_lossy(&output.stderr);
+		let reason = match reason.trim() {
+			// The worker writes nothing to a stream the guest put there.
+			"" => "the guest changed its standard streams",
+			reason => reason,
+		};
+		eprintln!("swole: zygote fallback: {reason}");
 		return Err("zygote fallback".to_owned());
 	}
 	if !output.status.success() {
@@ -234,6 +234,11 @@ pub(crate) fn batch(
 				.collect::<std::collections::BTreeSet<_>>()
 		})
 		.unwrap_or_default();
+	// Why the parent stopped early, when a fork failed.
+	let reason = String::from_utf8_lossy(&output.stderr);
+	if !remaining.is_empty() && !reason.trim().is_empty() {
+		eprintln!("swole: zygote fallback: {}", reason.trim());
+	}
 	let found: Vec<(usize, Vec<crate::Found>)> = jobs
 		.iter()
 		.filter(|&&(index, _)| !remaining.contains(&index))

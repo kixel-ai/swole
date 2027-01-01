@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use object::{Object, ObjectSymbol};
 use serde::{Deserialize, Serialize};
 
+use super::symbols::Mapping;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fn {
 	Malloc,
@@ -80,16 +82,16 @@ impl Heap {
 		self.live_map.contains_key(&ptr)
 	}
 
-	/// Registers the allocator of the libc image, mapped at `base`.
-	pub fn note_map(&mut self, file: &object::File<'_>, base: u64) {
-		if !super::observe::is_glibc(file) {
+	/// Registers the allocator's entry points that this mapping of the libc image holds.
+	pub fn note_map(&mut self, mapping: &Mapping<'_>) {
+		if !super::observe::is_glibc(&mapping.file) {
 			return;
 		}
-		for s in file.dynamic_symbols().filter(|s| !s.is_undefined()) {
+		for s in mapping.file.dynamic_symbols().filter(|s| !s.is_undefined()) {
 			let Ok(name) = s.name() else { continue };
 			let name = name.split('@').next().unwrap_or(name);
 			if let Some((_, f)) = NAMES.iter().find(|(n, _)| *n == name) {
-				let Some(addr) = base.checked_add(s.address()) else {
+				let Some(addr) = mapping.address(s.address()) else {
 					continue;
 				};
 				self.hooks.insert(addr, *f);

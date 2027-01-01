@@ -2054,6 +2054,39 @@ impl<'a> Pool<'a> {
 	}
 }
 
+/// How many CPUs each zygote group starts with, given how many cases each holds, largest first.
+/// Groups share the slots in proportion to the work they carry, so a large target is not squeezed
+/// onto one CPU because a few single-case leftovers were queued beside it. A group past the slots
+/// gets none, and waits for a running one to hand its own over.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn group_widths(groups: &[usize], leftover: usize, parallel: usize, cpus: usize) -> Vec<usize> {
+	let slots = parallel.min(cpus).max(1);
+	let cases = groups.iter().sum::<usize>();
+	let mut left = cases
+		.saturating_mul(slots)
+		.div_ceil((cases + leftover).max(1))
+		.max(groups.len().min(slots))
+		.min(slots);
+	let mut widths = vec![0; groups.len()];
+	for width in widths.iter_mut().take(left) {
+		*width = 1;
+		left -= 1;
+	}
+	while left > 0 {
+		let Some((_, width)) = widths
+			.iter_mut()
+			.enumerate()
+			.filter(|(index, width)| **width < groups[*index])
+			.max_by_key(|(index, width)| groups[*index] - **width)
+		else {
+			break;
+		};
+		*width += 1;
+		left -= 1;
+	}
+	widths
+}
+
 /// Runs each job under SwoleSim, counted by `counter`, `parallel` at once, each in a directory of
 /// its own under `work`, and gathers what each measured, in the jobs' order. The returned set
 /// names rows that the zygote served in the first pass.
@@ -2077,7 +2110,9 @@ fn run(
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	let pending = {
 		let mut pending = pending;
-		if _zygote {
+		// A reservation wrapper clears its environment when it re-enters the helper, so mbx runs stay
+		// on fresh workers until the reservation protocol can carry a zygote descriptor.
+		if _zygote && mbx::scheduler().is_none() {
 			let mut grouped = BTreeMap::<OsString, Vec<(usize, &Job)>>::new();
 			let mut leftover = Vec::new();
 			for &(index, job) in &pending {
@@ -2111,48 +2146,17 @@ fn run(
 				if let Some(position) = cpus.iter().position(|&cpu| cpu == current) {
 					cpus.rotate_left(position);
 				}
-				cpus.truncate(parallel.max(1));
-				let group_cases = groups.iter().map(Vec::len).sum::<usize>();
-				let total_cases = group_cases + leftover.len();
-				// Give slots to zygote groups in proportion to the work they carry. This prevents a
-				// large target from being squeezed onto one CPU just because a few single-case
-				// leftovers were queued beside it.
-				let minimum_group_slots = groups.len().min(parallel);
-				let group_slots = if total_cases == 0 {
-					0
-				} else {
-					group_cases
-						.saturating_mul(parallel)
-						.div_ceil(total_cases)
-						.max(minimum_group_slots)
-						.min(parallel)
-				};
-				let mut widths = vec![0; groups.len()];
-				let mut slots_left = group_slots;
-				for width in &mut widths {
-					if slots_left == 0 {
-						break;
-					}
-					*width = 1;
-					slots_left -= 1;
-				}
-				while slots_left > 0 {
-					let Some((_, width)) = widths
-						.iter_mut()
-						.enumerate()
-						.filter(|(index, width)| **width < groups[*index].len())
-						.max_by_key(|(index, width)| groups[*index].len() - **width)
-					else {
-						break;
-					};
-					*width += 1;
-					slots_left -= 1;
-				}
+				let widths = group_widths(
+					&groups.iter().map(Vec::len).collect::<Vec<_>>(),
+					leftover.len(),
+					parallel,
+					cpus.len(),
+				);
+				cpus.truncate(parallel);
 				let mut group_tasks = Vec::new();
 				// Groups past the slots wait for a running one to hand over its CPUs.
 				let mut waiting = VecDeque::new();
 				for (group, width) in groups.into_iter().zip(widths) {
-					let width = width.min(cpus.len());
 					if width == 0 {
 						waiting.push_back(group);
 					} else {
@@ -2184,7 +2188,9 @@ fn run(
 								let mut fallback = Vec::new();
 								match swolesim::batch(&group, work, &slots, &counter.probe.cpu) {
 									Ok(batch) => {
-										eprintln!("swole: zygote served {} cases", batch.found.len());
+										if !batch.found.is_empty() {
+											eprintln!("swole: zygote served {} cases", batch.found.len());
+										}
 										for (index, found) in batch.found {
 											zygote_served.lock().expect("zygote results lock").insert(index);
 											let job = group
@@ -2524,6 +2530,40 @@ fn script(path: &Path, text: &str) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Every group and leftover finds a CPU, whatever `--jobs` asks past the cores there are.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn zygote_groups_share_the_cpus_there_are() {
+		// Eight jobs on four performance cores: the first group used to take all four.
+		assert_eq!(group_widths(&[10, 10], 0, 8, 4), [2, 2]);
+		assert_eq!(group_widths(&[10, 4, 2], 0, 16, 4), [2, 1, 1]);
+		assert_eq!(group_widths(&[10, 10], 20, 64, 8), [2, 2]);
+		assert_eq!(group_widths(&[3, 2, 2], 0, 1, 8), [1, 0, 0]);
+		for cpus in 1..=6 {
+			for parallel in 1..=12 {
+				for first in 2..=9 {
+					for second in 2..=first {
+						for leftover in 0..=9 {
+							let groups = [first, second];
+							let widths = group_widths(&groups, leftover, parallel, cpus);
+							let slots = parallel.min(cpus);
+							let used: usize = widths.iter().sum();
+							let case = format!("{groups:?} + {leftover}, {parallel} jobs on {cpus} CPUs: {widths:?}");
+							assert!((1..=slots).contains(&used), "{case}");
+							assert!(
+								widths.iter().zip(groups).all(|(&width, cases)| width <= cases),
+								"{case}"
+							);
+							assert_eq!(widths.iter().all(|&width| width > 0), slots >= 2, "{case}");
+							// Jobs past the cores change nothing.
+							assert_eq!(widths, group_widths(&groups, leftover, slots, cpus), "{case}");
+						}
+					}
+				}
+			}
+		}
+	}
 
 	#[cfg(unix)]
 	struct TestDir(PathBuf);

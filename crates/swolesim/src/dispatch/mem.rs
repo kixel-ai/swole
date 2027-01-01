@@ -146,17 +146,14 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	};
 	d.mem.insert_flags(at, end, prot, vma_flags, file.clone());
 	d.drop_translations();
-	if let Some((path, off)) = &file {
+	if let Some((path, _)) = &file {
 		if prot & libc::PROT_EXEC != 0 {
 			d.observe.library(
 				std::path::Path::new(path),
 				std::path::Path::new(&format!("/proc/self/fd/{fd}")),
 			);
 		}
-		if let Some(file) = d.syms.note_map(path, at, *off) {
-			d.heap.note_map(&file, at);
-			d.observe.note_map(&file, at);
-		}
+		d.note_map(at);
 	}
 	at as i64
 }
@@ -306,6 +303,8 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 				}
 				d.mem.remove(old, old_end);
 				d.mem.insert_flags(move_to, move_to + new_len, map.prot, map.flags, map.file);
+				d.drop_translations();
+				d.note_map(move_to);
 				return move_to as i64;
 			}
 			return -(libc::ENOMEM as i64);
@@ -314,6 +313,8 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	}
 	d.mem.remove(old, old_end);
 	d.mem.insert_flags(to, to + new_len, map.prot, map.flags, map.file);
+	d.drop_translations();
+	d.note_map(to);
 	to as i64
 }
 

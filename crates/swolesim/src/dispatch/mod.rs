@@ -71,6 +71,8 @@ pub struct Dbt {
 	/// `AF_UNIX` sockets, which only setup binds or connects, and nothing reads or writes.
 	socket_fds: HashSet<i32>,
 	virtual_fds: HashMap<i32, VirtualFile>,
+	/// Whether the guest ever closed or replaced a standard stream.
+	pub(crate) stdio_changed: bool,
 	/// The process's launch, which an `execve` passes on with its own image.
 	pub launch: process::Launch,
 	dumps: Vec<Dump>,
@@ -190,6 +192,7 @@ impl Dbt {
 			written_fds: HashSet::new(),
 			socket_fds: HashSet::new(),
 			virtual_fds: HashMap::new(),
+			stdio_changed: false,
 			dumps: Vec::new(),
 			rng: 0x5157_0e51_7e57_0000,
 			tsc: launch.tsc,
@@ -291,13 +294,24 @@ impl Dbt {
 		self.launch.pid
 	}
 
-	/// Returns whether the guest has no host-backed descriptor state that a forked case could
-	/// share with a sibling. Standard streams are replaced per child, while every other descriptor
-	/// can carry an ordinary file offset or a virtual input across the fork.
+	/// Whether the guest's descriptors are as the worker launched it with: the standard streams
+	/// alone, never closed, replaced, or marked close-on-exec. Each zygote child gets its own output
+	/// files over them, while any other descriptor shares its offset or contents with the siblings.
 	pub(crate) fn file_descriptors_are_safe_for_zygote(&self) -> bool {
-		self.file_fds.iter().chain(&self.written_fds).chain(&self.socket_fds).all(|&fd| fd <= 2)
+		self.file_fds.is_empty()
+			&& self.written_fds.is_empty()
+			&& self.socket_fds.is_empty()
 			&& self.virtual_fds.is_empty()
-			&& self.launch.outputs.iter().all(|&fd| fd <= 2)
+			&& self.launch.pipes.is_empty()
+			&& !self.stdio_changed
+			&& self.launch.outputs.iter().eq(&[0, 1, 2])
+			// SAFETY: F_GETFD reads a descriptor's flags.
+			&& (0..=2).all(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == 0)
+	}
+
+	/// Whether the guest has asked for or finished a count.
+	pub(crate) fn has_counted(&self) -> bool {
+		self.mode != 0 || self.benchmark.is_some() || !self.dumps.is_empty() || self.sim.events != 0
 	}
 
 	pub(crate) fn owns_launch_stream(&self, fd: i32) -> bool {
@@ -457,16 +471,39 @@ impl Dbt {
 		s.blocks_left = state::TRACE_ENTRIES / jit::MAX_ENTRIES - 1;
 	}
 
-	/// Drops every translation once code they were made from changed, returning whether it did.
-	fn drop_translations(&mut self) -> bool {
-		if self.mem.dropped_code.is_empty() {
-			return false;
+	/// Hooks the allocator and environment entry points the mapping at `start` holds, if it maps
+	/// an ELF image. A hook lives exactly as long as the mapping that holds its code.
+	pub(crate) fn note_map(&mut self, start: u64) {
+		let Some(map) = self.mem.maps.get(&start) else { return };
+		let Some((path, offset)) = &map.file else { return };
+		if self.syms.replaced(path) {
+			let running = self.mem.maps.iter().any(|(&at, other)| {
+				at != start
+					&& other.prot & libc::PROT_EXEC != 0
+					&& other.file.as_ref().is_some_and(|(other, _)| other == path)
+			});
+			require!(self, !running, "loaded object {path} changed while its code is mapped");
+			self.syms.forget(path);
 		}
-		for range in self.mem.dropped_code.drain(..) {
+		if let Some(mapping) = self.syms.note_map(path, start..map.end, *offset)
+		{
+			self.heap.note_map(&mapping);
+			self.observe.note_map(&mapping);
+		}
+	}
+
+	/// Evicts the hooks of what the guest unmapped, and drops every translation once code they were
+	/// made from changed, returning whether it did.
+	fn drop_translations(&mut self) -> bool {
+		for range in self.mem.unmapped.drain(..) {
 			self.heap.hooks.retain(|addr, _| !range.contains(addr));
 			self.observe.hooks.retain(|addr, _| !range.contains(addr));
 			self.hooked.retain(|addr, _| !range.contains(addr));
 		}
+		if self.mem.dropped_code.is_empty() {
+			return false;
+		}
+		self.mem.dropped_code.clear();
 		self.flush_code();
 		true
 	}
@@ -518,8 +555,8 @@ impl Dbt {
 
 	/// Notes that the guest wrote write-protected code, which drops its translations.
 	///
-	/// Refuse if a dropped page holds a hooked entry point: retranslating would lose its hook and
-	/// silently stop counting the calls it sees.
+	/// Refuse if a dropped page holds a hooked entry point: the hook stands for the function its
+	/// image put there, which the guest may just have replaced.
 	fn code_written(&mut self, store: Option<&mut State>) {
 		for &page in &self.mem.code_pages {
 			let range = page..page + guest_mem::PAGE;
@@ -527,7 +564,7 @@ impl Dbt {
 			let observe = self.observe.hooks.iter().map(|(&at, f)| (at, format!("{f:?}")));
 			if let Some((at, name)) = heap.chain(observe).filter(|(at, _)| range.contains(at)).min() {
 				let message = format!(
-					"the guest wrote writable code on the page of its hooked {name} at {at:#x}, which SwoleSim cannot retranslate without losing the hook"
+					"the guest wrote writable code on the page of its hooked {name} at {at:#x}, which may no longer be the function SwoleSim hooked"
 				);
 				if let Some(s) = store
 					&& let Some(point) = self.jit.point(s.written)
@@ -809,6 +846,7 @@ impl Dbt {
 
 	/// Drops what the dispatcher knew of a descriptor the guest closed or replaced.
 	fn forget(&mut self, fd: i32) {
+		self.stdio_changed |= (0..=2).contains(&fd);
 		reactor::forget(self, fd);
 		self.file_fds.remove(&fd);
 		self.written_fds.remove(&fd);

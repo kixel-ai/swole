@@ -41,6 +41,9 @@ pub struct Mem {
 	pub brk: u64,
 	/// Executable regions dropped since the dispatcher last flushed translations.
 	pub dropped_code: Vec<std::ops::Range<u64>>,
+	/// File mappings the guest unmapped or replaced since the dispatcher last evicted their hooks.
+	/// Unlike `dropped_code`, a change of protection or contents leaves nothing here.
+	pub unmapped: Vec<std::ops::Range<u64>>,
 	/// Pages the guest may write and execute, with live translations: read-only on the host, so a
 	/// guest write traps and drops the translations instead of running them stale.
 	pub code_pages: BTreeSet<u64>,
@@ -171,8 +174,7 @@ impl Mem {
 	/// Records [start, end) with `prot`, splitting whatever it overlaps, and drops the
 	/// translations of the code it covers, which is translated afresh after each change of `prot`.
 	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
-		self.remove(start, end);
-		self.maps.insert(start, Map { end, prot, flags: VmaFlags::default(), file });
+		self.insert_flags(start, end, prot, VmaFlags::default(), file);
 	}
 
 	pub fn insert_flags(
@@ -188,6 +190,16 @@ impl Mem {
 	}
 
 	pub fn remove(&mut self, start: u64, end: u64) {
+		for (s, m) in self.maps.range(..end) {
+			if m.end > start && m.file.is_some() {
+				self.unmapped.push((*s).max(start)..m.end.min(end));
+			}
+		}
+		self.carve(start, end);
+	}
+
+	/// Takes [start, end) out of the maps, splitting whatever it overlaps.
+	fn carve(&mut self, start: u64, end: u64) {
 		let overlapping: Vec<u64> = self
 			.maps
 			.range(..end)
@@ -242,7 +254,8 @@ impl Mem {
 		for (s, m) in parts {
 			let (a, b) = (s.max(start), m.end.min(end));
 			let file = m.file.clone().map(|(p, off)| (p, off + (a - s)));
-			self.insert_flags(a, b, prot, m.flags, file);
+			self.carve(a, b);
+			self.maps.insert(a, Map { end: b, prot, flags: m.flags, file });
 		}
 	}
 
@@ -256,7 +269,9 @@ impl Mem {
 		for (s, m) in parts {
 			let (a, b) = (s.max(start), m.end.min(end));
 			let file = m.file.clone().map(|(p, off)| (p, off + (a - s)));
-			self.insert_flags(a, b, m.prot, m.flags.insert(add).remove(remove), file);
+			self.carve(a, b);
+			let flags = m.flags.insert(add).remove(remove);
+			self.maps.insert(a, Map { end: b, prot: m.prot, flags, file });
 		}
 	}
 
@@ -307,6 +322,16 @@ impl Mem {
 			.range(..end)
 			.filter_map(|(s, map)| (map.end > start && *s < end).then_some((*s).max(start)..map.end.min(end)))
 			.collect()
+	}
+
+	/// Whether forked children would diverge from a fresh process: pages they would share with
+	/// each other and could write, or pages a fork drops. A shared file mapping the guest cannot
+	/// write never can, since its descriptor was read-only.
+	pub fn fork_isolated(&self) -> bool {
+		self.maps.values().all(|map| {
+			let shared = map.flags.contains(VmaFlags::SHARED) && (map.file.is_none() || map.prot & libc::PROT_WRITE != 0);
+			!shared && !map.flags.contains(VmaFlags::DONTFORK)
+		})
 	}
 
 	pub fn dontfork_ranges(&self) -> Vec<std::ops::Range<u64>> {

@@ -31,8 +31,17 @@ fn main() {
 	} else {
 		None
 	};
+	// Closing stderr also hides the reason for the fallback, which the runner must not need.
 	#[cfg(unix)]
-	let spawn_thread = _reactor.is_none();
+	let closed = std::env::var_os("SWOLE_ZYGOTE_STDERR").is_some();
+	#[cfg(unix)]
+	if closed {
+		use std::os::fd::{FromRawFd as _, OwnedFd};
+		// SAFETY: nothing else owns this process's stderr, which it never writes to again.
+		drop(unsafe { OwnedFd::from_raw_fd(2) });
+	}
+	#[cfg(unix)]
+	let spawn_thread = _reactor.is_none() && !closed;
 	#[cfg(not(unix))]
 	let spawn_thread = true;
 	// A live thread at the SWOLE_BENCH barrier must make the zygote refuse the target and let

@@ -209,14 +209,15 @@ impl Observations {
 		}
 	}
 
-	pub fn note_map(&mut self, file: &object::File<'_>, base: u64) {
-		for s in file.dynamic_symbols().filter(|s| !s.is_undefined()) {
+	/// Registers the environment functions that this mapping of an image holds.
+	pub fn note_map(&mut self, mapping: &super::symbols::Mapping<'_>) {
+		for s in mapping.file.dynamic_symbols().filter(|s| !s.is_undefined()) {
 			let kind = match s.name() {
 				Ok("getenv" | "secure_getenv" | "__secure_getenv") => EnvCall::Getenv,
 				Ok("setenv" | "unsetenv" | "putenv" | "clearenv") => EnvCall::Change,
 				_ => continue,
 			};
-			let Some(addr) = base.checked_add(s.address()) else {
+			let Some(addr) = mapping.address(s.address()) else {
 				continue;
 			};
 			self.hooks.insert(addr, kind);
