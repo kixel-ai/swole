@@ -104,8 +104,9 @@ fn run(path: &str, interrupt: bool) {
 		if interrupt { N as usize } else { 0 }
 	);
 	trace.extend_from_slice(&s.trace[..(s.cpu.trace_ptr as usize - s.trace.as_ptr() as usize) / 8]);
-	let counts = costs(&mut d, &mut s);
+	let counts = costs(&mut d, &mut s).0;
 	assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [7 * N + 4, N + 3, N, 2 * N, 0]);
+	assert_eq!(counts[BASE], counts[IR]);
 	let raw = trace.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>();
 	std::fs::write(format!("{path}.trace"), &raw).unwrap();
 	let record = format!(

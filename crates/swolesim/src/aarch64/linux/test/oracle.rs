@@ -2,7 +2,7 @@
 //! same guest addresses as the DBT, but Linux supplies the expected state.
 use super::*;
 use crate::aarch64::{self, ThreadState, trampoline};
-use crate::sim::{BC, BI, Costs, DR, DW, IR};
+use crate::sim::{BASE, BC, BI, Costs, DR, DW, IR};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 const PC: u64 = TEXT + 256;
@@ -229,7 +229,7 @@ fn differential() {
 	});
 }
 
-fn costs(d: &mut Dbt, s: &mut State) -> [u64; 13] {
+fn costs(d: &mut Dbt, s: &mut State) -> Costs {
 	d.drain(s);
 	d.sim
 		.block_costs(&d.jit.infos)
@@ -237,7 +237,6 @@ fn costs(d: &mut Dbt, s: &mut State) -> [u64; 13] {
 			sum.add(&c);
 			sum
 		})
-		.0
 }
 
 #[test]
@@ -298,7 +297,7 @@ fn instructions_u() {
 			d.execute(&mut s);
 		}
 		assert_eq!(s.next, HANDLER);
-		let ir = costs(&mut d, &mut s)[IR];
+		let ir = costs(&mut d, &mut s).0[IR];
 		assert_eq!(ir, 2050);
 		assert_eq!(measured, ir);
 	});

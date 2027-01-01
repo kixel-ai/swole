@@ -179,6 +179,24 @@ fn dynamic_guest() {
 	assert!(matches!(plus.scope, Scope::Function(ReturnKind::Work)));
 	assert_eq!(plus.costs[crate::sim::IR], 2);
 	assert_eq!(plus.heap, crate::Counts::default());
+	// AArch64 has no REP, so each instruction is one base cycle at every level `sim` and `inspect` report.
+	for dump in &report.dumps {
+		assert!(!dump.functions.is_empty() && !dump.detail.is_empty());
+		let functions = dump.functions.iter().map(|(_, costs)| costs);
+		let calls = dump.calls.iter().map(|(.., costs)| costs);
+		let instructions = dump
+			.detail
+			.iter()
+			.flat_map(|(_, instrs)| instrs)
+			.map(|(.., costs)| costs);
+		for costs in std::iter::once(&dump.costs)
+			.chain(functions)
+			.chain(calls)
+			.chain(instructions)
+		{
+			assert_eq!(costs[crate::sim::BASE], costs[crate::sim::IR], "{}", dump.name);
+		}
+	}
 	guest.refuses(&[
 		("client", "unsupported AArch64 client request"),
 		("wait", "unsupported AArch64 hint"),
@@ -238,10 +256,11 @@ fn fault_and_sigreturn_preserve_the_complete_context() {
 					assert_eq!(
 						(
 							costs[0][crate::sim::IR],
+							costs[0][crate::sim::BASE],
 							costs[0][crate::sim::DW],
 							costs[0][crate::sim::DR]
 						),
-						(1, 1, 0)
+						(1, 1, 1, 0)
 					);
 				}
 				let frame = s.sp();
