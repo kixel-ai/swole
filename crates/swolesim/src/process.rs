@@ -147,7 +147,6 @@ pub struct Fork {
 /// report and code cache.
 pub fn fork(d: &mut Dbt, s: &mut State, fork: &Fork) -> i64 {
 	require!(d, d.vfork.is_none(), "unsupported fork in a vfork child");
-	d.forked = true;
 	d.observe.started("fork");
 	d.drain(s);
 	// An ended guest thread's host thread runs on without the dispatcher lock, unmapping its

@@ -52,7 +52,6 @@ mod state;
 mod symbols;
 mod syscall;
 mod thread;
-mod zygote;
 
 use std::ffi::{CString, OsStr};
 use std::io::Read as _;
@@ -216,13 +215,6 @@ fn install_panic_hook() {
 	}));
 }
 
-/// Installs the report destination for a zygote child before it resumes the guest. Keeping this
-/// in the worker module makes refusals from a child use the same `.failed` contract as a fresh
-/// worker.
-pub(crate) fn child_failed(reports: PathBuf) {
-	let _ = FAILED.set(reports);
-}
-
 #[derive(Serialize, Deserialize)]
 #[doc(hidden)]
 pub struct Request {
@@ -347,14 +339,7 @@ pub fn worker() -> Result<(), String> {
 	let _ = IMAGE.set(program.clone());
 	identify(launch.pid, launch.image);
 	raise_descriptor_limit();
-	if let Some(path) = std::env::var_os("SWOLE_ZYGOTE_FILE") {
-		let spec = std::fs::read_to_string(&path)
-			.map_err(|error| format!("cannot read SwoleSim zygote batch {}: {error}", path.to_string_lossy()))?;
-		zygote::install(&spec, &envp)?;
-	}
-	if let Some(reports) = &launch.reports
-		&& std::env::var_os("SWOLE_ZYGOTE_FILE").is_none()
-	{
+	if let Some(reports) = &launch.reports {
 		let _ = FAILED.set(reports.clone());
 	}
 

@@ -65,9 +65,6 @@ fn fixture() {
 		std::env::var_os("SWOLE_TIME").is_none(),
 		"the program inherited SWOLE_TIME"
 	);
-	if let Some(mode) = list.strip_prefix("zygote-") {
-		return zygote::fixture(mode);
-	}
 	match list.as_str() {
 		"measured-kernel" => {
 			use std::io::Read as _;
@@ -1021,7 +1018,6 @@ exec "$@"
 	.output()
 	.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	assert!(!String::from_utf8_lossy(&out.stderr).contains("swole: zygote"));
 	let log = std::fs::read_to_string(log).unwrap();
 	assert!(
 		log.lines()
@@ -5325,11 +5321,13 @@ fn stdio_metadata_setup() -> u64 {
 	file.metadata().unwrap().len()
 }
 
-/// Everything a duplicate of stdout shows: its whole stat, and its filesystem's type.
+/// Everything a duplicate of stdout shows: its whole stat, its filesystem's type, its flags, and the
+/// link that names it, none of which hold the host pipe's inode.
 fn stdio_dup_setup() -> Vec<u8> {
 	use std::os::fd::{AsRawFd as _, BorrowedFd};
 	unsafe extern "C" {
 		fn fstatfs(fd: i32, output: *mut u8) -> i32;
+		fn fcntl(fd: i32, op: i32, ...) -> i32;
 	}
 	// SAFETY: fd 1 is inherited and stays open.
 	let copy = unsafe { BorrowedFd::borrow_raw(1) }.try_clone_to_owned().unwrap();
@@ -5338,7 +5336,11 @@ fn stdio_dup_setup() -> Vec<u8> {
 	unsafe {
 		assert_eq!(fstat(copy.as_raw_fd(), output.as_mut_ptr()), 0);
 		assert_eq!(fstatfs(copy.as_raw_fd(), output[STAT.0..].as_mut_ptr()), 0);
+		// F_GETFL returns O_WRONLY, as a pipe's write end opens.
+		assert_eq!(fcntl(copy.as_raw_fd(), 3), 1);
 	}
+	let link = std::fs::read_link(format!("/proc/self/fd/{}", copy.as_raw_fd())).unwrap();
+	assert_eq!(link.to_str(), Some("pipe:[0]"));
 	// The mode, links, size, and block size of an empty pipe, whoever captures the stream.
 	assert_eq!(output[STAT.1..STAT.1 + 4], 0o010600u32.to_ne_bytes());
 	assert_eq!(output[48..64], [0u64.to_ne_bytes(), 4096u64.to_ne_bytes()].concat());
@@ -5716,11 +5718,6 @@ fn main() { swole::main(); }
 	let run_many = |names: &[&str], aslr: bool, value: &str, static_reloc: bool, tag: &str| {
 		let selected = format!("selected-{tag}");
 		let report_file = format!("report-{tag}.json");
-		let jobs = if matches!(tag, "zygote-edge" | "static-zygote") {
-			["--jobs", "2"].as_slice()
-		} else {
-			&[]
-		};
 		let list = names
 			.iter()
 			.map(|name| format!("{}\n", label(name)))
@@ -5733,32 +5730,19 @@ fn main() { swole::main(); }
 			command.args([std::env::consts::ARCH, "--addr-no-randomize", exe]);
 			command
 		};
-		if static_reloc || tag == "static-zygote" {
+		if static_reloc {
 			common::clean_cargo_env(&mut command);
-			let mut flags = if static_reloc {
-				"-C relocation-model=static".to_owned()
-			} else {
-				"-Ctarget-feature=+crt-static".to_owned()
-			};
-			if tag == "static-zygote"
-				&& let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC")
-				&& !path.is_empty()
-			{
-				flags.push_str(&format!(" -Lnative={path}"));
-			}
-			command.env("RUSTFLAGS", flags);
+			command.env("RUSTFLAGS", "-C relocation-model=static");
 		}
-		command.env("MBX_SCHED_DISABLE", "1");
 		command
 			.args(["sim", "--report", &report_file, "--benchmarks", &selected])
-			.args(jobs)
 			.args(["--", "--bench", "e"])
 			.env("SIM_FIXTURE_EXTRA", value)
 			.env("SIM_UNPINNED", "yes")
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.current_dir(&*repo);
-		if static_reloc || tag == "static-zygote" {
+		if static_reloc {
 			// Scope the relocation model to the guest, leaving host proc macros position independent.
 			command.args(["--target", common::TARGET]);
 		}
@@ -5829,18 +5813,6 @@ fn main() { swole::main(); }
 		assert!(benchmarks.is_none(), "unexpectedly accepted EVEX refusal: {err}");
 		assert!(err.contains("EVEX masked non-elementwise memory form"), "{err}");
 	}
-	let (static_stderr, static_rows) = run_many(&["leaf[42]", "recursive[4]"], true, "abc", false, "static-zygote");
-	assert!(static_rows.is_some(), "{static_stderr}");
-	assert!(!static_stderr.contains("swole: zygote served"), "{static_stderr}");
-	let (edge_stderr, edge_rows) = run_many(
-		&["jit_code", "patched_code", "fork_exec"],
-		true,
-		"abc",
-		false,
-		"zygote-edge",
-	);
-	assert!(edge_stderr.contains("swole: zygote served 3 cases"), "{edge_stderr}");
-	let edge_rows = edge_rows.unwrap_or_else(|| panic!("{edge_stderr}"));
 	let repeat = ok(
 		&[
 			"leaf[42]",
@@ -5848,41 +5820,30 @@ fn main() { swole::main(); }
 			"tail[42]",
 			"dropped",
 			"setup_writes",
-			"stdio_stat",
+			"jit_code",
 			"patched_code",
+			"fork_exec",
+			"stdio_stat",
+			"stdio_metadata",
+			"stdio_dup",
 		],
 		true,
 		"abc",
 		false,
 		"repeat",
 	);
-	for name in ["jit_code", "patched_code", "fork_exec"] {
-		let fresh = ok(&[name], true, "abc", false, &format!("fresh-{name}"));
-		assert_eq!(row(&first, name), row(&fresh, name), "{name}: zygote versus fresh");
-		assert_eq!(
-			row(&edge_rows, name),
-			row(&fresh, name),
-			"{name}: edge zygote versus fresh"
-		);
+	// Code the guest writes, a fork's own translations, and the launch's streams, whose host pipes
+	// change every run, all repeat whole.
+	for name in [
+		"jit_code",
+		"patched_code",
+		"fork_exec",
+		"stdio_stat",
+		"stdio_metadata",
+		"stdio_dup",
+	] {
+		assert_eq!(row(&first, name), row(&repeat, name), "{name}");
 	}
-	let fresh_stdio = ok(&["stdio_stat"], true, "abc", false, "fresh-stdio_stat");
-	assert_eq!(
-		row(&first, "stdio_stat"),
-		row(&fresh_stdio, "stdio_stat"),
-		"stdio fstat: zygote versus fresh"
-	);
-	let fresh_metadata = ok(&["stdio_metadata"], true, "abc", false, "fresh-stdio_metadata");
-	assert_eq!(
-		row(&first, "stdio_metadata"),
-		row(&fresh_metadata, "stdio_metadata"),
-		"stdio statx: zygote versus fresh"
-	);
-	let fresh_dup = ok(&["stdio_dup"], true, "abc", false, "fresh-stdio_dup");
-	assert_eq!(
-		row(&first, "stdio_dup"),
-		row(&fresh_dup, "stdio_dup"),
-		"duplicated stdio: zygote versus fresh"
-	);
 
 	// The entry call, its indirect branch, and the harness on both sides contribute nothing.
 	// The recursive body's base case executes four instructions and each outer frame eight, or on
@@ -5987,11 +5948,6 @@ fn main() { swole::main(); }
 		row(&first, "handed")["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
 		"the worker's loop counts"
 	);
-	// Writable code's traps and retranslations repeat exactly, as each call is attributed.
-	let patched = row(&first, "patched_code");
-	let patched_again = row(&repeat, "patched_code");
-	assert_eq!(patched["head"], patched_again["head"]);
-	assert_eq!(patched["functions"], patched_again["functions"]);
 	#[cfg(target_arch = "x86_64")]
 	{
 		// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
@@ -6159,199 +6115,6 @@ fn swolesim_counts_other_threads_and_labels_them() {
 	}
 }
 
-/// Multi-case zygote rows retain the complete report payload produced by fresh workers. This
-/// covers the profile, heap, input hash, and fingerprint fields together, rather than checking
-/// only the headline instruction count.
-#[test]
-fn swolesim_zygote_preserves_full_rows_for_selected_fixture_cases() {
-	let run = |args: &[&str]| {
-		let out = target("fixture", args).env("MBX_SCHED_DISABLE", "1").output().unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		(
-			serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-			String::from_utf8_lossy(&out.stderr).into_owned(),
-		)
-	};
-	let (zygote, zygote_stderr) = run(&[
-		"sim", "--json", "--jobs", "2", "--filter", "alone", "--filter", "borrowed", "--filter", "timed",
-	]);
-	assert!(zygote_stderr.contains("swole: zygote served"), "{zygote_stderr}");
-	for (name, pattern) in [("alone", "alone"), ("borrowed", "borrowed"), ("timed", "timed")] {
-		let (fresh, _) = run(&["sim", "--json", "--jobs", "1", "--filter", pattern]);
-		for field in [
-			"capabilities",
-			"fingerprint",
-			"hidden_cpu_features",
-			"host",
-			"mode",
-			"schema_version",
-			"skipped_by_sim",
-		] {
-			assert_eq!(zygote[field], fresh[field], "{name}: {field}");
-		}
-		let key = format!("crates/swole/benches/fixture.rs::{name}");
-		assert_eq!(zygote["benchmarks"][&key], fresh["benchmarks"][&key], "{name}");
-	}
-}
-
-/// More multi-case targets than jobs still each get a zygote, one after another.
-#[test]
-fn swolesim_zygote_serves_every_target_past_the_job_count() {
-	let out = target(
-		"fixture",
-		&[
-			"sim",
-			"--json",
-			"--jobs",
-			"1",
-			"--filter",
-			"alone",
-			"--filter",
-			"borrowed",
-			"--filter",
-			"borrows_str",
-			"--filter",
-			"borrows_slices",
-		],
-	)
-	.args(["--bench", "shapes"])
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert_eq!(stderr.matches("swole: zygote served").count(), 2, "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_keeps_refusal_diagnostics_for_a_failed_case() {
-	let out = target(
-		"fixture",
-		&[
-			"sim", "--json", "--jobs", "1", "--filter", "alone", "--filter", "borrowed",
-		],
-	)
-	.env("SWOLE_TEST_REFUSE", "1")
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{stderr}");
-	assert!(stderr.contains("alone"), "{stderr}");
-	assert!(stderr.contains("guest read from /proc/cpuinfo"), "{stderr}");
-	assert!(stderr.contains("hint:"), "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_returns_a_prebarrier_thread_target_to_fresh_workers() {
-	let out = target(
-		"zygote_fallback",
-		&[
-			"sim", "--json", "--jobs", "1", "--filter", "first", "--filter", "second",
-		],
-	)
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
-	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_returns_a_prebarrier_reactor_target_to_fresh_workers() {
-	let out = target(
-		"zygote_fallback",
-		&[
-			"sim", "--json", "--jobs", "1", "--filter", "first", "--filter", "second",
-		],
-	)
-	.env("SWOLE_ZYGOTE_REACTOR", "1")
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
-	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_returns_a_prebarrier_fork_target_to_fresh_workers() {
-	let out = target(
-		"zygote_fallback",
-		&[
-			"sim", "--json", "--jobs", "1", "--filter", "first", "--filter", "second",
-		],
-	)
-	.env("SWOLE_ZYGOTE_FORK", "1")
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
-	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_returns_a_target_that_closed_its_stderr_to_fresh_workers() {
-	let out = target(
-		"zygote_fallback",
-		&[
-			"sim", "--json", "--jobs", "1", "--filter", "first", "--filter", "second",
-		],
-	)
-	.env("SWOLE_ZYGOTE_STDERR", "1")
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert!(!stderr.contains("swole: zygote served"), "{stderr}");
-	assert!(
-		stderr.contains("swole: zygote fallback: SWOLE_ZYGOTE_FALLBACK: the guest changed its descriptors"),
-		"{stderr}"
-	);
-	assert!(stderr.contains("[1/2]") && stderr.contains("[2/2]"), "{stderr}");
-}
-
-#[test]
-fn swolesim_zygote_cutoff_returns_remaining_threaded_cases_to_fresh_workers() {
-	let out = target(
-		"fixture",
-		&[
-			"sim",
-			"--json",
-			"--jobs",
-			"1",
-			"--filter",
-			"handed",
-			"--filter",
-			"spawned[100000]",
-			"--filter",
-			"spawned[10000]",
-		],
-	)
-	.env("MBX_SCHED_DISABLE", "1")
-	.output()
-	.unwrap();
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{stderr}");
-	assert!(stderr.contains("swole: zygote served 2"), "{stderr}");
-	assert!(!stderr.contains("swole: zygote served 3"), "{stderr}");
-	let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-	assert_eq!(json["benchmarks"].as_object().unwrap().len(), 3);
-	assert!(
-		json["benchmarks"]
-			.as_object()
-			.unwrap()
-			.values()
-			.all(|row| row["threaded"] == true)
-	);
-}
-
 #[test]
 fn swolesim_keeps_a_new_thread_alive_when_main_exits() {
 	let dir = scratch("swolesim-main-exit");
@@ -6428,7 +6191,6 @@ mod repeatability;
 mod runtime;
 mod throughput;
 mod uring;
-mod zygote;
 
 /// Waits as `libc::epoll_wait` does, but through interruptions: Linux never restarts a wait that a
 /// signal or a thread's own io_uring work interrupts.

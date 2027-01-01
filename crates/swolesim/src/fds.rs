@@ -157,17 +157,6 @@ impl Table {
 			.collect()
 	}
 
-	/// Points every copy of the launch's streams at the host's current ones, which a zygote child
-	/// replaced with files of its own.
-	pub fn restream(&mut self) {
-		let hosts = [0, 1, 2].map(stream);
-		for entry in self.entries.values_mut() {
-			if let Target::Host(host, Object::Stream(n)) = &mut entry.target {
-				*host = hosts[*n as usize].clone();
-			}
-		}
-	}
-
 	/// In a forked child: leaves each reactor file with the parent, and makes the table the only
 	/// owner of every host descriptor in it. A call another of the parent's threads was waiting in
 	/// held its own, on a stack that never runs here and so would never close it.

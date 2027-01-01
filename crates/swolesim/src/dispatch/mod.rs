@@ -110,8 +110,6 @@ pub struct Dbt {
 	/// Whether the process started a thread since the last dump: one a setup started and joined
 	/// moved the setup's heap though none is live by the call.
 	spawned: bool,
-	/// Whether the guest forked before the current harness barrier.
-	pub(crate) forked: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
 	#[cfg(test)]
@@ -247,7 +245,6 @@ impl Dbt {
 			vfork: None,
 			threaded: false,
 			spawned: false,
-			forked: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
 			#[cfg(test)]
@@ -348,28 +345,12 @@ impl Dbt {
 		self.launch.pid
 	}
 
-	/// Whether the guest's descriptors are as the worker launched it with: the standard streams
-	/// alone, never closed, copied, replaced, or marked close-on-exec. Each zygote child gets its own
-	/// output files over them, while any other shares its offset or contents with the siblings.
-	pub(crate) fn file_descriptors_are_safe_for_zygote(&self) -> bool {
-		self.fds.iter().map(|(fd, _)| fd).eq(0..=2)
-			&& self.fds.iter().all(|(fd, entry)| {
-				!entry.cloexec && matches!(entry.target, fds::Target::Host(_, fds::Object::Stream(n)) if n == fd)
-			})
-	}
-
-	/// Whether the guest has asked for or finished a count.
-	pub(crate) fn has_counted(&self) -> bool {
-		self.mode != 0 || self.benchmark.is_some() || !self.dumps.is_empty() || self.sim.events != 0
-	}
-
 	pub(crate) fn owns_launch_stream(&self, fd: i32) -> bool {
 		matches!(self.fds.object(fd), Some(fds::Object::Stream(_)))
 	}
 
-	/// The path behind guest descriptor `fd`, or `?` for one of the launch's streams: the runner
-	/// captures those with pipes for a fresh worker and per-case files for a zygote child, and
-	/// neither is an input.
+	/// The path behind guest descriptor `fd`, or `?` for one of the launch's streams, which the
+	/// runner captures with pipes whose host inodes change every run and are no input.
 	pub fn fd_path(&self, fd: i32) -> PathBuf {
 		match self.fds.host(fd) {
 			Some((_, fds::Object::Stream(_))) => "?".into(),
@@ -1477,18 +1458,10 @@ fn environment(d: &mut Dbt, s: &mut State, hook: u64, call: observe::EnvCall) ->
 		signal::die(d, s, libc::SIGSEGV, hook, Some(s.sp()));
 	};
 	let name = entry.args[0];
-	if matches!(call, observe::EnvCall::Getenv) {
-		if d.mem
-			.string(name, 12, libc::EINVAL)
-			.is_ok_and(|name| name.to_bytes() == b"SWOLE_BENCH")
-		{
-			crate::zygote::barrier(d, s);
-		}
-		if name == 0 {
-			s.set_sp(entry.sp);
-			s.set_return(0);
-			return Some(entry.ret);
-		}
+	if matches!(call, observe::EnvCall::Getenv) && name == 0 {
+		s.set_sp(entry.sp);
+		s.set_return(0);
+		return Some(entry.ret);
 	}
 	match d.observe.enter(call, entry, d.mode == 1, &d.mem) {
 		Ok(Some(_ret)) => {

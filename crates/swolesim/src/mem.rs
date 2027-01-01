@@ -324,16 +324,6 @@ impl Mem {
 			.collect()
 	}
 
-	/// Whether forked children would diverge from a fresh process: pages they would share with
-	/// each other and could write, or pages a fork drops. A shared file mapping the guest cannot
-	/// write never can, since its descriptor was read-only.
-	pub fn fork_isolated(&self) -> bool {
-		self.maps.values().all(|map| {
-			let shared = map.flags.contains(VmaFlags::SHARED) && (map.file.is_none() || map.prot & libc::PROT_WRITE != 0);
-			!shared && !map.flags.contains(VmaFlags::DONTFORK)
-		})
-	}
-
 	pub fn dontfork_ranges(&self) -> Vec<std::ops::Range<u64>> {
 		self.maps
 			.iter()
@@ -422,23 +412,8 @@ pub fn map_new(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) ->
 /// from it. The parent may already be patching links to new translations.
 #[cfg(target_arch = "x86_64")]
 pub fn unshare_code(write: u64) -> Result<(), String> {
-	snapshot(write, [0; 2])
-}
-
-/// Copies the used portions of the parent cache into a private cache mapping. The zygote's
-/// children inherit the guest address space through `fork`, but each child must be free to link
-/// new blocks and flush self-modifying code without changing a sibling.
-#[cfg(target_arch = "x86_64")]
-pub fn snapshot(write: u64, used: [usize; 2]) -> Result<(), String> {
 	use std::os::fd::AsRawFd;
-	use std::os::unix::fs::FileExt;
 	let file = code_file()?;
-	for (index, len) in used.into_iter().enumerate() {
-		let offset = index as u64 * (CODE_SIZE / 2);
-		// SAFETY: each cursor lies within its cache half, which is mapped writable for the child.
-		let bytes = unsafe { std::slice::from_raw_parts((write + offset) as *const u8, len) };
-		file.write_all_at(bytes, offset).map_err(|e| e.to_string())?;
-	}
 	for (at, prot) in [
 		(write, libc::PROT_READ | libc::PROT_WRITE),
 		(CODE, libc::PROT_READ | libc::PROT_EXEC),

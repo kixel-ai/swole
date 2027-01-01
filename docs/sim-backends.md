@@ -13,9 +13,10 @@ per-function attribution:
   [production risks](#production-risks).
 - **QEMU TCG and DynamoRIO (2026-11-29): no-go.** Neither reaches 3 times Callgrind's speed on the
   processes `sim` runs, and both count at addresses the host kernel picks.
-- **SwoleSim zygote and trace walk (2026-12-28): go for the zygote fork-server.** The zygote reuses
-  translated startup code for multi-case harness targets, while threaded rows and unsupported
-  launches stay on fresh workers. The trace-walk shortcuts remain out of scope.
+- **SwoleSim zygote and trace walk (2026-12-28): no-go, after a production trial.** A fork-server
+  reusing translated startup code shipped in `v0.5.0` and was
+  [removed](#removed-from-production-2027-01-01): at the default `--jobs` it missed its 20% gate on
+  four of five workloads and slowed two. The trace-walk shortcuts were never built.
 
 ## SwoleSim (2026-12-06)
 
@@ -408,10 +409,27 @@ others expect.
 
 ## SwoleSim zygote and trace-walk spike (2026-12-28)
 
-**Verdict: go for production zygote batching.** A pre-case fork reuses translated startup code and
-  keeps each child’s code cache private. Single-threaded multi-case suites clear the default-job
-  gate, while threaded rows, single-case targets, `--program`, and unsupported startup state use
-  fresh workers. The trace-walk shortcuts gave no supported end-to-end win and remain excluded.
+**Verdict: no-go, every case runs in a fresh worker.** The prototype cleared its default-job gate, so
+a pre-case fork that reused translated startup code went to production, where it did not. The
+trace-walk shortcuts gave no supported end-to-end win either.
+
+### Removed from production (2027-01-01)
+
+[#574](https://github.com/kixel-ai/swole/pull/574) shipped the fork-server,
+[#600](https://github.com/kixel-ai/swole/pull/600) hardened it, and both were reverted, keeping #600's
+hook eviction and performance-core selection:
+
+- **Too little gain where it counts.** The [production recheck](#production-recheck-2026-12-30)
+  measured the default `--jobs`, which users run, against the gate's 20% reduction. Only SHA-256
+  cleared it (`40.2%`). Codec gained `7.4%` and TLS `1.0%`, while the fixture slowed by `15.5%` and
+  `kio` by `10.7%`. The larger wins were at `--jobs 1` and `--jobs 4`.
+- **Off under `mbx`.** A CPU reservation re-enters the worker with a clean environment, so those runs
+  used fresh workers anyway.
+- **Costly invariants.** Each fork needed the guest's descriptors, signals, memory, threads, and
+  environment proven equivalent to a fresh process, and the runner needed a second scheduler, which
+  is over 1,000 lines. None of it had unit tests on AArch64.
+
+What follows records the measurements as they were taken.
 
 ### Measurement setup
 
@@ -461,10 +479,9 @@ workspace probe (`codec` and `table`, one selected row each) also ran five alter
 `--jobs 4`. Its fork-off median was 4.497 s (4.066–6.404) and fork-on median was 4.130 s
 (3.907–4.597), with `BATCH` markers in every fork-on run and no marker in fork-off runs.
 
-#### Current production recheck (2026-12-30)
+#### Production recheck (2026-12-30)
 
-The release runner at this quest's head was compared with the stock v5 runner, which has zygote
-interception disabled. Five alternating pairs ran for every cell under `quest gate`, with CPU 4 for
+The production fork-server's release runner was compared with the stock v5 runner, which has none. Five alternating pairs ran for every cell under `quest gate`, with CPU 4 for
 `--jobs 1`, CPUs 4–7 for `--jobs 4`, and the full 0–31 affinity when `--jobs` was omitted.
 `MBX_SCHED_DISABLE=1` made the fork-off and fork-on markers unambiguous. Every run returned all
 selected rows. Values are wall seconds as `median (minimum–maximum)`.
@@ -477,15 +494,13 @@ selected rows. Values are wall seconds as `median (minimum–maximum)`.
 | `rind` TLS representative records and handshakes | 7 | 3.953 (3.896–5.692) | 3.913 (3.891–3.982) | 8.251 (8.228–8.296) | 7.969 (7.921–8.017) | 3.938 (3.914–4.994) | 3.888 (3.870–3.920) |
 | `moq` `kio` channel | 7 | 1.494 (1.491–3.602) | 1.653 (1.510–1.696) | 1.708 (1.597–1.882) | 1.807 (1.426–3.486) | 1.323 (1.207–1.358) | 1.421 (1.345–1.485) |
 
-The current production reductions for fork-on at default, one, and four jobs are respectively
+The production reductions for fork-on at default, one, and four jobs are respectively
 `-15.5%`, `26.6%`, and `13.6%` for the fixture, `7.4%`, `41.4%`, and `24.0%` for codec, `40.2%`,
 `84.4%`, and `75.5%` for SHA-256, `1.0%`, `3.4%`, and `1.3%` for the representative TLS
 selection, and `-10.7%`, `-5.8%`, and `-7.4%` for `kio`. The negative values mean the fork-on median
 was slower in that cell. The TLS selection contains seven rows covering records, bulk, and full
-handshake groups and keys, with the `rind` provider. These production values include scheduler noise
-and do not change the Step-1 decision, which remains based on the archived prototype's default-job
-gate above. The scheduler starts available rows immediately, then routes remaining rows through
-fresh workers after repeated threaded children are observed.
+handshake groups and keys, with the `rind` provider. These values include scheduler
+noise. At the default `--jobs` only SHA-256 cleared the 20% gate.
 
 #### Phase probes from 2026-12-28
 
@@ -561,8 +576,8 @@ assuming that every environment rewrite is ignored.
 
 The private cache copy is a workable prototype design. It copies both used translator arenas into a
 fresh memfd mapping before a child runs, so later links and flushes remain private. The production
-implementation keeps the barrier fail-closed for threaded, reactor, enumerated-environment, and
-host-descriptor setup, and routes those targets through fresh workers. The prototype exercised a self-modifying JIT,
+trial kept the barrier fail-closed for threaded, reactor, enumerated-environment, and
+host-descriptor setup, and routed those targets through fresh workers. The prototype exercised a self-modifying JIT,
 a guest `fork`, and a guest `execve` setup body with matching metric rows. The `spawned[10000]` and
 `spawned[100000]` fixture rows also matched after creating a thread in the measured call. The edge
 controls matched v5, while `--program` was exercised only on the non-zygote path. Scheduler-dependent
@@ -601,5 +616,4 @@ trace-walk production change from this spike.
 The complete throwaway source patch, compatibility patch, driver, edge-case controls, and JSONL
 samples from the 2026-12-28 prototype are kept at the [`spike/swolesim-zygote` tag](https://github.com/kixel-ai/swole/tree/spike/swolesim-zygote/docs/sim-backends/zygote).
 The tag's `README.md`, `setup.sh`, and `measure.sh` describe the pinned downstream commits and
-commands. That historical spike made no production protocol or `#[bench]` API change. The production
-fork-server now lives in `swolesim` and `cargo-swole`, while the wire and benchmark APIs remain unchanged.
+commands. Neither the spike nor the production trial changed the protocol or the `#[bench]` API.

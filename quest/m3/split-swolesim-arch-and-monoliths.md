@@ -24,7 +24,7 @@ Implementation steps:
    - Break `aarch64/mod.rs` into focused submodules (e.g. `block.rs`, `monitor.rs`, `reloc.rs`, `trace_emit.rs`) keeping the public surface of `crate::aarch64` small and readable.
 
 3. **Trim `crates/cargo-swole/src/lib.rs` (2,916 LOC):**
-   - After `/quest/m2/revert-swolesim-zygote.md` removes the zygote scheduler from `lib.rs`, extract `Launch` staging/padding (`launch.rs`) and CLI option parsing (`cli.rs`) out of `crates/cargo-swole/src/lib.rs` so `lib.rs` focuses on top-level orchestration.
+   - Extract `Launch` staging/padding (`launch.rs`) and CLI option parsing (`cli.rs`) out of `crates/cargo-swole/src/lib.rs` so `lib.rs` focuses on top-level orchestration.
 
 4. **Verify:** pure refactor — confirm zero changes to emitted reports, schemas, `BACKEND`/`EVENTS`/`POLICY`, or `azure-arm.txt`, and pass `nix develop --command quest gate just ci` on both x86-64 Linux and `aarch64-unknown-linux-gnu`.
 
@@ -36,7 +36,6 @@ Implementation steps:
 
 ## Required
 
-- [revert-swolesim-zygote](/quest/m2/revert-swolesim-zygote.md) - deletes zygote plumbing from `lib.rs` and `dispatch/mod.rs` first
 - [aarch64-translator-and-runtime-soundness](/quest/m2/aarch64-translator-and-runtime-soundness.md) - fixes AArch64 translator bugs in `aarch64/mod.rs` first
 
 ## Related

@@ -178,8 +178,8 @@ pub(super) fn virtual_stat(len: usize, output: u64, extended: bool) -> i64 {
 	fixed_stat(output, extended, libc::S_IFREG | 0o444, len as u64)
 }
 
-/// The one shape every stream the worker launched with shows the guest, whether the runner
-/// captured it with a pipe or a zygote child's file: an empty pipe.
+/// What every stream the worker launched with shows the guest: an empty pipe, without the inode,
+/// device, owner, and times of the host's, which change with the run or the host.
 pub(super) fn stream_stat(output: u64, extended: bool) -> i64 {
 	fixed_stat(output, extended, libc::S_IFIFO | 0o600, 0)
 }

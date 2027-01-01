@@ -82,18 +82,6 @@ pub fn forked(d: &mut Dbt, s: &mut State) {
 	s.pending = 0;
 }
 
-/// Whether a signal awaits delivery, which a forked child would lose.
-pub fn undelivered(d: &Dbt, s: &State) -> bool {
-	CAUGHT.load(Ordering::SeqCst) | d.pending | s.pending != 0
-}
-
-/// Whether the host reaps this process's children itself, as the guest's disposition of `SIGCHLD`
-/// asks, leaving `waitpid` no status to return.
-pub fn discards_children(d: &Dbt) -> bool {
-	let [handler, flags, ..] = d.sigactions[libc::SIGCHLD as usize - 1];
-	handler == libc::SIG_IGN as u64 || flags & libc::SA_NOCLDWAIT as u64 != 0
-}
-
 /// Installs the host handlers that every guest needs, and an alternate stack for this thread.
 pub fn install() -> AltStack {
 	for signal in FAULTS {

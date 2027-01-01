@@ -269,12 +269,6 @@ impl Observations {
 		self.lookup.as_ref().is_some_and(|lookup| lookup.target == target)
 	}
 
-	/// Replaces an environment value in the launch snapshot after a zygote child selects its case.
-	pub(crate) fn launch_value(&mut self, slot: usize, value: &[u8]) {
-		assert_eq!(self.launch[slot].0, b"SWOLE_BENCH");
-		self.launch[slot].1 = crate::inputs::traced_hash(value);
-	}
-
 	pub fn returns_at(&self, target: u64, rsp: u64) -> bool {
 		self.lookup
 			.as_ref()

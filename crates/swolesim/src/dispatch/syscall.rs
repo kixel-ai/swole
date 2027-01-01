@@ -1320,8 +1320,6 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			setup_only!(d, "its measured call queried descriptor {}", a[0]);
 			let fd = a[0] as i32;
 			match a[1] as i32 {
-				// Whether the runner captures it with a pipe or a file, only how it opened shows.
-				libc::F_GETFL if d.owns_launch_stream(fd) => raw(nr, hosted(d, a).0) & i64::from(libc::O_ACCMODE),
 				libc::F_GETFL => raw(nr, hosted(d, a).0),
 				// A non-blocking pipe or socket would return what the host's timing left in it; a
 				// file's reads return the same bytes either way.

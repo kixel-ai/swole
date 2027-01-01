@@ -1910,7 +1910,7 @@ or io_uring support records one `swole check` finds; a `swole test --ignored` re
 Historical spikes and measurements that settled major design choices:
 
 - [sim-backends.md](sim-backends.md): SwoleSim vs. Valgrind Callgrind, QEMU TCG, and DynamoRIO, plus
-  the zygote fork-server and trace-walk spike.
+  a reverted fork-server and the trace-walk spike.
 - [sim-cycle-model.md](sim-cycle-model.md): an out-of-order core model vs. the `estimated cycles` formula on two hosts, and its no-go verdict.
 - [sim-compare-worktree.md](sim-compare-worktree.md): warm-base comparison measurements and the exact-count no-go verdict.
 - [native-inspect.md](native-inspect.md): Intel PEBS and AMD IBS op sampling and latency weighting for `swole inspect --native` (with fixture [amd-ibs-boundary.rs](amd-ibs-boundary.rs)).
