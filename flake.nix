@@ -69,6 +69,8 @@
             profile = "minimal";
             components = [ "clippy" ];
           };
+          # Only the static heap and exec refusal fixtures should link this libc.
+          static-libc = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.glibc.static}/lib";
         in
         {
           # Every host times; only x86_64 Linux's counts, which the fingerprint reads CPUID for.
@@ -87,13 +89,13 @@
             yq-go
             tombi
           ];
-          # Only the static heap and exec refusal fixtures should link this libc.
-          shell.SWOLE_TEST_STATIC_LIBC = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.glibc.static}/lib";
+          shell.SWOLE_TEST_STATIC_LIBC = static-libc;
           devShells.ci = pkgs.mkShell {
             packages = [
               ci-toolchain
               pkgs.just
             ];
+            SWOLE_TEST_STATIC_LIBC = static-libc;
           };
         };
     };

@@ -1239,6 +1239,8 @@ impl Cache {
 			// Keep the batch scratch owned by the trace until every record has been classified and
 			// the cache entry has been written.
 			let _ = &trace.scratch;
+			// A record resolves through symlinks, such as macOS's `/var`, that TMPDIR is spelled with.
+			let tmp = spellings(trace.tmp.clone(), resolve(&trace.tmp));
 			for record in trace
 				.records
 				.split(|byte| *byte == 0)
@@ -1246,7 +1248,7 @@ impl Cache {
 			{
 				let (&tag, raw) = record.split_first().expect("the record is not empty");
 				let raw = Path::new(std::ffi::OsStr::from_bytes(raw));
-				match self.classify(tag, raw, &trace.tmp, trace.scratch.is_some(), host, &exe) {
+				match self.classify(tag, raw, &tmp, trace.scratch.is_some(), host, &exe) {
 					Ok(Some((path, listing))) => *paths.entry(path).or_default() |= listing,
 					Ok(None) => {}
 					Err(why) => refused.push(why),
@@ -1288,7 +1290,7 @@ impl Cache {
 		&self,
 		tag: u8,
 		raw: &Path,
-		tmp: &Path,
+		tmp: &[PathBuf],
 		tmp_alive: bool,
 		host: &[PathBuf],
 		exe: &Executable,
@@ -1298,6 +1300,7 @@ impl Cache {
 			return Err(format!("the preload traced a relative path, {shown}"));
 		}
 		let path = clean(raw);
+		let in_tmp = |path: &Path| tmp.iter().any(|tmp| path.starts_with(tmp));
 		if tag == b'X' {
 			return Err(format!(
 				"ran {shown} without the test preload: a static, setuid or file-capability program, or one given an \
@@ -1342,7 +1345,7 @@ impl Cache {
 		if parent_components_unresolved(&path, &resolved) {
 			return Err(format!("read {shown}, whose parent components could not be resolved"));
 		}
-		if tmp_alive && path.starts_with(tmp) && !tmp.exists() {
+		if tmp_alive && in_tmp(&path) && !tmp.iter().any(|tmp| tmp.exists()) {
 			return Err(format!(
 				"read {shown}, but the test temporary path disappeared before it was classified"
 			));
@@ -1404,7 +1407,7 @@ impl Cache {
 			}) {
 			return Ok(None);
 		}
-		if resolved.starts_with(tmp) && (!rooted || path.starts_with(tmp)) {
+		if in_tmp(&resolved) && (!rooted || in_tmp(&path)) {
 			return Ok(None);
 		}
 		// Resolve ordinary `..` paths before applying any outside exemption. This keeps a workspace
@@ -1414,7 +1417,7 @@ impl Cache {
 			return Ok(Some((SELF_EXE.to_owned(), false)));
 		}
 		let allowed = |path: &Path| {
-			path.starts_with(tmp)
+			in_tmp(path)
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
 				|| host.iter().any(|dir| path.starts_with(dir))
 		};
@@ -2111,6 +2114,23 @@ mod tests {
 				.unwrap()
 				.is_empty()
 		);
+		// However TMPDIR is spelled, its files key nothing, and a workspace link into it still does.
+		let tmp_link = root.join("tmp-link");
+		std::os::unix::fs::symlink(&workspace_tmp, &tmp_link).unwrap();
+		for path in [
+			tmp_link.join("scratch"),
+			workspace_tmp.canonicalize().unwrap().join("scratch"),
+		] {
+			let inputs = cache.inputs(&[trace(&[(b'F', &path)], &tmp_link)], &[], &exe).unwrap();
+			assert!(inputs.is_empty(), "{} was keyed", path.display());
+		}
+		let into_tmp = root.join("fixtures/into-tmp");
+		std::os::unix::fs::symlink(workspace_tmp.join("scratch"), &into_tmp).unwrap();
+		let inputs = cache
+			.inputs(&[trace(&[(b'F', &into_tmp)], &tmp_link)], &[], &exe)
+			.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert!(inputs[0].path.ends_with("fixtures/into-tmp"));
 		let tmp_root = scratch.0.join("tmp-root");
 		let inner = tmp_root.join("inner");
 		std::fs::create_dir_all(&inner).unwrap();

@@ -16,6 +16,22 @@ use common::{THREADED, allowed, scratch};
 const FIXTURE: &str = "SWOLE_FIXTURE";
 const COUNTER_OVERFLOW: &str = "SWOLE_TEST_COUNTER_OVERFLOW";
 
+/// A path whose cleanup is unconditional, including while the test is unwinding.
+struct TempPath(PathBuf);
+
+impl TempPath {
+	fn new(path: impl Into<PathBuf>) -> Self {
+		Self(path.into())
+	}
+}
+
+impl Drop for TempPath {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// A timer setting, as `timerfd_settime` takes it.
 #[repr(C)]
 struct Itimerspec {
@@ -3438,10 +3454,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// A path the host owns moves the hash of the benchmark that stats it, by whether it exists and
 	// its size and not by what it holds, wherever the checkout is.
 	let probe = host_path();
-	let _probe_guard = common::TempPath::new(probe.clone());
-	let _baseline_guard = common::TempPath::new(probe.with_extension("baseline"));
-	let _output_guard = common::TempPath::new(probe.with_extension("output"));
-	let _target_guard = common::TempPath::new(probe.with_extension("target"));
+	let _probe_guard = TempPath::new(probe.clone());
+	let _baseline_guard = TempPath::new(probe.with_extension("baseline"));
+	let _output_guard = TempPath::new(probe.with_extension("output"));
+	let _target_guard = TempPath::new(probe.with_extension("target"));
 	let _ = std::fs::remove_file(&probe);
 	let host = |dir: &Path| {
 		let (out, report) = run(
@@ -6760,7 +6776,7 @@ fn main() { swole::main(); }
 	let host = std::env::var_os("HOME")
 		.map(|home| Path::new(&home).join(format!(".swole-swolesim-host-{}", std::process::id())))
 		.expect("the test stats a path in HOME");
-	let _host_guard = common::TempPath::new(host.clone());
+	let _host_guard = TempPath::new(host.clone());
 	std::fs::write(&host, "a").unwrap();
 	let run = |target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
