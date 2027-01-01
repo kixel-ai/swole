@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/kixel-ai/swole/compare/swole-v0.5.0...swole-v0.6.0) - 2027-01-01
+
+### Fixed
+
+- *(sim)* remove the regressive zygote fork-server ([#627](https://github.com/kixel-ai/swole/pull/627))
+
 ## [0.5.0](https://github.com/kixel-ai/swole/compare/swole-v0.4.0...swole-v0.5.0) - 2027-01-01
 
 ### Added

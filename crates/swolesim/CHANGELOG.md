@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/kixel-ai/swole/compare/swolesim-v0.5.0...swolesim-v0.6.0) - 2027-01-01
+
+### Added
+
+- *(inspect)* [**breaking**] version inspect's REP cycles and name the simulator's costs ([#631](https://github.com/kixel-ai/swole/pull/631))
+
+### Fixed
+
+- *(swolesim)* close AArch64 translator and runtime soundness bugs ([#628](https://github.com/kixel-ai/swole/pull/628))
+- *(swolesim)* close x86-64 translator soundness bugs and prove full state ([#629](https://github.com/kixel-ai/swole/pull/629))
+- *(sim)* remove the regressive zygote fork-server ([#627](https://github.com/kixel-ai/swole/pull/627))
+
+### Other
+
+- *(swolesim)* fix out-of-bounds AArch64 retry fixture ([#618](https://github.com/kixel-ai/swole/pull/618))
+
 ## [0.5.0](https://github.com/kixel-ai/swole/releases/tag/swolesim-v0.5.0) - 2027-01-01
 
 ### Added
