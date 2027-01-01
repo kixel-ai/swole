@@ -6,7 +6,7 @@ Keep the PR body short and structured, and list every public surface change: the
 
 # Landing
 
-Pull requests run no CI, so run `just ci` locally before `quest review`. Queue the reviewed head with `quest pr land <pr> <reviewed head's full SHA>`, which runs `Queue / Check` (`just ci` on `quest-queue/main/candidate`) and squashes into `main`. The admin bypass of `main`'s rulesets is for emergencies only.
+Pull requests run no CI, so run `just ci` locally before `quest review`. Queue the reviewed head with `quest pr land <pr> <reviewed head's full SHA>`, which runs `Queue / Check` (`just ci` on `quest-queue/main/candidate`) and squashes into `main`. When only docs changed, `just ci` checks only the quest tree; `just ci-full` always checks everything. The admin bypass of `main`'s rulesets is for emergencies only.
 
 # Website
 
@@ -14,7 +14,7 @@ Pull requests run no CI, so run `just ci` locally before `quest review`. Queue t
 
 # Releasing
 
-`.github/workflows/release.yml` runs `release-plz` on pushes to `main` touching a crate: it opens or updates a release PR (bumping the workspace version, the exact `swole-macros` and `swolesim` pins, and each crate's `CHANGELOG.md`) from conventional-commit titles, and publishes `swole-macros`, `swole`, `swolesim`, and `cargo-swole` to crates.io once that PR merges through the queue.
+On pushes to `main` touching a crate, `.github/workflows/release-pr.yml` runs `release-plz` to open or update a release PR (bumping the workspace version, the exact `swole-macros` and `swolesim` pins, and each crate's `CHANGELOG.md`) from conventional-commit titles, and `.github/workflows/release.yml` publishes `swole-macros`, `swole`, `swolesim`, and `cargo-swole` to crates.io once that PR merges through the queue.
 
 - `just ci` runs cargo-semver-checks for a workspace version without its `swole-v<version>` tag, comparing `swole` with the latest published tag. A too-small release bump is corrected by landing a `!` PR so release-plz regenerates the release PR. If another PR reaches the queue before the release tag is pushed, retry it after the tag exists or the failed release run is repaired.
 - Never push commits to a release PR's branch: release-plz closes a PR carrying one and opens a new one. Correct a changelog entry on `main` in `.release-plz.toml` instead.

@@ -1,0 +1,77 @@
+name: Release PR
+
+# Opens or refreshes release-plz's release PR (a version bump and changelogs) once Release finishes on
+# main, so it never runs beside a publish. Holds no `id-token`, and crates.io trusts only release.yml,
+# so nothing here can publish.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs only main's own code, after a run on main
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  # Refreshing by hand. The environment refuses any ref but main.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-pr:
+    name: Plz
+    # A failed publish leaves the version's tags missing. A replaced run's successor triggers this again.
+    if: >-
+      github.repository_owner == 'kixel-ai' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event != 'schedule'))
+    # A newer landing replaces a refresh in progress. On the job, so a skipped run replaces nothing.
+    concurrency:
+      group: release-pr
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the GitHub App key; only main may deploy to it.
+    environment: crates-io
+    permissions:
+      contents: read
+    steps:
+      # A GitHub App token, so the release PR can trigger workflows, with the repository's
+      # GITHUB_TOKEN kept read-only.
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # Only what release-plz needs.
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The latest commit, past the one whose Release run finished.
+          ref: main
+          # release-plz reads the tags and the history since the last release.
+          fetch-depth: 0
+          # release-plz pushes with this credential, so the checkout keeps it.
+          token: ${{ steps.generate-token.outputs.token }}
+
+      # A release PR that just landed is still publishing. Its Release run triggers this again.
+      - name: Check release tags
+        id: tags
+        run: .github/release-tags.sh >> "$GITHUB_OUTPUT"
+
+      - if: steps.tags.outputs.all_tags_exist == 'true'
+        uses: kixel-ai/quest/.github/actions/setup-nix@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
+
+      # Only flake.lock's release-plz and the pinned Cargo it runs, since the whole dev shell takes longer
+      # to fetch than the refresh takes to run.
+      - name: Refresh the release PR
+        if: steps.tags.outputs.all_tags_exist == 'true'
+        env:
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+        run: |
+          RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:?rust-toolchain.toml has no channel}
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          nix shell --inputs-from . nixpkgs#release-plz --command release-plz release-pr --git-token "$GITHUB_TOKEN"

@@ -48,7 +48,13 @@
                     ./Cargo.toml
                     ./Cargo.lock
                     ./README.md
-                    ./crates
+                    # The build reads neither, so editing one keeps the package's hash.
+                    (lib.fileset.difference ./crates (
+                      lib.fileset.unions [
+                        ./crates/cargo-swole/tests
+                        (lib.fileset.fileFilter (file: file.name == "CHANGELOG.md") ./crates)
+                      ]
+                    ))
                   ];
                 };
                 cargoLock.lockFile = ./Cargo.lock;

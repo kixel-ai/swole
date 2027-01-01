@@ -1,9 +1,9 @@
 name: Release
 
-# release-plz opens a release PR from `main` (a version bump and changelogs), and publishes
-# swole-macros, swole, swolesim, and cargo-swole to crates.io once that PR lands (release_always = false in
-# .release-plz.toml), so an ordinary merge never publishes. The merge queue lands the release PR like
-# any other, and `just release` also tries every commit a replaced run skipped.
+# release-plz publishes swole-macros, swole, swolesim, and cargo-swole to crates.io once the release PR
+# that release-pr.yml opens lands (release_always = false in .release-plz.toml), so an ordinary merge
+# never publishes. The merge queue lands the release PR like any other, and `just release` also tries
+# every commit a replaced run skipped. release-pr.yml refreshes the PR once a run here finishes.
 #
 # crates.io trusts only this workflow in the crates-io environment, which only main may deploy to, so
 # no registry token is stored: release-plz exchanges the job's OIDC token for a short-lived one.
@@ -21,6 +21,7 @@ on:
       - "justfile"
       - "flake.nix"
       - "flake.lock"
+      - ".github/release-tags.sh"
       - ".github/workflows/release.yml"
   # Releasing by hand, such as after a failed run. Dispatch it on main; the job refuses any other ref.
   workflow_dispatch:
@@ -37,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Ordinary pushes can update release-plz without rebuilding an already published version.
+  # An ordinary push finds its version already published and stops here.
   tag_gate:
     name: Check release tags
     runs-on: ubuntu-24.04
@@ -52,43 +53,7 @@ jobs:
 
       - name: Check workspace version tags
         id: tags
-        shell: bash
-        run: |
-          version="$(awk '
-            /^\[workspace\.package\]$/ { in_workspace_package = 1; next }
-            in_workspace_package && /^\[/ { exit }
-            in_workspace_package && /^version = / {
-              gsub(/"/, "", $3)
-              print $3
-              exit
-            }
-          ' Cargo.toml)"
-          if [[ -z "$version" ]]; then
-            echo "workspace version is missing from [workspace.package]" >&2
-            exit 1
-          fi
-
-          missing=()
-          for crate in swole swole-macros swolesim cargo-swole; do
-            tag="${crate}-v${version}"
-            if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
-              continue
-            fi
-            # A new companion has no tag for versions published before it joined the workspace.
-            # Always require the runner's tag so a version bump still builds every target.
-            history="$(git tag --list "${crate}-v*")"
-            if [[ "$crate" == cargo-swole || -n "$history" ]]; then
-              missing+=("$tag")
-            fi
-          done
-
-          if ((${#missing[@]} == 0)); then
-            echo "all_tags_exist=true" >> "$GITHUB_OUTPUT"
-            echo "all required release tags exist for workspace version ${version}"
-          else
-            echo "all_tags_exist=false" >> "$GITHUB_OUTPUT"
-            printf 'missing release tags for workspace version %s: %s\n' "$version" "${missing[*]}"
-          fi
+        run: .github/release-tags.sh >> "$GITHUB_OUTPUT"
 
   # Crabx's dry run builds this commit's binaries on every target binaries.yml publishes, so a
   # version whose binaries fail to build never reaches crates.io, where it can't be replaced. A
@@ -113,11 +78,7 @@ jobs:
       github.repository_owner == 'kixel-ai' &&
       github.ref == 'refs/heads/main' &&
       github.event_name != 'schedule' &&
-      (needs.check.result == 'success' ||
-        (github.event_name == 'push' &&
-          needs.check.result == 'skipped' &&
-          needs.tag_gate.result == 'success' &&
-          needs.tag_gate.outputs.all_tags_exist == 'true'))
+      needs.check.result == 'success'
     # Holds the GitHub App key and is what crates.io trusts; only main may deploy to it.
     environment: crates-io
     permissions:
@@ -125,8 +86,8 @@ jobs:
       # For release-plz's trusted publishing to crates.io.
       id-token: write
     steps:
-      # A GitHub App token, so release-plz can push the release branch and tags and open its PR, with
-      # the repository's GITHUB_TOKEN kept read-only.
+      # A GitHub App token, so the tags release-plz pushes trigger binaries.yml, with the repository's
+      # GITHUB_TOKEN kept read-only.
       - name: Generate GitHub token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: generate-token

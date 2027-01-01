@@ -5,14 +5,9 @@ name: Binaries
 # crates.io-only. A target cargo-swole rules out with its own compile_error! gets no archive.
 on:
   push:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "README.md"
-      - ".github/workflows/binaries.yml"
-    tags: ["v*", "*-v*"]
+    # release-plz pushes this tag once cargo-swole, the only crate with archives, is on crates.io.
+    tags: ["cargo-swole-v*"]
+  # Retry a release whose run on its tag failed.
   schedule:
     - cron: "23 7 * * *"
   workflow_dispatch:

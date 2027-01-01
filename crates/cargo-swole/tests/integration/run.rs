@@ -1,9 +1,6 @@
 //! swole end to end, under SwoleSim: this test binary is also the program it counts, before
 //! libtest starts, which brackets each benchmark with Callgrind's client requests.
 
-// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone.
-#![cfg(swole_sim)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};

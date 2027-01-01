@@ -14,6 +14,8 @@ on:
       - "VISION.md"
       - "AGENTS.md"
       - "CLAUDE.md"
+      - "CONTRIBUTING.md"
+      - "crates/*/CHANGELOG.md"
   workflow_dispatch:
     inputs:
       arm_oracle:
@@ -32,24 +34,59 @@ on:
 permissions:
   contents: read
 
-# Runs coalesce: one in progress finishes instead of leaving its commit unchecked, and a newer push
-# replaces a pending one, so a burst of landings checks only the latest.
+# A newer push cancels the running check, and its `changes` job still covers the cancelled commit.
+# Manual runs stay apart, so neither cancels the other.
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
-  # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
-  macos:
-    runs-on: macos-15
-    if: ${{ !inputs.kodecs && !inputs.arm_oracle }}
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: 0
-    steps: &nix-tests
+  # Whether only docs or Linux-only files changed since the last commit Check passed on. A cancelled or
+  # failed run never passes, so the next push's diff still holds its changes.
+  changes:
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'push'
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # lists Check's runs
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kixel-ai/quest/.github/actions/setup-nix@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
+          # A base more than 50 commits back is unreachable, which runs every job.
+          fetch-depth: 51
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Only push runs, since a manual comparison passes without checking the commit.
+        run: |
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          echo "last passed: ${base:-none}"
+          if .github/native-scope.sh skip "$base"; then
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
+  # No Nix here: no cache holds its macOS closures, and only Linux needs its static libc.
+  macos:
+    needs: changes
+    runs-on: macos-15
+    # Runs unless `changes` proved it needless, so also when that job fails.
+    if: ${{ !cancelled() && !inputs.kodecs && !inputs.arm_oracle && needs.changes.outputs.native != 'false' }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps: &rustup-tests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Cache workspace builds, leaving out integration fixtures and scratch repos in target/tmp.
       # Only main saves, so a manual run on another branch cannot change later builds.
       - id: cargo
@@ -60,6 +97,49 @@ jobs:
             ~/.cargo/registry/cache
             target/debug
             target/release
+          key: cargo-rustup-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+      # Exporting the pin keeps rustup from installing rust-toolchain.toml's editor and cross components.
+      # Uncached, since this minimal install takes 8-9 s on both hosts.
+      - name: Install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          echo "RUSTUP_TOOLCHAIN=${channel:?rust-toolchain.toml has no channel}" >> "$GITHUB_ENV"
+          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+      - run: .github/lint-preloads.sh target/preloads/deps
+      # `just test` and `just doc`, which also fail on the build script's warnings.
+      - name: Test
+        run: |
+          check() {
+            cargo test --color=never --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' "$@" 2>&1 |
+              awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'
+          }
+          check --tests --benches --examples
+          check --doc
+      - name: Prove this host compiles nothing `changes` skips it for
+        run: .github/native-scope.sh verify target/*/deps/*.d
+      - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  # The shared test-doc step runs the differential oracle, decoder fuzzing and
+  # repeatability suite against the checked-in baseline on every main push.
+  aarch64-linux:
+    runs-on: ubuntu-24.04-arm
+    if: ${{ !inputs.kodecs }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kixel-ai/quest/.github/actions/setup-nix@4a26ace0dabf617e9086af02c13b5bc4abd17423 # v0.39.43
+      - id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
       # No self-hosted runner accepts this workflow. A manual comparison
       # carries the other machine's output as data, bound to its commit.
@@ -78,42 +158,19 @@ jobs:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
-  # The shared test-doc step runs the differential oracle, decoder fuzzing and
-  # repeatability suite against the checked-in baseline on every main push.
-  aarch64-linux:
-    runs-on: ubuntu-24.04-arm
-    if: ${{ !inputs.kodecs }}
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: 0
-    steps: *nix-tests
-
   # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
-  # a broken spawn, pin, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
-  # and we run the Cargo command from `just test`.
+  # a broken spawn, pin, or path.
   windows:
+    needs: changes
     runs-on: windows-2025
-    if: ${{ !inputs.kodecs && !inputs.arm_oracle }}
+    if: ${{ !cancelled() && !inputs.kodecs && !inputs.arm_oracle && needs.changes.outputs.native != 'false' }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *cargo-paths
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: rustup toolchain install
-      - run: cargo test --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' --tests --benches --examples
-      - run: cargo test --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' --doc
-      - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *cargo-paths
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
+    defaults:
+      run:
+        shell: bash
+    steps: *rustup-tests
 
   # Whether `swole bench` holds byte-identical executables unchanged, and flags an injected
   # slowdown past its interval's 2% threshold, on a hosted runner: kodecs-rtmp's

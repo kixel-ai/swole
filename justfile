@@ -61,36 +61,9 @@ _lint-swole-dependencies:
 _lint-preloads:
     #!/usr/bin/env bash
     set -euo pipefail
-    cd crates/cargo-swole
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
-    lint() {
-        clippy-driver --edition=2024 --crate-type=cdylib -Cpanic=abort --emit=metadata --out-dir "$out" \
-            -D warnings \
-            -D clippy::undocumented_unsafe_blocks \
-            -D clippy::allow_attributes_without_reason \
-            -D clippy::correctness \
-            -D clippy::suspicious "$@"
-    }
-    host=$(rustc -vV | awk '/^host:/ {print $2}')
-    targets=("$host")
-    # Only the x86_64 Linux queue has cross targets. The native CI shells are minimal.
-    if [[ "$host" == x86_64-unknown-linux-gnu ]]; then
-        targets+=(aarch64-unknown-linux-gnu aarch64-apple-darwin)
-    fi
-    for target in "${targets[@]}"; do
-        case "$target" in
-            *-unknown-linux-gnu)
-                lint --target "$target" preload_bench.rs
-                lint --target "$target" --cfg heap preload_bench.rs
-                lint --target "$target" --cfg test_shim preload_test.rs
-                ;;
-            *-apple-darwin)
-                lint --target "$target" interpose.rs
-                lint --target "$target" test_interpose.rs
-                ;;
-        esac
-    done
+    .github/lint-preloads.sh "$out"
 
 # The runner builds native cdylibs. Setting blake3's `no_neon` feature for its build script alone
 # leaves out the C code an ARM compiler would build, while shipped builds keep it.
@@ -185,11 +158,34 @@ _arm-oracle report:
 doc:
     cargo test --color=never --locked --workspace {{lint_flags}} --doc 2>&1 | {{warnings}}
 
-# Run both test suites in one macOS CI shell.
+# Run both test suites.
 test-doc: test doc
 
-# Run what CI runs: lint, check a release's semver, then test.
-ci: _lint semver test-doc
+# Run what CI runs: `ci-full`, or only the quest tree check when nothing but docs changed since main.
+ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Only Markdown that no recipe in ci-full reads. READMEs and SKILL.md compile into the crates.
+    docs='^((quest|docs)/.+|AGENTS|CLAUDE|CONTRIBUTING|VISION|crates/[^/]+/CHANGELOG)\.md$'
+    # A Git failure, an empty diff, or any other path, including either end of a rename, runs it all.
+    docs_only() {
+        local base tracked untracked path
+        base=$(git merge-base origin/main HEAD) || return
+        tracked=$(git diff --no-renames --name-only "$base") || return
+        untracked=$(git ls-files --others --exclude-standard) || return
+        [[ -n $tracked$untracked ]] || return
+        while IFS= read -r path; do
+            [[ -z $path || $path =~ $docs ]] || return
+        done <<< "$tracked"$'\n'"$untracked"
+    }
+    if docs_only; then
+        echo "just ci: only docs changed since origin/main, so checking only the quest tree (just ci-full checks everything)" >&2
+        exec just _lint-quest
+    fi
+    exec just ci-full
+
+# Lint, check a release's semver, then test, whatever changed.
+ci-full: _lint semver test-doc
 
 # Ensure a release version permits every public API change since its last published tag. Ordinary
 # commits keep the published version and skip this check. The baseline source is a local tag, while
@@ -244,7 +240,7 @@ semver:
 run *args:
     cargo run --locked --quiet --release --bin swole -- {{ args }}
 
-# Publish a release PR that landed, then open or update the next one: release.yml runs it with a GitHub App token.
+# Publish a release PR that landed: release.yml runs it with a GitHub App token.
 release:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -262,8 +258,6 @@ release:
         git checkout --quiet --detach "$commit"
         release-plz release --git-token "$GITHUB_TOKEN"
     done
-    git checkout --quiet "$start"
-    release-plz release-pr --git-token "$GITHUB_TOKEN"
 
 # Build swole.kixel.me into .tmp/site from site/public and the runs in site/evidence.
 site:

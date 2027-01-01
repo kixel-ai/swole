@@ -3,24 +3,21 @@ name: nix-cache
 on:
   push:
     branches: [main]
+    # Every landing's crates change the package, so the schedule refreshes those.
     paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "README.md"
-      - "crates/**"
       - "flake.nix"
       - "flake.lock"
       - "rust-toolchain.toml"
       - "quest.toml"
       - ".github/workflows/nix-cache.yml"
-  # Keep closures fresh through the CI cache's 30-day expiry on a quiet branch.
+  # Also keeps closures past the cache's 30-day expiry on a quiet branch.
   schedule:
-    - cron: "17 3 * * 0"
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 concurrency:
   group: nix-cache-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read

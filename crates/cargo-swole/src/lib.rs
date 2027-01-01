@@ -775,11 +775,14 @@ impl Launch {
 		match std::fs::hard_link(&target, &launch.path) {
 			Ok(()) => {}
 			// `/tmp` on another filesystem, or a file another user owns under
-			// `fs.protected_hardlinks`, such as a Nix store's `sh`.
+			// `fs.protected_hardlinks`, such as a Nix store's `sh`. macOS reports its system volume,
+			// which holds `/usr/bin`, as read-only instead.
 			Err(e)
 				if matches!(
 					e.kind(),
-					std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
+					std::io::ErrorKind::CrossesDevices
+						| std::io::ErrorKind::PermissionDenied
+						| std::io::ErrorKind::ReadOnlyFilesystem
 				) =>
 			{
 				copy(&target, &launch.path)?;
