@@ -28,7 +28,7 @@ fn lifecycle_recovers_a_partially_added_worktree() {
 	let sha = git(&top, &["rev-parse", "HEAD"]).unwrap();
 	fs::create_dir(&tree).unwrap();
 	fs::write(tree.join("stale"), "partial").unwrap();
-	checkout(&top, &tree, &sha).unwrap();
+	checkout(&top, &tree, &sha, "", &[]).unwrap();
 	assert!(tree.join(".git").is_file());
 	assert!(!tree.join("stale").exists());
 	assert_eq!(fs::read_to_string(tree.join("file")).unwrap(), "complete");
@@ -49,11 +49,86 @@ fn lifecycle_removes_a_stale_worktree_index_lock() {
 	)
 	.unwrap();
 	let sha = git(&top, &["rev-parse", "HEAD"]).unwrap();
-	checkout(&top, &tree, &sha).unwrap();
+	checkout(&top, &tree, &sha, "", &[]).unwrap();
 	let gitdir = PathBuf::from(git(&tree, &["rev-parse", "--git-dir"]).unwrap());
 	fs::File::create(gitdir.join("index.lock")).unwrap();
-	checkout(&top, &tree, &sha).unwrap();
+	checkout(&top, &tree, &sha, "", &[]).unwrap();
 	assert!(!gitdir.join("index.lock").exists());
+}
+
+/// A compare keeps the target directory each way of naming it builds into, and cleans the rest.
+#[test]
+fn checkout_keeps_the_configured_target_directory() {
+	let scratch = crate::cargo::Scratch::create().unwrap();
+	let (top, tree) = (scratch.0.join("repo"), scratch.0.join("tree"));
+	let configured = "include = [\"shared.toml\"]\n";
+	for (path, text) in [
+		("nested/ws/Cargo.toml", ""),
+		("nested/.cargo/config.toml", configured),
+		(
+			"nested/.cargo/shared.toml",
+			"[build]\ntarget-dir = \"builds/a [b] * \u{e9}\"\n",
+		),
+	] {
+		let path = top.join(path);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		fs::write(path, text).unwrap();
+	}
+	git(&top, &["init", "--quiet"]).unwrap();
+	git(&top, &["add", "."]).unwrap();
+	let identity = [
+		"-c",
+		"user.name=t",
+		"-c",
+		"user.email=t@t",
+		"-c",
+		"commit.gpgsign=false",
+	];
+	git(&top, &[&identity[..], &["commit", "-qm", "one"]].concat()).unwrap();
+	let sha = git(&top, &["rev-parse", "HEAD"]).unwrap();
+	// Windows allows no `*` in a name, so the same glob there names nothing to keep.
+	let odd = "nested/builds/a [b] * \u{e9}";
+	let absolute = tree.join("absolute");
+	let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+	checkout(&top, &tree, &sha, "nested/ws/", &[]).unwrap();
+	// Not this process's environment, whose CARGO_TARGET_DIR would win over the fixture's.
+	let env = BTreeMap::new();
+	for (kept, args) in [
+		(odd, args(&[])),
+		("nested/ws/out", args(&["--target-dir", "out"])),
+		("nested/ws/out", args(&["--config", "build.target-dir='out'"])),
+		("nested/out", args(&["--target-dir=../out"])),
+		("absolute", args(&["--target-dir", absolute.to_str().unwrap()])),
+	] {
+		if cfg!(windows) && kept == odd {
+			continue;
+		}
+		let built = ["target", "nested/ws/target", kept].map(|dir| tree.join(dir).join("built"));
+		// A name the kept pattern would match unescaped or unanchored.
+		let stale = ["nested/builds/a b x \u{e9}", "nested/ws/src/out", "other/absolute"].map(|dir| tree.join(dir));
+		for path in &built {
+			fs::create_dir_all(path.parent().unwrap()).unwrap();
+			fs::write(path, "").unwrap();
+		}
+		for dir in &stale {
+			fs::create_dir_all(dir).unwrap();
+			fs::write(dir.join("built"), "").unwrap();
+		}
+		fs::write(tree.join("nested/ws/Cargo.lock"), "").unwrap();
+		clean(&tree, "nested/ws/", &args, &env).unwrap();
+		for path in &built {
+			assert!(path.exists(), "{args:?} cleaned {}", path.display());
+		}
+		for dir in &stale {
+			assert!(!dir.exists(), "{args:?} kept {}", dir.display());
+		}
+		assert!(!tree.join("nested/ws/Cargo.lock").exists(), "{args:?} kept a lockfile");
+	}
+	// A `--config` file this side lacks cleans as if it named no directory.
+	fs::write(tree.join("stale"), "").unwrap();
+	clean(&tree, "nested/ws/", &args(&["--config", "absent.toml"]), &env).unwrap();
+	assert!(!tree.join("stale").exists());
+	assert!(tree.join("target/built").exists());
 }
 
 #[test]

@@ -116,7 +116,7 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	trace(b, &[worker, 0x1000]);
 	d.drain(b);
 	let (_, costs) = d.sim.block_costs(&d.jit.infos).find(|&(b, _)| b == 4).unwrap();
-	assert_eq!(costs.0[D1MR], 0, "the first thread warmed the line");
+	assert_eq!(costs.events[D1MR], 0, "the first thread warmed the line");
 	assert_eq!(d.sim.stack(), [4]);
 	d.park(b, None);
 	d.unpark(a);
@@ -150,7 +150,7 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	assert!(d.threads[&a.tid].saved.is_empty());
 	trace(a, &[ret, 0x8000, 0x8008, resume]);
 	d.drain(a);
-	assert_eq!(d.sim.calls[&1].costs.0[IR], 3, "only the load, syscall and return");
+	assert_eq!(d.sim.calls[&1].costs.events[IR], 3, "only the load, syscall and return");
 }
 
 #[test]

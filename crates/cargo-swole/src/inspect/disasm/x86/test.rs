@@ -177,9 +177,7 @@ fn rejects_a_profile_in_the_middle_of_an_instruction() {
 		code: [(0x100, vec![0x48, 0x89, 0xe5, 0xc3])].into(),
 		..Elf::default()
 	};
-	let mut costs = Costs::default();
-	costs.0[0] = 1;
-	costs.0[crate::profile::EVENTS.len()] = 1;
+	let costs = Costs::instructions(1);
 	let instr = Instr {
 		costs,
 		at: ("f.rs".into(), 1),

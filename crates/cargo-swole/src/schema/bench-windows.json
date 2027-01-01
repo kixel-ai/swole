@@ -6,7 +6,6 @@
   ],
   "benchmarks": {
     "added": {
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",
@@ -41,7 +40,6 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",
@@ -79,7 +77,6 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",
@@ -110,7 +107,6 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",
@@ -147,7 +143,6 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",
@@ -174,7 +169,6 @@
         "reason": "string",
         "verdict": "string"
       },
-      "findings": [],
       "head": {
         "time": {
           "unit": "string",

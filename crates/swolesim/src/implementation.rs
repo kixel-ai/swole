@@ -242,7 +242,7 @@ pub type Name = (String, String);
 
 /// An instruction's address in its object, its source file and line, and its costs.
 #[doc(hidden)]
-pub type Instr = (u64, String, u64, [u64; 14]);
+pub type Instr = (u64, String, u64, sim::Costs);
 
 /// The boundary the guest used to count this benchmark.
 #[derive(Default, Deserialize, Serialize)]
@@ -258,13 +258,13 @@ pub enum Scope {
 pub struct Dump {
 	pub name: String,
 	pub scope: Scope,
-	pub costs: [u64; 14],
+	pub costs: sim::Costs,
 	pub heap: Counts,
 	/// Whether another guest thread ran while it counted.
 	pub threaded: bool,
-	pub functions: Vec<(Name, [u64; 14])>,
+	pub functions: Vec<(Name, sim::Costs)>,
 	/// Each (callee, caller)'s outermost calls: how many, and their inclusive costs.
-	pub calls: Vec<(Name, Name, u64, [u64; 14])>,
+	pub calls: Vec<(Name, Name, u64, sim::Costs)>,
 	/// Each counted allocation's stack, the allocating function first, and how many it made.
 	pub stacks: Vec<(Vec<Name>, u64)>,
 	/// Each function's cost by instruction, when the launch asked for detail.

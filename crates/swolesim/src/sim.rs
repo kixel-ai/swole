@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use serde::{Deserialize, Serialize};
+
 use super::Place;
 use super::trace::{self, Event, Record, RepKind, Rw};
 use super::trace::{BlockInfo, Flow};
@@ -61,8 +63,8 @@ impl Cache {
 pub const L1: (u32, u32) = (32 << 10, 8);
 pub const LL: (u32, u32) = (8 << 20, 16);
 
-#[derive(Clone, Copy, Default)]
-pub struct Costs(pub [u64; 14]);
+/// The events a [`Costs`] counts, each at its index below.
+pub const EVENTS: usize = 13;
 
 pub const IR: usize = 0;
 pub const DR: usize = 1;
@@ -77,16 +79,92 @@ pub const BC: usize = 9;
 pub const BCM: usize = 10;
 pub const BI: usize = 11;
 pub const BIM: usize = 12;
-pub const BASE: usize = 13;
+
+/// The estimated cycles' weights on top of the base cycles: a first-level miss's trip to the last
+/// level, a last-level miss's to memory, and a mispredicted branch's flushed pipeline.
+const L1_MISS: u64 = 10;
+const LL_MISS: u64 = 100;
+const MISPREDICT: u64 = 20;
+
+/// The model [`Costs::cycles`] estimates with, as the fingerprint records it.
+pub const CYCLES: &str = "non-REP Ir + REP (zero: 1; movs/stos: 20 + ceil(bytes/32); cmps/scas: 2/element; lods: 1/element) + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)";
+
+/// What some guest code cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Costs {
+	/// The count of each event, indexed by [`IR`] through [`BIM`].
+	pub events: [u64; EVENTS],
+	/// The cycles its instructions take before any miss or misprediction: one each, except a
+	/// `REP`'s, whose cycles its bytes or elements set while its [`IR`] counts each iteration.
+	pub base_cycles: u64,
+}
 
 impl Costs {
-	pub fn add(&mut self, o: &Costs) {
-		for (a, b) in self.0.iter_mut().zip(o.0) {
-			*a += b;
+	/// The costs of code that ran no `REP`, whose every instruction takes one base cycle.
+	pub const fn from_events(events: [u64; EVENTS]) -> Costs {
+		Costs {
+			events,
+			base_cycles: events[IR],
 		}
 	}
+
+	/// The instruction and base cycle counts of `n` instructions that are not `REP`s.
+	pub const fn instructions(n: u64) -> Costs {
+		let mut events = [0; EVENTS];
+		events[IR] = n;
+		Costs::from_events(events)
+	}
+
+	pub fn add(&mut self, o: &Costs) {
+		for (a, b) in self.events.iter_mut().zip(o.events) {
+			*a += b;
+		}
+		self.base_cycles += o.base_cycles;
+	}
+
+	/// What was counted since these running totals were `earlier`.
+	fn since(&self, earlier: &Costs) -> Costs {
+		Costs {
+			events: std::array::from_fn(|i| self.events[i] - earlier.events[i]),
+			base_cycles: self.base_cycles - earlier.base_cycles,
+		}
+	}
+
 	pub fn is_zero(&self) -> bool {
-		self.0.iter().all(|x| *x == 0)
+		*self == Costs::default()
+	}
+
+	/// Instructions executed.
+	pub fn ir(&self) -> u64 {
+		self.events[IR]
+	}
+
+	/// First-level instruction cache misses.
+	pub fn i1_misses(&self) -> u64 {
+		self.events[I1MR]
+	}
+
+	/// The cycles a core like the simulated one would take, by [`CYCLES`]'s model.
+	pub fn cycles(&self) -> u64 {
+		let sum = |events: [usize; 3]| events.iter().map(|&event| self.events[event]).sum::<u64>();
+		self.base_cycles
+			+ L1_MISS * sum([I1MR, D1MR, D1MW])
+			+ LL_MISS * sum([ILMR, DLMR, DLMW])
+			+ MISPREDICT * (self.events[BCM] + self.events[BIM])
+	}
+}
+
+impl BlockInfo {
+	/// What `runs` executions count the same each time. A `REP`'s instructions and base cycles
+	/// vary, so its record adds them.
+	#[inline(always)]
+	fn fixed(&self, runs: u64) -> Costs {
+		let mut costs = Costs::instructions(runs * u64::from(self.instrs - self.reps));
+		costs.events[DR] = runs * u64::from(self.reads);
+		costs.events[DW] = runs * u64::from(self.writes);
+		costs.events[BC] = runs * u64::from(self.conds);
+		costs.events[BI] = runs * u64::from(self.indirects);
+		costs
 	}
 }
 
@@ -252,7 +330,7 @@ impl Sim {
 	pub fn returned(&mut self, rsp: u64, infos: &[BlockInfo]) -> Option<u32> {
 		let block = self.shadow.prev.filter(|&b| {
 			let last = &infos[b as usize];
-			last.flow == Flow::Return && last.reps == 0 && self.shadow.total.0[IR] == u64::from(last.instrs)
+			last.flow == Flow::Return && last.reps == 0 && self.shadow.total.ir() == u64::from(last.instrs)
 		});
 		self.jump(rsp);
 		debug_assert!(self.shadow.frames.is_empty());
@@ -286,14 +364,7 @@ impl Sim {
 				.entry(u64::from(caller) << 32 | u64::from(frame.callee))
 				.or_default();
 			call.count += 1;
-			for (cost, (total, enter)) in call
-				.costs
-				.0
-				.iter_mut()
-				.zip(self.shadow.total.0.into_iter().zip(frame.enter.0))
-			{
-				*cost += total - enter;
-			}
+			call.costs.add(&self.shadow.total.since(&frame.enter));
 		}
 	}
 
@@ -384,11 +455,7 @@ impl Sim {
 
 	#[inline(never)]
 	fn mispredict(&mut self, block: usize, event: u32, which: usize) {
-		self.costs[block].0[which] += 1;
-		self.shadow.total.0[which] += 1;
-		if let Some(detail) = &mut self.detail {
-			detail.events.entry(event).or_default().0[which] += 1;
-		}
+		self.count(block, event, which, 1);
 	}
 
 	/// Simulates one access of `size` (at least 1) bytes at `addr`.
@@ -432,10 +499,19 @@ impl Sim {
 
 	/// Adds `n` to one count of `block` beyond its static description, and to the running total.
 	fn count(&mut self, block: usize, event: u32, at: usize, n: u64) {
-		self.costs[block].0[at] += n;
-		self.shadow.total.0[at] += n;
+		self.costs[block].events[at] += n;
+		self.shadow.total.events[at] += n;
 		if let Some(detail) = &mut self.detail {
-			detail.events.entry(event).or_default().0[at] += n;
+			detail.events.entry(event).or_default().events[at] += n;
+		}
+	}
+
+	/// Adds base cycles as [`Self::count`] adds an event.
+	fn base(&mut self, block: usize, event: u32, cycles: u64) {
+		self.costs[block].base_cycles += cycles;
+		self.shadow.total.base_cycles += cycles;
+		if let Some(detail) = &mut self.detail {
+			detail.events.entry(event).or_default().base_cycles += cycles;
 		}
 	}
 
@@ -470,7 +546,7 @@ impl Sim {
 					(RepKind::Cmps | RepKind::Scas, count) => 2 * count,
 					(RepKind::Lods, count) => count,
 				};
-				self.count(b, event, BASE, base);
+				self.base(b, event, base);
 				self.count(b, event, at(first.rw), count);
 				if let Some(second) = second {
 					self.count(b, event, at(second.rw), count);
@@ -511,13 +587,7 @@ impl Sim {
 			.filter(|(_, (c, n))| **n != 0 || !c.is_zero())
 			.map(move |(b, (c, &n))| {
 				let mut c = *c;
-				let i = &infos[b];
-				c.0[IR] += n * u64::from(i.instrs - i.reps);
-				c.0[DR] += n * u64::from(i.reads);
-				c.0[DW] += n * u64::from(i.writes);
-				c.0[BC] = n * u64::from(i.conds);
-				c.0[BI] = n * u64::from(i.indirects);
-				c.0[BASE] += n * u64::from(i.instrs - i.reps);
+				c.add(&infos[b].fixed(n));
 				(b, c)
 			})
 	}
@@ -561,18 +631,12 @@ impl trace::Visit for Walk<'_> {
 		self.b = b;
 		sim.enter(block, self.infos);
 		sim.runs[b] += 1;
-		let t = &mut sim.shadow.total.0;
-		t[IR] += u64::from(info.instrs - info.reps);
-		t[DR] += u64::from(info.reads);
-		t[DW] += u64::from(info.writes);
-		t[BC] += u64::from(info.conds);
-		t[BI] += u64::from(info.indirects);
-		t[BASE] += u64::from(info.instrs - info.reps);
+		sim.shadow.total.add(&info.fixed(1));
 		// The front end fetches the whole block before it executes.
 		for (n, &(_, line)) in info.lines.iter().enumerate() {
 			if sim.i1.miss(line) {
 				let ll = sim.ll.miss(line) as u64;
-				for c in [&mut sim.costs[b].0, &mut sim.shadow.total.0] {
+				for c in [&mut sim.costs[b].events, &mut sim.shadow.total.events] {
 					c[I1MR] += 1;
 					c[ILMR] += ll;
 				}

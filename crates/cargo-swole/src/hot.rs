@@ -70,9 +70,7 @@ pub fn report(counts: &Counts, name: &str) -> Option<Value> {
 	Some(
 		hot.into_iter()
 			.map(|hot| {
-				let own: Map<String, Value> = hot
-					.costs
-					.counts()
+				let own: Map<String, Value> = crate::profile::counts(hot.costs)
 					.into_iter()
 					.map(|(measure, count, _)| (measure.to_owned(), count.into()))
 					.collect();
@@ -176,10 +174,8 @@ mod tests {
 
 	/// Costs of `ir` instructions and `misses` first-level read misses, ten estimated cycles each.
 	fn costs(ir: u64, misses: u64) -> Costs {
-		let mut costs = Costs::default();
-		costs.0[0] = ir;
-		costs.0[crate::profile::EVENTS.len()] = ir;
-		costs.0[4] = misses;
+		let mut costs = Costs::instructions(ir);
+		costs.events[swolesim::sim::D1MR] = misses;
 		costs
 	}
 

@@ -127,12 +127,11 @@ fn moved_functions<'a>(
 	base: &'a Functions,
 	head: &'a Functions,
 ) -> impl Iterator<Item = (&'static str, Row<'a, Function>)> {
-	Costs::default()
-		.counts()
+	crate::profile::counts(&Costs::default())
 		.into_iter()
 		.enumerate()
 		.flat_map(move |(index, (measure, _, _))| {
-			shifted(base, head, |costs| costs.counts()[index].1)
+			shifted(base, head, |costs| crate::profile::counts(costs)[index].1)
 				.into_iter()
 				.map(move |row| (measure, row))
 		})
@@ -277,10 +276,8 @@ mod tests {
 		costs
 			.iter()
 			.map(|(name, ir)| {
-				let mut costs = Costs::default();
-				costs.0[0] = *ir;
-				costs.0[crate::profile::EVENTS.len()] = *ir;
-				costs.0[1] = *ir / 4;
+				let mut costs = Costs::instructions(*ir);
+				costs.events[swolesim::sim::DR] = *ir / 4;
 				let (name, object) = name.split_once('@').unwrap_or((name, "bin"));
 				(
 					Function {

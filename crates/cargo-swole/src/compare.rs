@@ -134,7 +134,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	// Parsed before either side counts, so a selector compare cannot resolve fails first.
 	let args = parse(&both.cargo)?;
 	let dir = tree.join(&prefix);
-	checkout(&top, &tree, &sha)?;
+	checkout(&top, &tree, &sha, &prefix, &both.cargo)?;
 	eprintln!(
 		"swole: counting {base} ({}) in {}",
 		&sha[..12.min(sha.len())],
@@ -143,7 +143,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	let picked = pick(&dir, &both, &args, base, Some(&tree))?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
 	let mut before = count(&dir, &both, &counter, &picked, base, false)?;
-	checkout(&top, &tree, &head)?;
+	checkout(&top, &tree, &head, &prefix, &both.cargo)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
 		&head[..12.min(head.len())],
@@ -275,7 +275,14 @@ impl Checkout {
 			sha,
 			tree,
 		} = repo;
-		checkout(&top, &tree, &sha)?;
+		// What a compare of these options builds stays warm, though this builds into the default.
+		checkout(
+			&top,
+			&tree,
+			&sha,
+			&prefix,
+			&rebase(&options.cargo, &real, &tree, &prefix)?,
+		)?;
 		Ok(Self {
 			base: base.to_owned(),
 			sha,
@@ -892,7 +899,7 @@ fn pick_in(
 	// directory, for instance to keep instruction builds separate.
 	if let Some(tree) = sim_tree
 		&& let Some(args) = &mut selection.args
-		&& !crate::cargo::configured_target_dir(dir, &options.cargo)?
+		&& crate::cargo::configured_target_dir(dir, &options.cargo, &crate::cargo::environment())?.is_none()
 	{
 		args.insert(0, format!("--target-dir={}", tree.join("target").display()));
 	}
@@ -1303,8 +1310,9 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Checks `sha` out at `tree`, a detached worktree of the repository at `top` kept between
-/// compares, so its build products stay warm for the next side and the next compare.
-fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
+/// compares, so what builds of `args` in its directory `prefix` leave stays warm for the next side
+/// and the next compare.
+fn checkout(top: &Path, tree: &Path, sha: &str, prefix: &str, args: &[String]) -> Result<(), String> {
 	let path = tree.to_str().ok_or("compare's worktree path is not UTF-8")?;
 	// A crashed add can leave a directory with no .git. A fresh clone at the same path can
 	// leave a .git pointing to a worktree registration that no longer exists.
@@ -1329,7 +1337,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 		git(tree, &["checkout", "--quiet", "--detach", "--force", sha])?;
 		// A lockfile the commit does not track is one an earlier side's build resolved, which
 		// would pin this side's dependencies to that side's.
-		git(tree, &clean_args(tree).iter().map(String::as_str).collect::<Vec<_>>())?;
+		clean(tree, prefix, args, &crate::cargo::environment())?;
 	} else {
 		// Forget a worktree whose directory a cache cleanup removed, so it can be added again.
 		git(top, &["worktree", "prune"])?;
@@ -1381,22 +1389,57 @@ fn remove_git_locks(dir: &Path) {
 	}
 }
 
-fn clean_args(tree: &Path) -> Vec<String> {
-	let mut args = ["clean", "--quiet", "--force", "--force", "-d", "-x", "-e", "target/"]
-		.into_iter()
-		.map(str::to_owned)
-		.collect::<Vec<_>>();
-	if let Some(path) = [".cargo/config", ".cargo/config.toml"]
-		.into_iter()
-		.map(|name| tree.join(name))
-		.find(|path| path.is_file())
-		.and_then(|path| fs::read_to_string(path).ok())
-		.and_then(|text| text.parse::<toml::Table>().ok())
-		.and_then(|table| table.get("build")?.get("target-dir")?.as_str().map(str::to_owned))
-	{
-		args.extend(["-e".to_owned(), format!("{path}/")]);
+/// Removes everything untracked from the worktree `tree` but what builds of `args` in its directory
+/// `prefix`, under `env`, leave in their target directory.
+fn clean(tree: &Path, prefix: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<(), String> {
+	let mut clean = vec!["clean", "--quiet", "--force", "--force", "-d", "-x", "-e", "target/"];
+	let target = target_pattern(tree, prefix, args, env)?;
+	if let Some(target) = &target {
+		clean.extend(["-e", target]);
 	}
-	args
+	git(tree, &clean)?;
+	Ok(())
+}
+
+/// The ignore pattern of the target directory those builds name, `None` when they name none that
+/// exists inside `tree`.
+fn target_pattern(
+	tree: &Path,
+	prefix: &str,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+	let dir = tree.join(prefix);
+	// The commit may lack the directory, but the configuration above it still holds for the other side.
+	let dir = dir.ancestors().find(|dir| dir.is_dir()).unwrap_or(tree);
+	// A `--config` file only the other side has cannot be read here, and this side may build nothing.
+	// Losing a warm directory costs a rebuild, and Cargo reports a config that is really wrong.
+	let configured = crate::cargo::configured_target_dir(dir, args, env).ok().flatten();
+	let Some(target) = configured.and_then(|target| target.canonicalize().ok()) else {
+		return Ok(None);
+	};
+	let tree = tree
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", tree.display()))?;
+	let Some(inside) = target.strip_prefix(tree).ok().filter(|inside| *inside != Path::new("")) else {
+		return Ok(None);
+	};
+	let mut pattern = String::new();
+	for component in inside.components() {
+		pattern.push('/');
+		let name = component.as_os_str().to_str();
+		for c in name
+			.ok_or_else(|| format!("{} is not UTF-8", target.display()))?
+			.chars()
+		{
+			if matches!(c, '\\' | '*' | '?' | '[') {
+				pattern.push('\\');
+			}
+			pattern.push(c);
+		}
+	}
+	pattern.push('/');
+	Ok(Some(pattern))
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
@@ -1579,11 +1622,11 @@ mod tests {
 		};
 		for text in ["first", "second"] {
 			let sha = clone(text);
-			checkout(&top, &tree, &sha).unwrap();
+			checkout(&top, &tree, &sha, "", &[]).unwrap();
 			assert_eq!(std::fs::read_to_string(tree.join("file")).unwrap(), text);
 			// What a build leaves stays for the next side of the same clone.
 			std::fs::write(tree.join("built"), text).unwrap();
-			checkout(&top, &tree, &sha).unwrap();
+			checkout(&top, &tree, &sha, "", &[]).unwrap();
 			assert!(
 				!tree.join("built").exists(),
 				"untracked files outside target are cleaned"

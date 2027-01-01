@@ -921,9 +921,9 @@ fn exhaustion_keeps_buffered_events_and_repeats_the_count() {
 		for (_, cost) in d.sim.block_costs(&d.jit.infos) {
 			total.add(&cost);
 		}
-		total.0
+		total
 	};
 	let baseline = run(false);
-	assert_eq!(baseline[0], 6);
+	assert_eq!(baseline.ir(), 6);
 	assert_eq!(baseline, run(true));
 }

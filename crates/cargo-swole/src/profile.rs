@@ -6,18 +6,10 @@ use std::collections::BTreeMap;
 
 use crate::sites::Stacks;
 pub(crate) use swolesim::adapter::object;
+pub use swolesim::sim::Costs;
 
-/// The estimated cycles' weights: a cycle an instruction, then a first-level miss's trip to
-/// the last level, a last-level miss's to memory, and a mispredicted branch's flushed pipeline.
-const L1_MISS: u64 = 10;
-const LL_MISS: u64 = 100;
-const MISPREDICT: u64 = 20;
-
-/// The model [`Costs::cycles`] estimates with, as the fingerprint records it.
-pub const CYCLES: &str = "non-REP Ir + REP (zero: 1; movs/stos: 20 + ceil(bytes/32); cmps/scas: 2/element; lods: 1/element) + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)";
-
-/// Every event SwoleSim counts, by Callgrind's name, and the measure each reports as.
-pub const EVENTS: [(&str, &str); 13] = [
+/// Every event of [`Costs::events`], in order: Callgrind's name for it, and the measure it reports as.
+pub const EVENTS: [(&str, &str); swolesim::sim::EVENTS] = [
 	("Ir", "instructions"),
 	("Dr", "data reads"),
 	("Dw", "data writes"),
@@ -36,65 +28,24 @@ pub const EVENTS: [(&str, &str); 13] = [
 /// The measure estimated cycles report as.
 pub const ESTIMATED: &str = "estimated cycles";
 
-/// One benchmark's count of each of [`EVENTS`], in its order.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Costs(pub [u64; EVENTS.len() + 1]);
-
-impl Costs {
-	/// The count of the event Callgrind names `event`.
-	fn get(&self, event: &str) -> u64 {
-		let index = EVENTS
-			.iter()
-			.position(|(name, _)| *name == event)
-			.expect("every event asked for is one of EVENTS");
-		self.0[index]
+/// Every measure's name, its count, and its unit: instructions, the estimated cycles, then each
+/// other event. Estimated cycles are linear in the base cycles and events, so a function's add up
+/// to the benchmark's as each event's do.
+pub fn counts(costs: &Costs) -> [(&'static str, u64, &'static str); EVENTS.len() + 1] {
+	let mut counts = [("instructions", costs.ir(), "instructions"); EVENTS.len() + 1];
+	counts[1] = (ESTIMATED, costs.cycles(), "cycles");
+	for (i, ((_, name), &count)) in EVENTS.iter().zip(&costs.events).enumerate().skip(1) {
+		counts[i + 1] = (name, count, "events");
 	}
+	counts
+}
 
-	/// Instructions executed.
-	pub fn ir(&self) -> u64 {
-		self.get("Ir")
-	}
-
-	/// First-level instruction cache misses.
-	pub fn i1_misses(&self) -> u64 {
-		self.get("I1mr")
-	}
-
-	/// The cycles a core like the simulated one would take, by [`CYCLES`]'s model.
-	pub fn cycles(&self) -> u64 {
-		let sum = |events: &[&str]| events.iter().map(|event| self.get(event)).sum::<u64>();
-		self.0[EVENTS.len()]
-			+ L1_MISS * sum(&["I1mr", "D1mr", "D1mw"])
-			+ LL_MISS * sum(&["ILmr", "DLmr", "DLmw"])
-			+ MISPREDICT * sum(&["Bcm", "Bim"])
-	}
-
-	/// Adds `other`'s counts to these.
-	pub fn add(&mut self, other: &Self) {
-		for (count, other) in self.0.iter_mut().zip(other.0) {
-			*count += other;
-		}
-	}
-
-	/// Every measure's name, its count, and its unit: instructions, the estimated cycles, then
-	/// each other event. Estimated cycles are linear in the events, so a function's add up to
-	/// the benchmark's as each event's do.
-	pub fn counts(&self) -> [(&'static str, u64, &'static str); EVENTS.len() + 1] {
-		let mut counts = [("instructions", self.ir(), "instructions"); EVENTS.len() + 1];
-		counts[1] = (ESTIMATED, self.cycles(), "cycles");
-		for (i, ((_, name), &count)) in EVENTS.iter().zip(&self.0).enumerate().skip(1) {
-			counts[i + 1] = (name, count, "events");
-		}
-		counts
-	}
-
-	/// Every measure: instructions, the estimated cycles, then each other event.
-	pub fn measures(&self) -> Vec<crate::Measure> {
-		self.counts()
-			.into_iter()
-			.map(|(name, count, unit)| crate::Measure::new(name, count as f64, unit))
-			.collect()
-	}
+/// Every measure: instructions, the estimated cycles, then each other event.
+pub fn measures(costs: &Costs) -> Vec<crate::Measure> {
+	counts(costs)
+		.into_iter()
+		.map(|(name, count, unit)| crate::Measure::new(name, count as f64, unit))
+		.collect()
 }
 
 /// What a benchmark's part of one profile measured: its totals, the self cost of each
@@ -163,12 +114,15 @@ mod tests {
 
 	#[test]
 	fn estimates_cycles_and_reports_every_event() {
-		let costs = Costs([1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 40]);
+		let costs = Costs {
+			events: [1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+			base_cycles: 40,
+		};
 		assert_eq!(
 			costs.cycles(),
 			40 + 10 * (4 + 5 + 6) + 100 * (7 + 8 + 9) + 20 * (11 + 13)
 		);
-		let measures = costs.measures();
+		let measures = measures(&costs);
 		assert_eq!(measures.len(), EVENTS.len() + 1);
 		assert_eq!(
 			measures[..3]

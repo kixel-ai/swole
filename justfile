@@ -92,9 +92,10 @@ _lint-preloads:
         esac
     done
 
-# The runner builds native cdylibs and swolesim pulls in C code on ARM.
+# The runner builds native cdylibs. Setting blake3's `no_neon` feature for its build script alone
+# leaves out the C code an ARM compiler would build, while shipped builds keep it.
 _lint-arm target:
-    cargo clippy --locked -p swole -p swole-macros --all-targets --target {{quote(target)}} -- -D warnings
+    CARGO_FEATURE_NO_NEON=1 cargo clippy --locked -p swole -p swole-macros -p swolesim --all-targets --target {{quote(target)}} -- -D warnings
 
 _lint-windows:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings

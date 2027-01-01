@@ -43,16 +43,14 @@ fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 	let costs: Vec<_> = sim.block_costs(&infos).collect();
 	let [(0, c)] = costs[..] else { panic!() };
 	// The running total, which inclusive call costs grow from, counts the same.
-	assert_eq!(sim.shadow.total.0, c.0);
+	assert_eq!(sim.shadow.total, c);
 	// So does the event's detail with the block's static counts, which `swole inspect` sums.
 	let d = sim.detail.as_ref().unwrap().events.get(&1).copied().unwrap_or_default();
-	let mut fixed = Costs::default();
-	fixed.0[IR] = u64::from(1 - reps);
-	fixed.0[BASE] = u64::from(1 - reps);
-	fixed.0[I1MR] = c.0[I1MR];
-	fixed.0[ILMR] = c.0[ILMR];
+	let mut fixed = Costs::instructions(u64::from(1 - reps));
+	fixed.events[I1MR] = c.events[I1MR];
+	fixed.events[ILMR] = c.events[ILMR];
 	fixed.add(&d);
-	assert_eq!(fixed.0, c.0);
+	assert_eq!(fixed, c);
 	c
 }
 
@@ -67,23 +65,23 @@ const MOVSB: Kind = Kind::Rep {
 fn rep_counts_an_instruction_and_an_access_per_iteration() {
 	// 256 bytes from 0x10000 to 0x20000: four lines each way.
 	let c = one(MOVSB, 1, &[0x10000, 0x10100, 0x20000, 0x20100]);
-	assert_eq!(c.0[IR], 256);
-	assert_eq!((c.0[DR], c.0[DW]), (256, 256));
-	assert_eq!((c.0[D1MR], c.0[D1MW]), (4, 4));
-	assert_eq!(c.0[BASE], 28);
-	assert_eq!((c.0[DLMR], c.0[DLMW]), (4, 4));
-	assert_eq!(c.0[BASE], 28);
+	assert_eq!(c.events[IR], 256);
+	assert_eq!((c.events[DR], c.events[DW]), (256, 256));
+	assert_eq!((c.events[D1MR], c.events[D1MW]), (4, 4));
+	assert_eq!(c.base_cycles, 28);
+	assert_eq!((c.events[DLMR], c.events[DLMW]), (4, 4));
+	assert_eq!(c.base_cycles, 28);
 }
 
 #[test]
 fn backward_rep_costs_the_lines_it_walked() {
 	// DF=1 from 0x100ff down to 0x10000 reads the same four lines as forward.
 	let c = one(MOVSB, 1, &[0x100ff, 0xffff, 0x200ff, 0x1ffff]);
-	assert_eq!((c.0[IR], c.0[DR], c.0[DW]), (256, 256, 256));
-	assert_eq!((c.0[D1MR], c.0[D1MW]), (4, 4));
+	assert_eq!((c.events[IR], c.events[DR], c.events[DW]), (256, 256, 256));
+	assert_eq!((c.events[D1MR], c.events[D1MW]), (4, 4));
 	// Costed forward from the same start, a 64-byte copy would touch a second line.
 	let c = one(MOVSB, 1, &[0x1003f, 0xffff, 0x2003f, 0x1ffff]);
-	assert_eq!((c.0[DR], c.0[D1MR], c.0[D1MW]), (64, 1, 1));
+	assert_eq!((c.events[DR], c.events[D1MR], c.events[D1MW]), (64, 1, 1));
 }
 
 #[test]
@@ -96,15 +94,18 @@ fn early_exit_counts_only_iterations_run() {
 		second: None,
 	};
 	let c = one(scas, 1, &[0x10000, 0x10000 + 101]);
-	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (101, 101, 2));
-	assert_eq!(c.0[BASE], 202);
+	assert_eq!((c.events[IR], c.events[DR], c.events[D1MR]), (101, 101, 2));
+	assert_eq!(c.base_cycles, 202);
 }
 
 #[test]
 fn rep_of_no_iterations_counts_its_instruction_alone() {
 	let c = one(MOVSB, 1, &[0x10000, 0x10000, 0x20000, 0x20000]);
-	assert_eq!((c.0[IR], c.0[DR], c.0[DW], c.0[D1MR], c.0[D1MW]), (1, 0, 0, 0, 0));
-	assert_eq!(c.0[BASE], 1);
+	assert_eq!(
+		(c.events[IR], c.events[DR], c.events[DW], c.events[D1MR], c.events[D1MW]),
+		(1, 0, 0, 0, 0)
+	);
+	assert_eq!(c.base_cycles, 1);
 }
 
 #[test]
@@ -125,11 +126,11 @@ fn each_rep_kind_uses_its_base_cycle_model() {
 			&entries,
 		)
 	};
-	assert_eq!(rep(RepKind::Movs, Rw::Read, Some(Rw::Write), 8).0[BASE], 21);
-	assert_eq!(rep(RepKind::Stos, Rw::Write, None, 8).0[BASE], 21);
-	assert_eq!(rep(RepKind::Lods, Rw::Read, None, 8).0[BASE], 8);
-	assert_eq!(rep(RepKind::Cmps, Rw::Read, Some(Rw::Read), 8).0[BASE], 16);
-	assert_eq!(rep(RepKind::Scas, Rw::Read, None, 8).0[BASE], 16);
+	assert_eq!(rep(RepKind::Movs, Rw::Read, Some(Rw::Write), 8).base_cycles, 21);
+	assert_eq!(rep(RepKind::Stos, Rw::Write, None, 8).base_cycles, 21);
+	assert_eq!(rep(RepKind::Lods, Rw::Read, None, 8).base_cycles, 8);
+	assert_eq!(rep(RepKind::Cmps, Rw::Read, Some(Rw::Read), 8).base_cycles, 16);
+	assert_eq!(rep(RepKind::Scas, Rw::Read, None, 8).base_cycles, 16);
 }
 
 #[test]
@@ -143,7 +144,7 @@ fn gather_counts_its_active_lanes() {
 	};
 	// Indices 0, 8, 16, 24 (each a line apart); lanes 0 and 3 active.
 	let c = one(gather, 0, &[0x20000, 8 << 32, 24 << 32 | 16, 1 << 63, 0, 0, 1 << 63]);
-	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 2, 2));
+	assert_eq!((c.events[IR], c.events[DR], c.events[D1MR]), (1, 2, 2));
 }
 
 #[test]
@@ -155,7 +156,7 @@ fn evex_sparse_masks_count_only_active_lanes() {
 		layout: trace::Layout::Lanes,
 	};
 	let c = one(masked, 0, &[0x1000, (1 << 1) | (1 << 14)]);
-	assert_eq!((c.0[IR], c.0[DR]), (1, 2));
+	assert_eq!((c.events[IR], c.events[DR]), (1, 2));
 }
 
 #[test]
@@ -167,7 +168,7 @@ fn evex_broadcast_reads_one_element() {
 		layout: trace::Layout::Broadcast,
 	};
 	let c = one(masked, 0, &[0x2000, 0b10101]);
-	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 1, 1));
+	assert_eq!((c.events[IR], c.events[DR], c.events[D1MR]), (1, 1, 1));
 }
 
 #[derive(Clone, Copy)]
@@ -394,7 +395,7 @@ fn calls(sim: &Sim) -> Vec<((u32, u32), (u64, u64))> {
 	let mut calls: Vec<_> = sim
 		.calls
 		.iter()
-		.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.0[IR])))
+		.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.events[IR])))
 		.collect();
 	calls.sort_unstable();
 	calls
@@ -422,7 +423,7 @@ fn costs_each_call_inclusively_from_entry_to_return() {
 	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
 	assert_eq!(calls(&sim), [((MAIN, F), (1, 3)), ((F, G), (1, 1))]);
 	let edge = sim.calls.get(&((MAIN as u64) << 32 | F as u64)).unwrap();
-	assert_eq!(edge.costs.0[BASE], 3);
+	assert_eq!(edge.costs.base_cycles, 3);
 	assert!(sim.shadow.frames.is_empty());
 }
 

@@ -248,8 +248,6 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 	let host = native.label();
 	let sha = "a".repeat(40);
 	let mut details = details;
-	// Paired reports never carry standalone findings. Keep this side's extra measure benign so
-	// the paired schema fixture cannot accidentally describe a findings-bearing row.
 	details[1].insert("added".into(), vec![Measure::new("user time", 1.0, "ns")]);
 	let mut schema_times = times.clone();
 	schema_times.insert(
@@ -282,7 +280,7 @@ fn tables_notes_and_reports_v6_with_json_round_trip() {
 		BenchProfiles {
 			#[cfg(unix)]
 			executables: &BTreeMap::from([("mixed".into(), ["before".into(), "after".into()])]),
-			findings: &findings(&schema_times, &details[1]),
+			findings: &BTreeMap::new(),
 			clock: clock(APPLE_TICK_NS),
 		},
 		[("base", &native), (&host, &native)],

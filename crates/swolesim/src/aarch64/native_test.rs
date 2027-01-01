@@ -603,11 +603,11 @@ fn canonical_monitor_trace_walks_into_sim_with_matching_and_mismatching_values()
 			});
 		// Each failed store repeats all five instructions before RET.
 		let retries = retries(&translation, &trace[..entries], 0x1010);
-		assert_eq!(total.0[crate::sim::IR], expected_counts.0 + 5 * retries);
-		assert_eq!(total.0[crate::sim::DR], expected_counts.1 + retries);
-		assert_eq!(total.0[crate::sim::DW], expected_counts.2 + retries);
-		assert_eq!(total.0[crate::sim::BC], expected_counts.3 + 2 * retries);
-		assert_eq!(total.0[crate::sim::BI], expected_counts.4);
+		assert_eq!(total.events[crate::sim::IR], expected_counts.0 + 5 * retries);
+		assert_eq!(total.events[crate::sim::DR], expected_counts.1 + retries);
+		assert_eq!(total.events[crate::sim::DW], expected_counts.2 + retries);
+		assert_eq!(total.events[crate::sim::BC], expected_counts.3 + 2 * retries);
+		assert_eq!(total.events[crate::sim::BI], expected_counts.4);
 		assert!(sim.stack().is_empty());
 	}
 }
@@ -679,11 +679,11 @@ fn monitor_clrex_exit_walks_and_rebases_without_trace_desynchronization() {
 		});
 	assert_eq!(
 		(
-			total.0[crate::sim::IR],
-			total.0[crate::sim::DR],
-			total.0[crate::sim::DW],
-			total.0[crate::sim::BC],
-			total.0[crate::sim::BI],
+			total.events[crate::sim::IR],
+			total.events[crate::sim::DR],
+			total.events[crate::sim::DW],
+			total.events[crate::sim::BC],
+			total.events[crate::sim::BI],
 		),
 		(5, 1, 0, 1, 0)
 	);
@@ -753,11 +753,11 @@ fn monitor_cbz_x28_preserves_deferred_value_across_state_swap() {
 		};
 		assert_eq!(
 			(
-				total.0[crate::sim::IR],
-				total.0[crate::sim::DR],
-				total.0[crate::sim::DW],
-				total.0[crate::sim::BC],
-				total.0[crate::sim::BI],
+				total.events[crate::sim::IR],
+				total.events[crate::sim::DR],
+				total.events[crate::sim::DW],
+				total.events[crate::sim::BC],
+				total.events[crate::sim::BI],
 			),
 			expected_counts
 		);

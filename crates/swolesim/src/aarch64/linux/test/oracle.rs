@@ -2,7 +2,7 @@
 //! same guest addresses as the DBT, but Linux supplies the expected state.
 use super::*;
 use crate::aarch64::{self, ThreadState, trampoline};
-use crate::sim::{BASE, BC, BI, Costs, DR, DW, IR};
+use crate::sim::{BC, BI, Costs, DR, DW, IR};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 const PC: u64 = TEXT + 256;
@@ -393,7 +393,7 @@ fn adjacent_exclusive_windows_count_every_instruction() {
 		d.write_guest(BSS, 1u32).unwrap();
 		protect(&mut d, RX);
 		measure(&mut d, &mut s, words.len());
-		let counts = costs(&mut d, &mut s).0;
+		let counts = costs(&mut d, &mut s).events;
 		assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [10, 2, 1, 3, 0]);
 	});
 }
@@ -458,7 +458,7 @@ fn indirect_jumps_unwind_the_shadow_stack() {
 			.sim
 			.calls
 			.iter()
-			.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.0[IR])))
+			.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.ir())))
 			.collect();
 		calls.sort_unstable();
 		assert_eq!(
@@ -472,7 +472,7 @@ fn indirect_jumps_unwind_the_shadow_stack() {
 			]
 		);
 		assert_eq!(d.sim.stack(), [MAIN]);
-		let counts = costs(&mut d, &mut s).0;
+		let counts = costs(&mut d, &mut s).events;
 		assert_eq!([IR, DR, DW, BC, BI].map(|i| counts[i]), [25, 0, 1, 0, 3]);
 	});
 }
@@ -499,7 +499,7 @@ fn a_full_code_cache_flushes_and_retries() {
 			assert_eq!(trap.signal, libc::SIGTRAP);
 			let counts = costs(d, s);
 			let largest = d.jit.blocks.values().map(|block| block.bytes).max().unwrap();
-			(counts.0, d.jit.translated, largest)
+			(counts, d.jit.translated, largest)
 		};
 		d.mode = 1;
 		let (expected, translated, largest) = compare(&mut d, &mut s);
@@ -588,7 +588,7 @@ fn instructions_u() {
 			d.execute(&mut s);
 		}
 		assert_eq!(s.next, HANDLER);
-		let ir = costs(&mut d, &mut s).0[IR];
+		let ir = costs(&mut d, &mut s).events[IR];
 		assert_eq!(ir, 2050);
 		assert_eq!(measured, ir);
 	});

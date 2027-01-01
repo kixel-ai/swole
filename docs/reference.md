@@ -978,7 +978,8 @@ pruned opportunistically from the cache when another compare starts.
 It first snapshots the working tree as a commit on `HEAD`, through an index of its own, so the
 caller's index and stash stay as they were: every tracked file as it is on disk, staged or not,
 and every untracked one Git does not ignore. An ignored file the caller has, such as a local
-`.env`, is on neither side. Build products under `target/` stay warm for the next side. Other
+`.env`, is on neither side. Build products under `target/`, and under the target
+directory Cargo is given where that is inside the worktree, stay warm for the next side. Other
 untracked files are removed before each side builds, so each resolves its own dependencies. A submodule with uncommitted changes fails the run, since the snapshot holds
 only its commit. A clean working tree counts `HEAD` itself. It refuses two sides whose environment fingerprints differ (the host's); the rustflags a build was given label the series and may differ between sides, since a change to a repository's rustflags is what the comparison measures. A side
 with no benchmark at all, as a base before the first, counts as none. An
@@ -1527,7 +1528,7 @@ no benchmarks at all fails in either format.
 
 ### Inspect JSON
 
-`swole inspect --json` returns integer `schema_version` 2 for `sim` and 1 for `native`, the full `benchmark` name, `mode`
+`swole inspect --json` returns integer `schema_version` 3 for `sim` and 1 for `native`, the full `benchmark` name, `mode`
 (`"sim"` or `"native"`), `head` totals and the ranked arrays `functions` (up to five), `lines`
 (up to ten) and `disassembly` (up to three). These follow the same selection as [Inspect](#inspect).
 Each disassembly has `function`, `object`, an `entries` array and a boolean `truncated` indicating
@@ -1713,7 +1714,7 @@ Added and removed benchmarks have only their measured side.
 | `bench` report (`--report` / `--json`) | 6 |
 | `doctor --json` and report `capabilities` | 4 |
 | `list --json` | 1 |
-| `inspect --json` (`sim`) | 2 |
+| `inspect --json` (`sim`) | 3 |
 | `inspect --json` (`native`) | 1 |
 
 A schema version bumps only when an emitted field changes meaning or is removed; new fields

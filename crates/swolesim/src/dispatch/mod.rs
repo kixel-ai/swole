@@ -831,7 +831,7 @@ impl Dbt {
 		for (id, costs) in funcs {
 			by_name.entry(named(&self.syms, id)).or_default().add(&costs);
 		}
-		let mut functions: Vec<_> = by_name.into_iter().map(|(name, costs)| (name, costs.0)).collect();
+		let mut functions: Vec<_> = by_name.into_iter().collect();
 		functions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 		let mut by_edge: HashMap<(super::Name, super::Name), (u64, Costs)> = HashMap::new();
 		for (&edge, call) in &self.sim.calls {
@@ -844,7 +844,7 @@ impl Dbt {
 		}
 		let mut calls: Vec<_> = by_edge
 			.into_iter()
-			.map(|((callee, caller), (count, costs))| (callee, caller, count, costs.0))
+			.map(|((callee, caller), (count, costs))| (callee, caller, count, costs))
 			.collect();
 		calls.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
 		let mut stacks: Vec<_> = self
@@ -862,7 +862,7 @@ impl Dbt {
 		self.dumps.push(Dump {
 			name: name.to_owned(),
 			scope,
-			costs: total.0,
+			costs: total,
 			heap: self.heap.counts.clone(),
 			functions,
 			threaded: self.threaded,
@@ -878,7 +878,7 @@ impl Dbt {
 
 	/// Each function's cost by instruction, with the source line each came from.
 	fn detail(&mut self, blocks: &[(usize, Costs)]) -> Vec<((String, String), Vec<super::Instr>)> {
-		use super::sim::{BC, BI, DR, DW, I1MR, ILMR, IR};
+		use super::sim::{BC, BI, DR, DW, I1MR, ILMR};
 		use super::trace::{Kind, Rw};
 		let detail = self.sim.detail.take().expect("a detailed simulation");
 		let mut by_pc: HashMap<u64, (u32, Costs)> = HashMap::new();
@@ -886,42 +886,39 @@ impl Dbt {
 			let info = &self.jit.infos[b];
 			let runs = self.sim.runs[b];
 			let function = self.sim.places[b].function;
-			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 14] {
-				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1.0
+			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut Costs {
+				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1
 			}
-			for k in 0..info.pcs.len() {
-				let costs = cost(&mut by_pc, info.pcs[k], function);
-				costs[IR] += runs;
-				costs[super::sim::BASE] += runs;
+			let first = info.first_event as usize + 1;
+			let events = &self.jit.events[first..first + info.events as usize];
+			// A `REP`'s detail holds its instructions and base cycles, which vary by execution.
+			let mut ran = vec![Costs::instructions(runs); info.pcs.len()];
+			for ev in events.iter().filter(|ev| matches!(ev.kind, Kind::Rep { .. })) {
+				ran[ev.instr as usize] = Costs::default();
+			}
+			for (&pc, ran) in info.pcs.iter().zip(&ran) {
+				cost(&mut by_pc, pc, function).add(ran);
 			}
 			for (n, &(k, _)) in info.lines.iter().enumerate() {
 				if let Some(&[l1, ll]) = detail.lines.get(&(b as u32, n as u16)) {
 					let c = cost(&mut by_pc, info.pcs[k as usize], function);
-					c[I1MR] += l1;
-					c[ILMR] += ll;
+					c.events[I1MR] += l1;
+					c.events[ILMR] += ll;
 				}
 			}
-			let first = info.first_event as usize + 1;
-			for (e, ev) in (first..).zip(&self.jit.events[first..first + info.events as usize]) {
+			for (e, ev) in (first..).zip(events) {
 				let c = cost(&mut by_pc, info.pcs[ev.instr as usize], function);
 				// What every execution counts; the event's detail adds its misses and what varies.
 				match ev.kind {
-					Kind::Read(_) | Kind::Masked { rw: Rw::Read, .. } => c[DR] += runs,
-					Kind::Write(_) | Kind::Masked { rw: Rw::Write, .. } => c[DW] += runs,
-					Kind::Cond => c[BC] += runs,
-					Kind::Indirect => c[BI] += runs,
-					// A `REP` counts its instructions per iteration, in its detail.
-					Kind::Rep { .. } => {
-						c[IR] -= runs;
-						c[super::sim::BASE] -= runs;
-					}
-					Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } | Kind::Stack | Kind::StackLink => {}
+					Kind::Read(_) | Kind::Masked { rw: Rw::Read, .. } => c.events[DR] += runs,
+					Kind::Write(_) | Kind::Masked { rw: Rw::Write, .. } => c.events[DW] += runs,
+					Kind::Cond => c.events[BC] += runs,
+					Kind::Indirect => c.events[BI] += runs,
+					Kind::Rep { .. } | Kind::Gather { .. } | Kind::EvexGather { .. } | Kind::EvexMasked { .. } | Kind::Stack | Kind::StackLink => {}
 					Kind::Block => unreachable!("a block event inside a block"),
 				}
 				if let Some(d) = detail.events.get(&(e as u32)) {
-					for (c, d) in c.iter_mut().zip(d.0) {
-						*c += d;
-					}
+					c.add(d);
 				}
 			}
 		}
@@ -932,7 +929,7 @@ impl Dbt {
 			functions
 				.entry(self.syms.name(function).clone())
 				.or_default()
-				.push((address, file, line, costs.0));
+				.push((address, file, line, costs));
 		}
 		for instrs in functions.values_mut() {
 			instrs.sort_unstable_by_key(|instr| instr.0);

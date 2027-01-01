@@ -34,10 +34,6 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 - Landing page & docs: `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)), `swole skill` for coding agents, and `docs/reference.md`.
 - Install: `cargo binstall cargo-swole` (prebuilt, attested archives for glibc Linux and macOS on x86_64/aarch64 and x86_64 Windows) or `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL`.
 
-## Required
-
-- [costs-api-schema-and-ci-fixes](/quest/m2/costs-api-schema-and-ci-fixes.md) - ship the breaking `inspect --json` `schema_version` `2 → 3` bump before public announcement
-
 ## Waiting
 
 - Maintainer (action): once the `## Required` post-`v0.5.0` fixes and `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)) land and ship in the next crates.io release, spot-check the README Quickstart and CLI/harness surface (`swole skill`, `--json`, direct `-p`, `--filter`, `swole inspect --native`) from crates.io, then write and post the combined announcement.

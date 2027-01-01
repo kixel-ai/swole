@@ -978,7 +978,7 @@ fn run_translated(
 		for (index, costs) in d.sim.block_costs(&d.jit.infos) {
 			if d.jit.infos[index].pcs.iter().any(|&pc| (GUEST..target).contains(&pc)) {
 				for (value, at) in counts.iter_mut().zip([sim::IR, sim::DR, sim::DW, sim::BC, sim::BI]) {
-					*value += costs.0[at];
+					*value += costs.events[at];
 				}
 			}
 		}

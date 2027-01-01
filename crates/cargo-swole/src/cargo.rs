@@ -1892,7 +1892,7 @@ pub(crate) fn home(dir: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf
 
 /// Cargo's home for a build in `dir` under this process's environment.
 pub(crate) fn cargo_home(dir: &Path) -> Option<PathBuf> {
-	home(dir, &variables(std::env::vars_os()))
+	home(dir, &environment())
 }
 
 /// The registry root under Cargo's home for a build in `dir`, which a build that remaps it names
@@ -1932,23 +1932,40 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 	Ok(Config { files, cli })
 }
 
-/// Cargo metadata gives the same path for an explicit `target` and the workspace default.
-/// Check the sources of the setting to distinguish them.
-pub(crate) fn configured_target_dir(dir: &Path, args: &[String]) -> Result<bool, String> {
-	let env = variables(std::env::vars_os());
-	if arg_value(args, "--target-dir").is_some()
-		|| env.contains_key("CARGO_TARGET_DIR")
-		|| env.contains_key("CARGO_BUILD_TARGET_DIR")
-	{
-		return Ok(true);
+/// The target directory a build of `args` in `dir` names, `None` when it leaves Cargo's default.
+/// Cargo metadata gives the same path for an explicit `target` and the workspace default, so this
+/// reads the sources of the setting to distinguish them.
+pub(crate) fn configured_target_dir(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, String> {
+	let named = arg_value(args, "--target-dir").or_else(|| env.get("CARGO_TARGET_DIR").map(String::as_str));
+	if let Some(target) = named {
+		return Ok(Some(dir.join(target)));
 	}
-	let config = config(dir, args, &env)?;
-	Ok(config.files.iter().chain(&config.cli).any(|source| {
-		source
-			.table
-			.get("build")
-			.is_some_and(|build| build.get("target-dir").is_some())
-	}))
+	let config = config(dir, args, env)?;
+	let set = |sources: &[Source]| {
+		sources.iter().rev().find_map(|source| {
+			let target = source.table.get("build")?.get("target-dir")?;
+			// Cargo reads a file's relative path from the directory holding the file's own, as the
+			// workspace holds `.cargo`, and a command-line value's from its own directory.
+			let base = match &source.path {
+				Some(path) => path.parent().and_then(Path::parent).unwrap_or(dir),
+				None => dir,
+			};
+			Some(
+				target
+					.as_str()
+					.map(|target| base.join(target))
+					.ok_or_else(|| format!("{} sets a build.target-dir that is not a path", source.name)),
+			)
+		})
+	};
+	set(&config.cli)
+		.or_else(|| env.get("CARGO_BUILD_TARGET_DIR").map(|target| Ok(dir.join(target))))
+		.or_else(|| set(&config.files))
+		.transpose()
 }
 
 /// Every config file Cargo reads for a build of `args` in `dir`, includes and `--config` files
@@ -2297,6 +2314,11 @@ fn variables(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<Strin
 	.collect()
 }
 
+/// This process's environment, as [`variables`] reads it.
+pub(crate) fn environment() -> BTreeMap<String, String> {
+	variables(std::env::vars_os())
+}
+
 /// What `program` prints on stdout for `args`, run in `dir`, looked up on `env`'s `PATH`.
 fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Result<String, String> {
 	let mut command = Command::new(program);
@@ -2384,7 +2406,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
 	// directory only this user can read, removed once read.
-	let env = variables(std::env::vars_os());
+	let env = environment();
 	// Before anything builds or runs.
 	let probed = refuse_runner(dir, args, &env)?;
 	let captures = Scratch::create()?;
@@ -2750,23 +2772,101 @@ mod tests {
 	}
 
 	#[test]
-	fn detects_an_explicit_config_target_directory() {
-		for (files, args) in [
+	fn resolves_the_target_directory_as_cargo_does() {
+		let file = "[build]\ntarget-dir = \"file\"\n";
+		type Case<'a> = (&'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)], &'a [&'a str]);
+		let cases: [Case; 11] = [
+			(&[("ws/crate/.cargo/config.toml", file)], &[], &[]),
+			(&[("ws/.cargo/config.toml", file)], &[], &[]),
+			(&[("home/config.toml", file)], &[], &[]),
+			// The nearest file's wins, and a file's own over its includes'.
 			(
-				vec![("ws/.cargo/config.toml", "[build]\ntarget-dir = \"target\"\n")],
-				Vec::new(),
+				&[
+					("ws/.cargo/config.toml", file),
+					("ws/crate/.cargo/config.toml", "[build]\ntarget-dir = \"near\"\n"),
+				],
+				&[],
+				&[],
 			),
 			(
-				vec![],
-				vec!["--config".to_owned(), "build.target-dir='target'".to_owned()],
+				&[
+					("ws/.cargo/config.toml", "include = [\"sub/more.toml\"]\n"),
+					("ws/.cargo/sub/more.toml", file),
+				],
+				&[],
+				&[],
 			),
-		] {
-			let fixture = Fixture::new(&files);
-			assert!(
-				configured_target_dir(&fixture.dir(), &args).unwrap(),
+			(
+				&[
+					(
+						"ws/.cargo/config.toml",
+						"include = [\"more.toml\"]\n[build]\ntarget-dir = \"own\"\n",
+					),
+					("ws/.cargo/more.toml", file),
+				],
+				&[],
+				&[],
+			),
+			(
+				&[("ws/.cargo/config.toml", file)],
+				&[("CARGO_BUILD_TARGET_DIR", "build-env")],
+				&[],
+			),
+			(
+				&[("ws/.cargo/config.toml", file)],
+				&[("CARGO_BUILD_TARGET_DIR", "build-env")],
+				&[
+					"--config",
+					"build.target-dir='first'",
+					"--config",
+					"build.target-dir='last'",
+				],
+			),
+			(
+				&[("ws/configs/extra.toml", file)],
+				&[],
+				&["--config", "../configs/extra.toml"],
+			),
+			(
+				&[("ws/.cargo/config.toml", file)],
+				&[("CARGO_TARGET_DIR", "env"), ("CARGO_BUILD_TARGET_DIR", "build-env")],
+				&["--config", "build.target-dir='cli'"],
+			),
+			(&[], &[("CARGO_TARGET_DIR", "../env")], &[]),
+		];
+		for (files, env, args) in cases {
+			let fixture = Fixture::new(files);
+			let env = fixture.env(env);
+			let output = Command::new("cargo")
+				.args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+				.args(args)
+				.current_dir(fixture.dir())
+				.env_clear()
+				.envs(&env)
+				.output()
+				.unwrap();
+			assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+			let cargo: Value = serde_json::from_slice(&output.stdout).unwrap();
+			let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+			let found = configured_target_dir(&fixture.dir(), &args, &env).unwrap().unwrap();
+			// Resolves the links and `..` either one keeps.
+			let real = |dir: &Path| {
+				std::fs::create_dir_all(dir).unwrap();
+				dir.canonicalize().unwrap()
+			};
+			assert_eq!(
+				real(&found),
+				real(Path::new(cargo["target_directory"].as_str().unwrap())),
 				"{files:?} {args:?}"
 			);
 		}
+		let fixture = Fixture::new(&[("ws/.cargo/config.toml", "[build]\ntarget-dir = 1\n")]);
+		let error = configured_target_dir(&fixture.dir(), &[], &fixture.env(&[])).unwrap_err();
+		assert!(error.ends_with("sets a build.target-dir that is not a path"), "{error}");
+		assert_eq!(
+			configured_target_dir(&Fixture::new(&[]).dir(), &[], &fixture.env(&[])).unwrap(),
+			None
+		);
 	}
 
 	#[test]

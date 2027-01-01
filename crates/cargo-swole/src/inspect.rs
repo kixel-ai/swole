@@ -1514,12 +1514,7 @@ mod tests {
 			name: "fold".to_owned(),
 			object: "bench".to_owned(),
 		};
-		let ir = |n: u64| {
-			let mut costs = Costs::default();
-			costs.0[0] = n;
-			costs.0[crate::profile::EVENTS.len()] = n;
-			costs
-		};
+		let ir = Costs::instructions;
 		let instr = |n: u64| Instr {
 			costs: ir(n),
 			at: ("a.rs".to_owned(), 1),
@@ -1690,12 +1685,7 @@ mod tests {
 			name: "f".to_owned(),
 			object: "bench".to_owned(),
 		};
-		let ir = |n: u64| {
-			let mut costs = Costs::default();
-			costs.0[0] = n;
-			costs.0[crate::profile::EVENTS.len()] = n;
-			costs
-		};
+		let ir = Costs::instructions;
 		let instr = |n: u64| Instr {
 			costs: ir(n),
 			at: ("a.rs".to_owned(), 1),
@@ -1783,12 +1773,7 @@ mod tests {
 
 	#[test]
 	fn names_a_source_alike_in_every_checkout() {
-		let ir = {
-			let mut costs = Costs::default();
-			costs.0[0] = 1;
-			costs.0[crate::profile::EVENTS.len()] = 1;
-			costs
-		};
+		let ir = Costs::instructions(1);
 		let side = |workspace: &str, repo: &str| Side {
 			tree: Tree {
 				workspace: PathBuf::from(workspace),

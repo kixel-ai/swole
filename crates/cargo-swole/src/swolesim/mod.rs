@@ -304,11 +304,11 @@ pub(crate) fn measure(
 				}
 				_ => {}
 			}
-			if dump.costs[0] == 0 {
+			if dump.costs.ir() == 0 {
 				return Err(format!("{label}: SwoleSim measured nothing for {:?}", dump.name));
 			}
-			let costs = crate::profile::Costs(dump.costs);
-			let mut details = costs.measures();
+			let costs = dump.costs;
+			let mut details = crate::profile::measures(&costs);
 			details.extend(harness.recorded.remove(dump.name.as_str()).unwrap_or_default());
 			crate::recorded::distinct(&dump.name, &details)?;
 			let allocs = if !job.watched() {
@@ -343,7 +343,7 @@ pub(crate) fn measure(
 			let functions = dump
 				.functions
 				.iter()
-				.map(|(name, costs)| (function(name), crate::profile::Costs(*costs)))
+				.map(|(name, costs)| (function(name), *costs))
 				.collect();
 			let mut callers = crate::profile::Callers::new();
 			for (callee, caller, count, costs) in &dump.calls {
@@ -351,7 +351,7 @@ pub(crate) fn measure(
 					function(caller),
 					crate::profile::Call {
 						count: *count,
-						costs: crate::profile::Costs(*costs),
+						costs: *costs,
 					},
 				);
 			}
@@ -417,14 +417,13 @@ fn instructions(
 			})
 			.or_default();
 		for (address, file, line, costs) in instrs {
-			let costs = Costs(*costs);
-			sum.add(&costs);
-			hot.lines.entry((file.clone(), *line)).or_default().add(&costs);
+			sum.add(costs);
+			hot.lines.entry((file.clone(), *line)).or_default().add(costs);
 			let instr = hot.instrs.entry(*address).or_insert_with(|| Instr {
 				costs: Costs::default(),
 				at: (file.clone(), *line),
 			});
-			instr.costs.add(&costs);
+			instr.costs.add(costs);
 		}
 	}
 	if sum != *total {

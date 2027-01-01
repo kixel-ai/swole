@@ -4,7 +4,6 @@
   "base_host": ["string"],
   "benchmarks": {
     "added": {
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}, "user time": {"unit": "string", "value": "integer"}},
       "windows": {"head": {"reasons": ["string"], "window": "string"}}
     },
@@ -19,7 +18,6 @@
         "verdict": "string"
       },
       "executable_blake3": {"base": "string", "head": "string"},
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "text_bytes": {"base": "integer", "head": "integer"},
       "threaded": "boolean",
@@ -28,7 +26,6 @@
     "moved": {
       "base": {"time": {"unit": "string", "value": "integer"}},
       "change": {"lower": "number", "unit": "string", "upper": "number", "value": "number", "verdict": "string"},
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
     },
@@ -42,7 +39,6 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "windows": {"base": {"reasons": ["string"], "window": "string"}, "head": {"reasons": ["string"], "window": "string"}}
     },
@@ -56,14 +52,12 @@
         "value": "number",
         "verdict": "string"
       },
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
     },
     "timer_changed": {
       "base": {"time": {"unit": "string", "value": "integer"}},
       "change": {"reason": "string", "verdict": "string"},
-      "findings": [],
       "head": {"time": {"unit": "string", "value": "integer"}},
       "windows": {"base": {"window": "string"}, "head": {"window": "string"}}
     }

@@ -177,7 +177,7 @@ fn dynamic_guest() {
 	);
 	assert_eq!(plus.name, "plus");
 	assert!(matches!(plus.scope, Scope::Function(ReturnKind::Work)));
-	assert_eq!(plus.costs[crate::sim::IR], 2);
+	assert_eq!(plus.costs.ir(), 2);
 	assert_eq!(plus.heap, crate::Counts::default());
 	// AArch64 has no REP, so each instruction is one base cycle at every level `sim` and `inspect` report.
 	for dump in &report.dumps {
@@ -194,7 +194,7 @@ fn dynamic_guest() {
 			.chain(calls)
 			.chain(instructions)
 		{
-			assert_eq!(costs[crate::sim::BASE], costs[crate::sim::IR], "{}", dump.name);
+			assert_eq!(costs.base_cycles, costs.ir(), "{}", dump.name);
 		}
 	}
 	guest.refuses(&[
@@ -251,14 +251,14 @@ fn fault_and_sigreturn_preserve_the_complete_context() {
 				d.execute(&mut s);
 				assert_eq!(s.next, handler);
 				if sig == libc::SIGSEGV {
-					let costs = d.sim.block_costs(&d.jit.infos).map(|(_, c)| c.0).collect::<Vec<_>>();
+					let costs = d.sim.block_costs(&d.jit.infos).map(|(_, c)| c).collect::<Vec<_>>();
 					assert_eq!(costs.len(), 1);
 					assert_eq!(
 						(
-							costs[0][crate::sim::IR],
-							costs[0][crate::sim::BASE],
-							costs[0][crate::sim::DW],
-							costs[0][crate::sim::DR]
+							costs[0].ir(),
+							costs[0].base_cycles,
+							costs[0].events[crate::sim::DW],
+							costs[0].events[crate::sim::DR]
 						),
 						(1, 1, 1, 0)
 					);

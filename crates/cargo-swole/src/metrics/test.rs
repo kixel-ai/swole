@@ -151,9 +151,7 @@ fn attributes_the_first_run_separately_from_the_medians() {
 				sampled("peak_live_bytes", 16.0, "bytes"),
 			],
 		);
-		let mut costs = Costs::default();
-		costs.0[0] = first;
-		costs.0[crate::profile::EVENTS.len()] = first;
+		let costs = Costs::instructions(first);
 		let f = Function {
 			name: "f|g".into(),
 			object: "bin".into(),

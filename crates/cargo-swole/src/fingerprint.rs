@@ -90,7 +90,7 @@ impl Fingerprint {
 				tunables: std::env::var("GLIBC_TUNABLES").ok(),
 				cpu: crate::swolesim::cpu()?,
 				host_cpu: cpu(),
-				simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::profile::CYCLES),
+				simulation: format!("{}; {}", crate::swolesim::EVENTS, ::swolesim::sim::CYCLES),
 				launch: LAUNCH,
 				cpus: CPUS,
 				memory: MEMORY,
@@ -733,7 +733,7 @@ mod tests {
 		old.simulation =
 			"caches and branches; Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)".to_owned();
 		let mut current = Fingerprint::fixture();
-		current.simulation = format!("caches and branches; {}", crate::profile::CYCLES);
+		current.simulation = format!("caches and branches; {}", ::swolesim::sim::CYCLES);
 		assert_ne!(old.simulation, current.simulation);
 		assert_ne!(old.label(), current.label());
 	}
