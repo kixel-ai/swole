@@ -75,9 +75,54 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let Some(end) = at.checked_add(len) else {
 		return -(libc::ENOMEM as i64);
 	};
-	// Never let a guest MAP_FIXED overwrite simulator mappings. A replacement is safe only when
-	// the whole requested range already belongs to the guest.
-	let replace = fixed && flags & libc::MAP_FIXED_NOREPLACE == 0 && d.mem.covers(at, end);
+	let guest_ranges = d.mem.ranges(at, end);
+	let mut reservations: Vec<std::ops::Range<u64>> = Vec::new();
+	if fixed {
+		let in_region = if anon {
+			(at >= state::ANON && end <= state::ANON_END) || (at >= state::MAP32 && end <= state::MAP32_END)
+		} else {
+			at >= state::FILES && end <= state::FILES_END
+		};
+		if !d.mem.covers(at, end) && !in_region {
+			d.unsupported(format_args!("MAP_FIXED outside the guest mapping region"));
+		}
+		if flags & libc::MAP_FIXED_NOREPLACE != 0 && !d.mem.ranges(at, end).is_empty() {
+			return -(libc::EEXIST as i64);
+		}
+	}
+	let replace = fixed && flags & libc::MAP_FIXED_NOREPLACE == 0 && !guest_ranges.is_empty();
+	if replace && !d.mem.covers(at, end) {
+		let mut cursor = at;
+		for range in &guest_ranges {
+			if cursor < range.start {
+				let len = range.start - cursor;
+				// SAFETY: reserve a guest hole without replacing a host mapping.
+				let got = unsafe { libc::mmap(cursor as *mut _, len as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
+				if got == libc::MAP_FAILED {
+					for r in reservations.drain(..) {
+						// SAFETY: each range was reserved by this loop and remains ours.
+						unsafe { libc::munmap(r.start as *mut _, (r.end - r.start) as usize) };
+					}
+					return errno();
+				}
+				reservations.push(cursor..range.start);
+			}
+			cursor = range.end;
+		}
+		if cursor < end {
+			let len = end - cursor;
+			// SAFETY: reserve a guest hole without replacing a host mapping.
+			let got = unsafe { libc::mmap(cursor as *mut _, len as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
+			if got == libc::MAP_FAILED {
+				for r in reservations.drain(..) {
+					// SAFETY: each range was reserved by this loop and remains ours.
+					unsafe { libc::munmap(r.start as *mut _, (r.end - r.start) as usize) };
+				}
+				return errno();
+			}
+			reservations.push(cursor..end);
+		}
+	}
 	f |= if replace {
 		libc::MAP_FIXED
 	} else {
@@ -86,11 +131,20 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	// SAFETY: [at, at + len) is the guest's, free unless the guest asked for MAP_FIXED.
 	let got = unsafe { libc::mmap(at as *mut _, len as usize, prot & !libc::PROT_EXEC, f, fd, off as i64) };
 	if got == libc::MAP_FAILED {
+		for range in reservations {
+			// SAFETY: each range was reserved above and remains ours after mmap failed.
+			unsafe { libc::munmap(range.start as *mut _, (range.end - range.start) as usize) };
+		}
 		return errno();
 	}
 	assert_eq!(got as u64, at, "mmap landed elsewhere");
 	let file = (!anon).then(|| (observe::launch_fd_path(d, fd).to_string_lossy().into_owned(), off));
-	d.mem.insert(at, end, prot, file.clone());
+	let vma_flags = if flags & libc::MAP_SHARED != 0 {
+		guest_mem::VmaFlags::SHARED
+	} else {
+		guest_mem::VmaFlags::default()
+	};
+	d.mem.insert_flags(at, end, prot, vma_flags, file.clone());
 	d.drop_translations();
 	if let Some((path, off)) = &file {
 		if prot & libc::PROT_EXEC != 0 {
@@ -132,16 +186,37 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		map.prot & libc::PROT_EXEC == 0,
 		"mremap of guest code is unsupported"
 	);
-	require!(
-		d,
-		flags & !(libc::MREMAP_MAYMOVE as u64) == 0,
-		"unsupported mremap flags"
-	);
+	require!(d, flags & !(libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED) as u64 == 0, "unsupported mremap flags");
+	if flags & libc::MREMAP_FIXED as u64 != 0 && flags & libc::MREMAP_MAYMOVE as u64 == 0 {
+		return -(libc::EINVAL as i64);
+	}
+	let fixed_to = if flags & libc::MREMAP_FIXED as u64 != 0 {
+		let to = a[4];
+		if !to.is_multiple_of(guest_mem::PAGE) {
+			return -(libc::EINVAL as i64);
+		}
+		let Some(end) = to.checked_add(new_len) else { return -(libc::ENOMEM as i64) };
+		let (lo, hi) = if map.file.is_none() { (state::ANON, state::ANON_END) } else { (state::FILES, state::FILES_END) };
+		if to < old_end && old < end {
+			return -(libc::EINVAL as i64);
+		}
+		if !d.mem.covers(to, end) && !d.mem.ranges(to, end).is_empty() {
+			d.unsupported(format_args!("mremap of a partly mapped target"));
+		}
+		if !d.mem.covers(to, end) && (to < lo || end > hi) {
+			d.unsupported(format_args!("mremap target outside the guest mapping region"));
+		}
+		Some(to)
+	} else {
+		None
+	};
 	let grow_in_place = new_len <= old_len
 		|| old_end
 			.checked_add(new_len - old_len)
 			.is_some_and(|new_end| d.mem.gap(old_end, new_end, new_len - old_len).is_some());
-	let to = if grow_in_place {
+	let to = if let Some(to) = fixed_to {
+		to
+	} else if grow_in_place {
 		old
 	} else if flags & libc::MREMAP_MAYMOVE as u64 != 0 {
 		let (lo, hi) = if map.file.is_none() {
@@ -156,7 +231,26 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	} else {
 		return -(libc::ENOMEM as i64);
 	};
-	let r = if to == old {
+	let reserve = to != old && (fixed_to.is_none() || !d.mem.covers(to, to + new_len));
+	let reserved = if reserve {
+		// SAFETY: reserve only the guest-chosen, page-aligned destination without replacement.
+		let got = unsafe {
+			libc::mmap(
+				to as *mut _,
+				new_len as usize,
+				libc::PROT_NONE,
+				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+				-1,
+				0,
+			)
+		};
+		got != libc::MAP_FAILED
+	} else {
+		false
+	};
+	let r = if reserve && !reserved {
+		-(libc::EEXIST as i64)
+	} else if to == old {
 		raw(libc::SYS_mremap as u64, [old, old_len, new_len, 0, 0, 0])
 	} else {
 		raw(
@@ -172,10 +266,54 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		)
 	};
 	if r < 0 {
+		if reserved {
+			// SAFETY: this reservation was created immediately above and is still ours.
+			unsafe { libc::munmap(to as *mut _, new_len as usize) };
+		}
+		if fixed_to.is_none() && flags & libc::MREMAP_MAYMOVE as u64 != 0 {
+			let (lo, hi) = if map.file.is_none() { (state::ANON, state::ANON_END) } else { (state::FILES, state::FILES_END) };
+			let mut search = lo;
+			while let Some(move_to) = d.mem.gap(search, hi, new_len) {
+				if move_to == old {
+					search = old_end;
+					continue;
+				}
+				// Reserve the candidate so a host mapping unknown to the guest ledger cannot be
+				// overwritten by MREMAP_FIXED below.
+				// SAFETY: reserve only this page-aligned candidate without replacing a host mapping.
+				let reservation = unsafe {
+					libc::mmap(
+						move_to as *mut _,
+						new_len as usize,
+						libc::PROT_NONE,
+						libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+						-1,
+						0,
+					)
+				};
+				if reservation == libc::MAP_FAILED {
+					if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+						search = move_to.saturating_add(guest_mem::PAGE);
+						continue;
+					}
+					return errno();
+				}
+				let moved = raw(libc::SYS_mremap as u64, [old, old_len, new_len, (libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED) as u64, move_to, 0]);
+				if moved < 0 {
+					// SAFETY: this reservation was created immediately above and is still ours.
+					unsafe { libc::munmap(move_to as *mut _, new_len as usize) };
+					return moved;
+				}
+				d.mem.remove(old, old_end);
+				d.mem.insert_flags(move_to, move_to + new_len, map.prot, map.flags, map.file);
+				return move_to as i64;
+			}
+			return -(libc::ENOMEM as i64);
+		}
 		return r;
 	}
 	d.mem.remove(old, old_end);
-	d.mem.insert(to, to + new_len, map.prot, map.file);
+	d.mem.insert_flags(to, to + new_len, map.prot, map.flags, map.file);
 	to as i64
 }
 
@@ -197,7 +335,7 @@ pub(super) fn unmap_guest(mem: &mut Mem, start: u64, end: u64) -> Result<(), i64
 
 pub(super) fn brk(d: &mut Dbt, want: u64) -> i64 {
 	let m = &mut d.mem;
-	if want < m.brk_start {
+	if want < m.brk_start || want >= state::ENV {
 		return m.brk as i64;
 	}
 	let old = guest_mem::try_up(m.brk).expect("previously accepted brk");
@@ -211,11 +349,11 @@ pub(super) fn brk(d: &mut Dbt, want: u64) -> i64 {
 		}
 		// Coalesce with the heap so far, unless the guest reprotected its top, which keeps its own
 		// protection.
-		let start = m
+		let (start, flags) = m
 			.find(old.saturating_sub(1))
-			.filter(|(s, map)| *s >= m.brk_start && map.prot == rw)
-			.map_or(old, |(s, _)| s);
-		m.insert(start, new, rw, None);
+			.filter(|(s, map)| *s >= m.brk_start && map.prot == rw && map.flags == guest_mem::VmaFlags::default())
+			.map_or((old, guest_mem::VmaFlags::default()), |(s, map)| (s, map.flags));
+		m.insert_flags(start, new, rw, flags, None);
 	} else if new < old && unmap_guest(m, new, old).is_err() {
 		return m.brk as i64;
 	}

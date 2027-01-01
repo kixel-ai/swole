@@ -134,3 +134,19 @@ fn malformed_load_segments_refuse_overlap_overflow_and_alignment() {
 	}
 	let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn map_cleans_segments_mapped_before_a_later_segment_fails() {
+	let root = std::env::temp_dir().join(format!("swolesim-loader-cleanup-{}", std::process::id()));
+	std::fs::create_dir_all(&root).unwrap();
+	let mut bytes = elf_with_loads(&[(0, 0, 1, 0x1000, 0x1000), (0x1000, 0x1000, 1, 0x1000, 0x1000)]);
+	// The first PT_LOAD is valid and maps before the second's W|X refusal.
+	bytes[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&3u32.to_le_bytes());
+	let path = root.join("partial");
+	std::fs::write(&path, bytes).unwrap();
+	let elf = Elf::open(path.to_str().unwrap()).unwrap();
+	let mut mem = Mem::default();
+	assert!(elf.map(crate::state::ANON, &mut mem).is_err());
+	assert!(mem.maps.is_empty());
+	let _ = std::fs::remove_dir_all(root);
+}

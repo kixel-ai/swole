@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::{Rc, Weak};
 
-use super::{AGAIN, Buffer, Dbt, File, INPUT, INVALID, Kind, OUTPUT, RDHUP, Stream, Transfer, changed, check};
+use super::{AGAIN, Buffer, Dbt, File, INPUT, INVALID, Kind, OUTPUT, RDHUP, Stream, Transfer, changed};
 
 mod udp;
 use crate::LOOPBACK;
@@ -60,28 +60,31 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 	) as i64
 }
 
-pub(super) fn load<const N: usize>(d: &Dbt, addr: u64) -> [u8; N] {
-	check(d, addr, N);
+pub(super) fn load<const N: usize>(d: &Dbt, addr: u64) -> Result<[u8; N], i64> {
+	d.mem.access(addr, N as u64, libc::PROT_READ)?;
 	// SAFETY: a checked guest range. Every byte pattern is valid and alignment is one.
-	unsafe { (addr as *const [u8; N]).read() }
+	Ok(unsafe { (addr as *const [u8; N]).read() })
 }
 
-pub(super) fn store(d: &mut Dbt, addr: u64, bytes: &[u8]) {
+pub(super) fn store(d: &mut Dbt, addr: u64, bytes: &[u8]) -> i64 {
 	if bytes.is_empty() {
-		return;
+		return 0;
 	}
-	check(d, addr, bytes.len());
-	d.output(addr, bytes.len() as u64);
+	if d.prepare_output(addr, bytes.len() as u64).is_err() {
+		return -(libc::EFAULT as i64);
+	}
 	// SAFETY: checked guest output, disjoint from simulator-owned bytes.
 	unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+	0
 }
 
-pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
+pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> Result<SocketAddr, i64> {
 	require!(d, size >= 2, "short socket address");
-	let family = u16::from_ne_bytes(load(d, addr));
+	d.mem.access(addr, size, libc::PROT_READ)?;
+	let family = u16::from_ne_bytes(load(d, addr)?);
 	let ip = match family as i32 {
-		libc::AF_INET if size >= 16 => IpAddr::V4(Ipv4Addr::from(load::<4>(d, addr + 4))),
-		libc::AF_INET6 if size >= 24 => IpAddr::V6(Ipv6Addr::from(load::<16>(d, addr + 8))),
+		libc::AF_INET if size >= 16 => IpAddr::V4(Ipv4Addr::from(load::<4>(d, addr + 4)?)),
+		libc::AF_INET6 if size >= 24 => IpAddr::V6(Ipv6Addr::from(load::<16>(d, addr + 8)?)),
 		_ => d.unsupported(format_args!(
 			"unsupported socket address family {family} or size {size}"
 		)),
@@ -94,7 +97,7 @@ pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
 	if !(ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip)) {
 		d.refuse(format_args!("non-loopback socket address {ip}"), LOOPBACK);
 	}
-	SocketAddr::new(ip, u16::from_be_bytes(load(d, addr + 2)))
+	Ok(SocketAddr::new(ip, u16::from_be_bytes(load(d, addr + 2)?)))
 }
 
 /// Whether `ip` is IPv4's loopback address as an IPv6 socket names it.
@@ -102,13 +105,27 @@ fn mapped(ip: IpAddr) -> bool {
 	matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST))
 }
 
-fn sized(d: &mut Dbt, addr: u64, len: u64, bytes: &[u8]) {
-	let max = u32::from_ne_bytes(load(d, len)) as usize;
-	store(d, addr, &bytes[..max.min(bytes.len())]);
-	store(d, len, &(bytes.len() as u32).to_ne_bytes());
+fn sized(d: &mut Dbt, addr: u64, len: u64, bytes: &[u8]) -> i64 {
+	let max = match validate_socklen(d, len) {
+		Ok(max) => max,
+		Err(e) => return e,
+	};
+	let max = max as usize;
+	let ret = store(d, addr, &bytes[..max.min(bytes.len())]);
+	if ret < 0 { return ret; }
+	let ret = store(d, len, &(bytes.len() as u32).to_ne_bytes());
+	if ret < 0 { return ret; }
+	0
 }
 
-fn name(d: &mut Dbt, addr: u64, len: u64, ip: IpAddr, port: u16) {
+fn validate_socklen(d: &Dbt, len: u64) -> Result<u32, i64> {
+	d.mem.access(len, 4, libc::PROT_READ)?;
+	// SAFETY: the length word was checked readable above.
+	let max = unsafe { (len as *const u32).read_unaligned() };
+	(max <= i32::MAX as u32).then_some(max).ok_or(-(libc::EINVAL as i64))
+}
+
+fn name(d: &mut Dbt, addr: u64, len: u64, ip: IpAddr, port: u16) -> i64 {
 	let mut bytes = [0; 28];
 	bytes[2..4].copy_from_slice(&port.to_be_bytes());
 	let (family, size) = match ip {
@@ -122,7 +139,7 @@ fn name(d: &mut Dbt, addr: u64, len: u64, ip: IpAddr, port: u16) {
 		}
 	};
 	bytes[..2].copy_from_slice(&(family as u16).to_ne_bytes());
-	sized(d, addr, len, &bytes[..size]);
+	sized(d, addr, len, &bytes[..size])
 }
 
 impl Socket {
@@ -198,7 +215,9 @@ impl Socket {
 			return Err(INVALID);
 		}
 		let udp = self.datagram();
-		let occupied: BTreeSet<_> = d
+		let reuse = self.option(libc::SOL_SOCKET, libc::SO_REUSEADDR) != 0
+			|| self.option(libc::SOL_SOCKET, libc::SO_REUSEPORT) != 0;
+	let occupied: BTreeSet<_> = d
 			.reactor
 			.files
 			.values()
@@ -206,7 +225,9 @@ impl Socket {
 				let Kind::Inet(other) = &desc.file.kind else {
 					return None;
 				};
-				(other.ip == self.ip && other.datagram() == udp)
+				(other.ip == self.ip
+					&& other.datagram() == udp
+					&& !(port != 0 && reuse && matches!(&*other.state.borrow(), State::Connected(_))))
 					.then(|| other.port.get())
 					.flatten()
 			})
@@ -289,10 +310,14 @@ impl Socket {
 		let State::Listening { pending, .. } = &mut *state else {
 			return INVALID;
 		};
-		let Some(c) = pending.pop_front() else { return AGAIN };
+		let Some(c) = pending.front() else { return AGAIN };
 		if addr != 0 {
-			name(d, addr, len, self.ip, c.peer);
+			let e = name(d, addr, len, self.ip, c.peer);
+			if e < 0 {
+				return e;
+			}
 		}
+		let c = pending.pop_front().expect("pending connection checked above");
 		super::wake(d);
 		d.reactor.open(
 			Kind::Inet(Socket {
@@ -335,8 +360,7 @@ impl Socket {
 				let window = offset_of!(libc::tcp_info, tcpi_snd_cwnd);
 				info[mss..mss + 4].copy_from_slice(&(super::CAPACITY as u32 / 2).to_ne_bytes());
 				info[window..window + 4].copy_from_slice(&2u32.to_ne_bytes());
-				sized(d, addr, len, &info);
-				return 0;
+				return sized(d, addr, len, &info);
 			}
 			(libc::SOL_SOCKET, libc::SO_ERROR) if !set => 0,
 			(libc::SOL_SOCKET, libc::SO_TYPE) if !set => {
@@ -378,10 +402,20 @@ impl Socket {
 			_ => d.unsupported(format_args!("unsupported socket option {level}/{option}")),
 		};
 		if set {
-			if len < 4 {
+			if len < 4 && !(key == (libc::IPPROTO_IP, libc::IP_TOS) && len == 1) {
 				return INVALID;
 			}
-			let value = i32::from_ne_bytes(load(d, addr));
+			let value = if key == (libc::IPPROTO_IP, libc::IP_TOS) && len == 1 {
+				i32::from(match load::<1>(d, addr) {
+					Ok(value) => value[0],
+					Err(e) => return e,
+				})
+			} else {
+				match load(d, addr) {
+					Ok(value) => i32::from_ne_bytes(value),
+					Err(e) => return e,
+				}
+			};
 			let value = match key {
 				(libc::SOL_SOCKET, libc::SO_RCVBUF | libc::SO_SNDBUF) => value.saturating_mul(2).max(2304),
 				(libc::SOL_UDP, libc::UDP_SEGMENT) if u16::try_from(value).is_err() => return INVALID,
@@ -389,7 +423,7 @@ impl Socket {
 			};
 			self.options.borrow_mut().insert(key, value);
 		} else {
-			sized(d, addr, len, &value.to_ne_bytes());
+			return sized(d, addr, len, &value.to_ne_bytes());
 		}
 		0
 	}
@@ -403,7 +437,14 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 		libc::SYS_bind | libc::SYS_connect => {
 			let bind = nr == libc::SYS_bind;
 			let unreachable = if bind { INVALID } else { -(libc::ENETUNREACH as i64) };
-			let port = match socket.destination(d, address(d, a[1], a[2]), unreachable) {
+			if d.mem.access(a[1], a[2], libc::PROT_READ).is_err() {
+				return -(libc::EFAULT as i64);
+			}
+			let address = match address(d, a[1], a[2]) {
+				Ok(address) => address,
+				Err(e) => return e,
+			};
+			let port = match socket.destination(d, address, unreachable) {
 				Ok(port) => port,
 				Err(e) => return e,
 			};
@@ -447,8 +488,7 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 			} else {
 				(Ipv6Addr::UNSPECIFIED.into(), 0)
 			};
-			name(d, a[1], a[2], ip, port);
-			0
+			name(d, a[1], a[2], ip, port)
 		}
 		libc::SYS_getsockopt | libc::SYS_setsockopt => socket.sockopt(d, nr == libc::SYS_setsockopt, a),
 		libc::SYS_shutdown => {
@@ -505,12 +545,16 @@ impl Batch {
 		require!(d, matches!(file.kind, Kind::Inet(_)), "unsupported batch descriptor");
 		let flags = self.flags & !libc::MSG_WAITFORONE;
 		while self.done < self.count {
-			let ptr = self
-				.ptr
-				.checked_add(self.done as u64 * size_of::<libc::mmsghdr>() as u64)
-				.unwrap();
-			check(d, ptr, size_of::<libc::mmsghdr>());
-			let io = Transfer::new(d, self.call, [0, ptr, flags as u64, 0, 0, 0], true);
+			let Some(ptr) = self.ptr.checked_add(self.done as u64 * size_of::<libc::mmsghdr>() as u64) else {
+				return if self.done == 0 { -(libc::EFAULT as i64) } else { self.done as i64 };
+			};
+			if let Err(e) = super::validate_transfer(d, self.call, [0, ptr, flags as u64, 0, 0, 0]) {
+				return if self.done == 0 { e } else { self.done as i64 };
+			}
+			let io = match Transfer::new(d, self.call, [0, ptr, flags as u64, 0, 0, 0], true) {
+				Ok(io) => io,
+				Err(e) => return if self.done == 0 { e } else { self.done as i64 },
+			};
 			let ret = io.run(d, &mut s.pending, file);
 			if ret < 0 {
 				let block = !file.nonblock.get() && self.flags & (libc::MSG_DONTWAIT | libc::MSG_WAITFORONE) == 0;
@@ -519,13 +563,69 @@ impl Batch {
 				}
 				break;
 			}
-			store(
+			if store(
 				d,
 				ptr + std::mem::offset_of!(libc::mmsghdr, msg_len) as u64,
 				&(ret as u32).to_ne_bytes(),
-			);
+			) < 0 {
+				return if self.done == 0 { -(libc::EFAULT as i64) } else { self.done as i64 };
+			}
 			self.done += 1;
 		}
 		self.done as i64
 	}
 }
+
+
+#[cfg(test)]
+mod test {
+	use super::*;
+	use crate::{Cpuid, process::Launch, reactor::Reactor, state};
+
+	fn dbt(code: &mut [u8]) -> Dbt {
+		Dbt::new(
+			Cpuid::default(),
+			Launch::new(None, None, String::new(), false),
+			code.as_mut_ptr() as u64,
+		)
+	}
+
+	#[test]
+	fn tcp_rebind_with_reuseaddr_ignores_a_connected_socket() {
+		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+		let mut d = dbt(&mut code);
+		let listener_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
+		let listener_file = Reactor::get(&d, listener_fd as i32).unwrap().file.clone();
+		let Kind::Inet(listener) = &listener_file.kind else { unreachable!() };
+		listener.options.borrow_mut().insert((libc::SOL_SOCKET, libc::SO_REUSEADDR), 1);
+		let port = 45_678;
+		assert_eq!(listener.bind(&d, port), Ok(port));
+		*listener.state.borrow_mut() = State::Listening {
+			backlog: 1,
+			pending: VecDeque::new(),
+		};
+
+		let client_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
+		let client_file = Reactor::get(&d, client_fd as i32).unwrap().file.clone();
+		let Kind::Inet(client) = &client_file.kind else { unreachable!() };
+		assert_eq!(client.connect(&mut d, &client_file, port), 0);
+		let accepted_fd = listener.accept(&mut d, 0, 0, 0);
+		assert!(accepted_fd >= 0);
+
+		// The listener is gone, but its accepted connection still owns the port.
+		d.reactor.files.remove(&(listener_fd as i32));
+		let replacement_fd = socket(&mut d, [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]);
+		let replacement_file = Reactor::get(&d, replacement_fd as i32).unwrap().file.clone();
+		let Kind::Inet(replacement) = &replacement_file.kind else { unreachable!() };
+		replacement
+			.options
+			.borrow_mut()
+			.insert((libc::SOL_SOCKET, libc::SO_REUSEADDR), 1);
+		assert_eq!(replacement.bind(&d, port), Ok(port));
+
+		let _ = d.reactor.files.remove(&(client_fd as i32));
+		let _ = d.reactor.files.remove(&(accepted_fd as i32));
+		let _ = d.reactor.files.remove(&(replacement_fd as i32));
+	}
+}
+

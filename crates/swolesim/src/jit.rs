@@ -928,7 +928,17 @@ impl Jit {
 	pub fn clear_ibl(base: u64) {
 		for mode in 0..2 {
 			// SAFETY: the IBL tables are in this thread's scratch.
-			unsafe { std::ptr::write_bytes((base + state::ibl_tags(mode)) as *mut u8, 0, 8 << state::IBL_BITS) };
+			unsafe {
+				for (slot, tag) in std::slice::from_raw_parts_mut(
+					(base + state::ibl_tags(mode)) as *mut u64,
+					1 << state::IBL_BITS,
+				)
+				.iter_mut()
+				.enumerate()
+				{
+					*tag = state::ibl_empty(slot);
+				}
+			}
 		}
 	}
 

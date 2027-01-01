@@ -148,6 +148,9 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 		clone.flags
 	);
 	require!(d, clone.stack != 0, "a new guest thread needs a stack");
+	if clone.flags & libc::CLONE_SETTLS as u64 != 0 && clone.tls >= state::TASK_SIZE_MAX {
+		return -(libc::EINVAL as i64);
+	}
 	let tid = d.next_tid;
 	d.next_tid += 1;
 	let mut gpr = s.gpr;

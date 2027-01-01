@@ -345,6 +345,72 @@ fn call(d: &mut Dbt, s: &mut State, nr: i64, args: [u64; 6]) -> i64 {
 	ret
 }
 
+#[test]
+fn reactor_syscalls_reject_inaccessible_guest_buffers() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
+	let addr = page.as_mut_ptr() as u64;
+	let fd = call(&mut d, s, libc::SYS_eventfd2, [0; 6]);
+	assert!(fd >= 0);
+	d.mem.insert(addr, addr + mem::PAGE, libc::PROT_NONE, None);
+	// SAFETY: the host page is writable, and the fixture records the guest iovec before
+	// changing its architectural permissions.
+	unsafe {
+		(addr as *mut libc::iovec).write_unaligned(libc::iovec {
+			iov_base: addr as *mut libc::c_void,
+			iov_len: 1,
+		});
+	}
+	for prot in [libc::PROT_NONE, libc::PROT_READ] {
+		d.mem.protect(addr, addr + mem::PAGE, prot);
+		for nr in [libc::SYS_read, libc::SYS_readv, libc::SYS_recvfrom] {
+			let args = if nr == libc::SYS_readv {
+				[fd as u64, addr, 1, 0, 0, 0]
+			} else {
+				[fd as u64, addr, 8, 0, 0, 0]
+			};
+			assert_eq!(call(&mut d, s, nr, args), -(libc::EFAULT as i64), "syscall {nr} prot {prot}");
+		}
+	}
+	assert_eq!(call(&mut d, s, libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn af_unix_shutdown_read_closes_the_peer_write_side() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
+	let out = page.as_mut_ptr() as u64;
+	d.mem.insert(out, out + mem::PAGE, libc::PROT_READ | libc::PROT_WRITE, None);
+	assert_eq!(call(&mut d, s, libc::SYS_socketpair, [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, out, 0, 0]), 0);
+	// SAFETY: socketpair wrote two guest ints into the checked output page.
+	let pair = unsafe { (out as *const [i32; 2]).read_unaligned() };
+	assert_eq!(call(&mut d, s, libc::SYS_shutdown, [pair[0] as u64, libc::SHUT_RD as u64, 0, 0, 0, 0]), 0);
+	assert_eq!(call(&mut d, s, libc::SYS_write, [pair[1] as u64, out, 1, 0, 0, 0]), -(libc::EPIPE as i64));
+	for fd in pair {
+		assert_eq!(call(&mut d, s, libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]), 0);
+	}
+}
+
+#[test]
+fn empty_indirect_tags_miss_null_and_noncanonical_targets() {
+	for slot in [0, 1, 0x8000, 0xffff] {
+		let empty = state::ibl_empty(slot);
+		for target in [slot as u64, (state::TASK_SIZE_MAX - 1) & !0xffff | slot as u64, u64::MAX - 1] {
+			if target & 0xffff == slot as u64 {
+				assert_ne!(empty.wrapping_add(target), 0, "empty tag hit {target:#x}");
+			}
+		}
+	}
+}
+
 /// Startup must see only filenames, even for libraries installed at host-specific paths.
 #[test]
 fn proc_self_maps_omits_directories() {
@@ -527,7 +593,7 @@ fn fork_detaches_translations_and_registers_the_surviving_host_thread() {
 	assert_eq!(d.threads[&pid].host, pid as i32);
 	assert!(d.jit.blocks[0].is_empty());
 	// SAFETY: the tag is still mapped.
-	assert_eq!(unsafe { tag.read() }, 0);
+	assert_eq!(unsafe { tag.read() }, state::ibl_empty(0));
 }
 
 #[test]
@@ -586,6 +652,65 @@ fn a_futex_wait_whose_word_moved_never_sleeps() {
 	assert_eq!(main.gpr[reg::RAX] as i64, -(libc::EAGAIN as i64));
 	assert!(d.threads[&1].sleep.is_none());
 	reactor::check_deadlock(&mut d, driver.tid);
+}
+
+#[test]
+fn invalid_futex_wait_bitset_does_not_enter_deadlock_detection() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state. Neither thread runs guest code.
+	let mut s: State = unsafe { std::mem::zeroed() };
+	s.tid = 1;
+	d.threads.insert(1, Thread::new(&mut s, 0));
+	let word = 1u32;
+	let addr = (&raw const word).addr() as u64;
+	d.mem.insert(addr, addr + 4, libc::PROT_READ, None);
+	let wait = [
+		addr,
+		(libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG) as u64,
+		1,
+		0,
+		0,
+		0,
+	];
+	assert!(matches!(futex(&mut d, wait, 0x3000), Outcome::Return(e) if e == -(libc::EINVAL as i64)));
+	assert!(d.threads[&1].sleep.is_none());
+}
+
+#[test]
+fn signal_waiting_epoll_pwait_is_not_an_unbounded_deadlock() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state. Neither thread runs guest code.
+	let [mut current, mut peer]: [State; 2] = unsafe { std::mem::zeroed() };
+	current.tid = 1;
+	peer.tid = 2;
+	d.threads.insert(1, Thread::new(&mut current, 0));
+	d.threads.insert(2, Thread::new(&mut peer, 0));
+	Dbt::reset_trace(&mut current);
+	Dbt::reset_trace(&mut peer);
+	d.threads.get_mut(&2).unwrap().sleep = Some(reactor::Sleep::Io { timed: false });
+	let epoll = reactor::create(&mut d, libc::SYS_epoll_create1, [0; 6]);
+	assert!(epoll >= 0);
+	let mut events = [0u8; std::mem::size_of::<libc::epoll_event>()];
+	let events_addr = (&raw mut events).addr() as u64;
+	let mask = signal::bit(libc::SIGUSR1);
+	let mask_addr = (&raw const mask).addr() as u64;
+	d.mem.insert(
+		events_addr,
+		events_addr + events.len() as u64,
+		libc::PROT_READ | libc::PROT_WRITE,
+		None,
+	);
+	d.mem.insert(mask_addr, mask_addr + 8, libc::PROT_READ, None);
+	let args = [epoll as u64, events_addr, 1, u64::from(u32::MAX), mask_addr, 8];
+	let Outcome::Block(blocked) = reactor::syscall(&mut d, &mut current, libc::SYS_epoll_pwait, args, 0x3000) else {
+		panic!("an untimed signal wait did not block")
+	};
+	assert!(sleep(&mut d, &mut current, blocked).is_ok());
+	assert!(matches!(d.threads[&1].sleep, Some(reactor::Sleep::Io { timed: true })));
+	// A signal can interrupt this wait, so it must not be diagnosed as an unbounded cycle.
+	reactor::check_deadlock(&mut d, current.tid);
 }
 
 #[test]
@@ -828,4 +953,39 @@ fn getenv_null_returns_to_the_caller_without_a_lookup() {
 	assert_eq!(s.gpr[reg::RSP], rsp + 8);
 	assert_eq!(s.next, d.jit.blocks[0][&ret]);
 	assert!(d.observe.lookup.is_none());
+}
+
+#[test]
+fn rejects_noncanonical_fs_bases_before_resume() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	for fs in [state::TASK_SIZE_MAX, state::TASK_SIZE_MAX + 1, u64::MAX] {
+		assert_eq!(
+			call(&mut d, s, libc::SYS_arch_prctl, [0x1002, fs, 0, 0, 0, 0]),
+			-(libc::EINVAL as i64)
+		);
+	}
+}
+
+#[test]
+fn an_invalid_jump_delivers_one_guest_sigsegv() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: the test owns this separate scratch mapping and borrows its State exclusively.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let handler_bytes = [0xc3u8];
+	let handler = handler_bytes.as_ptr() as u64;
+	d.mem.insert(handler, handler + 1, libc::PROT_READ | libc::PROT_EXEC, None);
+	let stack = memmap2::MmapMut::map_anon(2 * mem::PAGE as usize).unwrap();
+	let stack_start = stack.as_ptr() as u64;
+	let stack_end = stack_start + 2 * mem::PAGE;
+	d.mem.insert(stack_start, stack_end, libc::PROT_READ | libc::PROT_WRITE, None);
+	s.gpr[reg::RSP] = stack_end;
+	d.sigactions[libc::SIGSEGV as usize - 1] = [handler, 0, 0, 0];
+	assert!(matches!(d.go(s, 0xdead_beef), Step::Resume));
+	assert_eq!(s.next, d.jit.blocks[d.mode][&handler]);
 }

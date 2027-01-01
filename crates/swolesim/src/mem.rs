@@ -8,8 +8,30 @@ use super::state::*;
 pub struct Map {
 	pub end: u64,
 	pub prot: i32,
+	/// Mapping attributes that are independent of page permissions.
+	pub flags: VmaFlags,
 	/// The file and the offset of `start` in it, for file mappings.
 	pub file: Option<(String, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmaFlags(u8);
+
+impl VmaFlags {
+	pub const DONTFORK: Self = Self(1 << 0);
+	pub const SHARED: Self = Self(1 << 1);
+
+	pub const fn contains(self, other: Self) -> bool {
+		self.0 & other.0 == other.0
+	}
+
+	pub const fn insert(self, other: Self) -> Self {
+		Self(self.0 | other.0)
+	}
+
+	pub const fn remove(self, other: Self) -> Self {
+		Self(self.0 & !other.0)
+	}
 }
 
 #[derive(Default)]
@@ -69,6 +91,57 @@ impl Mem {
 		}
 	}
 
+	/// The writable prefix of a guest output buffer. This is used by Linux syscalls whose
+	/// result may stop at an inaccessible page after returning the bytes before it.
+	pub fn writable_prefix(&self, start: u64, len: u64) -> u64 {
+		if len == 0 {
+			return 0;
+		}
+		let Some(end) = start.checked_add(len) else { return 0 };
+		let mut at = start;
+		while at < end {
+			let Some((_, map)) = self.find(at) else { break };
+			if map.prot & libc::PROT_WRITE == 0 {
+				break;
+			}
+			at = map.end.min(end);
+		}
+		at - start
+	}
+
+	/// Returns a checked readable guest byte slice.
+	pub fn read_guest(&self, start: u64, len: u64) -> Result<&[u8], i64> {
+		self.access(start, len, libc::PROT_READ)?;
+		if len == 0 {
+			return Ok(&[]);
+		}
+		// SAFETY: `access` checked every byte and the range cannot wrap.
+		Ok(unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) })
+	}
+
+	/// Returns a checked writable guest byte slice. Callers that may write translated code should
+	/// use `Dbt::write_guest`, which drops the affected translations first.
+	pub fn write_guest(&mut self, start: u64, len: u64) -> Result<&mut [u8], i64> {
+		self.access(start, len, libc::PROT_WRITE)?;
+		if len == 0 {
+			return Ok(&mut []);
+		}
+		// SAFETY: `access` checked every byte and the range cannot wrap.
+		Ok(unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len as usize) })
+	}
+
+	pub fn copy_from_guest(&self, start: u64, dst: &mut [u8]) -> Result<(), i64> {
+		let src = self.read_guest(start, dst.len() as u64)?;
+		dst.copy_from_slice(src);
+		Ok(())
+	}
+
+	pub fn copy_to_guest(&mut self, start: u64, src: &[u8]) -> Result<(), i64> {
+		let dst = self.write_guest(start, src.len() as u64)?;
+		dst.copy_from_slice(src);
+		Ok(())
+	}
+
 	/// Scan only readable guest memory. Stop at the first NUL, including one in an
 	/// adjacent mapping, or report the caller's length error at its limit.
 	pub fn string(&self, start: u64, limit: u64, too_long: i32) -> Result<&std::ffi::CStr, i64> {
@@ -99,7 +172,19 @@ impl Mem {
 	/// translations of the code it covers, which is translated afresh after each change of `prot`.
 	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
 		self.remove(start, end);
-		self.maps.insert(start, Map { end, prot, file });
+		self.maps.insert(start, Map { end, prot, flags: VmaFlags::default(), file });
+	}
+
+	pub fn insert_flags(
+		&mut self,
+		start: u64,
+		end: u64,
+		prot: i32,
+		flags: VmaFlags,
+		file: Option<(String, u64)>,
+	) {
+		self.remove(start, end);
+		self.maps.insert(start, Map { end, prot, flags, file });
 	}
 
 	pub fn remove(&mut self, start: u64, end: u64) {
@@ -130,6 +215,7 @@ impl Mem {
 					Map {
 						end: m.end,
 						prot: m.prot,
+						flags: m.flags,
 						file,
 					},
 				);
@@ -156,7 +242,21 @@ impl Mem {
 		for (s, m) in parts {
 			let (a, b) = (s.max(start), m.end.min(end));
 			let file = m.file.clone().map(|(p, off)| (p, off + (a - s)));
-			self.insert(a, b, prot, file);
+			self.insert_flags(a, b, prot, m.flags, file);
+		}
+	}
+
+	pub fn update_flags(&mut self, start: u64, end: u64, add: VmaFlags, remove: VmaFlags) {
+		let parts: Vec<(u64, Map)> = self
+			.maps
+			.range(..end)
+			.filter(|(s, m)| m.end > start && **s < end)
+			.map(|(s, m)| (*s, m.clone()))
+			.collect();
+		for (s, m) in parts {
+			let (a, b) = (s.max(start), m.end.min(end));
+			let file = m.file.clone().map(|(p, off)| (p, off + (a - s)));
+			self.insert_flags(a, b, m.prot, m.flags.insert(add).remove(remove), file);
 		}
 	}
 
@@ -206,6 +306,13 @@ impl Mem {
 		self.maps
 			.range(..end)
 			.filter_map(|(s, map)| (map.end > start && *s < end).then_some((*s).max(start)..map.end.min(end)))
+			.collect()
+	}
+
+	pub fn dontfork_ranges(&self) -> Vec<std::ops::Range<u64>> {
+		self.maps
+			.iter()
+			.filter_map(|(start, map)| map.flags.contains(VmaFlags::DONTFORK).then_some(*start..map.end))
 			.collect()
 	}
 

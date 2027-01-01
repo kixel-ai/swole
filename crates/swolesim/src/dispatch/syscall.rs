@@ -11,6 +11,22 @@ pub(super) fn raw(nr: u64, a: [u64; 6]) -> i64 {
 	if r == -1 { errno() } else { r }
 }
 
+
+const MAX_RW: u64 = 0x7fff_f000;
+
+fn raw_read_guest(d: &mut Dbt, nr: u64, mut a: [u64; 6], ptr: u64, len: u64, arg: usize) -> Result<(i64, Vec<u8>), i64> {
+	let len = len.min(MAX_RW);
+	d.prepare_output(ptr, len)?;
+	a[arg] = ptr;
+	a[arg + 1] = len;
+	let ret = raw(nr, a);
+	if ret > 0 {
+		let n = u64::try_from(ret).ok().filter(|&n| n <= len).ok_or(-(libc::EFAULT as i64))?;
+		return Ok((ret, d.mem.read_guest(ptr, n)?.to_vec()));
+	}
+	Ok((ret, Vec::new()))
+}
+
 /// `a` with its path argument `at` pointing to `real`, the staged executable a guest's path to its
 /// own image reaches, when it names it.
 fn reaching(mut a: [u64; 6], at: usize, real: Option<&CString>) -> [u64; 6] {
@@ -146,6 +162,19 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			// The guest's code runs from translations alone, so its pages never execute.
 			let r = raw(nr, [a[0], a[1], a[2] & !(libc::PROT_EXEC as u64), 0, 0, 0]);
 			if r == 0 {
+				if a[2] & libc::PROT_EXEC as u64 != 0 {
+					let files: Vec<_> = d
+						.mem
+						.ranges(a[0], end)
+						.into_iter()
+						.filter_map(|range| d.mem.find(range.start).and_then(|(_, map)| map.file.as_ref()).map(|(path, _)| path.clone()))
+						.collect();
+					for path in files {
+						let path = Path::new(&path);
+						require!(d, path.is_file(), "cannot identify loaded object {}", path.display());
+						d.observe.library(path, path);
+					}
+				}
 				d.mem.protect(a[0], end, a[2] as i32);
 			}
 			r
@@ -154,6 +183,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		libc::SYS_brk => brk(d, a[0]),
 		libc::SYS_arch_prctl => match a[0] {
 			0x1002 => {
+				if a[1] >= state::TASK_SIZE_MAX {
+					return Err(-(libc::EINVAL as i64));
+				}
 				s.fs = a[1];
 				0
 			}
@@ -344,21 +376,27 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			if name == b"/proc/self/exe" {
 				setup_only!(d, "its measured call called {call} on /proc/self/exe");
 				let n = d.exe.len().min(len as usize);
-				d.prepare_output(buf, n as u64)?;
-				let exe = d.exe.as_bytes();
+				let exe = d.exe.as_bytes()[..n].to_vec();
 				d.observe
-					.metadata(std::path::Path::new("/proc/self/exe"), blake3::hash(&exe[..n]));
-				// SAFETY: the guest's buffer of len bytes.
-				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
+					.metadata(std::path::Path::new("/proc/self/exe"), blake3::hash(&exe));
+				d.copy_to_guest(buf, &exe)?;
 				n as i64
 			} else {
 				let path = d.observe.path(d, dir, name);
 				setup_only!(d, "its measured call called {call} on {}", path.display());
-				d.output(buf, len);
-				let ret = raw(nr, a);
+				let writable = d.mem.writable_prefix(buf, len);
+				if writable == 0 {
+					return Err(-(libc::EFAULT as i64));
+				}
+				let mut args = a;
+				if nr as i64 == libc::SYS_readlink {
+					args[2] = writable;
+				} else {
+					args[3] = writable;
+				}
+				let (ret, output) = raw_read_guest(d, nr, args, buf, writable, if nr as i64 == libc::SYS_readlink { 1 } else { 2 })?;
 				let target = if ret > 0 {
-					// SAFETY: readlink initialized exactly ret bytes in the checked guest buffer.
-					unsafe { std::slice::from_raw_parts(buf as *const u8, ret as usize) }
+					&output[..ret as usize]
 				} else {
 					b""
 				};
@@ -575,13 +613,17 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				d.file_fds.contains(&fd),
 				"getdents64 on an unobserved guest descriptor {fd}"
 			);
-			d.output(a[1], a[2]);
-			let ret = raw(nr, a);
+			let writable = d.mem.writable_prefix(a[1], a[2]);
+			if writable == 0 && a[2] != 0 {
+				return Err(-(libc::EFAULT as i64));
+			}
+			let mut args = a;
+			args[2] = writable;
+			let (ret, output) = raw_read_guest(d, nr, args, a[1], writable, 1)?;
 			d.observe.file("getdents64", ret, 0, &path, Detail::None);
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
-				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
-				d.observe.metadata(&path, blake3::hash(entries));
+				d.observe.metadata(&path, blake3::hash(&output[..ret as usize]));
 			}
 			ret
 		}
@@ -678,11 +720,16 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		}
 		libc::SYS_getcwd => {
 			setup_only!(d, "its measured call called getcwd");
-			d.output(a[0], a[1]);
-			let ret = raw(nr, a);
+			let writable = d.mem.writable_prefix(a[0], a[1]);
+			if writable == 0 && a[1] != 0 {
+				return Err(-(libc::EFAULT as i64));
+			}
+			let mut args = a;
+			args[1] = writable;
+			let (ret, output) = raw_read_guest(d, nr, args, a[0], writable, 0)?;
 			let path = if ret > 0 {
-				// SAFETY: getcwd succeeded and terminated the path.
-				unsafe { std::ffi::CStr::from_ptr(a[0] as *const _) }.to_bytes()
+				let bytes = &output[..ret as usize];
+				bytes.split(|&byte| byte == 0).next().unwrap_or(bytes)
 			} else {
 				b"?"
 			};
@@ -794,6 +841,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		}
 		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains_key(&(a[0] as i32)) => {
 			// A full pipe waits for its reader, which may be another guest thread of this process.
+			validate_write_args(d, nr, a)?;
 			return Ok(Outcome::Block(Blocked::Syscall {
 				nr: nr as i64,
 				args: a,
@@ -823,9 +871,16 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				);
 			}
 			if nr as i64 != libc::SYS_lseek {
-				d.output(a[1], a[2]);
+				let writable = d.mem.writable_prefix(a[1], a[2]);
+				if writable == 0 && a[2] != 0 {
+					return Err(-(libc::EFAULT as i64));
+				}
+				let mut args = a;
+				args[2] = writable;
+				raw_read_guest(d, nr, args, a[1], writable, 1)?.0
+			} else {
+				raw(nr, a)
 			}
-			raw(nr, a)
 		}
 		libc::SYS_clone => clone(
 			d,
@@ -850,6 +905,9 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			let mut args = [0u64; 11];
 			// SAFETY: the guest's clone_args, as long as it says, checked above.
 			unsafe { std::ptr::copy_nonoverlapping(a[0] as *const u8, args.as_mut_ptr().cast(), size as usize) };
+			if args[0] & 0xff != 0 || args[4] > 0xff || (args[5] == 0) != (args[6] == 0) {
+				return Err(-(libc::EINVAL as i64));
+			}
 			// The kernel reads pidfd only for CLONE_PIDFD, which `clone` below rejects.
 			require!(
 				d,
@@ -994,11 +1052,12 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 		libc::SYS_socket => {
 			require!(d, a[0] == libc::AF_UNIX as u64, "unsupported socket domain {}", a[0]);
 			let ret = raw(nr, a);
-			assert!(
-				ret >= 0,
-				"cannot make a guest socket: {}",
-				std::io::Error::from_raw_os_error(-ret as i32)
-			);
+			if ret < 0 {
+				if matches!(-ret, x if x == libc::EMFILE as i64 || x == libc::ENFILE as i64 || x == libc::ENOMEM as i64 || x == libc::ENOBUFS as i64) {
+					d.unsupported(format_args!("host cannot allocate a guest socket: errno {}", -ret));
+				}
+				return Ok(Outcome::Return(ret));
+			}
 			// Making a socket takes nothing in, so a measured call may.
 			d.observe.started("socket");
 			d.socket_fds.insert(ret as i32);
@@ -1157,6 +1216,14 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				if r != 0 {
 					return Err(r);
 				}
+				if matches!(advice, libc::MADV_DONTFORK | libc::MADV_DOFORK) {
+					let (add, remove) = if advice == libc::MADV_DONTFORK {
+						(guest_mem::VmaFlags::DONTFORK, guest_mem::VmaFlags::default())
+					} else {
+						(guest_mem::VmaFlags::default(), guest_mem::VmaFlags::DONTFORK)
+					};
+					d.mem.update_flags(range.start, range.end, add, remove);
+				}
 				if advice == libc::MADV_DONTNEED {
 					// Discarded code reads back as zeros, so its translations are stale.
 					d.mem.discard(range.start, range.end);
@@ -1197,6 +1264,21 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			super::super::NATIVE,
 		),
 	}))
+}
+
+fn validate_write_args(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<(), i64> {
+		if nr as i64 == libc::SYS_writev {
+			let bytes = a[2].checked_mul(size_of::<libc::iovec>() as u64).ok_or(-(libc::EINVAL as i64))?;
+			d.mem.access(a[1], bytes, libc::PROT_READ)?;
+			for i in 0..a[2] {
+				// SAFETY: the complete iovec array was checked readable above.
+				let v = unsafe { (a[1] as *const libc::iovec).add(i as usize).read_unaligned() };
+				d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
+			}
+		} else {
+			d.mem.access(a[1], a[2], libc::PROT_READ)?;
+		}
+		Ok(())
 }
 
 /// Makes a host pipe or socketpair, whose two descriptors the kernel writes at `out`.
@@ -1292,40 +1374,32 @@ fn write_whole(d: &Dbt, nr: u64, a: [u64; 6]) -> Result<Written, i64> {
 		len = total;
 		d.mem.access(v.iov_base as u64, v.iov_len as u64, libc::PROT_READ)?;
 	}
-	let mut pending = vectors.as_mut_slice();
+	let mut bytes = Vec::new();
+	bytes.try_reserve_exact(len as usize).map_err(|_| -(libc::ENOMEM as i64))?;
+	for v in &vectors {
+		let old = bytes.len();
+		bytes.resize(old + v.iov_len, 0);
+		d.copy_from_guest(v.iov_base as u64, &mut bytes[old..])?;
+	}
 	let mut done = 0;
 	let mut stopped = 0;
 	while done < len {
 		let mut args = a;
-		if nr as i64 == libc::SYS_writev {
-			args[1] = pending.as_ptr() as u64;
-			args[2] = pending.len() as u64;
-		} else {
-			args[1] = pending[0].iov_base as u64;
-			args[2] = pending[0].iov_len as u64;
-			if nr as i64 == libc::SYS_pwrite64 {
-				let Some(offset) = a[3].checked_add(done as u64) else {
-					return Err(-(libc::EOVERFLOW as i64));
-				};
-				args[3] = offset;
-			}
+		args[1] = bytes[done as usize..].as_ptr() as u64;
+		args[2] = (len - done) as u64;
+		let call = if nr as i64 == libc::SYS_writev { libc::SYS_write as u64 } else { nr };
+		if nr as i64 == libc::SYS_pwrite64 {
+			let Some(offset) = a[3].checked_add(done as u64) else {
+				return Err(-(libc::EOVERFLOW as i64));
+			};
+			args[3] = offset;
 		}
-		let ret = uninterrupted(nr, args);
+		let ret = uninterrupted(call, args);
 		stopped = ret;
 		if ret <= 0 {
 			break;
 		}
 		done += ret;
-		let mut n = ret as usize;
-		while let Some(v) = pending.first_mut() {
-			if n < v.iov_len {
-				v.iov_base = v.iov_base.wrapping_byte_add(n);
-				v.iov_len -= n;
-				break;
-			}
-			n -= v.iov_len;
-			pending = &mut pending[1..];
-		}
 	}
 	Ok(Written { done, len, stopped })
 }

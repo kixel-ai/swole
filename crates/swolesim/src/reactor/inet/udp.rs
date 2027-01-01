@@ -2,7 +2,7 @@
 //! only if the receiving socket enabled GRO before the packets arrived.
 use super::{
 	AGAIN, Dbt, INPUT, INVALID, IpAddr, Ipv4Addr, Ipv6Addr, Kind, LOOPBACK, Socket, State, Transfer, VecDeque, address,
-	changed, check, load, name, store,
+	changed, load, name, store,
 };
 
 #[derive(Default)]
@@ -40,12 +40,19 @@ impl Socket {
 		};
 		let size = packet.bytes.len();
 		let copied = len.min(size);
-		io.copy(d, &mut packet.bytes[..copied]);
-		if let Some((addr, len)) = io.name {
-			name(d, addr, len, self.ip, packet.from);
+		if let Err(e) = io.copy(d, &mut packet.bytes[..copied]) {
+			return e;
 		}
-		if io.message.is_some() {
-			self.metadata(d, io, packet, copied < size);
+		if let Some((addr, len)) = io.name {
+			let ret = name(d, addr, len, self.ip, packet.from);
+			if ret < 0 {
+				return ret;
+			}
+		}
+		if io.message.is_some()
+			&& let Err(e) = self.metadata(d, io, packet, copied < size)
+		{
+			return e;
 		}
 		if io.flags & libc::MSG_PEEK == 0 {
 			udp.used -= packet.cost();
@@ -60,7 +67,14 @@ impl Socket {
 
 	fn send(&self, d: &mut Dbt, io: &Transfer, len: usize) -> i64 {
 		let port = if let Some((ptr, size)) = io.name {
-			match self.destination(d, address(d, ptr, size), -(libc::ENETUNREACH as i64)) {
+			if d.mem.access(ptr, size, libc::PROT_READ).is_err() {
+				return -(libc::EFAULT as i64);
+			}
+			let address = match address(d, ptr, size) {
+				Ok(address) => address,
+				Err(e) => return e,
+			};
+			match self.destination(d, address, -(libc::ENETUNREACH as i64)) {
 				Ok(port) => port,
 				Err(e) => return e,
 			}
@@ -97,7 +111,9 @@ impl Socket {
 			return len as i64;
 		}
 		let mut bytes = vec![0; len];
-		io.copy(d, &mut bytes);
+		if let Err(e) = io.copy(d, &mut bytes) {
+			return e;
+		}
 		let limit = receiver.option(libc::SOL_SOCKET, libc::SO_RCVBUF) as usize;
 		let gro = receiver.option(libc::SOL_UDP, libc::UDP_GRO) != 0;
 		let mut state = receiver.state.borrow_mut();
@@ -147,18 +163,18 @@ impl Socket {
 			let data = ptr + size_of::<libc::cmsghdr>() as u64;
 			let size = hdr.cmsg_len - size_of::<libc::cmsghdr>();
 			match (hdr.cmsg_level, hdr.cmsg_type, size) {
-				(libc::SOL_UDP, libc::UDP_SEGMENT, 2) => segment = u16::from_ne_bytes(load(d, data)),
+				(libc::SOL_UDP, libc::UDP_SEGMENT, 2) => segment = u16::from_ne_bytes(load(d, data)?),
 				(libc::IPPROTO_IP, libc::IP_TOS, 1 | 4) | (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, 4) => {
-					tos = load::<1>(d, data)[0]
+					tos = load::<1>(d, data)?[0]
 				}
 				(libc::IPPROTO_IP, libc::IP_PKTINFO, 12) => {
-					let source = Ipv4Addr::from(load::<4>(d, data + 4));
+					let source = Ipv4Addr::from(load::<4>(d, data + 4)?);
 					if !(source.is_unspecified() || source == Ipv4Addr::LOCALHOST) {
 						d.refuse(format_args!("non-loopback socket address {source}"), LOOPBACK);
 					}
 				}
 				(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, 20) => {
-					let source = Ipv6Addr::from(load::<16>(d, data));
+					let source = Ipv6Addr::from(load::<16>(d, data)?);
 					if !(source.is_unspecified() || source == Ipv6Addr::LOCALHOST) {
 						d.refuse(format_args!("non-loopback socket address {source}"), LOOPBACK);
 					}
@@ -178,36 +194,45 @@ impl Socket {
 		Ok((segment, tos))
 	}
 
-	fn metadata(&self, d: &mut Dbt, io: &Transfer, packet: &Packet, truncated: bool) {
+	fn metadata(&self, d: &mut Dbt, io: &Transfer, packet: &Packet, truncated: bool) -> Result<(), i64> {
 		let (addr, room) = io.control;
 		let mut flags = libc::MSG_TRUNC * i32::from(truncated);
 		let mut used = 0;
-		let mut push = |level: i32, kind: i32, data: &[u8]| {
+		let mut push = |level: i32, kind: i32, data: &[u8]| -> Result<(), i64> {
 			let space = room - used;
 			let len = size_of::<libc::cmsghdr>() + data.len();
 			if space < len {
 				flags |= libc::MSG_CTRUNC;
 				if space < size_of::<libc::cmsghdr>() {
-					return;
+					return Ok(());
 				}
 			}
-			let ptr = addr.checked_add(used as u64).unwrap();
+			let Some(ptr) = addr.checked_add(used as u64) else {
+				return Err(-(libc::EFAULT as i64));
+			};
 			let size = len.min(space);
-			check(d, ptr, size);
-			store(d, ptr, &size.to_ne_bytes());
-			store(d, ptr + 8, &level.to_ne_bytes());
-			store(d, ptr + 12, &kind.to_ne_bytes());
-			store(d, ptr + 16, &data[..size - 16]);
+			d.mem.access(ptr, size as u64, libc::PROT_WRITE)?;
+			for (at, bytes) in [
+				(ptr, size.to_ne_bytes().as_slice()),
+				(ptr + 8, level.to_ne_bytes().as_slice()),
+				(ptr + 12, kind.to_ne_bytes().as_slice()),
+				(ptr + 16, &data[..size - 16]),
+			] {
+				if store(d, at, bytes) < 0 {
+					return Err(-(libc::EFAULT as i64));
+				}
+			}
 			used += len.next_multiple_of(8).min(space);
+			Ok(())
 		};
 		if self.option(libc::SOL_SOCKET, libc::SO_TIMESTAMPNS) != 0 {
 			let mut time = [0; 16];
 			time[..8].copy_from_slice(&(packet.time / 1_000_000_000).to_ne_bytes());
 			time[8..].copy_from_slice(&(packet.time % 1_000_000_000).to_ne_bytes());
-			push(libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS, &time);
+			push(libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS, &time)?;
 		}
 		if let Some(segment) = packet.stride {
-			push(libc::SOL_UDP, libc::UDP_GRO, &i32::from(segment).to_ne_bytes());
+			push(libc::SOL_UDP, libc::UDP_GRO, &i32::from(segment).to_ne_bytes())?;
 		}
 		match self.ip {
 			IpAddr::V4(ip) => {
@@ -216,10 +241,10 @@ impl Socket {
 					info[..4].copy_from_slice(&1i32.to_ne_bytes());
 					info[4..8].copy_from_slice(&ip.octets());
 					info[8..].copy_from_slice(&ip.octets());
-					push(libc::IPPROTO_IP, libc::IP_PKTINFO, &info);
+					push(libc::IPPROTO_IP, libc::IP_PKTINFO, &info)?;
 				}
 				if self.option(libc::IPPROTO_IP, libc::IP_RECVTOS) != 0 {
-					push(libc::IPPROTO_IP, libc::IP_TOS, &[packet.tos]);
+					push(libc::IPPROTO_IP, libc::IP_TOS, &[packet.tos])?;
 				}
 			}
 			IpAddr::V6(ip) => {
@@ -227,17 +252,17 @@ impl Socket {
 					let mut info = [0; 20];
 					info[..16].copy_from_slice(&ip.octets());
 					info[16..].copy_from_slice(&1i32.to_ne_bytes());
-					push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, &info);
+					push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, &info)?;
 				}
 				if self.option(libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS) != 0 {
 					push(
 						libc::IPPROTO_IPV6,
 						libc::IPV6_TCLASS,
 						&i32::from(packet.tos).to_ne_bytes(),
-					);
+					)?;
 				}
 			}
 		}
-		io.received(d, flags, used);
+		io.received(d, flags, used)
 	}
 }

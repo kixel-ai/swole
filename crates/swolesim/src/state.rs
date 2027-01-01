@@ -19,6 +19,10 @@ pub const fn ibl_tags(mode: usize) -> u64 {
 pub const fn ibl_codes(mode: usize) -> u64 {
 	ibl_tags(mode) + 0x10_0000
 }
+/// An empty tag whose negation cannot be a canonical user target in this slot.
+pub const fn ibl_empty(slot: usize) -> u64 {
+	(slot as u64 + 1) << 16
+}
 pub const TRACE: u64 = 0x80_0000;
 pub const MAP32: u64 = 0x1_0000;
 pub const MAP32_END: u64 = 0x8000_0000;
@@ -36,6 +40,8 @@ pub const ANON: u64 = 0x2000_0000_0000;
 pub const ANON_END: u64 = 0x2800_0000_0000;
 pub const BRK: u64 = 0x3000_0000_0000;
 pub const ENV: u64 = 0x3800_0000_0000;
+/// The canonical lower half accepted for user TLS and guest pointers on x86-64.
+pub const TASK_SIZE_MAX: u64 = 0x0000_7fff_ffff_f000;
 pub const ENV_STRIDE: u64 = 32 * 4096; // Linux's per-string exec argument limit.
 pub const STACK_TOP: u64 = 0x4000_0000_0000;
 pub const STACK_SIZE: u64 = 0x0400_0000;
@@ -148,6 +154,20 @@ pub fn install() -> Result<memmap2::MmapMut, String> {
 	unsafe {
 		std::arch::asm!("wrgsbase {}", in(reg) scratch.as_ptr().addr(), options(nomem, nostack, preserves_flags))
 	};
+	for mode in 0..2 {
+		// SAFETY: the IBL table lies within the scratch mapping just allocated.
+		unsafe {
+			for (slot, tag) in std::slice::from_raw_parts_mut(
+				(scratch.as_ptr().addr() as u64 + ibl_tags(mode)) as *mut u64,
+				1 << IBL_BITS,
+			)
+			.iter_mut()
+			.enumerate()
+			{
+				*tag = ibl_empty(slot);
+			}
+		}
+	}
 	// XRSTOR loads MXCSR from the legacy area even with the SSE state bit clear: the default,
 	// until a parent's state replaces it.
 	// SAFETY: the area lies within the scratch just mapped.

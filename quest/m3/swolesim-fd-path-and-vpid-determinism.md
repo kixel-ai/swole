@@ -26,12 +26,7 @@ Non-goals: emulating general Linux beyond the frozen Rust benchmark + Tokio/`io_
 
 ## Related
 
-- [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - prerequisite memory-safety and VMA hardening
 - [swolesim-aarch64/linux-loader](/quest/m3/swolesim-aarch64/linux-loader.md) - benefits from unified fd/path/vpid runtime
-
-## Required
-
-- [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - lands the memory and VMA invariants before fd/path/vpid restructuring
 
 ## Hosts
 

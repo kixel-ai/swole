@@ -135,6 +135,15 @@ impl Elf {
 			return Err(format!("{} is not an x86-64 executable or shared object", self.path));
 		}
 		let mut end = 0;
+		let mut mapped = Vec::new();
+		let cleanup = |mem: &mut Mem, mapped: &mut Vec<std::ops::Range<u64>>| {
+			for range in mapped.drain(..).rev() {
+				// SAFETY: each range was mapped by this loader invocation.
+				unsafe { libc::munmap(range.start as *mut _, (range.end - range.start) as usize) };
+				mem.remove(range.start, range.end);
+			}
+		};
+		let result = (|| {
 		for p in self.phdrs().iter().filter(|p| p.kind == 1) {
 			if p.flags & 3 == 3 {
 				return Err(format!("{} has a writable executable segment", self.path));
@@ -158,8 +167,8 @@ impl Elf {
 					libc::MAP_PRIVATE,
 					self.file.as_raw_fd(),
 					off,
-				)
-				.map_err(|e| format!("cannot map {}: {e}", self.path))?;
+				).map_err(|e| format!("cannot map {}: {e}", self.path))?;
+				mapped.push(start..map_end);
 				// Zero the tail of the last file page that belongs to .bss.
 				if tail {
 					// SAFETY: just mapped writable.
@@ -176,11 +185,17 @@ impl Elf {
 				let lo = if p.filesz > 0 { map_end } else { start };
 				mem::map_new(lo, mem_end - lo, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
 					.map_err(|e| format!("cannot map {}: {e}", self.path))?;
+				mapped.push(lo..mem_end);
 				mem.insert(lo, mem_end, prot, None);
 			}
 			end = end.max(mem_end);
 		}
 		Ok(end)
+		})();
+		if result.is_err() {
+			cleanup(mem, &mut mapped);
+		}
+		result
 	}
 }
 

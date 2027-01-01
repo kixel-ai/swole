@@ -135,6 +135,13 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 	d.pending = 0;
 	s.pending = 0;
 	d.reactor.forked();
+	// MADV_DONTFORK mappings are copied by the host fork, so remove them from the child before
+	// any guest code can observe the address space. Shared mappings remain in both ledgers.
+	for range in d.mem.dontfork_ranges() {
+		// SAFETY: each range was mapped by the host fork and is being removed from this child.
+		let _ = unsafe { libc::munmap(range.start as *mut _, (range.end - range.start) as usize) };
+		d.mem.remove(range.start, range.end);
+	}
 	signal::forked();
 	d.forked();
 	if let Some(at) = child_tid {

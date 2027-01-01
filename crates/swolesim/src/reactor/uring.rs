@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::super::dispatch::{self, Outcome};
 use super::super::mem;
 use super::{
-	AGAIN, Dbt, Drive, File, INPUT, INVALID, Kind, Operation, Reactor, Report, State, Transfer, Wait, check, inet,
+	AGAIN, Dbt, Drive, File, INPUT, INVALID, Kind, Operation, Reactor, Report, State, Transfer, Wait, inet,
 	read_word, release, wake,
 };
 
@@ -40,9 +40,9 @@ const SETUP: u32 = SETUP_CQSIZE
 const MAX_ENTRIES: u32 = 32768;
 const MAX_CQ_ENTRIES: u32 = 2 * MAX_ENTRIES;
 
-// SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT: only what the reactor honors,
-// so a guest probing for anything else takes its fallback.
-const FEATURES: u32 = 1 | 2 | 4 | (1 << 8) | (1 << 15);
+// SINGLE_MMAP, NODROP, SUBMIT_STABLE and EXT_ARG: only what the reactor honors, so a guest
+// probing for anything else takes its fallback.
+const FEATURES: u32 = 1 | 2 | 4 | (1 << 8);
 
 const ENTER_GETEVENTS: u32 = 1;
 const ENTER_EXT_ARG: u32 = 1 << 3;
@@ -242,9 +242,16 @@ impl Request {
 				if file.ready(d) & INPUT == 0 {
 					return true;
 				}
-				let Some(buffer) = ring.select(d, group) else {
-					ring.post(self.user_data, -(libc::ENOBUFS as i64), 0);
-					return false;
+				let buffer = match ring.select(d, group) {
+					Ok(Some(buffer)) => buffer,
+					Ok(None) => {
+						ring.post(self.user_data, -(libc::ENOBUFS as i64), 0);
+						return false;
+					}
+					Err(e) => {
+						ring.post(self.user_data, e, 0);
+						return false;
+					}
 				};
 				let head = RECVMSG_OUT + u64::from(namelen) + u64::from(controllen);
 				let Some(room) = u64::from(buffer.len).checked_sub(head) else {
@@ -252,21 +259,43 @@ impl Request {
 					return false;
 				};
 				// The name's room, which the receive replaces with the name's length.
-				inet::store(d, buffer.addr, &namelen.to_ne_bytes());
+				if inet::store(d, buffer.addr, &namelen.to_ne_bytes()) < 0 {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				}
+				let Some(name_addr) = buffer.addr.checked_add(RECVMSG_OUT) else {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				};
+				let Some(control_addr) = name_addr.checked_add(u64::from(namelen)) else {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				};
+				let Some(payload_addr) = control_addr.checked_add(u64::from(controllen)) else {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				};
 				let io = Transfer {
 					write: false,
 					flags,
-					vectors: vec![(buffer.addr + head, room as usize)],
+					vectors: vec![(payload_addr, room as usize)],
 					message: Some(Report::Uring(buffer.addr)),
-					name: (namelen != 0).then_some((buffer.addr + RECVMSG_OUT, buffer.addr)),
-					control: (buffer.addr + RECVMSG_OUT + u64::from(namelen), controllen as usize),
+					name: (namelen != 0).then_some((name_addr, buffer.addr)),
+					control: (control_addr, controllen as usize),
 				};
 				let ret = io.run(d, &mut unraised, file);
 				if ret < 0 {
 					ring.post(self.user_data, ret, 0);
 					return false;
 				}
-				inet::store(d, buffer.addr + 8, &(ret as u32).to_ne_bytes());
+				let Some(result_addr) = buffer.addr.checked_add(8) else {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				};
+				if inet::store(d, result_addr, &(ret as u32).to_ne_bytes()) < 0 {
+					ring.post(self.user_data, -(libc::EFAULT as i64), 0);
+					return false;
+				}
 				ring.consume(group);
 				let res = head + (ret as u64).min(room);
 				if !ring.post_more(self.user_data, res as i64, CQE_F_BUFFER | (u32::from(buffer.bid) << 16)) {
@@ -278,9 +307,20 @@ impl Request {
 }
 
 /// A receive's message flags and control length, in the buffer's `io_uring_recvmsg_out`.
-pub(super) fn received(d: &mut Dbt, out: u64, flags: i32, control: usize) {
-	inet::store(d, out + 4, &(control as u32).to_ne_bytes());
-	inet::store(d, out + 12, &flags.to_ne_bytes());
+pub(super) fn received(d: &mut Dbt, out: u64, flags: i32, control: usize) -> Result<(), i64> {
+	let Some(control_addr) = out.checked_add(4) else {
+		return Err(-(libc::EFAULT as i64));
+	};
+	let Some(flags_addr) = out.checked_add(12) else {
+		return Err(-(libc::EFAULT as i64));
+	};
+	if inet::store(d, control_addr, &(control as u32).to_ne_bytes()) < 0 {
+		return Err(-(libc::EFAULT as i64));
+	}
+	if inet::store(d, flags_addr, &flags.to_ne_bytes()) < 0 {
+		return Err(-(libc::EFAULT as i64));
+	}
+	Ok(())
 }
 
 impl Ring {
@@ -365,9 +405,13 @@ impl Ring {
 
 	fn post(&self, user_data: u64, res: i64, flags: u32) {
 		self.flush();
+		let Ok(res) = i32::try_from(res) else {
+			self.post(user_data, -(libc::EOVERFLOW as i64), flags);
+			return;
+		};
 		let cqe = Cqe {
 			user_data,
-			res: i32::try_from(res).expect("an io_uring result fits a CQE"),
+			res,
 			flags,
 		};
 		if self.backlog.borrow().is_empty() && self.room() {
@@ -386,21 +430,34 @@ impl Ring {
 		more
 	}
 
-	fn select(&self, d: &Dbt, group: u16) -> Option<Buffer> {
+	fn select(&self, d: &Dbt, group: u16) -> Result<Option<Buffer>, i64> {
 		let groups = self.groups.borrow();
-		let g = groups.get(&group)?;
+		let Some(g) = groups.get(&group) else {
+			return Ok(None);
+		};
 		// The tail overlays the first entry's reserved field.
-		let tail = u16::from_ne_bytes(inet::load(d, g.addr + 14));
+		let Some(tail_addr) = g.addr.checked_add(14) else {
+			return Err(-(libc::EFAULT as i64));
+		};
+		let tail = u16::from_ne_bytes(inet::load(d, tail_addr)?);
 		let head = g.head.get();
 		if tail == head {
-			return None;
+			return Ok(None);
 		}
-		let entry = g.addr + u64::from(head & g.mask) * 16;
-		Some(Buffer {
-			addr: read_word(d, entry),
-			len: u32::from_ne_bytes(inet::load(d, entry + 8)),
-			bid: u16::from_ne_bytes(inet::load(d, entry + 12)),
-		})
+		let Some(entry) = g.addr.checked_add(u64::from(head & g.mask) * 16) else {
+			return Err(-(libc::EFAULT as i64));
+		};
+		let Some(len_addr) = entry.checked_add(8) else {
+			return Err(-(libc::EFAULT as i64));
+		};
+		let Some(bid_addr) = entry.checked_add(12) else {
+			return Err(-(libc::EFAULT as i64));
+		};
+		Ok(Some(Buffer {
+			addr: read_word(d, entry)?,
+			len: u32::from_ne_bytes(inet::load(d, len_addr)?),
+			bid: u16::from_ne_bytes(inet::load(d, bid_addr)?),
+		}))
 	}
 
 	fn consume(&self, group: u16) {
@@ -497,14 +554,19 @@ impl Ring {
 						msg_flags & !libc::MSG_TRUNC == 0,
 						"unsupported io_uring receive flags {msg_flags:#x}"
 					);
-					check(d, addr, size_of::<libc::msghdr>());
+					if d.mem.access(addr, size_of::<libc::msghdr>() as u64, libc::PROT_READ).is_err() {
+						return self.post(user_data, -(libc::EFAULT as i64), 0);
+					}
 					// SAFETY: the guest's template message, checked above. Only its lengths matter.
 					let msg = unsafe { (addr as *const libc::msghdr).read_unaligned() };
 					Op::Multishot {
 						file,
 						group,
 						namelen: msg.msg_namelen,
-						controllen: u32::try_from(msg.msg_controllen).expect("a control length under 4 GiB"),
+						controllen: match u32::try_from(msg.msg_controllen) {
+							Ok(controllen) => controllen,
+							Err(_) => return self.post(user_data, INVALID, 0),
+						},
 						flags: msg_flags,
 					}
 				} else {
@@ -514,7 +576,13 @@ impl Ring {
 						libc::SYS_recvmsg
 					};
 					let msg_flags = op_flags as i32 | libc::MSG_NOSIGNAL;
-					let io = Transfer::new(d, nr, [fd as u64, addr, msg_flags as u64, 0, 0, 0], inet.is_some());
+					if let Err(e) = super::validate_transfer(d, nr, [fd as u64, addr, msg_flags as u64, 0, 0, 0]) {
+						return self.post(user_data, e, 0);
+					}
+					let io = match Transfer::new(d, nr, [fd as u64, addr, msg_flags as u64, 0, 0, 0], inet.is_some()) {
+						Ok(io) => io,
+						Err(e) => return self.post(user_data, e, 0),
+					};
 					Op::Transfer { file, io }
 				}
 			}
@@ -527,10 +595,14 @@ impl Ring {
 				if !addr.is_multiple_of(4) || off > u64::from(u32::MAX) || addr3 > u64::from(u32::MAX) || addr3 == 0 {
 					return self.post(user_data, INVALID, 0);
 				}
-				if !d.mem.covers(addr, addr + 4) {
+				if d.mem.access(addr, 4, libc::PROT_READ).is_err() {
 					return self.post(user_data, -(libc::EFAULT as i64), 0);
 				}
-				if u32::from_ne_bytes(inet::load(d, addr)) != off as u32 {
+				let word = match inet::load(d, addr) {
+					Ok(word) => u32::from_ne_bytes(word),
+					Err(e) => return self.post(user_data, e, 0),
+				};
+				if word != off as u32 {
 					return self.post(user_data, AGAIN, 0);
 				}
 				Op::Futex {
@@ -683,7 +755,10 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	if let Err(e) = d.mem.access(params, PARAMS as u64, libc::PROT_READ | libc::PROT_WRITE) {
 		return e;
 	}
-	let mut p: [u8; PARAMS] = inet::load(d, params);
+	let mut p: [u8; PARAMS] = match inet::load(d, params) {
+		Ok(p) => p,
+		Err(e) => return e,
+	};
 	let word = |p: &[u8; PARAMS], at: usize| u32::from_ne_bytes(p[at..at + 4].try_into().unwrap());
 	let flags = word(&p, 8);
 	require!(
@@ -746,7 +821,9 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	{
 		put(40 + 4 * i, offset);
 	}
-	inet::store(d, params, &p);
+	if inet::store(d, params, &p) < 0 {
+		return -(libc::EFAULT as i64);
+	}
 	// The guest owns the memfd itself, so a ring takes one descriptor even across dup and close.
 	let file = Rc::new(File {
 		kind: Kind::Uring(ring),
@@ -785,16 +862,46 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 		if size != 24 {
 			return Outcome::Return(INVALID);
 		}
-		let [sigmask, sizes, ts] = [arg, arg + 8, arg + 16].map(|at| read_word(d, at));
+		let Some(sizes_addr) = arg.checked_add(8) else {
+			return Outcome::Return(-(libc::EFAULT as i64));
+		};
+		let Some(ts_addr) = arg.checked_add(16) else {
+			return Outcome::Return(-(libc::EFAULT as i64));
+		};
+		let sigmask = match read_word(d, arg) {
+			Ok(value) => value,
+			Err(e) => return Outcome::Return(e),
+		};
+		let sizes = match read_word(d, sizes_addr) {
+			Ok(value) => value,
+			Err(e) => return Outcome::Return(e),
+		};
+		let ts = match read_word(d, ts_addr) {
+			Ok(value) => value,
+			Err(e) => return Outcome::Return(e),
+		};
 		require!(d, sizes >> 32 == 0, "unsupported io_uring_enter minimum wait");
 		if sigmask != 0 {
 			if sizes != 8 {
 				return Outcome::Return(INVALID);
 			}
-			mask = Some(read_word(d, sigmask));
+			mask = Some(match read_word(d, sigmask) {
+				Ok(value) => value,
+				Err(e) => return Outcome::Return(e),
+			});
 		}
 		if ts != 0 {
-			let (sec, ns) = (read_word(d, ts), read_word(d, ts + 8));
+			let Some(ns_addr) = ts.checked_add(8) else {
+				return Outcome::Return(-(libc::EFAULT as i64));
+			};
+			let sec = match read_word(d, ts) {
+				Ok(value) => value,
+				Err(e) => return Outcome::Return(e),
+			};
+			let ns = match read_word(d, ns_addr) {
+				Ok(value) => value,
+				Err(e) => return Outcome::Return(e),
+			};
 			if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
 				return Outcome::Return(INVALID);
 			}
@@ -809,7 +916,10 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 	} else if flags & ENTER_ABS_TIMER != 0 || (arg != 0 && size != 8) {
 		return Outcome::Return(INVALID);
 	} else if arg != 0 {
-		mask = Some(read_word(d, arg));
+		mask = Some(match read_word(d, arg) {
+			Ok(value) => value,
+			Err(e) => return Outcome::Return(e),
+		});
 	}
 	let Kind::Uring(ring) = &file.kind else { unreachable!() };
 	let tail = ring.word(at::CQ_TAIL).load(Ordering::Relaxed);
@@ -856,7 +966,13 @@ fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 			if count != 1 {
 				return INVALID;
 			}
-			let reg: [u8; 40] = inet::load(d, arg);
+			if let Err(e) = d.mem.access(arg, 40, libc::PROT_READ) {
+				return e;
+			}
+			let reg: [u8; 40] = match inet::load(d, arg) {
+				Ok(reg) => reg,
+				Err(e) => return e,
+			};
 			let addr = u64::from_ne_bytes(reg[..8].try_into().unwrap());
 			let entries = u32::from_ne_bytes(reg[8..12].try_into().unwrap());
 			let bgid = u16::from_ne_bytes(reg[12..14].try_into().unwrap());
@@ -879,7 +995,12 @@ fn register(d: &mut Dbt, [fd, op, arg, count, ..]: [u64; 6]) -> i64 {
 			if !addr.is_multiple_of(mem::PAGE) || !entries.is_power_of_two() || entries > MAX_ENTRIES {
 				return INVALID;
 			}
-			check(d, addr, 16 * entries as usize);
+			let Some(bytes) = 16u64.checked_mul(u64::from(entries)) else {
+				return -(libc::EFAULT as i64);
+			};
+			if let Err(e) = d.mem.access(addr, bytes, libc::PROT_READ | libc::PROT_WRITE) {
+				return e;
+			}
 			if groups.contains_key(&bgid) {
 				return -(libc::EEXIST as i64);
 			}

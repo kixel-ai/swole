@@ -250,10 +250,10 @@ impl Reactor {
 		}
 	}
 
-	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
+	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> Result<i64, i64> {
 		let fd = fd as i32;
 		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
-			return INVALID;
+			return Ok(INVALID);
 		};
 		let Some(target) = Self::get(d, fd) else {
 			d.unsupported(format_args!("epoll_ctl on host descriptor {fd}"))
@@ -267,13 +267,13 @@ impl Reactor {
 		let file = Rc::downgrade(&target.file);
 		let index = watches.iter().position(|w| w.fd == fd && w.file.ptr_eq(&file));
 		match (op as i32, index) {
-			(libc::EPOLL_CTL_ADD, Some(_)) => return -(libc::EEXIST as i64),
-			(libc::EPOLL_CTL_DEL | libc::EPOLL_CTL_MOD, None) => return -(libc::ENOENT as i64),
+			(libc::EPOLL_CTL_ADD, Some(_)) => return Ok(-(libc::EEXIST as i64)),
+			(libc::EPOLL_CTL_DEL | libc::EPOLL_CTL_MOD, None) => return Ok(-(libc::ENOENT as i64)),
 			(libc::EPOLL_CTL_DEL, Some(i)) => {
 				watches.remove(i);
 			}
 			(libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD, _) => {
-				check(d, ptr, size_of::<libc::epoll_event>());
+				check(d, ptr, size_of::<libc::epoll_event>())?;
 				// SAFETY: a packed epoll_event in the guest mapping.
 				let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
 				let supported = INPUT | OUTPUT | HUP | ERR | RDHUP | EDGE | ONCE | libc::EPOLLPRI as u32;
@@ -290,24 +290,20 @@ impl Reactor {
 					watches.push_back(watch);
 				}
 			}
-			_ => return INVALID,
+			_ => return Ok(INVALID),
 		}
-		0
+		Ok(0)
 	}
 }
 
-fn check(d: &Dbt, addr: u64, len: usize) {
-	require!(
-		d,
-		len == 0 || addr.checked_add(len as u64).is_some_and(|end| d.mem.covers(addr, end)),
-		"reactor buffer outside guest memory"
-	);
+fn check(d: &Dbt, addr: u64, len: usize) -> Result<(), i64> {
+	d.mem.access(addr, len as u64, libc::PROT_READ)
 }
 
-fn read_word(d: &Dbt, addr: u64) -> u64 {
-	check(d, addr, 8);
+fn read_word(d: &Dbt, addr: u64) -> Result<u64, i64> {
+	check(d, addr, 8)?;
 	// SAFETY: one possibly unaligned word in guest memory.
-	unsafe { (addr as *const u64).read_unaligned() }
+	Ok(unsafe { (addr as *const u64).read_unaligned() })
 }
 
 pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
@@ -347,9 +343,10 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 					&& a[2] == 0,
 				"unsupported socketpair"
 			);
-			check(d, a[3], 8);
+			if let Err(e) = d.prepare_output(a[3], 8) {
+				return e;
+			}
 			let pair = Stream::pair().map(|stream| d.reactor.open(Kind::Stream(stream), flags));
-			d.output(a[3], 8);
 			// SAFETY: two guest ints in the checked output buffer.
 			unsafe { (a[3] as *mut [i32; 2]).write_unaligned(pair) };
 			0
@@ -434,10 +431,20 @@ fn fcntl(d: &mut Dbt, fd: i32, op: i32, arg: i32) -> i64 {
 			if arg < 0 {
 				return INVALID;
 			}
+			if u64::try_from(arg).is_ok_and(|arg| arg >= d.launch.nofile_soft) {
+				return -(libc::EINVAL as i64);
+			}
 			let file = desc.file.clone();
 			// SAFETY: fd is a live placeholder and the argument is a lower bound.
 			let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg) };
-			assert!(copy >= 0, "cannot reserve duplicate reactor descriptor");
+			if copy < 0 {
+				d.unsupported(format_args!("host could not reserve duplicate reactor descriptor: {}", std::io::Error::last_os_error()));
+			}
+			if u64::try_from(copy).is_ok_and(|copy| copy >= d.launch.nofile_soft) {
+				// SAFETY: `copy` is the fresh descriptor returned by fcntl above.
+				unsafe { libc::close(copy) };
+				return -(libc::EMFILE as i64);
+			}
 			d.reactor
 				.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
 		}
@@ -504,6 +511,12 @@ fn poll(d: &mut Dbt, file: &File, addr: u64, max: i32) -> i64 {
 	if max <= 0 || max > i32::MAX / size_of::<libc::epoll_event>() as i32 {
 		return INVALID;
 	}
+	let Some(bytes) = (max as u64).checked_mul(size_of::<libc::epoll_event>() as u64) else {
+		return -(libc::EFAULT as i64);
+	};
+	if d.mem.access(addr, bytes, libc::PROT_WRITE).is_err() {
+		return -(libc::EFAULT as i64);
+	}
 	let mut watches = watches.borrow_mut();
 	let mut count = 0;
 	// Rotate after delivery so a level-triggered source can't starve another.
@@ -515,8 +528,9 @@ fn poll(d: &mut Dbt, file: &File, addr: u64, max: i32) -> i64 {
 			let ptr = addr
 				.checked_add(count as u64 * size_of::<libc::epoll_event>() as u64)
 				.unwrap();
-			check(d, ptr, size_of::<libc::epoll_event>());
-			d.output(ptr, size_of::<libc::epoll_event>() as u64);
+			if d.prepare_output(ptr, size_of::<libc::epoll_event>() as u64).is_err() {
+				return -(libc::EFAULT as i64);
+			}
 			// SAFETY: one packed event in the guest output checked above.
 			unsafe {
 				(ptr as *mut libc::epoll_event).write_unaligned(libc::epoll_event {
@@ -546,7 +560,7 @@ struct Transfer {
 }
 
 impl Transfer {
-	fn new(d: &Dbt, nr: i64, a: [u64; 6], inet: bool) -> Self {
+	fn new(d: &Dbt, nr: i64, a: [u64; 6], inet: bool) -> Result<Self, i64> {
 		let write = matches!(
 			nr,
 			libc::SYS_write | libc::SYS_writev | libc::SYS_sendto | libc::SYS_sendmsg
@@ -563,7 +577,7 @@ impl Transfer {
 			}
 			libc::SYS_recvmsg | libc::SYS_sendmsg => {
 				let hdr = a[1];
-				check(d, hdr, size_of::<libc::msghdr>());
+				check(d, hdr, size_of::<libc::msghdr>())?;
 				// SAFETY: guest msghdr checked above, with native x86-64 layout.
 				let msg = unsafe { (hdr as *const libc::msghdr).read_unaligned() };
 				if !msg.msg_name.is_null() {
@@ -598,21 +612,21 @@ impl Transfer {
 		);
 		let vectors = if let Some((ptr, len)) = iov {
 			require!(d, len <= libc::UIO_MAXIOV as u64, "too many guest iovecs");
-			check(d, ptr, len as usize * 16);
+			check(d, ptr, len as usize * 16)?;
 			(0..len)
-				.map(|i| (read_word(d, ptr + i * 16), read_word(d, ptr + i * 16 + 8) as usize))
-				.collect()
+				.map(|i| Ok((read_word(d, ptr + i * 16)?, read_word(d, ptr + i * 16 + 8)? as usize)))
+				.collect::<Result<Vec<_>, i64>>()?
 		} else {
 			vec![(a[1], a[2] as usize)]
 		};
-		Self {
+		Ok(Self {
 			write,
 			flags,
 			vectors,
 			message,
 			name,
 			control,
-		}
+		})
 	}
 
 	/// `pending` takes the SIGPIPE a broken stream raises without MSG_NOSIGNAL.
@@ -638,7 +652,7 @@ impl Transfer {
 						bytes.extend_from_slice(&field.to_ne_bytes());
 					}
 				}
-				self.copy(d, &mut bytes);
+				if let Err(e) = self.copy(d, &mut bytes) { return e; }
 				bytes.len() as i64
 			}
 			Kind::Event { count, semaphore } => {
@@ -647,7 +661,7 @@ impl Transfer {
 				}
 				let mut bytes = [0; 8];
 				if self.write {
-					self.copy(d, &mut bytes);
+					if let Err(e) = self.copy(d, &mut bytes) { return e; }
 					let n = u64::from_ne_bytes(bytes);
 					if n == u64::MAX {
 						return INVALID;
@@ -661,7 +675,8 @@ impl Transfer {
 						return AGAIN;
 					}
 					let n = if *semaphore { 1 } else { count.get() };
-					self.copy(d, &mut n.to_ne_bytes());
+					let mut bytes = n.to_ne_bytes();
+					if let Err(e) = self.copy(d, &mut bytes) { return e; }
 					count.set(count.get() - n);
 				}
 				changed(d, direction, |target| std::ptr::eq(target, file));
@@ -672,7 +687,9 @@ impl Transfer {
 				if let Some((addr, size)) = self.name
 					&& self.write
 				{
-					inet::address(d, addr, size);
+					if let Err(e) = inet::address(d, addr, size) {
+						return e;
+					}
 					d.unsupported(format_args!("unsupported stream destination"));
 				}
 				require!(d, self.control.1 == 0 || !self.write, "unsupported stream control data");
@@ -708,16 +725,24 @@ impl Transfer {
 				if self.write {
 					let offset = bytes.len();
 					bytes.resize(offset + n, 0);
-					self.copy(d, &mut bytes.make_contiguous()[offset..]);
+					if let Err(e) = self.copy(d, &mut bytes.make_contiguous()[offset..]) {
+						bytes.truncate(offset);
+						return e;
+					}
 				} else {
-					self.copy(d, &mut bytes.make_contiguous()[..n]);
+					if let Err(e) = self.copy(d, &mut bytes.make_contiguous()[..n]) { return e; }
 					if self.flags & libc::MSG_PEEK == 0 {
 						bytes.drain(..n);
 					}
 					if let Some((_, len)) = self.name {
-						inet::store(d, len, &0u32.to_ne_bytes());
+						let ret = inet::store(d, len, &0u32.to_ne_bytes());
+						if ret < 0 {
+							return ret;
+						}
 					}
-					self.received(d, 0, 0);
+					if let Err(e) = self.received(d, 0, 0) {
+						return e;
+					}
 				}
 				drop(bytes);
 				// A receive completed by this write can release the peer's last file.
@@ -739,42 +764,44 @@ impl Transfer {
 		}
 	}
 
-	fn received(&self, d: &mut Dbt, flags: i32, control: usize) {
+	fn received(&self, d: &mut Dbt, flags: i32, control: usize) -> Result<(), i64> {
 		match self.message {
 			Some(Report::Msghdr(msg)) => {
-				inet::store(
+				if inet::store(
 					d,
 					msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64,
 					&flags.to_ne_bytes(),
-				);
-				inet::store(
+				) < 0 {
+					return Err(-(libc::EFAULT as i64));
+				}
+				if inet::store(
 					d,
 					msg + std::mem::offset_of!(libc::msghdr, msg_controllen) as u64,
 					&control.to_ne_bytes(),
-				);
+				) < 0 {
+					return Err(-(libc::EFAULT as i64));
+				}
 			}
-			Some(Report::Uring(out)) => uring::received(d, out, flags, control),
+			Some(Report::Uring(out)) => uring::received(d, out, flags, control)?,
 			None => {}
 		}
+		Ok(())
 	}
 
-	fn copy(&self, d: &mut Dbt, mut bytes: &mut [u8]) {
+	fn copy(&self, d: &mut Dbt, mut bytes: &mut [u8]) -> Result<(), i64> {
 		for &(addr, len) in &self.vectors {
 			let n = len.min(bytes.len());
 			if n == 0 {
 				continue;
 			}
-			check(d, addr, n);
 			if self.write {
-				// SAFETY: checked guest input and disjoint simulator storage.
-				unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), n) };
+				d.copy_from_guest(addr, &mut bytes[..n])?;
 			} else {
-				d.output(addr, n as u64);
-				// SAFETY: checked guest output and disjoint simulator storage.
-				unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, n) };
+				d.copy_to_guest(addr, &bytes[..n])?;
 			}
 			bytes = &mut bytes[n..];
 		}
+		Ok(())
 	}
 }
 
@@ -838,8 +865,13 @@ fn poll_args(
 		if timeout == 0 {
 			None
 		} else {
-			let sec = read_word(d, timeout);
-			let ns = read_word(d, timeout + 8);
+			if d.mem.access(timeout, 16, libc::PROT_READ).is_err() {
+				return Err(-(libc::EFAULT as i64));
+			}
+			// SAFETY: the complete timespec was checked readable above.
+			let sec = unsafe { (timeout as *const u64).read_unaligned() };
+			// SAFETY: the complete timespec was checked readable above.
+			let ns = unsafe { (timeout as *const u64).add(1).read_unaligned() };
 			if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
 				return Err(INVALID);
 			}
@@ -853,7 +885,11 @@ fn poll_args(
 		if size != 8 {
 			return Err(INVALID);
 		}
-		s.sigmask = read_word(d, mask) & !signal::UNBLOCKABLE;
+		if d.mem.access(mask, 8, libc::PROT_READ).is_err() {
+			return Err(-(libc::EFAULT as i64));
+		}
+		// SAFETY: the mask was checked readable above.
+		s.sigmask = unsafe { (mask as *const u64).read_unaligned() } & !signal::UNBLOCKABLE;
 	}
 	Ok((span, original))
 }
@@ -901,6 +937,13 @@ impl Wait {
 		self.deadline().is_some()
 	}
 
+	pub fn signal_wake(&self, s: &State) -> bool {
+		match &self.op {
+			Operation::Poll { original, .. } | Operation::Enter { original, .. } => *original != s.sigmask,
+			_ => false,
+		}
+	}
+
 	pub fn run(&self, before: u64) -> i64 {
 		// Only the dispatcher's WAKE or an absolute timeout ends this sleep.
 		// signal::wait closes the gap between releasing the lock and sleeping.
@@ -931,6 +974,10 @@ impl Wait {
 				addr, max, original, ..
 			} => {
 				let ready = poll(d, &self.file, addr, max);
+				if ready < 0 {
+					s.sigmask = original;
+					return self.finish(d, ready);
+				}
 				if ready != 0 {
 					s.sigmask = original;
 					return self.finish(d, ready);
@@ -959,7 +1006,14 @@ impl Wait {
 		}
 		let (ret, flags) = match &mut self.op {
 			Operation::Poll { .. } | Operation::Enter { .. } => unreachable!(),
-			Operation::Socket { nr, args } => (inet::syscall(d, &self.file, *nr, *args), 0),
+			Operation::Socket { nr, args } => {
+				let ret = match &self.file.kind {
+					Kind::Inet(_) => inet::syscall(d, &self.file, *nr, *args),
+					Kind::Stream(_) => stream_socket(d, &self.file, *nr, *args),
+					_ => d.unsupported(format_args!("unsupported socket operation on {}", self.file.kind.name())),
+				};
+				(ret, 0)
+			},
 			Operation::Batch(batch) => (batch.run(d, s, &self.file), batch.flags),
 			Operation::Transfer(io) => (io.run(d, &mut s.pending, &self.file), io.flags),
 		};
@@ -1021,6 +1075,57 @@ impl Wait {
 	}
 }
 
+fn stream_socket(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
+	let Kind::Stream(stream) = &file.kind else { return INVALID };
+	match nr {
+		libc::SYS_getsockopt => {
+			if a[1] as i32 != libc::SOL_SOCKET {
+				d.unsupported(format_args!("unsupported AF_UNIX getsockopt level {}", a[1]));
+			}
+			let value = match a[2] as i32 {
+				libc::SO_ERROR => 0i32,
+				libc::SO_TYPE => libc::SOCK_STREAM,
+				_ => d.unsupported(format_args!("unsupported AF_UNIX getsockopt option {}", a[2])),
+			};
+			if a[4] == 0 {
+				return -(libc::EFAULT as i64);
+			}
+			let len = match d.read_guest::<u32>(a[4]) {
+				Ok(len) => len,
+				Err(e) => return e,
+			};
+			if len > i32::MAX as u32 {
+				return INVALID;
+			}
+			if let Err(e) = d.copy_to_guest(a[3], &value.to_ne_bytes()[..(len as usize).min(4)]) {
+				return e;
+			}
+			if let Err(e) = d.write_guest(a[4], 4u32) {
+				return e;
+			}
+			0
+		}
+		libc::SYS_shutdown => {
+			let how = a[1] as i32;
+			if !(libc::SHUT_RD..=libc::SHUT_RDWR).contains(&how) {
+				return INVALID;
+			}
+			if how != libc::SHUT_WR {
+				stream.rx.read_closed.set(true);
+				stream.rx.eof.set(true);
+				changed(d, INPUT | RDHUP, |f| std::ptr::eq(f, file));
+				changed(d, OUTPUT, |f| f.stream().is_some_and(|s| stream.tx.ptr_eq(&Rc::downgrade(&s.rx))));
+			}
+			if how != libc::SHUT_RD && let Some(peer) = stream.tx.upgrade() {
+				peer.eof.set(true);
+				changed(d, INPUT | RDHUP, |f| f.stream().is_some_and(|s| stream.tx.ptr_eq(&Rc::downgrade(&s.rx))));
+			}
+			0
+		}
+		_ => d.unsupported(format_args!("unsupported AF_UNIX socket operation {nr}")),
+	}
+}
+
 pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
 	let fd = a[0] as i32;
 	if nr == libc::SYS_fcntl
@@ -1036,16 +1141,26 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 		}
 	}
 	let file = Reactor::get(d, fd).expect("a reactor descriptor").file.clone();
-	let op = match nr {
+		let op = match nr {
 		libc::SYS_fcntl => return Outcome::Return(fcntl(d, fd, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
-			check(d, a[2], 4);
-			// SAFETY: FIONBIO takes one guest int, checked above.
-			file.nonblock.set(unsafe { (a[2] as *const i32).read_unaligned() } != 0);
+			let value = match d.read_guest::<i32>(a[2]) {
+				Ok(value) => value,
+				Err(e) => return Outcome::Return(e),
+			};
+			file.nonblock.set(value != 0);
 			return Outcome::Return(0);
 		}
 		libc::SYS_epoll_ctl => {
-			let ret = d.reactor.control(a, d);
+			if matches!(a[1] as i32, libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD)
+				&& d.mem.access(a[3], size_of::<libc::epoll_event>() as u64, libc::PROT_READ).is_err()
+			{
+				return Outcome::Return(-(libc::EFAULT as i64));
+			}
+			let ret = match d.reactor.control(a, d) {
+				Ok(ret) => ret,
+				Err(e) => e,
+			};
 			if ret == 0 {
 				wake(d);
 			}
@@ -1053,8 +1168,9 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 		}
 		libc::SYS_epoll_wait | libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => {
 			let mask = if nr == libc::SYS_epoll_wait { 0 } else { a[4] };
-			let Ok((span, original)) = poll_args(d, s, nr == libc::SYS_epoll_pwait2, a[3], mask, a[5]) else {
-				return Outcome::Return(INVALID);
+			let (span, original) = match poll_args(d, s, nr == libc::SYS_epoll_pwait2, a[3], mask, a[5]) {
+				Ok(args) => args,
+				Err(e) => return Outcome::Return(e),
 			};
 			if span == Some(0) {
 				s.sigmask = original;
@@ -1079,7 +1195,48 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 		| libc::SYS_getsockopt
 		| libc::SYS_shutdown => Operation::Socket { nr, args: a },
 		libc::SYS_sendmmsg | libc::SYS_recvmmsg => Operation::Batch(inet::Batch::new(d, nr, a)),
-		_ => Operation::Transfer(Transfer::new(d, nr, a, matches!(file.kind, Kind::Inet(_)))),
+		_ => {
+			if let Err(e) = validate_transfer(d, nr, a) {
+				return Outcome::Return(e);
+			}
+			match Transfer::new(d, nr, a, matches!(file.kind, Kind::Inet(_))) {
+				Ok(io) => Operation::Transfer(io),
+				Err(e) => return Outcome::Return(e),
+			}
+		},
 	};
 	Wait { file, next, op }.resume(d, s, false)
+}
+
+fn validate_transfer(d: &Dbt, nr: i64, a: [u64; 6]) -> Result<(), i64> {
+	let write = matches!(nr, libc::SYS_write | libc::SYS_writev | libc::SYS_sendto | libc::SYS_sendmsg);
+	let access = |addr: u64, len: u64| d.mem.access(addr, len, if write { libc::PROT_READ } else { libc::PROT_WRITE });
+	let iovecs = |ptr: u64, count: u64| -> Result<(), i64> {
+		let bytes = count.checked_mul(size_of::<libc::iovec>() as u64).ok_or(-(libc::EINVAL as i64))?;
+		d.mem.access(ptr, bytes, libc::PROT_READ)?;
+		for i in 0..count as usize {
+			// SAFETY: the complete iovec array was checked readable above.
+			let v = unsafe { (ptr as *const libc::iovec).add(i).read_unaligned() };
+			access(v.iov_base as u64, v.iov_len as u64)?;
+		}
+		Ok(())
+	};
+	match nr {
+		libc::SYS_read | libc::SYS_write | libc::SYS_recvfrom | libc::SYS_sendto => access(a[1], a[2]),
+		libc::SYS_readv | libc::SYS_writev => iovecs(a[1], a[2]),
+		libc::SYS_recvmsg | libc::SYS_sendmsg => {
+			d.mem.access(a[1], size_of::<libc::msghdr>() as u64, if write { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE })?;
+			// SAFETY: the complete msghdr was checked readable above.
+			let msg = unsafe { (a[1] as *const libc::msghdr).read_unaligned() };
+			iovecs(msg.msg_iov as u64, msg.msg_iovlen as u64)?;
+			if !msg.msg_name.is_null() {
+				d.mem.access(msg.msg_name as u64, msg.msg_namelen as u64, if write { libc::PROT_READ } else { libc::PROT_WRITE })?;
+			}
+			if !msg.msg_control.is_null() {
+				d.mem.access(msg.msg_control as u64, msg.msg_controllen as u64, if write { libc::PROT_READ } else { libc::PROT_WRITE })?;
+			}
+			Ok(())
+		}
+		_ => Ok(()),
+	}
 }

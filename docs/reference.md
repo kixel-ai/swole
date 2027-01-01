@@ -298,7 +298,7 @@ plain `FUTEX_WAKE` completes) and ASYNC_CANCEL requests; the CQSIZE, CLAMP, SUBM
 COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER, DEFER_TASKRUN and NO_SQARRAY setup flags; waits
 with a signal mask and a relative or absolute timeout on the guest clock; and completions past
 a full queue, held until the guest makes room. It reports only the features it honors:
-SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT, without a minimum wait. Any other
+SINGLE_MMAP, NODROP, SUBMIT_STABLE and EXT_ARG. Any other
 opcode, setup, enter, SQE or register flag, or a request on a host descriptor, fails the run
 naming it.
 

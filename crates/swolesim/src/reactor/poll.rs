@@ -1,6 +1,6 @@
 //! A reactor change interrupts the same host wait that watches the guest's pipes.
 
-use super::{Blocked, Dbt, File, INPUT, INVALID, Kind, OUTPUT, Outcome, State, check, poll_args, signal};
+use super::{Blocked, Dbt, File, INPUT, INVALID, Kind, OUTPUT, Outcome, State, poll_args, signal};
 use crate::dispatch::deadline;
 
 pub struct Poll {
@@ -21,10 +21,18 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 		return Outcome::Return(INVALID);
 	}
 	let ppoll = nr == libc::SYS_ppoll;
-	let Ok((span, original)) = poll_args(d, s, ppoll, timeout, if ppoll { mask } else { 0 }, size) else {
-		return Outcome::Return(INVALID);
+	let (span, original) = match poll_args(d, s, ppoll, timeout, if ppoll { mask } else { 0 }, size) {
+		Ok(args) => args,
+		Err(e) => return Outcome::Return(e),
 	};
-	check(d, addr, count as usize * size_of::<libc::pollfd>());
+	let Some(bytes) = count.checked_mul(size_of::<libc::pollfd>() as u64) else {
+		s.sigmask = original;
+		return Outcome::Return(-(libc::EFAULT as i64));
+	};
+	if d.mem.access(addr, bytes, libc::PROT_READ | libc::PROT_WRITE).is_err() {
+		s.sigmask = original;
+		return Outcome::Return(-(libc::EFAULT as i64));
+	}
 	let mut poll = Poll {
 		next,
 		original,
@@ -133,7 +141,10 @@ impl Poll {
 			}
 		}
 		let len = self.fds.len() * size_of::<libc::pollfd>();
-		check(d, self.addr, len);
+		if d.mem.access(self.addr, len as u64, libc::PROT_WRITE).is_err() {
+			s.sigmask = self.original;
+			return Outcome::Return(-(libc::EFAULT as i64));
+		}
 		d.output(self.addr, len as u64);
 		for (i, p) in self.fds.iter().enumerate() {
 			// SAFETY: only revents in each checked, possibly unaligned slot is output.

@@ -446,6 +446,18 @@ fn on_altstack(s: &State, sp: u64) -> bool {
 	flags & libc::SS_DISABLE as u64 == 0 && sp > base && sp - base <= size
 }
 
+fn frame_top(sp: u64, switch: bool, altstack: [u64; 3]) -> Option<u64> {
+	if switch {
+		altstack[0].checked_add(altstack[2])
+	} else {
+		sp.checked_sub(RED_ZONE)
+	}
+}
+
+fn xsave_reserved_header_is_zero(fpstate: u64) -> bool {
+	(528..576).step_by(8).all(|at| read::<u64>(fpstate + at) == 0)
+}
+
 /// How much of the standard XSAVE area Linux puts on the guest's signal stack.
 pub fn xsave_size(cpu: &super::Cpuid) -> u64 {
 	// CPUID and AT_MINSIGSTKSZ account for all of XCR0. Linux omits dynamic tile data
@@ -471,11 +483,7 @@ fn frame(
 	let sp = s.gpr[reg::RSP];
 	let on = on_altstack(s, sp);
 	let switch = flags & libc::SA_ONSTACK as u64 != 0 && s.altstack[1] & libc::SS_DISABLE as u64 == 0 && !on;
-	let top = if switch {
-		s.altstack[0].checked_add(s.altstack[2])
-	} else {
-		sp.checked_sub(RED_ZONE)
-	};
+	let top = frame_top(sp, switch, s.altstack);
 	let Some(top) = top else {
 		die(d, s, libc::SIGSEGV, rip, None)
 	};
@@ -607,14 +615,18 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 		}
 		let (features, compacted): (u64, u64) = (read(fpstate + 512), read(fpstate + 520));
 		let permitted = super::xcr0() & !(1 << XTILEDATA);
-		if features & !permitted != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
+		if features & !permitted != 0
+			|| compacted != 0
+			|| read::<u32>(fpstate + 24) & !0xffff != 0
+			|| !xsave_reserved_header_is_zero(fpstate)
+		{
 			die(d, s, libc::SIGSEGV, rip, None);
 		}
 		// SAFETY: copies a checked standard-format save area into the thread's.
 		unsafe { std::ptr::copy_nonoverlapping(fpstate as *const u8, xsave as *mut u8, d.xsave_size as usize) };
 	}
 	s.sigmask = read::<u64>(uc + UC_SIGMASK) & !UNBLOCKABLE;
-	let flags: u64 = read(uc + UC_STACK + 8);
+	let flags = u64::from(read::<u32>(uc + UC_STACK + 8));
 	s.altstack = [
 		read(uc + UC_STACK),
 		flags & !(libc::SS_ONSTACK as u64),
@@ -733,6 +745,32 @@ extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) 
 	}
 }
 
+#[repr(C)]
+struct KernelSigaction {
+	handler: u64,
+	flags: u64,
+	restorer: u64,
+	mask: u64,
+}
+
+unsafe fn reset_host_signal(signal: i32) {
+	let action = KernelSigaction {
+		handler: libc::SIG_DFL as u64,
+		flags: 0,
+		restorer: 0,
+		mask: 0,
+	};
+	// SAFETY: this is the async-signal-safe raw kernel operation. The fourth argument is the
+	// x86-64 kernel sigset size, which is one u64.
+	let _ = unsafe { libc::syscall(
+		libc::SYS_rt_sigaction,
+		signal,
+		&action,
+		std::ptr::null::<KernelSigaction>(),
+		8,
+	) };
+}
+
 /// A fault: in translated code, the guest's, which resumes in the dispatcher with the guest's
 /// registers as they were before the faulting instruction; elsewhere, the translator's own, which
 /// ends it as it did before this handler. This runs with the guest's FS base, so it touches no
@@ -743,7 +781,7 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	let pc = g[libc::REG_RIP as usize] as u64;
 	if !(state::CODE..state::CODE + state::CODE_SIZE).contains(&pc) {
 		// SAFETY: restores the default action, which the returning fault raises again.
-		unsafe { libc::signal(signal, libc::SIG_DFL) };
+		unsafe { reset_host_signal(signal) };
 		return;
 	}
 	// SAFETY: translated code runs on a thread whose scratch is installed, under the lock.
@@ -782,7 +820,7 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	s.rflags = g[libc::REG_EFL as usize] as u64;
 	let point = d.jit.point(pc);
 	if let Some(point) = point {
-		s.gpr[reg::RSP] += point.undo.rsp;
+		s.gpr[reg::RSP] = s.gpr[reg::RSP].wrapping_add(point.undo.rsp);
 		for (r, slot) in point.undo.regs.into_iter().flatten() {
 			// SAFETY: the slot is in this thread's scratch.
 			s.gpr[r] = unsafe { *((s.base() + state::at(slot)) as *const u64) };

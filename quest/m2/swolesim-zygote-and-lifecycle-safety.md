@@ -30,14 +30,6 @@ Non-goals: adding new zygote protocols or changing `SWOLE_PROTOCOL`.
    - Add a unit test in `cargo-swole` verifying zygote CPU width distribution when `parallel > cpus.len()`.
    - Add `swolesim` lifecycle tests for `PROT_READ` ELF `mmap` -> `munmap` -> remap another DSO at the same address, and non-PIE `ET_EXEC` hook attachment.
 
-## Related
-
-- [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - adds `MADV_DONTFORK` and `MAP_SHARED` tracking to `Mem`/`Map`
-
-## Required
-
-- [swolesim-guest-memory-and-syscall-safety](/quest/m2/swolesim-guest-memory-and-syscall-safety.md) - provides the `MAP_SHARED` and `MADV_DONTFORK` VMA flags consumed by the barrier invariant
-
 ## Hosts
 
 - linux

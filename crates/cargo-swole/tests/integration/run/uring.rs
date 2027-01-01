@@ -23,7 +23,7 @@ fn ring() -> IoUring {
 		.build(4)
 		.unwrap();
 	let params = ring.params();
-	assert!(params.is_feature_min_timeout() && params.is_feature_nodrop() && params.is_feature_ext_arg());
+	assert!(params.is_feature_nodrop() && params.is_feature_ext_arg());
 	assert_eq!((params.sq_entries(), params.cq_entries()), (4, 16));
 	ring
 }

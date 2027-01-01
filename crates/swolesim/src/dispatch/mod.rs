@@ -339,6 +339,7 @@ impl Dbt {
 	}
 
 	pub fn code_for(&mut self, s: &mut State, key: u64) -> u64 {
+		debug_assert!(self.executable(key));
 		let mode = self.mode;
 		if let Some(c) = self.jit.blocks[mode].get(&key) {
 			return *c;
@@ -353,14 +354,14 @@ impl Dbt {
 
 	fn translate(&mut self, s: &mut State, key: u64, mode: usize) -> Option<u64> {
 		let rip = key & !jit::BODY;
-		let (start, map) = self
+		if !self
 			.mem
 			.find(rip)
-			.unwrap_or_else(|| panic!("guest jumped to unmapped {rip:#x}"));
-		assert!(
-			map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ),
-			"guest jumped to non-executable {rip:#x} (mapped at {start:#x})"
-		);
+			.is_some_and(|(_, map)| map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ))
+		{
+			return None;
+		}
+		let (_, map) = self.mem.find(rip).expect("executable mapping checked above");
 		if key == rip {
 			let hook = self
 				.heap
@@ -425,8 +426,30 @@ impl Dbt {
 		} else {
 			key
 		};
+		if !self.executable(key) {
+			let rip = key & !jit::BODY;
+			let fault = state::Fault {
+				signal: libc::SIGSEGV as u64,
+				code: u64::from(self.mem.find(rip).is_some()) + 1,
+				addr: rip,
+				rip,
+				trapno: 14,
+				err: 0,
+			};
+			let handler = signal::fault(self, s, &fault);
+			return self.go(s, handler);
+		}
 		s.next = self.code_for(s, key);
 		Step::Resume
+	}
+
+	fn executable(&self, key: u64) -> bool {
+		if self.jit.blocks[self.mode].contains_key(&key) {
+			return true;
+		}
+		self.mem
+			.find(key & !jit::BODY)
+			.is_some_and(|(_, map)| map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ))
 	}
 
 	pub fn reset_trace(s: &mut State) {
@@ -457,6 +480,31 @@ impl Dbt {
 		self.mem.access(start, len, libc::PROT_WRITE)?;
 		self.output(start, len);
 		Ok(())
+	}
+
+	/// Reads one guest value after checking its architectural permission.
+	pub fn read_guest<T: Copy>(&self, start: u64) -> Result<T, i64> {
+		let bytes = self.mem.read_guest(start, size_of::<T>() as u64)?;
+		// SAFETY: the checked bytes are valid for an unaligned copy of a `Copy` value.
+		Ok(unsafe { (bytes.as_ptr() as *const T).read_unaligned() })
+	}
+
+	/// Writes one guest value after checking its architectural permission.
+	pub fn write_guest<T: Copy>(&mut self, start: u64, value: T) -> Result<(), i64> {
+		self.prepare_output(start, size_of::<T>() as u64)?;
+		// SAFETY: `prepare_output` checked and unprotected the destination.
+		unsafe { (start as *mut T).write_unaligned(value) };
+		Ok(())
+	}
+
+	pub fn copy_from_guest(&self, start: u64, dst: &mut [u8]) -> Result<(), i64> {
+		self.mem.copy_from_guest(start, dst)
+	}
+
+	pub fn copy_to_guest(&mut self, start: u64, src: &[u8]) -> Result<(), i64> {
+		self.mem.access(start, src.len() as u64, libc::PROT_WRITE)?;
+		self.output(start, src.len() as u64);
+		self.mem.copy_to_guest(start, src)
 	}
 
 	/// Readies [start, start + len) for the translator or the kernel to write for the guest: a
@@ -717,7 +765,7 @@ impl Dbt {
 					let c = cost(&mut by_pc, info.pcs[k as usize], function);
 					c[I1MR] += l1;
 					c[ILMR] += ll;
-				}
+					}
 			}
 			let first = info.first_event as usize + 1;
 			for (e, ev) in (first..).zip(&self.jit.events[first..first + info.events as usize]) {
@@ -852,7 +900,7 @@ impl Dbt {
 	}
 
 	/// Ends the calling guest thread, and the process with the last.
-	fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
+	pub(crate) fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
 		self.park(s, None);
 		let thread = self.threads.remove(&s.tid).expect("a registered guest thread");
 		if self.threads.is_empty() {
@@ -864,6 +912,7 @@ impl Dbt {
 			// SAFETY: the guest's four-byte thread id, which a joining thread waits on.
 			unsafe {
 				(thread.clear_tid as *mut u32).write_unaligned(0);
+				reactor::futex_wake(self, thread.clear_tid, 1, u32::MAX);
 				libc::syscall(libc::SYS_futex, thread.clear_tid, libc::FUTEX_WAKE, 1);
 			}
 		}
@@ -935,9 +984,11 @@ fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> 
 	}
 	let sleep = match &blocked {
 		Blocked::Poll(poll) => Some(reactor::Sleep::Io {
-			timed: poll.can_finish(),
+			timed: poll.can_finish() || poll.original & !s.sigmask != 0,
 		}),
-		Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
+		Blocked::Io(wait) => Some(reactor::Sleep::Io {
+			timed: wait.timed() || wait.signal_wake(s),
+		}),
 		Blocked::Syscall {
 			nr: libc::SYS_futex,
 			args,
@@ -1070,15 +1121,16 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			}
 			let watched = d.benchmark_transfer(s, target);
 			if !watched && d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target)
+				&& d.executable(target)
 			{
-				let code = d.code_for(s, target);
-				let idx = (target & 0xffff) as usize;
-				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
-				unsafe {
-					*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
-					*((s.base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
+					let code = d.code_for(s, target);
+					let idx = (target & 0xffff) as usize;
+					// SAFETY: the IBL tables are the thread's, 2^16 entries each.
+					unsafe {
+						*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
+						*((s.base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
+					}
 				}
-			}
 			d.go(s, target)
 		}
 		Exit::Fault => {
@@ -1096,10 +1148,12 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 			assert_eq!(mode, d.mode);
 			if !stale {
 				let generation = d.jit.generation;
-				let code = d.code_for(s, target);
-				// A full cache may have reused this very stub for the new block.
-				if generation == d.jit.generation {
-					d.jit.link(stub, code);
+				if d.executable(target) {
+					let code = d.code_for(s, target);
+					// A full cache may have reused this very stub for the new block.
+					if generation == d.jit.generation {
+						d.jit.link(stub, code);
+					}
 				}
 			}
 			d.go(s, target)
@@ -1115,8 +1169,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 				let rip = signal::deliver(d, s, key);
 				if rip != key {
 					// A handler starts: the block runs once it returns.
-					s.next = d.code_for(s, rip);
-					return Step::Resume;
+					return d.go(s, rip);
 				}
 			}
 			s.next = if stale { d.code_for(s, key) } else { resume };
@@ -1270,7 +1323,7 @@ fn unlink_indirect(s: &State, target: u64) {
 		unsafe {
 			let tag = ((s.base() + state::ibl_tags(mode)) as *mut u64).add(idx);
 			if *tag == target.wrapping_neg() {
-				*tag = 0;
+				*tag = state::ibl_empty(idx);
 			}
 		}
 	}
@@ -1397,6 +1450,12 @@ pub fn deadline(clock: u64, guest: u64) -> (libc::timespec, u64) {
 fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	let op = a[1] as i32;
 	let cmd = op & libc::FUTEX_CMD_MASK;
+	if !a[0].is_multiple_of(4) {
+		return Outcome::Return(-(libc::EINVAL as i64));
+	}
+	if d.mem.access(a[0], 4, libc::PROT_READ).is_err() {
+		return Outcome::Return(-(libc::EFAULT as i64));
+	}
 	match cmd {
 		libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET => {
 			let bitset = if cmd == libc::FUTEX_WAKE { u32::MAX } else { a[5] as u32 };
@@ -1420,10 +1479,22 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 			})
 		}
 		libc::FUTEX_REQUEUE | libc::FUTEX_CMP_REQUEUE => {
+			if !a[4].is_multiple_of(4) {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			if d.mem.access(a[4], 4, libc::PROT_READ).is_err() {
+				return Outcome::Return(-(libc::EFAULT as i64));
+			}
 			futex_unwatched(d, a);
 			Outcome::Return(raw(libc::SYS_futex as u64, a))
 		}
 		libc::FUTEX_WAKE_OP => {
+			if !a[4].is_multiple_of(4) {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			if d.mem.access(a[4], 4, libc::PROT_WRITE).is_err() {
+				return Outcome::Return(-(libc::EFAULT as i64));
+			}
 			futex_unwatched(d, a);
 			// The kernel updates the second word.
 			if let Err(e) = d.prepare_output(a[4], 4) {
@@ -1432,6 +1503,9 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 			Outcome::Return(raw(libc::SYS_futex as u64, a))
 		}
 		libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
+			if cmd == libc::FUTEX_WAIT_BITSET && a[5] as u32 == 0 {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
 			let mut args = a;
 			let deadline = if a[3] == 0 {
 				None
