@@ -57,7 +57,7 @@ semver = "1.0.28"
 serde.workspace = true
 serde_json = "1.0.157"
 # Pinned exactly: SwoleSim is cargo-swole's internal companion and its API has no semver lock-in.
-swolesim = { path = "../swolesim", version = "=0.6.3" }
+swolesim = { path = "../swolesim", version = "=0.6.4" }
 toml = "1.2.3"
 
 [dev-dependencies]
