@@ -473,12 +473,11 @@ libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's p
 that expands a checkout's path, such as `"$PWD/target/probe"`, can still move with that path's
 length.
 
-Each `sim` job also runs pinned to one CPU swole may run on, preferring a performance core on a
-hybrid host, so counts stay on the CPU class the fingerprint probed. When the caller already
-restricts its CPU affinity, `sim`, `inspect`, and `test` skip `mbx reserve` rather than charging
-that narrowed mask against mbx's shared scheduler pool. Counts spread as the scheduler spreads
-them,
-and the guest sees one CPU on every
+Each `sim` job also keeps to the CPUs swole may run on, only the performance cores on a hybrid
+host, so counts stay on the CPU class the fingerprint probed. It may move between those CPUs, so
+jobs side by side spread as the kernel spreads them. When the caller already restricts its CPU
+affinity, `sim`, `inspect`, and `test` skip `mbx reserve` rather than charging that narrowed mask
+against mbx's shared scheduler pool. The guest sees one CPU on every
 host, whatever its cores, affinity, or cgroup quota: `sched_getaffinity` names one CPU, and opens
 of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
 `std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope. The
@@ -498,7 +497,7 @@ The synthesized files open as Linux opens a file the user may only read: a write
 and `O_DIRECTORY` with `ENOTDIR`. All but `maps` may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
-pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
+gave it one. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
 `bench`'s to measure. The build must keep any paths outside the [default remaps](#what-it-counts)
 fixed across checkouts. A compare counts both sides from one directory.
 

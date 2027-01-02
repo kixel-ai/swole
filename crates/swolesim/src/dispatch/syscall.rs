@@ -1277,7 +1277,7 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 				0 => -(libc::EINVAL as i64),
 				1 => 0,
 				_ => d.refuse(
-					format_args!("the benchmark asks for more than the one CPU sim pins every count to"),
+					format_args!("the benchmark asks for more than the one CPU sim gives every count"),
 					super::super::AFFINITY,
 				),
 			}

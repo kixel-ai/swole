@@ -135,23 +135,15 @@ const SIM_HOST: &str = "swole sim needs x86_64 or aarch64 Linux with glibc, wher
 pub fn main() -> ExitCode {
 	#[cfg(swole_sim)]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::GRANTED)) {
-		let helper = match perf::helper() {
-			Ok(helper) => helper,
-			Err(err) => {
-				eprintln!("swole: {err}");
-				return ExitCode::FAILURE;
-			}
-		};
-		let mut worker = Command::new(helper);
-		worker.arg(swolesim::WORKER).env_clear();
-		use std::os::unix::process::CommandExt as _;
-		let err = worker.exec();
-		eprintln!("swole: cannot exec SwoleSim worker: {err}");
+		eprintln!(
+			"swole: {}",
+			swolesim::granted(&std::env::args().nth(2).unwrap_or_default())
+		);
 		return ExitCode::FAILURE;
 	}
 	#[cfg(swole_sim)]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
-		return match swolesim::worker() {
+		return match ::swolesim::worker() {
 			Ok(()) => ExitCode::SUCCESS,
 			Err(err) => {
 				eprintln!("swole: {err}");
@@ -2223,12 +2215,13 @@ impl Drop for Jobs {
 struct SimRun {
 	#[cfg(swole_sim)]
 	launch: LaunchCache,
-	#[cfg(target_os = "linux")]
+	/// The CPU class every job keeps to, which reads a file per CPU to find on Arm.
+	#[cfg(swole_sim)]
 	performance: std::sync::OnceLock<Vec<usize>>,
 }
 
+#[cfg(swole_sim)]
 impl SimRun {
-	#[cfg(target_os = "linux")]
 	fn performance(&self) -> Result<&[usize], String> {
 		if let Some(cpus) = self.performance.get() {
 			return Ok(cpus);
@@ -2248,8 +2241,8 @@ fn run(
 	sim_run: &SimRun,
 ) -> Result<Vec<Vec<Found>>, String> {
 	let total = jobs.len();
-	#[cfg(target_os = "linux")]
-	let performance = if total > 0 { Some(sim_run.performance()?) } else { None };
+	#[cfg(swole_sim)]
+	let cpus = sim_run.performance()?;
 	let queue = Mutex::new(jobs.iter().enumerate());
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
@@ -2266,26 +2259,12 @@ fn run(
 						};
 						let started = Instant::now();
 						let dir = work.job(index.to_string());
-						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
-						// worker, so jobs of this run and of runs beside it spread as it spreads them.
-						#[cfg(target_os = "linux")]
-						let cpu = sim_cpu_from(performance.expect("total > 0"));
-						#[cfg(not(target_os = "linux"))]
-						let cpu = sim_cpu();
-						let cpu = match cpu {
-							Ok(cpu) => cpu,
-							Err(err) => {
-								failed.store(true, Ordering::Relaxed);
-								results.push((index, Err(err)));
-								break;
-							}
-						};
 						#[cfg(swole_sim)]
-						let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu, &sim_run.launch);
+						let result = swolesim::count(job, &dir, cpus, &counter.probe.cpu, &sim_run.launch);
 						// `sim`'s setup refuses such a host first.
 						#[cfg(not(swole_sim))]
 						let result: Measured = {
-							let _ = (&dir, cpu, counter, sim_run);
+							let _ = (&dir, counter, sim_run);
 							Err(SIM_HOST.to_owned())
 						};
 						let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2460,40 +2439,6 @@ pub(crate) fn environment(command: &Command, preload: &Path) -> BTreeMap<OsStrin
 	}
 	env.insert(PRELOAD.into(), preloads);
 	env
-}
-
-/// Picks a performance CPU from `performance` for a `sim` job without re-reading sysfs.
-#[cfg(target_os = "linux")]
-pub(crate) fn sim_cpu_from(performance: &[usize]) -> Result<usize, String> {
-	unsafe extern "C" {
-		fn sched_getcpu() -> i32;
-	}
-	// SAFETY: it takes nothing.
-	let current = unsafe { sched_getcpu() };
-	let current = usize::try_from(current)
-		.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))?;
-	if performance.contains(&current) {
-		return Ok(current);
-	}
-	crate::perf::with_affinity(performance, || {
-		// SAFETY: it takes nothing.
-		let cpu = unsafe { sched_getcpu() };
-		usize::try_from(cpu)
-			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
-	})
-}
-
-/// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
-/// it may use counts the same on every host. Keep a performance-core caller where possible, and
-/// choose one of those cores when the scheduler started this thread on an efficiency core.
-pub(crate) fn sim_cpu() -> Result<usize, String> {
-	#[cfg(target_os = "linux")]
-	{
-		let performance = cores::performance()?;
-		sim_cpu_from(&performance)
-	}
-	#[cfg(not(target_os = "linux"))]
-	Err("sim pins its counts to a CPU on Linux alone".to_owned())
 }
 
 /// Writes an executable script at `path` atomically from a child process, so this process never

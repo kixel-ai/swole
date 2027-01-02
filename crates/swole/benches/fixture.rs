@@ -223,7 +223,7 @@ struct Worker {
 
 /// Fails unless the process may use more than one CPU, as a benchmark sizing its threads to the
 /// host checks at setup, before its first call shows swole it runs other threads; but under
-/// `sim`, which pins every count to one CPU.
+/// `sim`, which shows every count one CPU.
 fn worker() -> Worker {
 	let cpus = std::thread::available_parallelism().unwrap();
 	assert!(

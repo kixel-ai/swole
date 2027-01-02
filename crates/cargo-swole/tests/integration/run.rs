@@ -1034,6 +1034,44 @@ exec "$@"
 	);
 }
 
+/// A simulator mbx granted a CPU keeps to every CPU it is given, not to the one it started on.
+#[test]
+fn sim_worker_keeps_to_every_cpu_it_is_given() {
+	let cpus = allowed();
+	let given = &cpus[..cpus.len().min(2)];
+	let list = given.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+	// A worker takes its CPUs before it reads its launch, so one sent no launch has taken them.
+	let mut worker = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["__swolesim-granted", &list])
+		.stdin(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.spawn()
+		.unwrap();
+	// SAFETY: a zeroed siginfo_t is valid, and WNOWAIT leaves the child for `wait` to reap, so its
+	// status can still be read.
+	let exited = unsafe {
+		let mut info: libc::siginfo_t = std::mem::zeroed();
+		libc::waitid(libc::P_PID, worker.id(), &raw mut info, libc::WEXITED | libc::WNOWAIT)
+	};
+	let status = std::fs::read_to_string(format!("/proc/{}/status", worker.id()));
+	worker.wait().unwrap();
+	assert_eq!(exited, 0);
+	let status = status.unwrap();
+	let kept = status
+		.lines()
+		.find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+		.unwrap();
+	let kept: Vec<usize> = kept
+		.trim()
+		.split(',')
+		.flat_map(|range| {
+			let (first, last) = range.split_once('-').unwrap_or((range, range));
+			first.parse().unwrap()..=last.parse().unwrap()
+		})
+		.collect();
+	assert_eq!(kept, given);
+}
+
 #[test]
 fn sim_skips_mbx_reserve_under_narrow_affinity() {
 	let cpus = allowed();
@@ -4557,7 +4595,7 @@ fn pinned_sim_disables_the_host_scheduler() {
 	);
 }
 
-/// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
+/// `sim` shows each count one CPU, so a benchmark that sizes its work and its setup's heap by
 /// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
 /// measured call, the overcommit policy glibc's allocator reads, the memory it may size a pool
 /// by, and its own command line, counts the same whatever CPUs the run itself may use. So does one
@@ -6009,7 +6047,7 @@ fn main() { swole::main(); }
 		(
 			"pinned[3]",
 			&[
-				"asks for more than the one CPU sim pins every count to",
+				"asks for more than the one CPU sim gives every count",
 				&sched_setaffinity,
 				"pin to a single CPU",
 			],

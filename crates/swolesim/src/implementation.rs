@@ -170,7 +170,7 @@ const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=nati
 #[cfg(target_arch = "x86_64")]
 const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or AVX-512/AMX/APX target features, or use `swole bench` / `swole inspect --native`";
 const LOOPBACK: &str = "SwoleSim emulates loopback (127.0.0.1 / ::1) in memory only; bind/connect on loopback or use `swole bench` for real networking";
-const AFFINITY: &str = "SwoleSim pins simulated runs to 1 CPU; pin to a single CPU or skip CPU-affinity pinning under `sim`, or time multi-core runs with `swole bench`";
+const AFFINITY: &str = "SwoleSim gives a simulated run 1 CPU; pin to a single CPU or skip CPU-affinity pinning under `sim`, or time multi-core runs with `swole bench`";
 const DEADLOCK: &str = "all guest threads are blocked with no pending timers or I/O; check channel/lock/socket waits, or use `swole bench` if waiting on an external peer";
 
 fn image_name() -> &'static str {

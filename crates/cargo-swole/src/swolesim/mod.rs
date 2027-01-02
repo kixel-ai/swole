@@ -12,36 +12,40 @@ use ::swolesim::{Instr, Launch as SimLaunch, Name, Pin, Report, Request, ReturnK
 /// Re-enter the runner after mbx grants the worker a CPU.
 pub(crate) const GRANTED: &str = "__swolesim-granted";
 
-/// The simulated CPU description, probed on the same preferred CPU class as each worker.
+/// The simulated CPU description, probed on the CPU class every worker runs on.
 pub(crate) fn cpu() -> Result<String, String> {
-	let cpu = crate::sim_cpu()?;
-	crate::perf::with_affinity(&[cpu], || Ok(::swolesim::cpu()))
+	crate::perf::with_affinity(&crate::cores::performance()?, || Ok(::swolesim::cpu()))
 }
 
-pub(crate) fn worker() -> Result<(), String> {
-	if crate::perf::allowed()?.len() != 1 {
-		let cpu = crate::sim_cpu()?;
-		crate::perf::pin(&[cpu]).map_err(|e| format!("cannot pin SwoleSim worker: {e}"))?;
+/// Becomes the worker mbx granted a CPU, keeping to `cpus`, the list [`worker_command`] passed.
+/// Returns only to say why it cannot.
+pub(crate) fn granted(cpus: &str) -> String {
+	use std::os::unix::process::CommandExt as _;
+	let command = crate::perf::helper().and_then(|helper| Ok(worker_command(&helper, None, &crate::perf::cpus(cpus)?)));
+	match command {
+		Ok(mut worker) => format!("cannot exec SwoleSim worker: {}", worker.stdin(Stdio::inherit()).exec()),
+		Err(err) => err,
 	}
-	::swolesim::worker()
 }
 
-fn worker_command(helper: &Path, mbx: Option<&Path>) -> Command {
+/// The command of a worker that keeps to `cpus`: the whole CPU class the fingerprint probed, never
+/// one CPU of it. The guest sees none of the host's CPUs, so the kernel may move a worker between
+/// them, and those that start together on one CPU spread instead of sharing it until they end.
+fn worker_command(helper: &Path, mbx: Option<&Path>, cpus: &[usize]) -> Command {
 	let mut worker = if let Some(mbx) = mbx {
+		// mbx schedules by the CPUs it may use itself, so the worker narrows only once granted.
 		let mut command = Command::new(mbx);
 		command
 			.args(["reserve", "--cpus", "1", "--"])
-			.args([helper.as_os_str(), GRANTED.as_ref()]);
+			.args([helper.as_os_str(), GRANTED.as_ref()])
+			.arg(crate::perf::list(cpus));
 		command
 	} else {
-		Command::new(helper)
+		let mut command = Command::new(helper);
+		command.arg(WORKER).env_clear();
+		crate::perf::pin_command(&mut command, cpus);
+		command
 	};
-	if mbx.is_none() {
-		worker.arg(WORKER);
-	}
-	if mbx.is_none() {
-		worker.env_clear();
-	}
 	worker.stdin(Stdio::piped());
 	worker
 }
@@ -71,11 +75,12 @@ fn guest_layout(command: &Command) -> String {
 fn launch(
 	command: &Command,
 	staged: Option<(&Path, &crate::Launch)>,
+	cpus: &[usize],
 	cpu: &str,
 	detail: bool,
 ) -> Result<(Command, Request), String> {
 	let helper = crate::perf::helper()?;
-	let mut worker = worker_command(&helper, crate::mbx::scheduler().as_deref());
+	let mut worker = worker_command(&helper, crate::mbx::scheduler().as_deref(), cpus);
 	if let Some(cwd) = command.get_current_dir() {
 		worker.current_dir(cwd);
 	}
@@ -132,14 +137,11 @@ fn launch(
 fn run(
 	command: &Command,
 	staged: Option<(&Path, &crate::Launch)>,
-	cpu: usize,
+	cpus: &[usize],
 	policy: &str,
 	detail: bool,
 ) -> Result<std::process::Output, String> {
-	let (mut worker, request) = launch(command, staged, policy, detail)?;
-	if crate::mbx::scheduler().is_none() {
-		crate::perf::pin_command(&mut worker, &[cpu]);
-	}
+	let (mut worker, request) = launch(command, staged, cpus, policy, detail)?;
 	let mut child = crate::lifecycle::Child::spawn_grouped(worker.stdout(Stdio::piped()).stderr(Stdio::piped()))
 		.map_err(|e| format!("cannot start SwoleSim: {e}"))?;
 	let mut input = child.inner.stdin.take().expect("worker's launch pipe");
@@ -193,11 +195,11 @@ fn measured_libc(images: &[Report]) -> Result<Option<String>, String> {
 pub(crate) fn count(
 	job: &crate::Job,
 	dir: &crate::Work,
-	cpu: usize,
+	cpus: &[usize],
 	policy: &str,
 	cache: &crate::LaunchCache,
 ) -> crate::Measured {
-	Ok(measure(job, dir, cpu, policy, false, Some(cache))?
+	Ok(measure(job, dir, cpus, policy, false, Some(cache))?
 		.into_iter()
 		.map(|(found, ..)| found)
 		.collect())
@@ -210,7 +212,7 @@ type Measurement = (crate::Found, crate::profile::Costs, crate::profile::Detail)
 pub(crate) fn measure(
 	job: &crate::Job,
 	dir: &crate::Work,
-	cpu: usize,
+	cpus: &[usize],
 	policy: &str,
 	detail: bool,
 	cache: Option<&crate::LaunchCache>,
@@ -226,7 +228,7 @@ pub(crate) fn measure(
 		None => crate::Launch::new(&command, &job.owned)?,
 	};
 	let command = launch.command(&command);
-	let output = run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
+	let output = run(&command, Some((&results, &launch)), cpus, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	if !output.status.success() {
@@ -449,10 +451,8 @@ pub(crate) fn relist(
 	if discovered.listed.is_empty() {
 		return Ok(std::collections::BTreeSet::new());
 	}
-	let performance = crate::cores::performance()?;
-	discovered.relist(|command, label| {
-		run(command, None, crate::sim_cpu_from(&performance)?, policy, false).map_err(|e| format!("{label}: {e}"))
-	})
+	let cpus = crate::cores::performance()?;
+	discovered.relist(|command, label| run(command, None, &cpus, policy, false).map_err(|e| format!("{label}: {e}")))
 }
 
 #[cfg(test)]

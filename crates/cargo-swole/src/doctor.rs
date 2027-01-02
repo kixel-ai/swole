@@ -382,13 +382,13 @@ const LINUX: bool = cfg!(target_os = "linux");
 fn sim_cpu_features() -> Check {
 	#[cfg(swole_sim)]
 	{
-		let cpu = match crate::sim_cpu() {
-			Ok(cpu) => cpu,
+		let cpus = match crate::cores::performance() {
+			Ok(cpus) => cpus,
 			Err(err) => {
 				return Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Indeterminate, err);
 			}
 		};
-		let (simulated, guest) = match crate::perf::with_affinity(&[cpu], || {
+		let (simulated, guest) = match crate::perf::with_affinity(&cpus, || {
 			let guest = crate::swolesim::cpu()?;
 			let host = crate::fingerprint::cpu();
 			Ok((crate::fingerprint::hidden_cpu_features(&host, &guest), guest))

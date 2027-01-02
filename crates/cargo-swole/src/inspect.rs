@@ -263,10 +263,17 @@ fn relist(_: &mut cargo::Discovered) -> Result<BTreeSet<String>, String> {
 /// Runs `job` under SwoleSim, its output in `run`, costing each line and instruction.
 #[cfg(swole_sim)]
 fn profile(job: &Job, run: &crate::Work) -> Result<(crate::Found, Costs, crate::profile::Detail), String> {
-	crate::swolesim::measure(job, run, crate::sim_cpu()?, &crate::swolesim::cpu()?, true, None)?
-		.try_into()
-		.map(|[one]: [_; 1]| one)
-		.map_err(|_| "expected one benchmark for inspect".to_owned())
+	crate::swolesim::measure(
+		job,
+		run,
+		&crate::cores::performance()?,
+		&crate::swolesim::cpu()?,
+		true,
+		None,
+	)?
+	.try_into()
+	.map(|[one]: [_; 1]| one)
+	.map_err(|_| "expected one benchmark for inspect".to_owned())
 }
 
 #[cfg(not(swole_sim))]

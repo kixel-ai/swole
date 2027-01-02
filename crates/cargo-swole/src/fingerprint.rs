@@ -75,8 +75,7 @@ impl Fingerprint {
 	/// libc, which [`Self::with_libc`] replaces with the benchmarks' once they report it.
 	#[cfg(swole_sim)]
 	pub fn probe() -> Result<Self, String> {
-		let preferred = crate::sim_cpu()?;
-		crate::perf::with_affinity(&[preferred], || {
+		crate::perf::with_affinity(&crate::cores::performance()?, || {
 			let libc = libc()?.ok_or("cannot identify the worker's libc")?;
 			let libc = libc
 				.split_once(" (build-id ")

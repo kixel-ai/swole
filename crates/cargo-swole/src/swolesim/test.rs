@@ -58,12 +58,32 @@ fn avx512f_without_bw_hides_dependent_features() {
 
 #[test]
 fn mbx_worker_reserves_one_cpu() {
-	let command = worker_command(Path::new("/bin/swole"), Some(Path::new("/bin/mbx")));
+	let command = worker_command(Path::new("/bin/swole"), Some(Path::new("/bin/mbx")), &[0, 1, 2, 5]);
 	let args: Vec<_> = command
 		.get_args()
 		.map(|arg| arg.to_string_lossy().into_owned())
 		.collect();
-	assert_eq!(args, vec!["reserve", "--cpus", "1", "--", "/bin/swole", GRANTED]);
+	assert_eq!(
+		args,
+		vec!["reserve", "--cpus", "1", "--", "/bin/swole", GRANTED, "0-2,5"]
+	);
+}
+
+#[test]
+fn worker_without_mbx_keeps_to_every_cpu_it_is_given() {
+	let allowed = crate::perf::allowed().unwrap();
+	let given = &allowed[..allowed.len().min(2)];
+	let helper = std::env::temp_dir().join(format!("swole-worker-{}", std::process::id()));
+	crate::script(
+		&helper,
+		"#!/bin/sh\nwhile read -r name value; do [ \"$name\" != Cpus_allowed_list: ] || echo \"$1 $value\"; done < /proc/self/status\n",
+	);
+	let output = worker_command(&helper, None, given).output().unwrap();
+	std::fs::remove_file(&helper).unwrap();
+	let kept = String::from_utf8(output.stdout).unwrap();
+	let (arg, kept) = kept.trim().split_once(' ').unwrap();
+	assert_eq!(arg, WORKER);
+	assert_eq!(crate::perf::cpus(kept).unwrap(), given);
 }
 
 #[test]
