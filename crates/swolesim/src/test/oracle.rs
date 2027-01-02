@@ -6,7 +6,8 @@
 
 use std::arch::asm;
 use std::io::Read;
-use std::os::fd::FromRawFd;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
 
 use iced_x86::{Code, Decoder, DecoderOptions, Encoder, EncodingKind, Instruction, MemoryOperand, Register};
 
@@ -29,7 +30,8 @@ const SNAPSHOT_FLAGS: u64 = 16 * 8;
 const SNAPSHOT_VECTORS: u64 = SNAPSHOT_FLAGS + 8;
 const SNAPSHOT_ZMMS: u64 = SNAPSHOT_VECTORS + 16 * 32;
 const SNAPSHOT_MASKS: u64 = SNAPSHOT_ZMMS + 32 * 64;
-const SNAPSHOT_IR: u64 = SNAPSHOT_MASKS + 7 * 8;
+const SNAPSHOT_MXCSR: u64 = SNAPSHOT_MASKS + 8 * 8;
+const SNAPSHOT_IR: u64 = SNAPSHOT_MXCSR + 8;
 const SNAPSHOT_TRACE_HASH: u64 = SNAPSHOT_IR + 8;
 const SNAPSHOT_COSTS: u64 = SNAPSHOT_TRACE_HASH + 8;
 const MEMORY_BUFFER: u64 = 0xc00;
@@ -45,7 +47,32 @@ const ADDR32_TARGET: u64 = state::MAP32 + 0x100;
 type Registers = [u64; 16];
 type Vectors = [[u8; 32]; 16];
 type Zmms = [[u8; 64]; 32];
-type Masks = [u64; 7];
+type Masks = [u64; 8];
+const DEFAULT_MXCSR: u32 = 0x1f80;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct X87 {
+	fcw: u16,
+	fsw: u16,
+	/// Abridged physical tag word. Each non-empty register's payload determines its class.
+	ftw: u8,
+	st: [[u8; 10]; 8],
+}
+
+impl X87 {
+	const INITIAL: Self = Self { fcw: 0x037f, fsw: 0, ftw: 0, st: [[0; 10]; 8] };
+
+	// FXSAVE and the legacy XSAVE region store logical ST(i) in 16-byte slots. Ignore
+	// padding and the last instruction/data pointers, which differ after relocation.
+	fn decode(fx: &[u8]) -> Self {
+		Self {
+			fcw: u16::from_le_bytes(fx[..2].try_into().unwrap()),
+			fsw: u16::from_le_bytes(fx[2..4].try_into().unwrap()),
+			ftw: fx[4],
+			st: std::array::from_fn(|i| fx[32 + 16 * i..][..10].try_into().unwrap()),
+		}
+	}
+}
 
 /// The whole architectural state a block leaves. Compare two with [`assert_snapshot_eq`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +86,8 @@ pub(super) struct Snapshot {
 	/// Zero, as the masks are, on a host without AVX-512F and BW, whose guest sees neither.
 	zmms: Zmms,
 	masks: Masks,
+	mxcsr: u32,
+	x87: X87,
 	memory: Vec<u8>,
 }
 
@@ -73,7 +102,7 @@ pub(super) struct Execution {
 	counts: [u64; 4],
 }
 
-/// Requires `translated` to match all of `native`: every GPR, flag, vector and mask register, and
+/// Requires `translated` to match all of `native`: every GPR, flag, vector, mask and FP state, and
 /// the whole guest buffer.
 pub(super) fn assert_snapshot_eq(translated: &Snapshot, native: &Snapshot, context: impl std::fmt::Display) {
 	// Exhaustive, so a new field cannot go uncompared.
@@ -83,6 +112,8 @@ pub(super) fn assert_snapshot_eq(translated: &Snapshot, native: &Snapshot, conte
 		ymms,
 		zmms,
 		masks,
+		mxcsr,
+		x87: X87 { fcw, fsw, ftw, st },
 		memory,
 	} = translated;
 	for (register, (translated, native)) in gprs.iter().zip(&native.gprs).enumerate() {
@@ -96,7 +127,14 @@ pub(super) fn assert_snapshot_eq(translated: &Snapshot, native: &Snapshot, conte
 		assert_eq!(translated, native, "{context}: ZMM{register}");
 	}
 	for (register, (translated, native)) in masks.iter().zip(&native.masks).enumerate() {
-		assert_eq!(translated, native, "{context}: K{}", register + 1);
+		assert_eq!(translated, native, "{context}: K{register}");
+	}
+	assert_eq!(*mxcsr, native.mxcsr, "{context}: MXCSR");
+	assert_eq!(*fcw, native.x87.fcw, "{context}: FCW");
+	assert_eq!(*fsw, native.x87.fsw, "{context}: FSW");
+	assert_eq!(*ftw, native.x87.ftw, "{context}: FTW");
+	for (register, (translated, native)) in st.iter().zip(&native.x87.st).enumerate() {
+		assert_eq!(translated, native, "{context}: ST{register}");
 	}
 	assert_eq!(memory.len(), native.memory.len(), "{context}: memory length");
 	for (offset, (translated, native)) in memory.iter().zip(&native.memory).enumerate() {
@@ -308,12 +346,26 @@ impl Entry {
 	}
 }
 
+#[repr(align(16))]
+struct FxSave([u8; 512]);
+
+impl FxSave {
+	// FXRSTOR seeds even empty x87 payloads, which FNINIT alone would leave stale.
+	fn initial() -> Self {
+		let mut bytes = [0; 512];
+		bytes[..2].copy_from_slice(&X87::INITIAL.fcw.to_le_bytes());
+		bytes[24..28].copy_from_slice(&DEFAULT_MXCSR.to_le_bytes());
+		Self(bytes)
+	}
+}
+
 /// Runs a block natively from `entry` and zeroed vectors, returning its entry RSP.
+/// The shim exchanges fx[0] with the guest and preserves the caller's FP environment in fx[1].
 ///
 /// # Safety
 ///
 /// `code` must be executable, end in `ret`, and touch only memory the test owns.
-unsafe fn native_enter(code: *const u8, entry: &Entry) -> u64 {
+unsafe fn native_enter(code: *const u8, entry: &Entry, fx: &mut [FxSave; 2]) -> u64 {
 	let rsp: u64;
 	// SAFETY: the caller vouches for the block. The shim saves the registers LLVM reserves, and
 	// the ABI clobbers cover the rest. state::install already requires AVX of every host.
@@ -325,15 +377,17 @@ unsafe fn native_enter(code: *const u8, entry: &Entry) -> u64 {
 			"push r13",
 			"push r14",
 			"push r15",
-			"sub rsp, 8",
+			"push rcx",
 			"push rdx",
+			"fxsave64 [rcx + 512]",
+			"fxrstor64 [rcx]",
 			"vzeroall",
 			"test r8d, r8d",
 			"jz 2f",
 			".irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31",
 			"vpxord zmm\\n, zmm\\n, zmm\\n",
 			".endr",
-			".irp n, 1, 2, 3, 4, 5, 6, 7",
+			".irp n, 0, 1, 2, 3, 4, 5, 6, 7",
 			"kxorq k\\n, k\\n, k\\n",
 			".endr",
 			"2:",
@@ -356,6 +410,9 @@ unsafe fn native_enter(code: *const u8, entry: &Entry) -> u64 {
 			"mov r15, [rax + 120]",
 			"mov rax, [rax]",
 			"call [rsp]",
+			"mov rcx, [rsp + 8]",
+			"fxsave64 [rcx]",
+			"fxrstor64 [rcx + 512]",
 			"cld",
 			"vzeroupper",
 			"add rsp, 16",
@@ -369,6 +426,7 @@ unsafe fn native_enter(code: *const u8, entry: &Entry) -> u64 {
 			in("rdi") entry.flags,
 			in("rsi") entry.gprs.as_ptr(),
 			in("rdx") code,
+			in("rcx") fx.as_mut_ptr(),
 			in("r8d") u32::from(entry.avx512),
 			lateout("rax") rsp,
 			clobber_abi("C"),
@@ -517,34 +575,26 @@ extern "C" fn native_fault_capture(_signal: i32, _info: *mut libc::siginfo_t, co
 	unsafe { libc::_exit(0) };
 }
 
-fn run_native_fault(signal: i32, stack: u64) -> ! {
-	let altstack = unsafe {
-		// SAFETY: the child owns this private alternate signal stack until it exits.
-		libc::mmap(
-			std::ptr::null_mut(),
-			64 * 1024,
-			libc::PROT_READ | libc::PROT_WRITE,
-			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-			-1,
-			0,
-		)
-	};
-	assert_ne!(altstack, libc::MAP_FAILED, "map native fault alternate stack");
+fn run_native_fault(signal: i32, stack: u64, output: i32, altstack: &mut [u8]) -> ! {
 	let alternate = libc::stack_t {
-		ss_sp: altstack,
+		ss_sp: altstack.as_mut_ptr().cast(),
 		ss_flags: 0,
-		ss_size: 64 * 1024,
+		ss_size: altstack.len(),
 	};
-	// SAFETY: `alternate` points at the private mapping owned by this child.
-	assert_eq!(unsafe { libc::sigaltstack(&alternate, std::ptr::null_mut()) }, 0, "install native fault alternate stack");
-	// SAFETY: a zeroed sigaction is the valid starting representation before setting its fields.
-	let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-	action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-	action.sa_sigaction = native_fault_capture as *const () as usize;
-	// SAFETY: `action` is initialized, and its mask is valid storage for libc to fill.
-	assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
-	// SAFETY: the child installs this handler only for its own faulting block.
-	assert_eq!(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) }, 0);
+	// SAFETY: the child inherited both mappings and a writable pipe. Do not unwind,
+	// allocate or call libtest after fork, even when setting up the handler fails.
+	unsafe {
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+		action.sa_sigaction = native_fault_capture as *const () as usize;
+		if libc::dup2(output, libc::STDOUT_FILENO) < 0
+			|| libc::sigaltstack(&alternate, std::ptr::null_mut()) != 0
+			|| libc::sigemptyset(&mut action.sa_mask) != 0
+			|| libc::sigaction(signal, &action, std::ptr::null_mut()) != 0
+		{
+			libc::_exit(125);
+		}
+	}
 	// SAFETY: the mapped stack and guest entry remain live, and the handler exits the child
 	// instead of returning to this no-longer-needed Rust stack.
 	unsafe {
@@ -561,30 +611,22 @@ fn run_native_fault(signal: i32, stack: u64) -> ! {
 }
 
 fn native_fault_child(guest: &[u8], signal: i32) -> FaultState {
-	let mut pipes = [0; 2];
-	// SAFETY: `pipes` is valid storage for a fresh pipe pair.
-	assert_eq!(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "create native fault pipe");
-	// SAFETY: the child only maps its own code and exits after the signal frame is written.
+	let (mut reader, writer) = std::io::pipe().expect("create native fault pipe");
+	let mut altstack = memmap2::MmapMut::map_anon(64 * 1024).expect("map native fault alternate stack");
+	let code_len = map_code(guest, RX);
+	map(STACK, state::STACK_SIZE);
+	// SAFETY: the child runs only the prepared fault block and exits via _exit.
 	let pid = unsafe { libc::fork() };
-	assert!(pid >= 0, "fork native fault child: {}", std::io::Error::last_os_error());
 	if pid == 0 {
-		// SAFETY: this is the child end of the fresh pipe. The signal handler writes stdout.
-		unsafe {
-			libc::close(pipes[0]);
-			assert_eq!(libc::dup2(pipes[1], libc::STDOUT_FILENO), libc::STDOUT_FILENO);
-			libc::close(pipes[1]);
-		}
-		let _code_len = map_code(guest, RX);
-		map(STACK, state::STACK_SIZE);
-		run_native_fault(signal, STACK);
+		run_native_fault(signal, STACK, writer.as_raw_fd(), &mut altstack);
 	}
-
-	// SAFETY: only the parent owns this read end after the fork.
-	unsafe { libc::close(pipes[1]) };
+	let error = std::io::Error::last_os_error();
+	unmap(STACK, state::STACK_SIZE);
+	unmap(GUEST, code_len);
+	assert!(pid > 0, "fork native fault child: {error}");
+	drop(writer);
 	let mut frame = [0u8; size_of::<FaultState>()];
-	// SAFETY: `pipes[0]` remains open and is now owned by this File.
-	let mut reader = unsafe { std::fs::File::from_raw_fd(pipes[0]) };
-	reader.read_exact(&mut frame).expect("read native fault frame");
+	let read = reader.read_exact(&mut frame);
 	let mut status = 0;
 	loop {
 		// SAFETY: `pid` is the child returned by fork and `status` is valid storage.
@@ -595,7 +637,9 @@ fn native_fault_child(guest: &[u8], signal: i32) -> FaultState {
 		assert_eq!(result, -1, "wait native fault child");
 		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 	}
-	assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "native fault child status {status}");
+	let status = std::process::ExitStatus::from_raw(status);
+	assert!(status.success(), "native fault child: {status}");
+	read.expect("read native fault frame");
 	std::array::from_fn(|i| u64::from_ne_bytes(frame[i * 8..][..8].try_into().unwrap()))
 }
 
@@ -724,31 +768,22 @@ fn snapshot_suffix(start: u64) -> Vec<u8> {
 		let rip = start + bytes.len() as u64;
 		bytes.extend(store_vector_rip(vector, SHARED + SNAPSHOT_VECTORS + vector as u64 * 32, rip));
 	}
+	let mut save = Instruction::with1(Code::Stmxcsr_m32, MemoryOperand::with_base(Register::RIP)).unwrap();
+	save.set_memory_displacement64(SHARED + SNAPSHOT_MXCSR);
+	bytes.extend(encode_at(save, start + bytes.len() as u64));
 	if has_avx512() {
-		for mask in 1..=7 {
+		for mask in 0..8 {
 			bytes.extend(encode_at(
-				Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K1 + mask - 1).unwrap(),
+				Instruction::with2(Code::VEX_Kmovq_r64_kr, Register::RAX, Register::K0 + mask).unwrap(),
 				start + bytes.len() as u64,
 			));
 			let rip = start + bytes.len() as u64;
-			bytes.extend(store_rip(0, SHARED + SNAPSHOT_MASKS + (mask - 1) as u64 * 8, rip));
+			bytes.extend(store_rip(0, SHARED + SNAPSHOT_MASKS + mask as u64 * 8, rip));
 		}
-		// EVEX stores below use K1 as their explicit all-lanes mask. Save the guest value first.
-		bytes.extend(seed_register(0, u64::MAX));
-		bytes.extend(encode_at(
-			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
-			start + bytes.len() as u64,
-		));
 		for vector in 0..32 {
 			let rip = start + bytes.len() as u64;
 			bytes.extend(store_zmm_rip(vector, SHARED + SNAPSHOT_ZMMS + vector as u64 * 64, rip));
 		}
-		let rip = start + bytes.len() as u64;
-		bytes.extend(rip_qword_load_reg(0, SHARED + SNAPSHOT_MASKS, rip));
-		bytes.extend(encode_at(
-			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
-			start + bytes.len() as u64,
-		));
 	}
 	bytes
 }
@@ -821,7 +856,7 @@ fn prefixed_counter_branch_block(kind: u8) -> (Vec<u8>, u32) {
 /// Keeping both alive amortizes the fixed mappings across a corpus without sharing them with
 /// libtest or another test process.
 pub(super) struct Translator {
-	_scratch: memmap2::MmapMut,
+	scratch: memmap2::MmapMut,
 	_altstack: signal::AltStack,
 	code: memmap2::MmapMut,
 }
@@ -838,7 +873,7 @@ impl Drop for Translator {
 impl Translator {
 	fn new() -> Self {
 		Self {
-			_scratch: state::install().expect("install translator scratch"),
+			scratch: state::install().expect("install translator scratch"),
 			_altstack: signal::install(),
 			code: mem::code().expect("map translator code cache"),
 		}
@@ -859,9 +894,9 @@ impl Translator {
 		guest.extend([0xb8, libc::SYS_exit as u8, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]);
 		let snapshot_rip = GUEST + body_end as u64;
 
-		let [setup, frame] = [0, 1].map(|mode| self.snapshot(&guest, mode, input, flags, protection, snapshot_rip));
-		let state = decode_snapshot(&frame, TRANSLATED_RSP);
-		assert_snapshot_eq(&decode_snapshot(&setup, TRANSLATED_RSP), &state, "setup versus counted mode");
+		let [(setup, setup_fp), (frame, fp)] = [0, 1].map(|mode| self.snapshot(&guest, mode, input, flags, protection, snapshot_rip));
+		let state = decode_snapshot(&frame, TRANSLATED_RSP, fp);
+		assert_snapshot_eq(&decode_snapshot(&setup, TRANSLATED_RSP, setup_fp), &state, "setup versus counted mode");
 		Execution {
 			state,
 			ir: word(&frame, SNAPSHOT_IR),
@@ -871,8 +906,17 @@ impl Translator {
 		}
 	}
 
-	fn snapshot(&mut self, guest: &[u8], mode: usize, input: u64, flags: u64, protection: i32, target: u64) -> Vec<u8> {
-		run_translated(&mut self.code, guest, mode, input, flags, protection, target, None)
+	fn snapshot(&mut self, guest: &[u8], mode: usize, input: u64, flags: u64, protection: i32, target: u64) -> (Vec<u8>, X87) {
+		let frame = run_translated(&mut self.code, guest, mode, input, flags, protection, target, None);
+		// The exit trampoline saved the guest before restoring the host. With XSTATE_BV[0]
+		// clear the architectural state is initial, regardless of stale legacy bytes.
+		let xs = &self.scratch[state::XSAVE as usize..];
+		let x87 = if xs[512] & 1 == 0 {
+			X87::INITIAL
+		} else {
+			X87::decode(xs)
+		};
+		(frame, x87)
 	}
 
 	fn fault(&mut self, guest: &[u8], signal: i32, handler: u64, mode: usize) -> FaultState {
@@ -928,7 +972,7 @@ fn word(frame: &[u8], at: u64) -> u64 {
 }
 
 // Both paths use snapshot_suffix's exact byte layout. `rsp` is the balanced stack pointer there.
-fn decode_snapshot(frame: &[u8], rsp: u64) -> Snapshot {
+fn decode_snapshot(frame: &[u8], rsp: u64, x87: X87) -> Snapshot {
 	let mut gprs: Registers = std::array::from_fn(|i| word(frame, SNAPSHOT_GPRS + i as u64 * 8));
 	gprs[state::reg::RSP] = gprs[state::reg::RSP].wrapping_sub(rsp);
 	Snapshot {
@@ -937,6 +981,8 @@ fn decode_snapshot(frame: &[u8], rsp: u64) -> Snapshot {
 		ymms: std::array::from_fn(|i| frame[SNAPSHOT_VECTORS as usize + i * 32..][..32].try_into().unwrap()),
 		zmms: std::array::from_fn(|i| frame[SNAPSHOT_ZMMS as usize + i * 64..][..64].try_into().unwrap()),
 		masks: std::array::from_fn(|i| word(frame, SNAPSHOT_MASKS + i as u64 * 8)),
+		mxcsr: word(frame, SNAPSHOT_MXCSR) as u32,
+		x87,
 		memory: frame[MEMORY_BUFFER as usize..].to_vec(),
 	}
 }
@@ -1008,9 +1054,9 @@ fn run_translated(
 	unsafe {
 		std::ptr::write(s, std::mem::zeroed());
 		// `xrstor64` restores this area on every guest entry. Native entry starts with
-		// vzeroall/kxor and the default MXCSR, so clear all guest vector and mask state too.
+		// initial x87, vector and mask state (XSTATE_BV zero). MXCSR is always loaded.
 		std::ptr::write_bytes((s.base() + state::XSAVE) as *mut u8, 0, state::XSAVE_SIZE as usize);
-		*((s.base() + state::XSAVE + 24) as *mut u32) = 0x1f80;
+		*((s.base() + state::XSAVE + 24) as *mut u32) = DEFAULT_MXCSR;
 	};
 	for mode in 0..2 {
 		// SAFETY: `state::install` allocated both IBL tables in this scratch mapping.
@@ -1096,12 +1142,13 @@ fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protect
 	code.extend(snapshot_suffix(GUEST + code.len() as u64));
 	code.push(0xc3);
 	let code_len = map_code(&code, protection);
+	let mut fx = [FxSave::initial(), FxSave([0; 512])];
 	// SAFETY: the mapping contains a ret-terminated generated block and the snapshot page is live.
-	let rsp = unsafe { native_enter(GUEST as *const u8, &Entry::new(input, flags)) };
+	let rsp = unsafe { native_enter(GUEST as *const u8, &Entry::new(input, flags), &mut fx) };
 	// SAFETY: the snapshot mapping is initialized and live until decode_snapshot returns.
 	let frame = unsafe { std::slice::from_raw_parts(SHARED as *const u8, RESPONSE_BYTES) };
 	// The snapshot runs in place of the terminal return, so a balanced block is at its entry RSP.
-	let snapshot = decode_snapshot(frame, rsp);
+	let snapshot = decode_snapshot(frame, rsp, X87::decode(&fx[0].0));
 	unmap(GUEST, code_len);
 	unmap_snapshot();
 	snapshot
@@ -1397,20 +1444,11 @@ fn avx512_vector_family_block(rng: &mut Rng, rcx: u64) -> Vec<u8> {
 		*index = (rng.range(16) as u32) * 4;
 	}
 	bytes.extend(seed_register(1, rcx));
-	// Seed every architectural AVX-512 register so native and translated runs start from the same
-	// state. The snapshot suffix uses K1 as an all-lanes store mask.
-	bytes.extend(seed_register(0, u64::MAX));
+	// K0 is a real destination even though EVEX mask selector zero means unmasked.
 	bytes.extend(encode_at(
-		Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+		Instruction::with3(Code::EVEX_Vpcmpeqd_kr_k1_zmm_zmmm512b32, Register::K0, Register::ZMM0, Register::ZMM0).unwrap(),
 		0,
 	));
-	for mask in 2..=7 {
-		bytes.extend(seed_register(0, 0));
-		bytes.extend(encode_at(
-			Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1 + mask - 1, Register::RAX).unwrap(),
-			0,
-		));
-	}
 	for vector in 0..32 {
 		let register = Register::ZMM0 + vector as u32;
 		bytes.extend(encode_at(
@@ -1844,6 +1882,57 @@ fn smc_block() -> Vec<u8> {
 }
 
 #[test]
+fn floating_point_state_survives_dispatch_and_resets_between_blocks() {
+	translated_cases(1, |_, translator| {
+		let mut bytes = seed_register(0, TEST_MEMORY_BASE);
+		bytes.extend([
+			0xc7, 0x00, 0x80, 0x3f, 0, 0, // mov dword [rax],0x3f80
+			0x0f, 0xae, 0x10, // ldmxcsr [rax] (round down)
+			0xf3, 0x0f, 0x5e, 0xc0, // divss xmm0,xmm0 (0/0 sets invalid)
+			0x66, 0xc7, 0x40, 4, 0x7f, 0x07, // mov word [rax+4],0x077f
+			0xd9, 0x68, 4, // fldcw [rax+4]
+			0xd9, 0x78, 6, // fnstcw [rax+6]
+			0xd9, 0xe8, // fld1
+			0xeb, 0, // cross a block boundary with live FP state
+			0xd9, 0xc0, // fld st(0)
+			0xd8, 0xc1, // fadd st(0),st(1)
+			0xdd, 0x58, 8, // fstp qword [rax+8]
+			0xc3,
+		]);
+		let state = assert_matches_native_on(translator, &bytes, 0, 0x202, "round down and add").state;
+		assert_eq!(state.mxcsr, 0x3f81);
+		assert_eq!(state.x87.fcw, 0x077f);
+		assert_eq!(state.x87.fsw, 7 << 11);
+		assert_eq!(state.x87.ftw, 0x80);
+		assert_eq!(state.x87.st[0], [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
+		assert_eq!(state.memory[6..8], 0x077fu16.to_le_bytes());
+		assert_eq!(state.memory[8..16], 2f64.to_le_bytes());
+
+		// Fill every logical slot with a distinct normal extended-precision value.
+		// Low significand bits would disappear in a conversion through f64.
+		let mut full = seed_register(0, TEST_MEMORY_BASE);
+		let mut expected = [[0; 10]; 8];
+		for (i, st) in expected.iter_mut().rev().enumerate() {
+			let mantissa = (1u64 << 63) | (i as u64 + 1);
+			st[..8].copy_from_slice(&mantissa.to_le_bytes());
+			st[8..].copy_from_slice(&0x3fffu16.to_le_bytes());
+			full.extend(seed_register(1, mantissa));
+			full.extend([0x48, 0x89, 8]); // mov [rax],rcx
+			full.extend([0x66, 0xc7, 0x40, 8, 0xff, 0x3f]); // mov word [rax+8],0x3fff
+			full.extend([0xdb, 0x28]); // fld tbyte [rax]
+		}
+		full.push(0xc3);
+		let state = assert_matches_native_on(translator, &full, 0, 0x202, "full x87 stack").state;
+		assert_eq!(state.x87.ftw, 0xff);
+		assert_eq!(state.x87.st, expected);
+
+		let reset = assert_matches_native_on(translator, &[0xc3], 0, 0x202, "reset FP state").state;
+		assert_eq!(reset.mxcsr, DEFAULT_MXCSR);
+		assert_eq!(reset.x87, X87::INITIAL);
+	});
+}
+
+#[test]
 fn snapshot_comparison_covers_all_state() {
 	isolated(|| {
 	let same = native_snapshot(&[0xc3], 0, 0x202);
@@ -1864,9 +1953,14 @@ fn snapshot_comparison_covers_all_state() {
 	for register in 0..32 {
 		change(format!("ZMM{register}"), &|s| s.zmms[register][63] ^= 1);
 	}
-	for register in 0..7 {
-		change(format!("K{}", register + 1), &|s| s.masks[register] ^= 1 << 63);
+	for register in 0..8 {
+		change(format!("K{register}"), &|s| s.masks[register] ^= 1 << 63);
+		change(format!("ST{register}"), &|s| s.x87.st[register][9] ^= 1);
 	}
+	change("MXCSR".to_owned(), &|s| s.mxcsr ^= 1);
+	change("FCW".to_owned(), &|s| s.x87.fcw ^= 1);
+	change("FSW".to_owned(), &|s| s.x87.fsw ^= 1);
+	change("FTW".to_owned(), &|s| s.x87.ftw ^= 1);
 	for offset in [0, MEMORY_BYTES - 1] {
 		change(format!("memory byte {offset:#x}"), &|s| s.memory[offset] ^= 1);
 	}
@@ -1918,14 +2012,17 @@ fn every_vex_mask_instruction_matches_native() {
 	let mut rng = Rng(seed().wrapping_add(0x6000));
 	let encodings = vex_mask_encodings();
 	translated_cases(encodings.len() * 4, |n, worker| {
-		let instruction = encodings[n / 4];
+		let mut instruction = encodings[n / 4];
+		if n % 2 == 0 && instruction.op0_register() == Register::K2 {
+			instruction.set_op0_register(Register::K0);
+		}
 		let mut bytes = deterministic_prefix();
-		for mask in 0..7 {
+		for mask in 0..8 {
 			// Sparse, dense, empty and full masks, so kortest and ktest take each flag both ways.
 			let value = [rng.next(), rng.next() & rng.next(), 0, u64::MAX][(n + mask) % 4];
 			bytes.extend(seed_register(0, value));
 			bytes.extend(encode_at(
-				Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1 + mask as u32, Register::RAX).unwrap(),
+				Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K0 + mask as u32, Register::RAX).unwrap(),
 				0,
 			));
 		}
@@ -2046,6 +2143,7 @@ fn avx512_masked_gather_scatter_family_matches_native() {
 	let bytes = avx512_vector_family_block(&mut Rng(corpus_seed), 0x1111_2222_3333_4444);
 	with_translator(|translator| {
 		let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, "AVX-512 vector family");
+		assert_eq!(translated.state.masks[0], 0xffff);
 		let alternate = avx512_vector_family_block(&mut Rng(corpus_seed), 0xaaaa_bbbb_cccc_dddd);
 		let alternate = translated_execution_on(translator, &alternate, 0, 0x202);
 		assert_ne!(translated.trace_hash, 0, "AVX-512 oracle must capture a non-empty translated trace");
@@ -2123,7 +2221,9 @@ fn address_size_and_fs_relative_memory_match_native_and_translated() {
 		for (name, bytes) in [("address-size-32", address_size_32_block()), ("fs-relative", fs_relative_block())] {
 			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, name);
 			assert_eq!(translated.ir, translated.expected_ir, "{name} simulated Ir");
-			if name == "fs-relative" {
+			if name == "address-size-32" {
+				assert_hardware_ir(&bytes, 0x202, translated.ir, name);
+			} else {
 				assert_eq!(translated.state.gprs[state::reg::RBX], FAR_VALUE, "{name} loaded value");
 				assert_eq!(word(&translated.state.memory, 0x18), FAR_VALUE, "{name} stored value");
 			}
@@ -2162,7 +2262,7 @@ fn translator_resets_guest_state_between_cases() {
 			if has_avx512() {
 				let mut dirty_mask = seed_register(0, u64::MAX);
 				dirty_mask.extend(encode_at(
-					Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+					Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K0, Register::RAX).unwrap(),
 					0,
 				));
 				dirty_mask.push(0xc3);
@@ -2233,6 +2333,16 @@ fn relocated_rip_high8_and_control_flow_families_are_translated() {
 		let jit = translate_metadata(&mut cache, &bytes, GUEST);
 		assert_eq!(jit.infos[0].flow, flow, "control flow bytes {bytes:02x?}");
 	}
+}
+
+#[test]
+fn native_fault_reports_child_failure_before_missing_frame() {
+	isolated(|| {
+		// SIGKILL cannot have a handler, so sigaction must fail before guest entry.
+		let err = std::panic::catch_unwind(|| native_fault_child(&[0xcc], libc::SIGKILL)).unwrap_err();
+		let message = err.downcast_ref::<String>().unwrap();
+		assert!(message.contains("native fault child: exit status: 125"), "{message}");
+	});
 }
 
 #[test]

@@ -10,7 +10,7 @@ Non-goals: AArch64 block chaining or `mode == 0` execution (owned by [rattle-swo
 
 Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit):
 
-- ✅ Plan one `[S]` `aarch64` soundness quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `dispatch/arm.rs`) and [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) (provides shared `test_support` PMU helpers) and gating [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) (and transitively aarch64-swolesim-fast-path) so all three exclusive-monitor bugs are proved fixed before `aarch64/mod.rs` is split (rejected: deferring exclusive-monitor soundness behind the monolith split; bundling with x86-64 oracle hardening).
+- ✅ Plan one `[S]` `aarch64` soundness quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `dispatch/arm.rs`) and #667 (provides shared `test_support` PMU helpers) and gating [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) (and transitively aarch64-swolesim-fast-path) so all three exclusive-monitor bugs are proved fixed before `aarch64/mod.rs` is split (rejected: deferring exclusive-monitor soundness behind the monolith split; bundling with x86-64 oracle hardening).
 
 Implementation steps:
 
@@ -28,7 +28,7 @@ Implementation steps:
    - Fuzz multi-instruction sequences combining `LDXR`, `STXR`, `CLREX`, conditional/indirect branches, `LDR`/`STR`, `CAS`/`CASP`, and `x28`/`x30` through `translate_block` / `blocks_and_events`, mechanically asserting on every CFG path that emitted trace-word counts match `BlockInfo.events` and `Point.undo` stays consistent with spills and deferred writes.
 
 4. **Harden AArch64 PMU harness & `HWCAP` metadata (`aarch64/linux/test/oracle/pmu.rs`, `fingerprint.rs`, `doctor/test.rs`):**
-   - Pin the test thread to the current CPU, replace in-bracket `libc::ioctl` + `assert_eq!` with an `#[inline(always)]` raw `svc #0` helper (matching x86-64 `test/oracle/pmu.rs:221-244`), reuse the shared PMU `unavailable`/`read_interval` helpers extracted into `test_support.rs` by [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md), and add a faulting `CAS`/`CASP` case to `pmu.rs:344`. (If this step plus `HWCAP2` naming pushes scope past `[S]`, spin Step 4 out cleanly rather than shrinking Steps 1–3.)
+   - Pin the test thread to the current CPU, replace in-bracket `libc::ioctl` + `assert_eq!` with an `#[inline(always)]` raw `svc #0` helper (matching `perf_ioctl` in x86-64 `test/oracle/pmu.rs`), reuse `test_support::pmu::open_error` and `read_interval` with `Format::Single` from #667, and add a faulting `CAS`/`CASP` case to `pmu.rs:344`. (If this step plus `HWCAP2` naming pushes scope past `[S]`, spin Step 4 out cleanly rather than shrinking Steps 1–3.)
    - Export `SUPPORTED_HWCAP` (`aarch64/linux/mod.rs:14`) for downstream `cargo-swole` tests (`fingerprint.rs:902`, `doctor/test.rs`) that consume the simulator's mask—while **keeping** the independent `0x32_11fb` literal in `aarch64/linux/test.rs` so `a_guest_has_what_swolesim_supports_of_the_host_alone` never checks the constant against itself—and audit `azure-arm`'s `AT_HWCAP2` to name kernel-defined `HWCAP2` bits `24..` in `fingerprint.rs:536-594`.
 
 5. **Verify:**
@@ -38,7 +38,3 @@ Implementation steps:
 
 - linux
 - aarch64
-
-## Required
-
-- [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) - extracts shared PMU helpers into `crates/swolesim/src/test_support.rs` for `aarch64/linux/test/oracle/pmu.rs` to adopt

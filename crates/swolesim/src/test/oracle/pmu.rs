@@ -1,6 +1,8 @@
 //! Exact user-instruction parity for the isolated x86 oracle.
 use super::*;
-use std::io::{self, Read};
+use crate::test_support::pmu::{Format, Reading, Totals, open_error, read_interval};
+use iced_x86::{FlowControl, Mnemonic};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::{fmt, fs};
 
@@ -104,13 +106,6 @@ fn witness_event(cpu: usize) -> io::Result<Option<(u32, u64)>> {
 	Ok(Some((type_.trim().parse().map_err(io::Error::other)?, config)))
 }
 
-fn open_error<T>(err: io::Error) -> io::Result<Option<T>> {
-	match err.raw_os_error() {
-		Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENODEV | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(None),
-		_ => Err(err),
-	}
-}
-
 fn open_event(type_: u32, config: u64, cpu: usize, leader: Option<RawFd>) -> io::Result<fs::File> {
 	const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 	const TIMES_AND_GROUP: u64 = 1 | 1 << 1 | 1 << 3;
@@ -142,17 +137,6 @@ fn open_event(type_: u32, config: u64, cpu: usize, leader: Option<RawFd>) -> io:
 	Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
 }
 
-// Cumulative time_enabled, time_running, instructions and far branches (0 if unwitnessed).
-type Totals = [u64; 4];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Reading {
-	pub(super) instructions: u64,
-	pub(super) enabled: u64,
-	pub(super) running: u64,
-	pub(super) far_branches: Option<u64>,
-}
-
 struct Counters {
 	leader: fs::File,
 	// Held open so the witness stays in the leader's group.
@@ -182,53 +166,8 @@ impl Counters {
 
 	fn measure(&mut self, code: *const u8, entry: &Entry) -> io::Result<Reading> {
 		count_with_counter(self.leader.as_raw_fd(), code, entry)?;
-		read_interval(&self.leader, self.witness.is_some(), &mut self.totals)
+		read_interval(&self.leader, Format::Group { witnessed: self.witness.is_some() }, &mut self.totals)
 	}
-}
-
-// A PERF_FORMAT_GROUP read returns the member count, then the totals in order.
-fn read_interval(mut fd: impl Read, witnessed: bool, totals: &mut Totals) -> io::Result<Reading> {
-	let mut bytes = [0; size_of::<u64>() + size_of::<Totals>()];
-	let members = 1 + usize::from(witnessed);
-	match fd.read(&mut bytes)? {
-		0 => {
-			return Err(io::Error::other(
-				"pinned instructions:u counter could not be scheduled (EOF)",
-			));
-		}
-		n if n != (3 + members) * size_of::<u64>() => {
-			return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short perf counter read"));
-		}
-		_ => (),
-	}
-	let [nr, total @ ..]: [u64; 5] = std::array::from_fn(|i| u64::from_ne_bytes(bytes.as_chunks::<8>().0[i]));
-	if nr != members as u64 {
-		return Err(io::Error::other(format!(
-			"perf group has {nr} members, expected {members}"
-		)));
-	}
-	let mut interval = [0; 4];
-	for (i, (now, before)) in total.iter().zip(*totals).enumerate() {
-		interval[i] = now
-			.checked_sub(before)
-			.ok_or_else(|| io::Error::other("perf counter went backwards"))?;
-	}
-	let [enabled, running, instructions, far_branches] = interval;
-	if enabled == 0 {
-		return Err(io::Error::other("instructions:u time_enabled is zero"));
-	}
-	if running != enabled {
-		return Err(io::Error::other(format!(
-			"multiplexed instructions:u (time_enabled={enabled}, time_running={running})"
-		)));
-	}
-	*totals = total;
-	Ok(Reading {
-		instructions,
-		enabled,
-		running,
-		far_branches: witnessed.then_some(far_branches),
-	})
 }
 
 #[inline(always)]
@@ -249,9 +188,10 @@ fn perf_ioctl(fd: RawFd, request: u64) -> i64 {
 // Both entries must execute the same compiled shim, including in optimized tests.
 #[inline(never)]
 fn count_with_counter(fd: RawFd, code: *const u8, entry: &Entry) -> io::Result<()> {
+	let mut fx = [FxSave::initial(), FxSave([0; 512])];
 	let enable = perf_ioctl(fd, 0x2400); // PERF_EVENT_IOC_ENABLE
 	// SAFETY: both callers supply an executable, ret-terminated block owned by this test.
-	unsafe { native_enter(code, entry) };
+	unsafe { native_enter(code, entry, &mut fx) };
 	let disable = perf_ioctl(fd, 0x2401); // PERF_EVENT_IOC_DISABLE
 	for result in [enable, disable] {
 		if result != 0 {
@@ -266,25 +206,18 @@ fn clean_guest(bytes: &[u8]) -> io::Result<()> {
 	while decoder.can_decode() {
 		let instruction = decoder.decode();
 		if instruction.is_invalid() {
-			return Err(io::Error::other("far-branch witness requires valid guest instructions"));
+			return Err(io::Error::other("PMU requires valid guest instructions"));
 		}
-		if instruction.code() == Code::Syscall
-			|| matches!(
-				instruction.code(),
-				Code::Call_ptr1616
-					| Code::Call_ptr1632
-					| Code::Call_m1616
-					| Code::Call_m1632
-					| Code::Call_m1664
-					| Code::Jmp_ptr1616
-					| Code::Jmp_ptr1632
-					| Code::Jmp_m1616
-					| Code::Jmp_m1632
-					| Code::Jmp_m1664
-			)
+		if instruction.flow_control() == FlowControl::Interrupt
+			|| instruction.is_call_far()
+			|| instruction.is_call_far_indirect()
+			|| instruction.is_jmp_far()
+			|| instruction.is_jmp_far_indirect()
+			|| matches!(instruction.mnemonic(), Mnemonic::Retf | Mnemonic::Iret | Mnemonic::Iretd | Mnemonic::Iretq
+				| Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Sysret | Mnemonic::Sysretq | Mnemonic::Sysexit | Mnemonic::Sysexitq)
 		{
 			return Err(io::Error::other(
-				"far-branch witness requires a guest block without syscall or far branch",
+				"PMU guest contains a system transfer, interrupt or far branch",
 			));
 		}
 	}
@@ -375,21 +308,25 @@ pub(super) fn perf_instruction_delta_with_protection(
 	flags: u64,
 	protection: i32,
 ) -> io::Result<Option<Measurement>> {
+	clean_guest(bytes)?;
 	let affinity = CpuAffinity::pin_current()?;
 	let Some(mut counters) = Counters::open(affinity.cpu)? else {
 		return Ok(None);
 	};
-	if counters.witness.is_some() {
-		clean_guest(bytes)?;
-	}
 	let empty = executable(&[0xc3]);
 	let entry = Entry::new(0, flags);
 	first_clean(|| {
 		// Map afresh for every pair, as a guest may modify its own code and data.
 		let block_len = map_code(bytes, protection);
 		map_snapshot();
-		// SAFETY: touch the writable snapshot before counting so guest stores do not fault.
-		unsafe { std::ptr::write_bytes(SHARED as *mut u8, 0, SHARED_BYTES) };
+		// SAFETY: fault in each writable page before counting guest stores. map_snapshot
+		// already wrote FAR_VALUE to FAR_PAGE.
+		unsafe {
+			for page in (SHARED..SHARED + SHARED_BYTES as u64).step_by(mem::PAGE as usize) {
+				(page as *mut u8).write_volatile(0);
+			}
+			(state::MAP32 as *mut u8).write_volatile(0);
+		}
 		let pair = counters.measure(GUEST as *const u8, &entry).and_then(|measured| {
 			Ok(Measurement {
 				cpu: affinity.cpu,
@@ -406,55 +343,23 @@ pub(super) fn perf_instruction_delta_with_protection(
 }
 
 #[test]
-fn counter_read_checks_each_interval() {
-	let previous = [130, 130, 60, 1];
-	let read = |words: &[u64], witnessed| {
-		let bytes: Vec<_> = words.iter().copied().flat_map(u64::to_ne_bytes).collect();
-		let mut totals = previous;
-		let result = read_interval(&bytes[..], witnessed, &mut totals);
-		if result.is_err() {
-			assert_eq!(totals, previous);
-		}
-		result
-	};
-	let mut expected = Reading {
-		instructions: 24,
-		enabled: 92,
-		running: 92,
-		far_branches: Some(2),
-	};
-	assert_eq!(read(&[2, 222, 222, 84, 3], true).unwrap(), expected);
-	// An unwitnessed group has one member, and its witness total stays zero.
-	expected.far_branches = None;
-	let single: Vec<_> = [1u64, 92, 92, 24].into_iter().flat_map(u64::to_ne_bytes).collect();
-	assert_eq!(read_interval(&single[..], false, &mut [0; 4]).unwrap(), expected);
-	for (words, reason) in [
-		([2, 222, 221, 84, 2], "multiplexed"),
-		([2, 130, 130, 84, 2], "time_enabled is zero"),
-		([2, 222, 222, 59, 2], "backwards"),
-		([2, 222, 222, 84, 0], "backwards"),
-		([2, 129, 129, 84, 2], "backwards"),
-		([2, 222, 129, 84, 2], "backwards"),
-		([1, 222, 222, 84, 2], "1 members, expected 2"),
+fn every_pmu_requires_a_clean_guest_block() {
+	assert!(clean_guest(&[0xe8, 0, 0, 0, 0, 0xc3]).is_ok());
+	for bytes in [
+		&[0x0f, 0x05][..], &[0x0f, 0x34], &[0x0f, 0x07], &[0x0f, 0x35], // system transfers
+		&[0xff, 0x18], &[0xff, 0x28], &[0xcb], &[0xca, 0, 0], // far call/jump/ret
+		&[0xcf], &[0x66, 0xcf], &[0x48, 0xcf], // iret
+		&[0xf1], &[0xcc], &[0xcd, 0x80], // int1, int3, int
 	] {
-		let error = read(&words, true).unwrap_err();
-		assert!(error.to_string().contains(reason), "{error}");
+		let err = clean_guest(bytes).unwrap_err();
+		assert!(err.to_string().contains("interrupt or far branch"), "{bytes:x?}: {err}");
 	}
-	let eof = read(&[], true).unwrap_err();
-	assert!(eof.to_string().contains("could not be scheduled (EOF)"), "{eof}");
-	// A read missing the witness is as short as a truncated one.
-	for (words, witnessed) in [(&[1, 222, 222, 84][..], true), (&[1][..], false)] {
-		assert_eq!(read(words, witnessed).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+	// The syscall after RET is unreachable even if this guard regresses.
+	let err = perf_instruction_delta_with_protection(&[0xc3, 0x0f, 0x05], 0x202, RX).unwrap_err();
+	assert!(err.to_string().contains("interrupt or far branch"), "{err}");
+	for bytes in [0x9a, 0xea, 0xce, 0x0f] { // invalid direct far call/jmp, into, truncated opcode
+		assert!(clean_guest(&[bytes]).unwrap_err().to_string().contains("valid guest instructions"));
 	}
-}
-
-#[test]
-fn far_branch_witness_requires_a_clean_guest_block() {
-	assert!(clean_guest(&[0xc3]).is_ok());
-	let syscall = clean_guest(&[0x0f, 0x05, 0xc3]).unwrap_err();
-	assert!(syscall.to_string().contains("without syscall or far branch"), "{syscall}");
-	let far = clean_guest(&[0xff, 0x1d, 0, 0, 0, 0]).unwrap_err();
-	assert!(far.to_string().contains("without syscall or far branch"), "{far}");
 }
 
 #[test]
@@ -551,26 +456,4 @@ fn a_real_extra_instruction_with_a_clean_witness_fails() {
 #[should_panic(expected = "one extra instruction: hardware instructions:u versus simulated Ir")]
 fn an_unverified_pmu_compares_exactly_without_a_witness() {
 	mismatch_on_the_first_pair(None);
-}
-
-#[test]
-fn only_unavailable_events_can_skip_parity() {
-	for errno in [
-		libc::EACCES,
-		libc::EPERM,
-		libc::ENOENT,
-		libc::ENODEV,
-		libc::ENOSYS,
-		libc::EOPNOTSUPP,
-	] {
-		assert!(open_error::<()>(io::Error::from_raw_os_error(errno)).unwrap().is_none());
-	}
-	for errno in [libc::EINVAL, libc::EMFILE, libc::EBUSY, libc::EFAULT] {
-		assert_eq!(
-			open_error::<()>(io::Error::from_raw_os_error(errno))
-				.unwrap_err()
-				.raw_os_error(),
-			Some(errno)
-		);
-	}
 }
