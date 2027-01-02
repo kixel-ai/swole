@@ -215,35 +215,43 @@ fn differential() {
 	});
 }
 
+fn crypto_instructions() -> impl Iterator<Item = (&'static str, u32, u32)> {
+	let hwcap = super::super::auxv().hwcap;
+	[
+		(libc::HWCAP_AES, "aese", 0x4e28_4800, 2),
+		(libc::HWCAP_AES, "aesd", 0x4e28_5800, 2),
+		(libc::HWCAP_AES, "aesmc", 0x4e28_6800, 2),
+		(libc::HWCAP_AES, "aesimc", 0x4e28_7800, 2),
+		(libc::HWCAP_PMULL, "pmull", 0x0ee0_e000, 3),
+		(libc::HWCAP_PMULL, "pmull2", 0x4ee0_e000, 3),
+		(libc::HWCAP_SHA1, "sha1c", 0x5e00_0000, 3),
+		(libc::HWCAP_SHA1, "sha1p", 0x5e00_1000, 3),
+		(libc::HWCAP_SHA1, "sha1m", 0x5e00_2000, 3),
+		(libc::HWCAP_SHA1, "sha1su0", 0x5e00_3000, 3),
+		(libc::HWCAP_SHA1, "sha1h", 0x5e28_0800, 2),
+		(libc::HWCAP_SHA1, "sha1su1", 0x5e28_1800, 2),
+		(libc::HWCAP_SHA2, "sha256h", 0x5e00_4000, 3),
+		(libc::HWCAP_SHA2, "sha256h2", 0x5e00_5000, 3),
+		(libc::HWCAP_SHA2, "sha256su1", 0x5e00_6000, 3),
+		(libc::HWCAP_SHA2, "sha256su0", 0x5e28_2800, 2),
+	]
+	.into_iter()
+	.filter_map(move |(bit, name, word, operands)| {
+		if hwcap & bit == 0 {
+			eprintln!("skipping {name}: the host lacks it");
+			return None;
+		}
+		Some((name, word, operands))
+	})
+}
+
 /// Every cryptographic encoding the host has, over registers apart, aliased, and numbered as the
 /// general ones the translator remaps, each stored so memory carries its result too.
 #[test]
 fn crypto_differential() {
 	isolated(|| {
-		let hwcap = super::super::auxv().hwcap;
 		let (mut d, mut s) = machine();
-		for (bit, name, word, operands) in [
-			(libc::HWCAP_AES, "aese", 0x4e28_4800, 2),
-			(libc::HWCAP_AES, "aesd", 0x4e28_5800, 2),
-			(libc::HWCAP_AES, "aesmc", 0x4e28_6800, 2),
-			(libc::HWCAP_AES, "aesimc", 0x4e28_7800, 2),
-			(libc::HWCAP_PMULL, "pmull", 0x0ee0_e000, 3),
-			(libc::HWCAP_PMULL, "pmull2", 0x4ee0_e000, 3),
-			(libc::HWCAP_SHA1, "sha1c", 0x5e00_0000, 3),
-			(libc::HWCAP_SHA1, "sha1p", 0x5e00_1000, 3),
-			(libc::HWCAP_SHA1, "sha1m", 0x5e00_2000, 3),
-			(libc::HWCAP_SHA1, "sha1su0", 0x5e00_3000, 3),
-			(libc::HWCAP_SHA1, "sha1h", 0x5e28_0800, 2),
-			(libc::HWCAP_SHA1, "sha1su1", 0x5e28_1800, 2),
-			(libc::HWCAP_SHA2, "sha256h", 0x5e00_4000, 3),
-			(libc::HWCAP_SHA2, "sha256h2", 0x5e00_5000, 3),
-			(libc::HWCAP_SHA2, "sha256su1", 0x5e00_6000, 3),
-			(libc::HWCAP_SHA2, "sha256su0", 0x5e28_2800, 2),
-		] {
-			if hwcap & bit == 0 {
-				eprintln!("skipping {name}: the host lacks it");
-				continue;
-			}
+		for (name, word, operands) in crypto_instructions() {
 			for [vd, vn, vm] in [[0, 1, 2], [28, 30, 31], [30, 28, 16], [17, 3, 17], [5, 5, 9], [7, 7, 7]] {
 				let word = word | vd | vn << 5 | if operands == 3 { vm << 16 } else { 0 };
 				let name = format!("{name} v{vd}, v{vn}, v{vm}");
@@ -405,10 +413,17 @@ fn adjacent_exclusive_windows() {
 	});
 }
 
+fn returning() -> GuestState {
+	let mut guest = initial();
+	guest.x[30] = HANDLER;
+	// A signal frame restores both PSTATE and the separate NZCV field.
+	guest.pstate = u64::from(guest.nzcv);
+	guest
+}
+
 /// Runs the instructions at `PC` instrumented until they return, as a caller of them would.
 fn measure(d: &mut Dbt, s: &mut State, limit: usize) {
-	s.cpu.guest = initial();
-	s.cpu.guest.x[30] = HANDLER;
+	s.cpu.guest = returning();
 	s.next = PC;
 	d.mode = 1;
 	for _ in 0..limit {
@@ -579,69 +594,7 @@ fn costs(d: &mut Dbt, s: &mut State) -> Costs {
 		})
 }
 
-#[test]
-fn instructions_u() {
-	isolated(|| {
-		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-		// PERF_ATTR_SIZE_VER0: hardware instructions, read time enabled
-		// and running, disabled, pinned, exclude kernel and hypervisor.
-		let attr = [64u64 << 32, 1, 0, 0, 3, 1 | 4 | 32 | 64, 0, 0];
-		// SAFETY: attr is the complete initialized 64-byte Linux ABI prefix.
-		let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, 0, -1, -1, 0) };
-		if fd < 0 {
-			eprintln!(
-				"skipping instructions:u: perf_event_open: {}",
-				std::io::Error::last_os_error()
-			);
-			return;
-		}
-		// SAFETY: the syscall returned a fresh descriptor.
-		let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-		let (mut d, mut s) = machine();
-		let program = [0x5280_8000, 0xf100_0400, 0x54ff_ffe1, RET]; // mov w0,#1024; subs; b.ne; ret
-		d.copy_to_guest(PC, &bytes(&program)).unwrap();
-		protect(&mut d, RX);
-		// SAFETY: private page containing only the fixed loop and RET.
-		assert_eq!(unsafe { libc::mprotect(TEXT as *mut _, PAGE as usize, RX) }, 0);
-		aarch64::flush_icache(PC as *const _, 16);
-		let count = |entry: u64| {
-			let (enable, disable): (i64, i64);
-			// SAFETY: bracket exactly one call with PERF_EVENT_IOC_ENABLE /
-			// DISABLE. Both entries return through LR and only touch x0 and
-			// NZCV. Linux preserves other registers across svc.
-			unsafe {
-				std::arch::asm!(
-					"mov x0,x9","mov x1,#0x2400","svc #0","mov x11,x0",
-					"blr x10",
-					"mov x0,x9","mov x1,#0x2401","svc #0",
-					in("x8") libc::SYS_ioctl,in("x9") fd.as_raw_fd() as u64,in("x10") entry,
-					in("x2") 0u64,out("x11") enable,out("x0") disable,out("x1") _,out("x30") _,
-				);
-			}
-			assert_eq!((enable, disable), (0, 0));
-			let mut values = [0u64; 3];
-			assert_eq!(
-				// SAFETY: read all three configured u64 fields into the array.
-				unsafe { libc::read(fd.as_raw_fd(), values.as_mut_ptr().cast(), 24) },
-				24
-			);
-			assert!(values[1] > 0);
-			assert_eq!(values[1], values[2], "multiplexed instructions:u");
-			values[0]
-		};
-		let empty = count(PC + 12);
-		let measured = count(PC) - empty - empty + 1; // cumulative, add back baseline RET
-		s.cpu.guest.x[30] = HANDLER;
-		d.mode = 1;
-		for _ in 0..1025 {
-			d.execute(&mut s);
-		}
-		assert_eq!(s.next, HANDLER);
-		let ir = costs(&mut d, &mut s).events[IR];
-		assert_eq!(ir, 2050);
-		assert_eq!(measured, ir);
-	});
-}
+mod pmu;
 
 #[test]
 fn seeded_decode_and_relocation() {

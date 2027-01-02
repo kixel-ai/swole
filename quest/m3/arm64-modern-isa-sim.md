@@ -43,4 +43,3 @@ Implementation steps:
 ## Related
 
 - [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - shares `crates/swolesim/src/aarch64/` translation pipeline
-- [aarch64-oracle-pmu-parity](/quest/m3/aarch64-oracle-pmu-parity.md) - validates `instructions:u` parity across expanded AArch64 instruction classes
