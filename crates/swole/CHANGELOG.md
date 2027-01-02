@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/kixel-ai/swole/compare/swole-v0.6.2...swole-v0.6.3) - 2027-01-02
+
+### Fixed
+
+- *(sim)* let simulators move between CPUs instead of sharing one ([#666](https://github.com/kixel-ai/swole/pull/666))
+
+### Other
+
+- hoist sim per-job setup, remove perf fd duping, align Recorded, and shard heap-threads ([#656](https://github.com/kixel-ai/swole/pull/656))
+
 ## [0.6.1](https://github.com/kixel-ai/swole/compare/swole-v0.6.0...swole-v0.6.1) - 2027-01-02
 
 ### Added

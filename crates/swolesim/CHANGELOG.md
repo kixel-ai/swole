@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/kixel-ai/swole/compare/swolesim-v0.6.2...swolesim-v0.6.3) - 2027-01-02
+
+### Fixed
+
+- *(swolesim)* use SIGUSR2 wakes, normalize MAP_HUGETLB/MAP_LOCKED, and reject 16-bit relative branches ([#657](https://github.com/kixel-ai/swole/pull/657))
+- *(sim)* let simulators move between CPUs instead of sharing one ([#666](https://github.com/kixel-ai/swole/pull/666))
+
 ## [0.6.2](https://github.com/kixel-ai/swole/compare/swolesim-v0.6.1...swolesim-v0.6.2) - 2027-01-02
 
 ### Fixed
