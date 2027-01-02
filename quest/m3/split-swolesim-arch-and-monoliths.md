@@ -37,7 +37,3 @@ Implementation steps:
 ## Required
 
 - [aarch64-monitor-and-lse2-soundness](/quest/m3/aarch64-monitor-and-lse2-soundness.md) - fixes AArch64 exclusive-monitor trace/fault bugs in `aarch64/mod.rs` and `dispatch/arm.rs` before splitting them
-
-## Related
-
-- [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - follows this split on `aarch64/` and `dispatch/arm.rs`

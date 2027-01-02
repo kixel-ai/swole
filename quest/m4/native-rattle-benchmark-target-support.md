@@ -8,8 +8,8 @@ Non-goals: adding a config file (`swole.toml`) to choose between Rattle and Rust
 
 ## Plan
 
-1. **Update scope docs upon maintainer sign-off:**
-   - Once the `Maintainer:` wait below is approved, update [VISION.md](/VISION.md) and [AGENTS.md](/AGENTS.md) to reflect supporting both native Rattle and Rust benchmark targets (lifting the Rust-only refusal specifically for native Rattle executables).
+1. **Update scope docs** (approved 2027-01-01, maintainer; rejected: keeping `swole` Rust-only, which leaves native Rattle crates on Valgrind Callgrind):
+   - Update [VISION.md](/VISION.md) and [AGENTS.md](/AGENTS.md) to reflect supporting both native Rattle and Rust benchmark targets (lifting the Rust-only refusal specifically for native Rattle executables). The maintainer approves the exact wording in this quest's PR. Keep every other runtime refused loudly.
 2. **Native Rattle benchmark harness (`rattle/swole_harness`):**
    - Compose `rattle/swole_harness_core` with compiler-collected `#[bench]` registration ([kixel-ai/rattle#243](https://github.com/kixel-ai/rattle/issues/243)) and Rattle's portable SwoleSim client-request intrinsic (`core::hint::client_request`), plus `core::hint::black_box`, `Iterations`, `Counter`/`Peak`, `WithThroughput`, and `SWOLE_PROTOCOL` v3 stdin/stdout handling.
    - Support both Rattle's verified native x86-64 `-O3` binaries and `mir2llvm` hosted executables (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-windows`).
@@ -29,9 +29,6 @@ Non-goals: adding a config file (`swole.toml`) to choose between Rattle and Rust
 
 ## Waiting
 
-- Maintainer: approve updating the Rust-only wording in `VISION.md` and `AGENTS.md` to admit native Rattle (`snek`) benchmark targets alongside Rust targets (while keeping non-Rust/non-Rattle runtimes refused loudly)
-  - Approve updating `VISION.md` and `AGENTS.md` for native Rattle + Rust targets (Recommended) - matches the 2027-01-01 Rattle/snek rewrite directive and lets `kixel-ai/snek` retire Valgrind Callgrind
-  - Keep `swole` Rust-only and drop this quest - preserves Rust-only scope in `VISION.md`/`AGENTS.md`, leaving native Rattle crates on Valgrind Callgrind
 - kixel-ai/rattle: compiler-collected `#[bench]` registration and portable SwoleSim client-request intrinsic ([kixel-ai/rattle#243](https://github.com/kixel-ai/rattle/issues/243)) landed and pinned
 - kixel-ai/snek: client-request intrinsic lowering (`mir2llvm`/`mir2rs`/`mir2llvm-tv`) and structured `snek build --bench --json` with DWARF `.rt` line info ([kixel-ai/snek#942](https://github.com/kixel-ai/snek/issues/942)) landed and pinned
 

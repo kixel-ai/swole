@@ -4,13 +4,13 @@
 
 Close the remaining state-verification gaps in x86-64 SwoleSim's differential oracle (`K0`, `MXCSR`, and `x87` FPU state—required before `xsaveopt64`/`xsavec64` changes land), fix `clean_guest()` and `state::MAP32` pre-touching in x86-64 `pmu.rs`, harden `native_fault_child` and `test_support::isolated`, and deduplicate PMU validation logic between x86-64 and AArch64.
 
-Non-goals: adding an unset `SWOLESIM_REQUIRE_PMU` environment variable (only gate CI where a PMU-capable runner actually runs it); modifying `x86_state.rs` (owned by [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md)).
+Non-goals: adding an unset `SWOLESIM_REQUIRE_PMU` environment variable (only gate CI where a PMU-capable runner actually runs it); modifying `x86_state.rs` (owned by [rattle-swolesim-foreign-runtime-cutover](/quest/m4/rattle-swolesim-foreign-runtime-cutover.md)).
 
 ## Plan
 
 Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit):
 
-- ✅ Plan one `[S]` `x86_64` oracle/PMU hardening quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `test_support.rs`) and gating [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md) so `K0`, `MXCSR`, and `x87` are verified by the differential oracle before `xsaveopt64`/`xsavec64` trampoline work starts, without adding an unused `SWOLESIM_REQUIRE_PMU` env var (rejected: touching `x86_state.rs` while `MXCSR`/x87 are unchecked; adding a dead env var that no CI host sets).
+- ✅ Plan one `[S]` `x86_64` oracle/PMU hardening quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `test_support.rs`) and gating swolesim-x86-jit-and-sim-physics so `K0`, `MXCSR`, and `x87` are verified by the differential oracle before `xsaveopt64`/`xsavec64` trampoline work starts, without adding an unused `SWOLESIM_REQUIRE_PMU` env var (rejected: touching `x86_state.rs` while `MXCSR`/x87 are unchecked; adding a dead env var that no CI host sets).
 
 Implementation steps:
 

@@ -10,9 +10,11 @@ Non-goals: porting host `mmap`/`mprotect` execution or `loader.rs` memory mappin
 
 1. **Create `rattle/swolesim_sim` (`#![never_panics]`, `#![total]`, `specs/Allows.antt`):**
    - Port `trace.rs` (`BlockInfo`, `Event`, `Kind`, `Record`, `walk`) and `sim.rs` (32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64 B lines, LRU, encapsulated `Costs`, 16K-entry gshare predictor, 512-entry BTB, shadow callstack & inclusive caller-edge map, `Detail` per-line/instruction attribution).
+   - **Write the fast layout, not a copy of the Rust one** (designs: [x86-64 JIT and `Sim`](https://github.com/kixel-ai/swole/blob/768441161b79395ee1e280122c34acb8856aab88/quest/m3/swolesim-x86-jit-and-sim-physics.md) step 4, [mode-0 page guard](https://github.com/kixel-ai/swole/blob/768441161b79395ee1e280122c34acb8856aab88/quest/m3/swolesim-zero-trace-mode0-and-env-guard.md) step 4): keep every block's cache lines in one contiguous array, specialize the cache on associativity with a bit-exact SIMD way lookup checked against a scalar reference, reset the model in place, and in `mode == 1` do the cold `ENV`/`environ` overlap check inside `process` instead of a second full trace walk. In `mode == 0` keep the `observe.accesses()` walk, or setup reads go unrecorded, until [rattle-swolesim-foreign-runtime-cutover](/quest/m4/rattle-swolesim-foreign-runtime-cutover.md) guards those pages. The check must stop at the same block, PC, partial state and refusal as today, including accesses that straddle either range. Do not retry the trace-walk changes `docs/sim-backends.md` already measured as no gain.
 2. **Create `rattle/swolesim_elf` (`#![never_panics]`, `#![total]`, `specs/Allows.antt`):**
    - Write proven bounds-checked ELF64 (plus Mach-O/PE section-table subsets needed by `cargo-swole` `inspect`), `PT_NOTE`/`NT_GNU_BUILD_ID`, PLT range detection, and DWARF `.debug_line` / `.debug_info` line-table parser replacing `object` and `addr2line`.
    - Port Rust v0/legacy symbol demangling (replacing `rustc-demangle`), `frame.rs` classification, proven Rattle BLAKE3 (replacing `blake3`), `inputs.rs`, `observe.rs`, and in-DBT `heap.rs` (13 glibc allocator hooks + pending return-address stack).
+   - Parse and hash each loaded ELF file once, shared by symbols, heap hooks and observation, and cache each resolved function name, so repeated blocks never parse or demangle again ([x86-64 JIT and `Sim`](https://github.com/kixel-ai/swole/blob/768441161b79395ee1e280122c34acb8856aab88/quest/m3/swolesim-x86-jit-and-sim-physics.md) step 2).
 3. **Create `rattle/swole_inspect` (`#![never_panics]`, `#![total]`, `specs/Allows.antt`):**
    - Port pure disasm exact-LCS diffing (`lcs`/`edits` using whatever exact-LCS algorithm and `DIFFED` bound are active on `main` after [inspect-fast-elf-diff-and-sampling](/quest/m3/inspect-fast-elf-diff-and-sampling.md)), intra-function branch retargeting (`settle`/`landing`), mutual best-match monomorphization pairing (`pairs`/`mutual`, `RESEMBLANCE = 0.5`, `COPIES = 8`), `inspect/disasm/{table,none}.rs`, and `SymbolIndex` interval tree.
 4. **Numeric speed gate, cutover, and verification:**
@@ -24,8 +26,6 @@ Non-goals: porting host `mmap`/`mprotect` execution or `loader.rs` memory mappin
 
 - [snek-workspace-bootstrap](/quest/m4/snek-workspace-bootstrap.md) - establishes `snek.toml`, `rattle/`, and CI proving gates
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - cleans up `swolesim` module boundaries first
-- [swolesim-zero-trace-mode0-and-env-guard](/quest/m3/swolesim-zero-trace-mode0-and-env-guard.md) - fuses `mode == 1` env observation into `sim.rs` before porting
-- [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md) - lands `sim.rs`/`trace.rs`/`symbols.rs`/`heap.rs` layout changes before porting
 - [inspect-fast-elf-diff-and-sampling](/quest/m3/inspect-fast-elf-diff-and-sampling.md) - lands exact linear-space Myers LCS and raised `DIFFED` bound in `inspect.rs` before porting
 
 ## Related

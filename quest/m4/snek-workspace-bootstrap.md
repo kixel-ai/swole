@@ -19,13 +19,14 @@ Non-goals: migrating any production `swole`, `swolesim`, or `cargo-swole` logic 
    - Add a mechanical check in `just _lint` enforcing the two-tier `m4` bar across `rattle/*`: `#![never_panics]`, `#![total]` (or explicit `#[partial]` allowlist), `specs/Allows.antt` present, `mir/cases.txt` has at least one `miri` line per exported function, and zero stale MIR.
 4. **Verify & pin pre-`m4` performance baseline:**
    - Record the pre-`m4` `main` Rust baseline commit SHA (and 3-run median default-`--jobs` `swole sim` wall-clock numbers on `moq-dev/moq` and `kixel-ai/rind`) in [quest/m4/README.md](/quest/m4/README.md) so all subsequent simulator, translator, and runtime cutovers share one non-compounding ≤ 5% cumulative speed budget. If any `m3` performance quest lands after bootstrap, re-pin that baseline in [quest/m4/README.md](/quest/m4/README.md) before the next Wave 2/3 cutover, and compare each cutover against both its immediate pre-cutover Rust parent and the pinned cumulative baseline so later `m3` speedups can never mask a Rattle regression.
+   - **Decide trace-free setup before anyone builds it** ([mode-0 page guard](https://github.com/kixel-ai/swole/blob/768441161b79395ee1e280122c34acb8856aab88/quest/m3/swolesim-zero-trace-mode0-and-env-guard.md) step 1): with a throwaway Rust build, on x86-64 and ARM64 Linux, split setup time into translation, `mode == 0` execution and trace draining. It is a go only if turning `mode == 0` tracing off saves at least 15% of wall time on setup-heavy `moq`/`rind` benchmarks, or at least halves long setup runs. Record the numbers in `docs/sim-backends.md`. On a no-go, delete the trace-free and page-guard items from the two translator quests and [rattle-swolesim-foreign-runtime-cutover](/quest/m4/rattle-swolesim-foreign-runtime-cutover.md) in the same PR.
    - Run `nix develop --command quest gate just ci` on x86-64 Linux and `just prove` on ARM64 Linux and ARM64 macOS (confirming `snek prove --check`, `snek rs verify-package` smoke check, and all existing Rust tests pass unchanged).
 
 ## Hosts
 
 - linux
 - x86_64 - initial `snek prove --write --upload` and `just ci` validation
-- aarch64 - verify `snek prove --check` and `check.yml` job on ARM64 Linux
+- aarch64 - verify `snek prove --check` and `check.yml` job on ARM64 Linux, and measure setup tracing there
 - macos - verify `snek prove --check` and `check.yml` job on ARM64 macOS
 - nix - `flake.nix` (`shell` and `devShells.ci`) `snek` input wiring
 
