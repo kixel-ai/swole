@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.6.0...cargo-swole-v0.6.1) - 2027-01-02
+
+### Added
+
+- *(swolesim)* expose host-supported LSE, CRC32, dot product, RDM and Armv8.2 crypto on AArch64 ([#648](https://github.com/kixel-ai/swole/pull/648))
+- *(swolesim)* expose host-supported Armv8.0 crypto to aarch64 guests ([#630](https://github.com/kixel-ai/swole/pull/630))
+
+### Other
+
+- skip checks a change cannot affect and coalesce post-merge runs ([#633](https://github.com/kixel-ai/swole/pull/633))
+- *(swolesim)* simplify x86 oracle isolation and PMU ([#646](https://github.com/kixel-ai/swole/pull/646))
+- *(swolesim)* verify AArch64 instruction counts against the Linux PMU ([#647](https://github.com/kixel-ai/swole/pull/647))
+
 ## [0.6.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.5.0...cargo-swole-v0.6.0) - 2027-01-01
 
 ### Added

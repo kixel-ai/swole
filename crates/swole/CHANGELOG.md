@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/kixel-ai/swole/compare/swole-v0.6.0...swole-v0.6.1) - 2027-01-02
+
+### Added
+
+- *(swolesim)* expose host-supported LSE, CRC32, dot product, RDM and Armv8.2 crypto on AArch64 ([#648](https://github.com/kixel-ai/swole/pull/648))
+
 ## [0.6.0](https://github.com/kixel-ai/swole/compare/swole-v0.5.0...swole-v0.6.0) - 2027-01-01
 
 ### Fixed
