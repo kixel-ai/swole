@@ -6,7 +6,7 @@ swole measures Rust benchmarks from one compiled binary in two modes: `sim` (det
 - Never emit an untrusted number: fail loud on multiplexed counters, empty/constant-folded bodies, or unpinned `sim` inputs, and label anything that can move (`~`, `inconclusive`, `unresolved`), never reporting it as exact. Every fail-closed refusal has an automated test unless triggering requires a PMU.
 - `sim` alone owns cross-host bit-exact repeatability (pin or fingerprint everything that can move a count); `bench` optimizes for real hardware behavior. Prove `swolesim` translator changes against full native architectural state (all GPRs, flags, vectors, and memory—never partial subsets or stubs), preload/syscall/fork paths against `EINTR`/concurrent `fork()`/memory bounds, and `bench` verdict/stat changes over synthetic distributions.
 - SwoleSim's kernel emulation is frozen to Rust benchmarks and the existing Tokio, `io_uring`, loopback, and GStreamer plugin scanner support; refuse other host-dependent I/O and non-Rust runtimes loudly rather than emulating general Linux.
-- Rewrite and delete aggressively in `0.x`: change the harness API, CLI, `SWOLE_PROTOCOL`, and JSON schemas directly toward the best long-term shape—no deprecations, shims, or migration paths. Bump `schema_version` when an emitted field changes meaning (removed/retyped fields are caught by schema snapshots).
+- In `0.x`, change the harness API, CLI, `SWOLE_PROTOCOL`, and JSON schemas directly toward the best long-term shape—no deprecations or migration paths. Bump `schema_version` when an emitted field changes meaning (removed/retyped fields are caught by schema snapshots).
 - Validate behavior or performance changes on `moq-dev/moq` and `kixel-ai/rind`.
 
 # Development
