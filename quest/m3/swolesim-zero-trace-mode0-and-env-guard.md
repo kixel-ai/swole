@@ -49,8 +49,11 @@ Implementation steps:
 - linux
 - x86_64
 
+## Required
+
+- [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `dispatch/mod.rs` and `signal.rs` cleanly before modifying fault mediation
+
 ## Related
 
-- [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - touches `dispatch/mod.rs` and `signal.rs`
 - [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md) - requires this quest's page-guarded `ENV`/`environ` design for AArch64 `mode == 0`
 - [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md) - optimizes `mode == 1` codegen, translation, and `Sim::process` on top of this

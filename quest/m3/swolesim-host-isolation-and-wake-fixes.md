@@ -32,7 +32,7 @@ Implementation steps:
 
 3. **Fail closed on 16-bit relative near branches (`#642`, `crates/swolesim/src/jit.rs`, `jit/test.rs`):**
    - Update `validate_instruction` to reject every near control-flow instruction whose effective operand size is 16 bits (`66`-prefixed without `REX.W`: `e8`, `e9`, `0f 8x`, `eb`, `7x`, `e0`, `e1`, `e2`, `e3`), while keeping `66 48 e8` (`REX.W` override used by `__tls_get_addr`) accepted.
-   - Invert the existing acceptance assertions for `66 74 00`, `66 eb 00`, `66 e3 00`, and `66 e2 00` in `crates/swolesim/src/jit/test.rs:168-175` (`operand_size_prefix_rejects_only_16_bit_indirect_control_flow`) to assert rejection, and add byte-level coverage for `66 e8`, `66 e9`, `66 0f 84`, `66 e0`, `66 e1`, and `REX.W` precedence.
+   - Invert the existing acceptance assertions for `66 74 00`, `66 eb 00`, `66 e3 00`, and `66 e2 00` in both `crates/swolesim/src/jit/test.rs:168-175` (`operand_size_prefix_rejects_only_16_bit_indirect_control_flow`) and `crates/swolesim/src/test/fuzz.rs:744-750` to assert rejection, and add byte-level coverage for `66 e8`, `66 e9`, `66 0f 84`, `66 e0`, `66 e1`, and `REX.W` precedence.
 
 4. **Verify:**
    - Pass `nix develop --command quest gate just ci` on x86-64 Linux (and confirm `#643`/`#639` compile and pass on AArch64 Linux).

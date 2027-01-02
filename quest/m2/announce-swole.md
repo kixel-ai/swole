@@ -28,6 +28,8 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` after read-only bug hunt): ✅ g
 
 Decided 2027-01-01 (maintainer, `/quest-plan` after long-term vision backlog audit): ✅ refresh this quest after `v0.5.0` shipped ([#518](https://github.com/kixel-ai/swole/pull/518)) by pruning stale `v0.3.1`/protocol-3 downstream notes and gating public announcement on the four post-`v0.5.0` soundness, zygote-revert, and `inspect --json` schema-bump quests from [#623](https://github.com/kixel-ai/swole/pull/623) plus `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)) and the resulting crates.io release (rejected: announcing `v0.5.0` before reverting the regressive zygote fork-server and landing the `inspect --json` `schema_version` `2 → 3` bump; leaving stale notes untouched).
 
+Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit): ✅ refresh this quest now that `v0.6.1` ([#645](https://github.com/kixel-ai/swole/pull/645)) is published with all post-`v0.5.0` gates and AArch64 crypto/LSE/PMU landed, and gate announcement on [polish-site-and-refresh-evidence](/quest/m2/polish-site-and-refresh-evidence.md) so `swole.kixel.me` refreshes from `v0.5.0` to `v0.6.1` and fixes the degenerate zero-width sampled range (`~163732 (163732 to 163732)`) before `just deploy-site` and public launch (rejected: announcing with stale `v0.5.0` site evidence; gating announcement on `m3` CI/Nix plumbing).
+
 The maintainer writes the announcement; agents leave copy as a stub. Notes on what to cover:
 
 - What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle/allocation counts on x86_64 and aarch64 Linux under SwoleSim, and `bench` for paired wall-clock timing on Linux, macOS, and Windows, with basic hardware counters on x86_64 and aarch64 glibc Linux when available), plus `inspect` (SwoleSim and `--native` PEBS/IBS line/assembly diffs).
@@ -36,4 +38,8 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 ## Waiting
 
-- Maintainer (action): once the `## Required` post-`v0.5.0` fixes and `swole.kixel.me` ([#621](https://github.com/kixel-ai/swole/pull/621)) land and ship in the next crates.io release, spot-check the README Quickstart and CLI/harness surface (`swole skill`, `--json`, direct `-p`, `--filter`, `swole inspect --native`) from crates.io, then write and post the combined announcement.
+- Maintainer (action): `v0.6.1` is published on crates.io; once [polish-site-and-refresh-evidence](/quest/m2/polish-site-and-refresh-evidence.md) lands, deploy `swole.kixel.me` via `just deploy-site`, spot-check the README Quickstart and CLI/harness surface (`swole skill`, `--json`, direct `-p`, `--filter`, `swole inspect --native`) from crates.io, then write and post the announcement.
+
+## Required
+
+- [polish-site-and-refresh-evidence](/quest/m2/polish-site-and-refresh-evidence.md) - refreshes `swole.kixel.me` evidence to `v0.6.1` and fixes the zero-width sampled range and HTML/JS bugs before launch

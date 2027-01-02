@@ -34,7 +34,7 @@ Implementation steps:
 4. **`Sim::process` structural layout and SIMD cache lookup (`crates/swolesim/src/sim.rs`, `trace.rs`):**
    - Flatten `BlockInfo.lines` into one contiguous `Vec<(u16, u64)>` indexed by `(lines_start, lines_len)` so `Walk::block` never chases a scattered heap allocation per block (`sim.rs:645`).
    - Specialize `Cache<const ASSOC: usize>` (`8` for I1/D1, `16` for LL) with bit-exact SIMD way lookup (AVX2 `vcmpeqq` on x86-64, NEON `vceqq_u64` on AArch64, scalar fallback), verifying bit-exact LRU equivalence with property tests against the reference scalar implementation. (Do **not** re-implement the `Sim::enter` skip, deferred `shadow.total`, or MRU-2 shortcuts already measured as no-go/noise in `docs/sim-backends.md:608-612`.)
-   - Fix `Sim::reset_model` (`sim.rs:584-592`) to `.fill(...)` buffers in place instead of allocating/freeing >1 MiB per dump, and fix `data_slow`'s `for line in first..=last.unwrap_or(0)` edge bug when `first == 0 && last.is_none()` (`sim.rs:491-497`).
+   - Fix `Sim::reset_model` (`sim.rs:584-592`) to `.fill(...)` buffers in place instead of allocating/freeing >1 MiB per dump, and clean up `data_slow`'s count-neutral redundant `0..=0` MRU pass when `first == 0 && last.is_none()` (`sim.rs:491-497`).
 
 5. **Eliminate `O(M)` VMA scans and 4 KiB-stepping `mremap` retries (`crates/swolesim/src/mem.rs`, `dispatch/mem.rs`):**
    - Fix `Mem::remove`, `carve`, `discard`, `protect`, `update_flags`, and `ranges` (`mem.rs:195-329`) to seek to the mapping covering `start` (`O(log M + k)`) instead of scanning `self.maps.range(..end)` from address `0`.
@@ -48,7 +48,8 @@ Implementation steps:
 - linux
 - x86_64
 
-## Related
+## Required
 
-- [swolesim-zero-trace-mode0-and-env-guard](/quest/m3/swolesim-zero-trace-mode0-and-env-guard.md) - removes `mode == 0` tracing and the duplicate `mode == 1` `trace::walk`
-- [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `dispatch/mod.rs` and `signal.rs`
+- [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) - adds `K0`, `MXCSR`, and `x87` checks to `oracle::Snapshot` before `xsaveopt64`/`xsavec64` trampoline changes
+- [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `dispatch/mod.rs` and `signal.rs` cleanly before modifying translation and trampoline paths
+- [swolesim-zero-trace-mode0-and-env-guard](/quest/m3/swolesim-zero-trace-mode0-and-env-guard.md) - removes `mode == 0` tracing and the duplicate `mode == 1` `trace::walk` first
