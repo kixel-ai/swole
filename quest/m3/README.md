@@ -1,5 +1,5 @@
-# Next: AArch64 speed & ISA, deep verification, and cleanup
+# Next: SwoleSim physics, AArch64 speed, deep verification, and root-cause cleanup
 
 ## Goal
 
-Long-horizon `VISION.md` bets and architectural cleanups following `m2`: AArch64 SwoleSim fast path, modern AArch64 ISA coverage, loader/syscall fuzzing, AArch64 PMU parity, and oracle/monolith simplifications.
+Long-horizon `VISION.md` bets, physics-driven hot-path optimizations, and root-cause fixes following `m2`: trace-free page-guarded `mode == 0` setup, x86-64 and AArch64 SwoleSim fast paths, fast `inspect` ELF/diff/ring sampling, runner/harness/`heap-threads.so` hot-path cleanup, loader/syscall fuzzing, monolith simplifications, and verified soundness/CI bugfixes.
