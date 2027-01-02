@@ -53,6 +53,9 @@ mod symbols;
 mod syscall;
 mod thread;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use std::ffi::{CString, OsStr};
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;

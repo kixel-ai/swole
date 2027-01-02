@@ -5,6 +5,8 @@
 //! configuration key for consumers of `swolesim`.
 
 use std::arch::asm;
+use std::io::Read;
+use std::os::fd::FromRawFd;
 
 use iced_x86::{Code, Decoder, DecoderOptions, Encoder, EncodingKind, Instruction, MemoryOperand, Register};
 
@@ -118,10 +120,7 @@ type FaultState = [u64; 18];
 const FAULT_GREG_INDICES: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
 mod pmu;
-mod worker;
-use worker::Worker;
-
-static NATIVE_MAPPING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::test_support::isolated;
 
 #[derive(Clone, Copy)]
 pub(super) struct Rng(pub(super) u64);
@@ -480,23 +479,16 @@ fn control_flow_fault_block(path: FaultPath) -> (Vec<u8>, u64, u64) {
 	finish_fault_block(bytes, fault_rip)
 }
 
-fn translated_fault_execution(signal: i32) -> FaultState {
-	translated_fault_execution_with_block(signal, fault_block(signal))
-}
-
-fn translated_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
+fn translated_fault_execution_on(translator: &mut Translator, signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
 	let (guest, fault_rip, handler) = block;
-	let recovered = worker::fault(&guest, signal, Some(handler));
-	assert_eq!(recovered[0], fault_rip, "recovered guest RIP for signal {signal}");
-	recovered
-}
-
-fn native_fault_execution(signal: i32) -> FaultState {
-	native_fault_execution_with_block(signal, fault_block(signal))
+	let [setup, counted] = [0, 1].map(|mode| translator.fault(&guest, signal, handler, mode));
+	assert_eq!(setup, counted, "recovered state in setup versus counted mode");
+	assert_eq!(counted[0], fault_rip, "recovered guest RIP for signal {signal}");
+	counted
 }
 
 fn native_fault_execution_with_block(signal: i32, block: (Vec<u8>, u64, u64)) -> FaultState {
-	worker::fault(&block.0, signal, None)
+	native_fault_child(&block.0, signal)
 }
 
 extern "C" fn native_fault_capture(_signal: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
@@ -566,6 +558,45 @@ fn run_native_fault(signal: i32, stack: u64) -> ! {
 			options(noreturn),
 		)
 	}
+}
+
+fn native_fault_child(guest: &[u8], signal: i32) -> FaultState {
+	let mut pipes = [0; 2];
+	// SAFETY: `pipes` is valid storage for a fresh pipe pair.
+	assert_eq!(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "create native fault pipe");
+	// SAFETY: the child only maps its own code and exits after the signal frame is written.
+	let pid = unsafe { libc::fork() };
+	assert!(pid >= 0, "fork native fault child: {}", std::io::Error::last_os_error());
+	if pid == 0 {
+		// SAFETY: this is the child end of the fresh pipe. The signal handler writes stdout.
+		unsafe {
+			libc::close(pipes[0]);
+			assert_eq!(libc::dup2(pipes[1], libc::STDOUT_FILENO), libc::STDOUT_FILENO);
+			libc::close(pipes[1]);
+		}
+		let _code_len = map_code(guest, RX);
+		map(STACK, state::STACK_SIZE);
+		run_native_fault(signal, STACK);
+	}
+
+	// SAFETY: only the parent owns this read end after the fork.
+	unsafe { libc::close(pipes[1]) };
+	let mut frame = [0u8; size_of::<FaultState>()];
+	// SAFETY: `pipes[0]` remains open and is now owned by this File.
+	let mut reader = unsafe { std::fs::File::from_raw_fd(pipes[0]) };
+	reader.read_exact(&mut frame).expect("read native fault frame");
+	let mut status = 0;
+	loop {
+		// SAFETY: `pid` is the child returned by fork and `status` is valid storage.
+		let result = unsafe { libc::waitpid(pid, &mut status, 0) };
+		if result == pid {
+			break;
+		}
+		assert_eq!(result, -1, "wait native fault child");
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
+	}
+	assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "native fault child status {status}");
+	std::array::from_fn(|i| u64::from_ne_bytes(frame[i * 8..][..8].try_into().unwrap()))
 }
 
 fn executable(bytes: &[u8]) -> memmap2::MmapMut {
@@ -786,52 +817,38 @@ fn prefixed_counter_branch_block(kind: u8) -> (Vec<u8>, u32) {
 	(bytes, expected)
 }
 
-/// Execute through the real dispatcher without letting a guest exit terminate libtest.
-fn translated_execution(bytes: &[u8], input: u64, flags: u64) -> Execution {
-	translated_execution_with_protection(bytes, input, flags, RX)
+/// A translator thread owns the GS scratch and code cache for a whole isolated test process.
+/// Keeping both alive amortizes the fixed mappings across a corpus without sharing them with
+/// libtest or another test process.
+pub(super) struct Translator {
+	_scratch: memmap2::MmapMut,
+	_altstack: signal::AltStack,
+	code: memmap2::MmapMut,
 }
 
-fn translated_execution_with_protection(bytes: &[u8], input: u64, flags: u64, protection: i32) -> Execution {
-	Worker::run(|worker| worker.translate(bytes, input, flags, protection))
-}
-
-/// Compare a block's whole state natively and translated, returning the translated run.
-fn assert_matches_native(bytes: &[u8], input: u64, flags: u64, context: &str) -> Execution {
-	assert_matches_native_with_protection(bytes, input, flags, RX, context)
-}
-
-fn assert_matches_native_with_protection(
-	bytes: &[u8], input: u64, flags: u64, protection: i32, context: &str,
-) -> Execution {
-	let native = native_snapshot_with_protection(bytes, input, flags, protection);
-	let translated = translated_execution_with_protection(bytes, input, flags, protection);
-	assert_snapshot_eq(&translated.state, &native, context);
-	translated
-}
-
-const RESPONSE_BYTES: usize = MEMORY_BUFFER as usize + MEMORY_BYTES;
-
-// Bound each child's lifetime even for unbounded SWOLESIM_FUZZ_ITERS soaks.
-// One default corpus amortizes startup without sharing a worker between tests.
-pub(super) fn translated_cases(iters: usize, mut check: impl FnMut(usize, &mut Worker)) {
-	let mut cases = 0..iters;
-	while !cases.is_empty() {
-		Worker::run(|worker| {
-			for n in cases.by_ref().take(super::fuzz::DEFAULT_ITERS) {
-				check(n, worker);
-			}
-		});
+impl Drop for Translator {
+	fn drop(&mut self) {
+		// `mem::code` owns the writable view. The fixed executable alias is deliberately kept
+		// separate so it can be reused between cases, and must be released when the thread ends.
+		// SAFETY: this translator owns the fixed alias and has stopped entering guest code.
+		assert_eq!(unsafe { libc::munmap(state::CODE as *mut _, state::CODE_SIZE as usize) }, 0);
 	}
 }
 
-impl Worker {
+impl Translator {
+	fn new() -> Self {
+		Self {
+			_scratch: state::install().expect("install translator scratch"),
+			_altstack: signal::install(),
+			code: mem::code().expect("map translator code cache"),
+		}
+	}
+
 	pub(super) fn execution(&mut self, bytes: &[u8], input: u64, flags: u64) -> Execution {
-		self.translate(bytes, input, flags, RX)
+		self.execution_with_protection(bytes, input, flags, RX)
 	}
 
-	/// Runs the block in both translation modes, which must leave the same state, returning the
-	/// counted one.
-	fn translate(&mut self, bytes: &[u8], input: u64, flags: u64, protection: i32) -> Execution {
+	fn execution_with_protection(&mut self, bytes: &[u8], input: u64, flags: u64, protection: i32) -> Execution {
 		let body_len = terminal_return_start(bytes, GUEST);
 		let mut return_decoder = Decoder::with_ip(64, &bytes[body_len..], GUEST + body_len as u64, DecoderOptions::NONE);
 		let return_len = return_decoder.decode().len();
@@ -853,6 +870,57 @@ impl Worker {
 			counts: std::array::from_fn(|i| word(&frame, SNAPSHOT_COSTS + i as u64 * 8)),
 		}
 	}
+
+	fn snapshot(&mut self, guest: &[u8], mode: usize, input: u64, flags: u64, protection: i32, target: u64) -> Vec<u8> {
+		run_translated(&mut self.code, guest, mode, input, flags, protection, target, None)
+	}
+
+	fn fault(&mut self, guest: &[u8], signal: i32, handler: u64, mode: usize) -> FaultState {
+		let frame = run_translated(&mut self.code, guest, mode, 0, 0x202, RX, handler, Some(signal));
+		std::array::from_fn(|i| word(&frame, i as u64 * 8))
+	}
+}
+
+/// Execute through the real dispatcher on a non-leader thread, without a worker process.
+fn with_translator<T: Send>(f: impl FnOnce(&mut Translator) -> T + Send) -> T {
+	std::thread::scope(|scope| scope.spawn(|| f(&mut Translator::new())).join().unwrap())
+}
+
+fn translated_execution(bytes: &[u8], input: u64, flags: u64) -> Execution {
+	with_translator(|translator| translator.execution(bytes, input, flags))
+}
+
+fn translated_execution_on(translator: &mut Translator, bytes: &[u8], input: u64, flags: u64) -> Execution {
+	translator.execution(bytes, input, flags)
+}
+
+/// Compare a block's whole state natively and translated, returning the translated run.
+fn assert_matches_native_on(
+	translator: &mut Translator, bytes: &[u8], input: u64, flags: u64, context: &str,
+) -> Execution {
+	assert_matches_native_on_with_protection(translator, bytes, input, flags, RX, context)
+}
+
+fn assert_matches_native_on_with_protection(
+	translator: &mut Translator, bytes: &[u8], input: u64, flags: u64, protection: i32, context: &str,
+) -> Execution {
+	let native = native_snapshot_with_protection(bytes, input, flags, protection);
+	let translated = translator.execution_with_protection(bytes, input, flags, protection);
+	assert_snapshot_eq(&translated.state, &native, context);
+	translated
+}
+
+const RESPONSE_BYTES: usize = MEMORY_BUFFER as usize + MEMORY_BYTES;
+
+/// Run a corpus in one isolated process and one translator thread.
+pub(super) fn translated_cases(iters: usize, mut check: impl FnMut(usize, &mut Translator) + Send) {
+	isolated(|| {
+		with_translator(|translator| {
+			for n in 0..iters {
+				check(n, translator);
+			}
+		})
+	});
 }
 
 fn word(frame: &[u8], at: u64) -> u64 {
@@ -913,13 +981,16 @@ fn unmap_snapshot() {
 	unmap(state::MAP32, mem::PAGE);
 }
 
-#[allow(clippy::too_many_arguments, reason = "the worker's request, word for word")]
+#[allow(clippy::too_many_arguments, reason = "the isolated oracle run carries the guest execution parameters")]
 fn run_translated(
+	code: &mut memmap2::MmapMut,
 	guest: &[u8], mode: usize, input: u64, flags: u64, protection: i32, target: u64, signal: Option<i32>,
 ) -> Vec<u8> {
-	let _scratch = state::install().unwrap();
-	let _altstack = signal::install();
-	let mut code = mem::code().unwrap();
+	// `SYS_exit` retires the guest thread with all host signals blocked. The isolated translator
+	// thread is reused for a corpus, so restore its empty host mask before the next guest.
+	let empty = 0u64;
+	// SAFETY: the kernel reads one initialized x86-64 signal mask.
+	assert_eq!(unsafe { libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &empty, std::ptr::null_mut::<u64>(), 8) }, 0);
 	let code_len = map_code(guest, protection);
 	let mut d = Box::new(Dbt::new(
 		Cpuid::default(),
@@ -929,8 +1000,26 @@ fn run_translated(
 	d.mode = mode;
 	d.sim.detail = Some(Default::default());
 	d.mem.insert(GUEST, GUEST + code_len, protection, None);
-	// SAFETY: state::install installed this worker's scratch as GS.
+	// SAFETY: the translator thread installed its scratch as GS.
 	let s = unsafe { &mut *state::state() };
+	// Each guest retires its state and blocks host signals. Reusing the scratch mapping is safe
+	// only after clearing every guest-owned field, including the signal mask and pending bits.
+	// SAFETY: `State` contains only integer, pointer and fixed-size array fields, all valid at zero.
+	unsafe {
+		std::ptr::write(s, std::mem::zeroed());
+		// `xrstor64` restores this area on every guest entry. Native entry starts with
+		// vzeroall/kxor and the default MXCSR, so clear all guest vector and mask state too.
+		std::ptr::write_bytes((s.base() + state::XSAVE) as *mut u8, 0, state::XSAVE_SIZE as usize);
+		*((s.base() + state::XSAVE + 24) as *mut u32) = 0x1f80;
+	};
+	for mode in 0..2 {
+		// SAFETY: `state::install` allocated both IBL tables in this scratch mapping.
+		unsafe {
+			for slot in 0..(1 << state::IBL_BITS) {
+				*((s.base() + state::ibl_tags(mode) + slot as u64 * 8) as *mut u64) = state::ibl_empty(slot);
+			}
+		}
+	}
 	s.gpr = entry_gprs(input);
 	let (stack_len, shared_len, reply_len) = if let Some(signal) = signal {
 		map(SHARED, mem::PAGE);
@@ -957,19 +1046,19 @@ fn run_translated(
 	s.tid = 4242;
 	Dbt::reset_trace(s);
 	d.threads.insert(s.tid, thread::Thread::new(s, 0));
-	// Keep a second guest registered so SYS_exit returns to this worker via Step::Stop.
+	// Keep a second guest registered so SYS_exit returns to this translator via Step::Stop.
 	d.threads.insert(s.tid + 1, thread::Thread::new(s, 0));
 	let dbt = Box::into_raw(d);
 	s.dbt = dbt;
 	thread::acquire();
-	// SAFETY: this worker has the guest turn, and the dispatcher, scratch and code cache
+	// SAFETY: this translator thread has the guest turn, and the dispatcher, scratch and code cache
 	// outlive guest entry. Step::Stop releases the turn before returning.
 	unsafe {
 		(*dbt).unpark(s);
 		(*dbt).go(s, GUEST);
 		state::swolesim_run();
 	}
-	// SAFETY: the guest has stopped, returning sole ownership to this worker.
+	// SAFETY: the guest has stopped, returning sole ownership to this translator.
 	let d = unsafe { Box::from_raw(dbt) };
 	// SAFETY: the zero-initialized guest output mapping covers the whole response.
 	let mut reply = unsafe { std::slice::from_raw_parts(SHARED as *const u8, reply_len) }.to_vec();
@@ -993,8 +1082,6 @@ fn run_translated(
 	}
 	unmap(STACK, stack_len);
 	unmap(GUEST, code_len);
-	// mem::code returns only the writable view. Release its fixed RX alias too.
-	unmap(state::CODE, state::CODE_SIZE);
 	reply
 }
 
@@ -1003,7 +1090,6 @@ pub(super) fn native_snapshot(bytes: &[u8], input: u64, flags: u64) -> Snapshot 
 }
 
 fn native_snapshot_with_protection(bytes: &[u8], input: u64, flags: u64, protection: i32) -> Snapshot {
-	let _lock = NATIVE_MAPPING_LOCK.lock().unwrap();
 	map_snapshot();
 	let body_len = terminal_return_start(bytes, GUEST);
 	let mut code = bytes[..body_len].to_vec();
@@ -1759,6 +1845,7 @@ fn smc_block() -> Vec<u8> {
 
 #[test]
 fn snapshot_comparison_covers_all_state() {
+	isolated(|| {
 	let same = native_snapshot(&[0xc3], 0, 0x202);
 	assert_snapshot_eq(&same, &same, "itself");
 	let mut differences = Vec::new();
@@ -1788,6 +1875,7 @@ fn snapshot_comparison_covers_all_state() {
 		let message = error.downcast_ref::<String>().unwrap();
 		assert!(message.contains(&format!("case: {label}")), "{label}: {message}");
 	}
+	});
 }
 
 /// Every VEX mask instruction iced knows, once per operand form: `k2` and `rdx` are destinations,
@@ -1888,23 +1976,28 @@ fn seeded_native_state_matches_the_independent_model_and_translator_decode() {
 
 #[test]
 fn seeded_full_architectural_state_matches_native_and_translated_execution() {
+	isolated(|| {
 	if !std::arch::is_x86_feature_detected!("avx2") {
 		eprintln!("swole oracle: skipping AVX2 full-state corpus, host lacks avx2");
 		return;
 	}
 	let corpus_seed = seed();
-	for n in 0..iterations().min(8) {
-		let mut rng = Rng(corpus_seed.wrapping_add(0x1000 + n as u64));
-		let bytes = all_gpr_seeded_block(&mut rng);
-		let label = format!("full-state corpus seed {corpus_seed} iteration {n}");
-		let translated = assert_matches_native(&bytes, 0, 0x202, &label);
-		assert_eq!(translated.ir, translated.expected_ir, "{label} simulated Ir");
-		assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
-	}
+	with_translator(|translator| {
+		for n in 0..iterations().min(8) {
+			let mut rng = Rng(corpus_seed.wrapping_add(0x1000 + n as u64));
+			let bytes = all_gpr_seeded_block(&mut rng);
+			let label = format!("full-state corpus seed {corpus_seed} iteration {n}");
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, &label);
+			assert_eq!(translated.ir, translated.expected_ir, "{label} simulated Ir");
+			assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
+		}
+	});
+	});
 }
 
 #[test]
 fn rep_string_families_match_native_memory_and_state() {
+	isolated(|| {
 	let cases = [
 		("movs-forward", [0xf3, 0xa4], 1, 8, false),
 		("movs-backward", [0xf3, 0xa4], -1, 8, false),
@@ -1912,130 +2005,210 @@ fn rep_string_families_match_native_memory_and_state() {
 		("scas-early-exit", [0xf3, 0xae], 1, 8, true),
 		("cmps-forward", [0xf3, 0xa6], 1, 8, false),
 	];
-	for (name, instruction, direction, count, early_exit) in cases {
-		let bytes = rep_block(instruction, direction, count, early_exit);
-		let translated = assert_matches_native(&bytes, 0, 0x202, name);
-		assert_eq!(translated.ir, expected_rep_ir(&bytes, count, early_exit), "{name} simulated Ir");
-		assert_eq!(translated.state.flags & 0x400 != 0, direction < 0, "{name} leaves DF as it set it");
-	}
+	with_translator(|translator| {
+		for (name, instruction, direction, count, early_exit) in cases {
+			let bytes = rep_block(instruction, direction, count, early_exit);
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, name);
+			assert_eq!(translated.ir, expected_rep_ir(&bytes, count, early_exit), "{name} simulated Ir");
+			assert_eq!(translated.state.flags & 0x400 != 0, direction < 0, "{name} leaves DF as it set it");
+		}
+	});
+	});
 }
 
 #[test]
 fn avx2_gather_and_masked_memory_families_match_native() {
+	isolated(|| {
 	if !std::arch::is_x86_feature_detected!("avx2") {
 		eprintln!("swole oracle: skipping AVX2 gather/masked corpus, host lacks avx2");
 		return;
 	}
 	let mut rng = Rng(seed().wrapping_add(0x3000));
-	for family in 0..3 {
-		let bytes = vector_family_block(family, &mut rng);
-		let label = format!("vector family {family}");
-		let translated = assert_matches_native(&bytes, 0, 0x202, &label);
-		assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
-	}
+	with_translator(|translator| {
+		for family in 0..3 {
+			let bytes = vector_family_block(family, &mut rng);
+			let label = format!("vector family {family}");
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, &label);
+			assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
+		}
+	});
+	});
 }
 
 #[test]
 fn avx512_masked_gather_scatter_family_matches_native() {
+	isolated(|| {
 	if !has_avx512() {
 		eprintln!("swole oracle: skipping AVX-512 family, host lacks avx512f or avx512bw");
 		return;
 	}
 	let corpus_seed = seed().wrapping_add(0x5000);
 	let bytes = avx512_vector_family_block(&mut Rng(corpus_seed), 0x1111_2222_3333_4444);
-	let translated = assert_matches_native(&bytes, 0, 0x202, "AVX-512 vector family");
-	let alternate = avx512_vector_family_block(&mut Rng(corpus_seed), 0xaaaa_bbbb_cccc_dddd);
-	let alternate = translated_execution(&alternate, 0, 0x202);
-	assert_ne!(translated.trace_hash, 0, "AVX-512 oracle must capture a non-empty translated trace");
-	assert_eq!(
-		translated.trace_hash, alternate.trace_hash,
-		"AVX-512 trace addresses must not depend on guest rcx"
-	);
-	assert_hardware_ir(&bytes, 0x202, translated.ir, "AVX-512 vector family");
+	with_translator(|translator| {
+		let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, "AVX-512 vector family");
+		let alternate = avx512_vector_family_block(&mut Rng(corpus_seed), 0xaaaa_bbbb_cccc_dddd);
+		let alternate = translated_execution_on(translator, &alternate, 0, 0x202);
+		assert_ne!(translated.trace_hash, 0, "AVX-512 oracle must capture a non-empty translated trace");
+		assert_eq!(
+			translated.trace_hash, alternate.trace_hash,
+			"AVX-512 trace addresses must not depend on guest rcx"
+		);
+		assert_hardware_ir(&bytes, 0x202, translated.ir, "AVX-512 vector family");
+	});
+	});
 }
 
 #[test]
 fn avx512_narrow_high_register_and_compact_forms_match_native() {
+	isolated(|| {
 	if !has_avx512() {
 		eprintln!("swole oracle: skipping AVX-512 narrow/compact corpus, host lacks avx512f or avx512bw");
 		return;
 	}
-	let translated = assert_matches_native(&avx512_layout_family_block(), 0, 0x202, "AVX-512 narrow/compact");
-	assert_eq!(translated.ir, translated.expected_ir, "AVX-512 narrow/compact simulated Ir");
+	with_translator(|translator| {
+		let translated = assert_matches_native_on(translator, &avx512_layout_family_block(), 0, 0x202, "AVX-512 narrow/compact");
+		assert_eq!(translated.ir, translated.expected_ir, "AVX-512 narrow/compact simulated Ir");
+	});
+	});
 }
 
 #[test]
 fn flag_readers_writers_and_high8_rip_accesses_match_native() {
+	isolated(|| {
 	let bytes = flag_and_high8_block();
-	for initial_flags in [0x202, 0x203] {
-		let label = format!("flag/high8 flags {initial_flags:#x}");
-		let translated = assert_matches_native(&bytes, 0, initial_flags, &label);
-		let skipped = u64::from(initial_flags == 0x202);
-		assert_eq!(translated.ir + skipped, translated.expected_ir, "{label} executed Ir");
-		assert_hardware_ir(&bytes, initial_flags, translated.ir, &label);
-	}
+	with_translator(|translator| {
+		for initial_flags in [0x202, 0x203] {
+			let label = format!("flag/high8 flags {initial_flags:#x}");
+			let translated = assert_matches_native_on(translator, &bytes, 0, initial_flags, &label);
+			let skipped = u64::from(initial_flags == 0x202);
+			assert_eq!(translated.ir + skipped, translated.expected_ir, "{label} executed Ir");
+			assert_hardware_ir(&bytes, initial_flags, translated.ir, &label);
+		}
+	});
+	});
 }
 
 #[test]
 fn indirect_control_flow_and_ret_imm_match_native() {
-	for kind in 0..4 {
-		let bytes = control_flow_block(kind);
-		let label = format!("control flow {kind}");
-		let translated = assert_matches_native(&bytes, 0, 0x202, &label);
-		assert_eq!(translated.ir, control_flow_expected_ir(kind), "{label} executed Ir");
-		assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
-	}
+	isolated(|| {
+	with_translator(|translator| {
+		for kind in 0..4 {
+			let bytes = control_flow_block(kind);
+			let label = format!("control flow {kind}");
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, &label);
+			assert_eq!(translated.ir, control_flow_expected_ir(kind), "{label} executed Ir");
+			assert_hardware_ir(&bytes, 0x202, translated.ir, &label);
+		}
+	});
+	});
 }
 
 #[test]
 fn prefixed_counter_branches_match_native_and_translated_state() {
-	for kind in 0..6 {
-		let (bytes, expected) = prefixed_counter_branch_block(kind);
-		let translated = assert_matches_native(&bytes, 0, 0x202, &format!("counter branch {kind}"));
-		assert_eq!(translated.state.gprs[state::reg::RAX], u64::from(expected), "counter branch {kind} fixture");
-	}
+	isolated(|| {
+	with_translator(|translator| {
+		for kind in 0..6 {
+			let (bytes, expected) = prefixed_counter_branch_block(kind);
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, &format!("counter branch {kind}"));
+			assert_eq!(translated.state.gprs[state::reg::RAX], u64::from(expected), "counter branch {kind} fixture");
+		}
+	});
+	});
 }
 
 #[test]
 fn address_size_and_fs_relative_memory_match_native_and_translated() {
-	for (name, bytes) in [("address-size-32", address_size_32_block()), ("fs-relative", fs_relative_block())] {
-		let translated = assert_matches_native(&bytes, 0, 0x202, name);
-		assert_eq!(translated.ir, translated.expected_ir, "{name} simulated Ir");
-		if name == "fs-relative" {
-			assert_eq!(translated.state.gprs[state::reg::RBX], FAR_VALUE, "{name} loaded value");
-			assert_eq!(word(&translated.state.memory, 0x18), FAR_VALUE, "{name} stored value");
+	isolated(|| {
+	with_translator(|translator| {
+		for (name, bytes) in [("address-size-32", address_size_32_block()), ("fs-relative", fs_relative_block())] {
+			let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, name);
+			assert_eq!(translated.ir, translated.expected_ir, "{name} simulated Ir");
+			if name == "fs-relative" {
+				assert_eq!(translated.state.gprs[state::reg::RBX], FAR_VALUE, "{name} loaded value");
+				assert_eq!(word(&translated.state.memory, 0x18), FAR_VALUE, "{name} stored value");
+			}
 		}
-	}
+	});
+	});
 }
 
 #[test]
 fn translated_counts_check_data_and_branch_dimensions_independently() {
-	let counts = translated_execution(&independent_count_block(), 0, 0x202).counts;
-	assert_eq!(counts, [3, 2, 1, 1], "read/write/conditional/indirect counts");
-	let control_counts = translated_execution(&control_flow_block(0), 0, 0x202).counts;
-	assert_eq!(control_counts[0..3], [2, 1, 0], "indirect call stack read/write counts");
-	assert_eq!(control_counts[3], 1, "indirect call count");
+	isolated(|| {
+	with_translator(|translator| {
+		let counts = translated_execution_on(translator, &independent_count_block(), 0, 0x202).counts;
+		assert_eq!(counts, [3, 2, 1, 1], "read/write/conditional/indirect counts");
+		let control_counts = translated_execution_on(translator, &control_flow_block(0), 0, 0x202).counts;
+		assert_eq!(control_counts[0..3], [2, 1, 0], "indirect call stack read/write counts");
+		assert_eq!(control_counts[3], 1, "indirect call count");
+	});
+	});
+}
+
+#[test]
+fn translator_resets_guest_state_between_cases() {
+	isolated(|| {
+		with_translator(|translator| {
+			let baseline = translator.execution(&[0xc3], 0, 0x202).state;
+			let mut dirty = seed_register(3, 0xfeed);
+			dirty.extend(store_rip(3, TEST_MEMORY_BASE, GUEST + dirty.len() as u64));
+				dirty.extend([0xc5, 0xfc, 0xc2, 0xc0, 0x00, 0xc3]); // vcmpps ymm0,ymm0,ymm0,eq; ret
+			let changed = translator.execution(&dirty, 0, 0x202).state;
+			assert_eq!(changed.gprs[state::reg::RBX], 0xfeed);
+			assert_ne!(changed.ymms[0], baseline.ymms[0]);
+			assert_ne!(changed.memory, baseline.memory);
+			assert_snapshot_eq(&translator.execution(&[0xc3], 0, 0x202).state, &baseline, "after dirty vector, register and memory");
+
+			if has_avx512() {
+				let mut dirty_mask = seed_register(0, u64::MAX);
+				dirty_mask.extend(encode_at(
+					Instruction::with2(Code::VEX_Kmovq_kr_r64, Register::K1, Register::RAX).unwrap(),
+					0,
+				));
+				dirty_mask.push(0xc3);
+				let changed = translator.execution(&dirty_mask, 0, 0x202).state;
+				assert_ne!(changed.masks[0], baseline.masks[0]);
+				assert_snapshot_eq(&translator.execution(&[0xc3], 0, 0x202).state, &baseline, "after dirty mask");
+			}
+
+			let (guest, rip, handler) = fault_block(libc::SIGSEGV);
+			assert_eq!(translated_fault_execution_on(translator, libc::SIGSEGV, (guest, rip, handler))[0], rip);
+				assert_snapshot_eq(
+					&translator.execution(&[0xc3], 0, 0x202).state,
+					&baseline,
+					"after fault",
+				);
+		});
+	});
 }
 
 #[test]
 fn relocated_rip_access_executes_and_restores_borrowed_register() {
-	let bytes = far_rip_block();
-	let translated = assert_matches_native(&bytes, 0, 0x202, "far RIP");
-	assert_eq!(translated.ir, translated.expected_ir, "far RIP simulated Ir");
-	assert_hardware_ir(&bytes, 0x202, translated.ir, "far RIP");
-	assert_eq!(translated.state.gprs[state::reg::RBX], FAR_VALUE, "far RIP loaded value");
+	isolated(|| {
+	with_translator(|translator| {
+		let bytes = far_rip_block();
+		let translated = assert_matches_native_on(translator, &bytes, 0, 0x202, "far RIP");
+		assert_eq!(translated.ir, translated.expected_ir, "far RIP simulated Ir");
+		assert_hardware_ir(&bytes, 0x202, translated.ir, "far RIP");
+		assert_eq!(translated.state.gprs[state::reg::RBX], FAR_VALUE, "far RIP loaded value");
+	});
+	});
 }
 
 #[test]
 fn self_modifying_code_crosses_the_wx_transition() {
+	isolated(|| {
 	const RWX: i32 = RW | libc::PROT_EXEC;
-	let bytes = smc_block();
-	let translated = assert_matches_native_with_protection(&bytes, 0, 0x202, RWX, "SMC");
-	let expected = deterministic_prefix_ir() + 10;
-	assert_eq!(translated.expected_ir + 2, expected, "SMC static body plus second target execution");
-	assert_eq!(translated.ir, expected, "SMC executed Ir");
-	assert_hardware_ir_with_protection(&bytes, 0x202, translated.ir, "SMC", RWX);
-	assert_eq!(translated.state.gprs[state::reg::RAX], 2, "SMC retranslated result");
+	with_translator(|translator| {
+		let bytes = smc_block();
+		let translated = assert_matches_native_on_with_protection(translator, &bytes, 0, 0x202, RWX, "SMC");
+		let expected = deterministic_prefix_ir() + 10;
+		assert_eq!(translated.expected_ir + 2, expected, "SMC static body plus second target execution");
+		assert_eq!(translated.ir, expected, "SMC executed Ir");
+		assert_hardware_ir_with_protection(&bytes, 0x202, translated.ir, "SMC", RWX);
+		assert_eq!(translated.state.gprs[state::reg::RAX], 2, "SMC retranslated result");
+	});
+	});
 }
 
 #[test]
@@ -2064,27 +2237,48 @@ fn relocated_rip_high8_and_control_flow_families_are_translated() {
 
 #[test]
 fn translated_real_guest_faults_recover_architectural_state() {
-	for signal in [libc::SIGSEGV, libc::SIGFPE, libc::SIGILL] {
-		let native = native_fault_execution(signal);
-		let recovered = translated_fault_execution(signal);
-		assert_eq!(&recovered[..17], &native[..17], "recovered guest GPRs for signal {signal}");
-		assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for signal {signal}");
-		assert_eq!(recovered[0], fault_block(signal).1, "recovered guest RIP for signal {signal}");
-		assert_eq!(recovered[1 + state::reg::RAX], 0x1122_3344_5566_7788, "recovered RAX for signal {signal}");
-		assert_eq!(recovered[1 + state::reg::RBX], 0x8877_6655_4433_2211, "recovered RBX for signal {signal}");
-	}
+	isolated(|| {
+	let cases: Vec<_> = [libc::SIGSEGV, libc::SIGFPE, libc::SIGILL]
+		.into_iter()
+		.map(|signal| {
+			let block = fault_block(signal);
+			let native = native_fault_execution_with_block(signal, block.clone());
+			(signal, block, native)
+		})
+		.collect();
+	with_translator(|translator| {
+		for (signal, block, native) in cases {
+			let recovered = translated_fault_execution_on(translator, signal, block.clone());
+			assert_eq!(&recovered[..17], &native[..17], "recovered guest GPRs for signal {signal}");
+			assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for signal {signal}");
+			assert_eq!(recovered[0], block.1, "recovered guest RIP for signal {signal}");
+			assert_eq!(recovered[1 + state::reg::RAX], 0x1122_3344_5566_7788, "recovered RAX for signal {signal}");
+			assert_eq!(recovered[1 + state::reg::RBX], 0x8877_6655_4433_2211, "recovered RBX for signal {signal}");
+		}
+	});
+	});
 }
 
 #[test]
 fn translated_faults_recover_call_return_jump_and_rep_points() {
-	for path in [FaultPath::Call, FaultPath::IndirectCall, FaultPath::Return, FaultPath::IndirectJump, FaultPath::Rep] {
-		let block = control_flow_fault_block(path);
-		let native = native_fault_execution_with_block(libc::SIGSEGV, block.clone());
-		let recovered = translated_fault_execution_with_block(libc::SIGSEGV, block.clone());
-		assert_eq!(&recovered[..17], &native[..17], "recovered GPRs for {path:?}");
-		assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for {path:?}");
-		assert_eq!(recovered[0], block.1, "recovered RIP for {path:?}");
-	}
+	isolated(|| {
+	let cases: Vec<_> = [FaultPath::Call, FaultPath::IndirectCall, FaultPath::Return, FaultPath::IndirectJump, FaultPath::Rep]
+		.into_iter()
+		.map(|path| {
+			let block = control_flow_fault_block(path);
+			let native = native_fault_execution_with_block(libc::SIGSEGV, block.clone());
+			(path, block, native)
+		})
+		.collect();
+	with_translator(|translator| {
+		for (path, block, native) in cases {
+			let recovered = translated_fault_execution_on(translator, libc::SIGSEGV, block.clone());
+			assert_eq!(&recovered[..17], &native[..17], "recovered GPRs for {path:?}");
+			assert_eq!(recovered[17] & ARCH_FLAGS, native[17] & ARCH_FLAGS, "recovered RFLAGS for {path:?}");
+			assert_eq!(recovered[0], block.1, "recovered RIP for {path:?}");
+		}
+	});
+	});
 }
 
 fn assert_exact_ir(sample: &pmu::Measurement, expected_ir: u64, label: &str) {
@@ -2100,7 +2294,7 @@ fn assert_hardware_ir(bytes: &[u8], flags: u64, expected_ir: u64, label: &str) {
 }
 
 fn assert_hardware_ir_with_protection(bytes: &[u8], flags: u64, expected_ir: u64, label: &str, protection: i32) {
-	match worker::instructions(bytes, flags, protection) {
+	match pmu::perf_instruction_delta_with_protection(bytes, flags, protection).expect("instructions:u measurement failed") {
 		Some(sample) => assert_exact_ir(&sample, expected_ir, label),
 		None => eprintln!("swole oracle: skipping instructions:u parity for {label}, perf_event_open unavailable"),
 	}
@@ -2108,27 +2302,34 @@ fn assert_hardware_ir_with_protection(bytes: &[u8], flags: u64, expected_ir: u64
 
 #[test]
 fn hardware_instructions_user_counter_matches_simulated_ir_when_available() {
-	let mut rng = Rng(seed());
-	let (bytes, ..) = corpus(&mut rng);
-	assert_hardware_ir(&bytes, 0x202, translated_execution(&bytes, 0, 0x202).ir, "arithmetic corpus");
+	isolated(|| {
+		let mut rng = Rng(seed());
+		let (bytes, ..) = corpus(&mut rng);
+		assert_hardware_ir(&bytes, 0x202, translated_execution(&bytes, 0, 0x202).ir, "arithmetic corpus");
+	});
 }
 
 #[test]
 fn translated_flag_readers_cover_equal_and_unequal_comparisons() {
+	isolated(|| {
 	let cases: [(&[u8], u64); 4] = [
 		(&[0xb8, 42, 0, 0, 0, 0x3d, 42, 0, 0, 0, 0x0f, 0x94, 0xc0, 0xc3], 1),
 		(&[0xb8, 42, 0, 0, 0, 0x3d, 41, 0, 0, 0, 0x0f, 0x94, 0xc0, 0xc3], 0),
 		(&[0xb8, 42, 0, 0, 0, 0x3d, 41, 0, 0, 0, 0x0f, 0x95, 0xc0, 0xc3], 1),
 		(&[0xb8, 42, 0, 0, 0, 0x3d, 42, 0, 0, 0, 0x0f, 0x95, 0xc0, 0xc3], 0),
 	];
-	for (bytes, expected) in cases {
-		let translated = assert_matches_native(bytes, 0, 0x202, "flag reader");
-		assert_eq!(translated.state.gprs[state::reg::RAX] & 0xff, expected);
-	}
+	with_translator(|translator| {
+		for (bytes, expected) in cases {
+			let translated = assert_matches_native_on(translator, bytes, 0, 0x202, "flag reader");
+			assert_eq!(translated.state.gprs[state::reg::RAX] & 0xff, expected);
+		}
+	});
+	});
 }
 
 #[test]
 fn translated_register_snapshot_covers_every_general_register() {
+	isolated(|| {
 	let mut bytes = Vec::new();
 	let mut expected = [0; 16];
 	for register in 0..16u8 {
@@ -2145,7 +2346,10 @@ fn translated_register_snapshot_covers_every_general_register() {
 		expected[usize::from(register)] = u64::from(value);
 	}
 	bytes.push(0xc3);
-	assert_eq!(assert_matches_native(&bytes, 0, 0x202, "register snapshot").state.gprs, expected);
+	with_translator(|translator| {
+		assert_eq!(assert_matches_native_on(translator, &bytes, 0, 0x202, "register snapshot").state.gprs, expected);
+	});
+	});
 }
 
 #[test]

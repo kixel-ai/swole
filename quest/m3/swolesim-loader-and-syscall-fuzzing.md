@@ -37,4 +37,4 @@ Implementation steps:
 
 ## Related
 
-- [simplify-x86-oracle-isolation-and-pmu](/quest/m3/simplify-x86-oracle-isolation-and-pmu.md) - provides shared lightweight `isolated()` test helper
+- [simplify-x86-oracle-isolation-and-pmu](https://github.com/kixel-ai/swole/pull/646) - provides shared lightweight `isolated()` test helper

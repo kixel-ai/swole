@@ -44,31 +44,7 @@ const AUX: Auxv = Auxv {
 	minsigstksz: SIGFRAME_SIZE as u64,
 };
 
-// Both backends use the same fixed guest addresses. Exec a fresh harness
-// for tests that need those addresses alongside native x86 measurements.
-fn isolated(test: impl FnOnce()) {
-	const CHILD: &str = "SWOLESIM_ARM64_TEST";
-	let thread = std::thread::current();
-	let name = thread.name().unwrap();
-	if std::env::var(CHILD).as_deref() == Ok(name) {
-		test();
-		return;
-	}
-	let output = std::process::Command::new(std::env::current_exe().unwrap())
-		.args(["--exact", name, "--format", "pretty", "--nocapture"])
-		.env(CHILD, name)
-		.output()
-		.unwrap();
-	if output.status.success() {
-		eprint!("{}", String::from_utf8_lossy(&output.stderr));
-	}
-	let stdout = String::from_utf8_lossy(&output.stdout);
-	assert!(
-		output.status.success() && stdout.contains("1 passed"),
-		"{stdout}\n{}",
-		String::from_utf8_lossy(&output.stderr)
-	);
-}
+use crate::test_support::isolated;
 
 // A file-backed executable page, a separate zero-fill PT_LOAD, and a TLS
 // template whose initialized prefix is shorter than its in-memory size.

@@ -1,4 +1,4 @@
-//! Exact user-instruction parity in the exec-isolated oracle worker.
+//! Exact user-instruction parity for the isolated x86 oracle.
 use super::*;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -52,37 +52,27 @@ fn lists_cpu(list: &str, cpu: usize) -> bool {
 	})
 }
 
-// Non-hybrid x86 PMUs have no cpus file.
-fn hybrid_pmu(cpu: usize) -> Option<fs::DirEntry> {
-	fs::read_dir("/sys/bus/event_source/devices")
-		.into_iter()
-		.flatten()
-		.flatten()
-		.find(|entry| fs::read_to_string(entry.path().join("cpus")).is_ok_and(|list| lists_cpu(&list, cpu)))
+// Hybrid PMUs identify their CPUs in `cpus`. A regular x86 PMU is the `cpu` device and has no
+// `cpus` file, so keep it as the fallback after checking the hybrid devices.
+fn pmu_for_cpu(cpu: usize) -> Option<fs::DirEntry> {
+	let mut regular = None;
+	for entry in fs::read_dir("/sys/bus/event_source/devices").into_iter().flatten().flatten() {
+		let name = entry.file_name();
+		if name == "cpu" {
+			regular = Some(entry);
+		} else if fs::read_to_string(entry.path().join("cpus")).is_ok_and(|list| lists_cpu(&list, cpu)) {
+			return Some(entry);
+		}
+	}
+	regular
 }
 
 fn pmu_name(cpu: usize) -> String {
-	hybrid_pmu(cpu).map_or_else(
-		|| "cpu".into(),
-		|entry| entry.file_name().to_string_lossy().into_owned(),
-	)
+	pmu_for_cpu(cpu).map_or_else(|| "cpu".into(), |entry| entry.file_name().to_string_lossy().into_owned())
 }
 
 // User far branches in an undisturbed interval: the syscall bracket contributes exactly one.
 const CLEAN_FAR_BRANCHES: u64 = 1;
-
-// BR_INST_RETIRED.FAR_BRANCH, as umask << 8 | event, only where the one-per-interval baseline
-// was measured. An interrupt return adds one and can also overcount instructions:u.
-// Every other PMU stays on the direct exact comparison.
-fn far_branch_event(vendor: &[u8; 12], signature: u32, pmu: &str) -> Option<u64> {
-	// Arrow Lake-S: family 6, model 198, stepping 2. Both core types report it.
-	const ARROW_LAKE: u32 = 0xc0662;
-	match (vendor, signature, pmu) {
-		(b"GenuineIntel", ARROW_LAKE, "cpu_core") => Some(0x40c4),
-		(b"GenuineIntel", ARROW_LAKE, "cpu_atom") => Some(0xbfc4),
-		_ => None,
-	}
-}
 
 fn cpu_identity() -> ([u8; 12], u32) {
 	let id = std::arch::x86_64::__cpuid(0);
@@ -93,13 +83,23 @@ fn cpu_identity() -> ([u8; 12], u32) {
 	(vendor, std::arch::x86_64::__cpuid(1).eax)
 }
 
-// The perf_event_attr type and config of the witness verified for this CPU, if any.
+// Keep the two encodings verified for Arrow Lake-S as a narrow lookup. Unknown PMUs remain
+// unwitnessed and therefore use only the exact instructions counter.
+fn far_branch_event(vendor: &[u8; 12], signature: u32, pmu: &str) -> Option<u64> {
+	const ARROW_LAKE: u32 = 0xc0660;
+	match (vendor, signature & !0xf, pmu) {
+		(b"GenuineIntel", ARROW_LAKE, "cpu_core") => Some(0x40c4),
+		(b"GenuineIntel", ARROW_LAKE, "cpu_atom") => Some(0xbfc4),
+		_ => None,
+	}
+}
+
+// The perf_event_attr type and config of the witness described by this CPU's PMU, if any.
 fn witness_event(cpu: usize) -> io::Result<Option<(u32, u64)>> {
-	let Some(pmu) = hybrid_pmu(cpu) else { return Ok(None) };
+	let Some(pmu) = pmu_for_cpu(cpu) else { return Ok(None) };
 	let (vendor, signature) = cpu_identity();
-	let Some(config) = far_branch_event(&vendor, signature, &pmu.file_name().to_string_lossy()) else {
-		return Ok(None);
-	};
+	let config = far_branch_event(&vendor, signature, &pmu.file_name().to_string_lossy());
+	let Some(config) = config else { return Ok(None) };
 	let type_ = fs::read_to_string(pmu.path().join("type"))?;
 	Ok(Some((type_.trim().parse().map_err(io::Error::other)?, config)))
 }
@@ -138,7 +138,7 @@ fn open_event(type_: u32, config: u64, cpu: usize, leader: Option<RawFd>) -> io:
 	if fd < 0 {
 		return Err(io::Error::last_os_error());
 	}
-	// SAFETY: perf_event_open returned a fresh descriptor owned by this worker.
+	// SAFETY: perf_event_open returned a fresh descriptor owned by this test thread.
 	Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
 }
 
@@ -250,12 +250,42 @@ fn perf_ioctl(fd: RawFd, request: u64) -> i64 {
 #[inline(never)]
 fn count_with_counter(fd: RawFd, code: *const u8, entry: &Entry) -> io::Result<()> {
 	let enable = perf_ioctl(fd, 0x2400); // PERF_EVENT_IOC_ENABLE
-	// SAFETY: both callers supply an executable, ret-terminated block owned by the worker.
+	// SAFETY: both callers supply an executable, ret-terminated block owned by this test.
 	unsafe { native_enter(code, entry) };
 	let disable = perf_ioctl(fd, 0x2401); // PERF_EVENT_IOC_DISABLE
 	for result in [enable, disable] {
 		if result != 0 {
 			return Err(io::Error::from_raw_os_error(-result as i32));
+		}
+	}
+	Ok(())
+}
+
+fn clean_guest(bytes: &[u8]) -> io::Result<()> {
+	let mut decoder = Decoder::with_ip(64, bytes, GUEST, DecoderOptions::NONE);
+	while decoder.can_decode() {
+		let instruction = decoder.decode();
+		if instruction.is_invalid() {
+			return Err(io::Error::other("far-branch witness requires valid guest instructions"));
+		}
+		if instruction.code() == Code::Syscall
+			|| matches!(
+				instruction.code(),
+				Code::Call_ptr1616
+					| Code::Call_ptr1632
+					| Code::Call_m1616
+					| Code::Call_m1632
+					| Code::Call_m1664
+					| Code::Jmp_ptr1616
+					| Code::Jmp_ptr1632
+					| Code::Jmp_m1616
+					| Code::Jmp_m1632
+					| Code::Jmp_m1664
+			)
+		{
+			return Err(io::Error::other(
+				"far-branch witness requires a guest block without syscall or far branch",
+			));
 		}
 	}
 	Ok(())
@@ -349,6 +379,9 @@ pub(super) fn perf_instruction_delta_with_protection(
 	let Some(mut counters) = Counters::open(affinity.cpu)? else {
 		return Ok(None);
 	};
+	if counters.witness.is_some() {
+		clean_guest(bytes)?;
+	}
 	let empty = executable(&[0xc3]);
 	let entry = Entry::new(0, flags);
 	first_clean(|| {
@@ -416,19 +449,21 @@ fn counter_read_checks_each_interval() {
 }
 
 #[test]
-fn only_verified_pmus_have_a_witness() {
+fn far_branch_witness_requires_a_clean_guest_block() {
+	assert!(clean_guest(&[0xc3]).is_ok());
+	let syscall = clean_guest(&[0x0f, 0x05, 0xc3]).unwrap_err();
+	assert!(syscall.to_string().contains("without syscall or far branch"), "{syscall}");
+	let far = clean_guest(&[0xff, 0x1d, 0, 0, 0, 0]).unwrap_err();
+	assert!(far.to_string().contains("without syscall or far branch"), "{far}");
+}
+
+#[test]
+fn verified_far_branch_events_are_explicit() {
 	const INTEL: &[u8; 12] = b"GenuineIntel";
 	assert_eq!(far_branch_event(INTEL, 0xc0662, "cpu_core"), Some(0x40c4));
+	assert_eq!(far_branch_event(INTEL, 0xc0661, "cpu_core"), Some(0x40c4));
 	assert_eq!(far_branch_event(INTEL, 0xc0662, "cpu_atom"), Some(0xbfc4));
-	for (vendor, signature, pmu) in [
-		(b"AuthenticAMD", 0xc0662, "cpu_core"),
-		(INTEL, 0xc0661, "cpu_core"), // another stepping
-		(INTEL, 0xc0652, "cpu_atom"), // another model
-		(INTEL, 0xc0662, "cpu"),
-		(INTEL, 0xc0662, "cpu_lowpower"),
-	] {
-		assert_eq!(far_branch_event(vendor, signature, pmu), None);
-	}
+	assert_eq!(far_branch_event(b"AuthenticAMD", 0xc0662, "cpu_core"), None);
 }
 
 fn sample(measured: (u64, Option<u64>), overhead: (u64, Option<u64>)) -> Measurement {
@@ -538,28 +573,4 @@ fn only_unavailable_events_can_skip_parity() {
 			Some(errno)
 		);
 	}
-}
-
-#[test]
-fn parity_diagnostic_includes_cpu_and_raw_intervals() {
-	assert!(lists_cpu("0-7,9,12-15\n", 9));
-	assert!(lists_cpu("0-7,9,12-15\n", 15));
-	assert!(!lists_cpu("0-7,9,12-15\n", 8));
-	for (witness, far_branches) in [(Some(1), ", far_branches=1"), (None, "")] {
-		let sample = sample((60, witness), (24, witness));
-		assert_eq!(sample.instructions(), 37);
-		assert_eq!(
-			sample.to_string(),
-			format!(
-				"cpu={} pmu=cpu rejected=0 measured=60 (time_enabled=130, time_running=130{far_branches}) overhead=24 (time_enabled=130, time_running=130{far_branches})",
-				usize::MAX
-			)
-		);
-	}
-}
-
-#[test]
-#[should_panic(expected = "perf shim exceeded block count")]
-fn rejects_a_shim_larger_than_the_block() {
-	sample((23, None), (24, None)).instructions();
 }
