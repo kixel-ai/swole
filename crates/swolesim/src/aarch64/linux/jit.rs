@@ -6,7 +6,8 @@ use crate::aarch64::{self, CodeCache, ExitSite, Point};
 use crate::trace::{BlockInfo, Event, Flow, Kind};
 
 pub struct Block {
-	pub exclusive_base: Option<usize>,
+	/// Base register and required alignment of a block-entry atomic access.
+	pub atomic: Option<(usize, u8)>,
 	pub entry: *const u8,
 	pub bytes: usize,
 	pub exits: Vec<ExitSite>,
@@ -135,11 +136,15 @@ impl Jit {
 		self.blocks.insert(
 			pc,
 			Block {
-				exclusive_base: matches!(
-					t.instructions[0].kind,
-					aarch64::InstructionKind::Exclusive { load: true, .. }
-				)
-				.then(|| ((t.instructions[0].word >> 5) & 31) as usize),
+				atomic: {
+					let first = &t.instructions[0];
+					let base = ((first.word >> 5) & 31) as usize;
+					match first.kind {
+						aarch64::InstructionKind::Exclusive { load: true, .. } => Some((base, 1)),
+						aarch64::InstructionKind::LseAtomic { .. } => Some((base, first.memory_size)),
+						_ => None,
+					}
+				},
 				entry,
 				bytes: t.code.len() * 4,
 				exits: t.exits,

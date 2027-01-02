@@ -215,7 +215,7 @@ fn differential() {
 	});
 }
 
-fn crypto_instructions() -> impl Iterator<Item = (&'static str, u32, u32)> {
+fn simd_instructions() -> impl Iterator<Item = (&'static str, u32, u32)> {
 	let hwcap = super::super::auxv().hwcap;
 	[
 		(libc::HWCAP_AES, "aese", 0x4e28_4800, 2),
@@ -234,6 +234,26 @@ fn crypto_instructions() -> impl Iterator<Item = (&'static str, u32, u32)> {
 		(libc::HWCAP_SHA2, "sha256h2", 0x5e00_5000, 3),
 		(libc::HWCAP_SHA2, "sha256su1", 0x5e00_6000, 3),
 		(libc::HWCAP_SHA2, "sha256su0", 0x5e28_2800, 2),
+		(libc::HWCAP_SHA512, "sha512h", 0xce60_8000, 3),
+		(libc::HWCAP_SHA512, "sha512h2", 0xce60_8400, 3),
+		(libc::HWCAP_SHA512, "sha512su0", 0xcec0_8000, 2),
+		(libc::HWCAP_SHA512, "sha512su1", 0xce60_8800, 3),
+		(libc::HWCAP_SHA3, "eor3", 0xce00_0000, 4),
+		(libc::HWCAP_SHA3, "bcax", 0xce20_0000, 4),
+		(libc::HWCAP_SHA3, "rax1", 0xce60_8c00, 3),
+		(libc::HWCAP_SHA3, "xar", 0xce80_fc00, 3),
+		(libc::HWCAP_ASIMDDP, "sdot", 0x0e80_9400, 3),
+		(libc::HWCAP_ASIMDDP, "udot", 0x6e80_9400, 3),
+		(libc::HWCAP_ASIMDDP, "sdot lane", 0x4fa0_e800, 3),
+		(libc::HWCAP_ASIMDDP, "udot lane", 0x2f80_e000, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlah scalar", 0x7e40_8400, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlsh scalar", 0x7e80_8c00, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlah vector", 0x6e80_8400, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlsh vector", 0x2e40_8c00, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlah scalar lane", 0x7fa0_d800, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlsh scalar lane", 0x7f70_f800, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlah vector lane", 0x2f40_d000, 3),
+		(libc::HWCAP_ASIMDRDM, "sqrdmlsh vector lane", 0x6f80_f000, 3),
 	]
 	.into_iter()
 	.filter_map(move |(bit, name, word, operands)| {
@@ -245,19 +265,22 @@ fn crypto_instructions() -> impl Iterator<Item = (&'static str, u32, u32)> {
 	})
 }
 
-/// Every cryptographic encoding the host has, over registers apart, aliased, and numbered as the
+/// Each optional SIMD family the host has, over registers apart, aliased, and numbered as the
 /// general ones the translator remaps, each stored so memory carries its result too.
 #[test]
-fn crypto_differential() {
+fn simd_differential() {
 	isolated(|| {
 		let (mut d, mut s) = machine();
-		for (name, word, operands) in crypto_instructions() {
+		for (name, word, operands) in simd_instructions() {
 			for [vd, vn, vm] in [[0, 1, 2], [28, 30, 31], [30, 28, 16], [17, 3, 17], [5, 5, 9], [7, 7, 7]] {
-				let word = word | vd | vn << 5 | if operands == 3 { vm << 16 } else { 0 };
+				let word = word
+					| vd | vn << 5 | if operands >= 3 { vm << 16 } else { 0 }
+					| if operands == 4 { 28 << 10 } else { 0 };
 				let name = format!("{name} v{vd}, v{vn}, v{vm}");
 				// Twice, so the second reads what the first wrote, past str qd,[x1] and before
 				// str qd,[x1,#16].
-				let words = [word, 0x3d80_0020 | vd, word, 0x3d80_0420 | vd, BRK];
+				// Clear FPSR.QC so RDM saturation is observable.
+				let words = [0xd51b_443f, word, 0x3d80_0020 | vd, word, 0x3d80_0420 | vd, BRK];
 				let expected = compare(&mut d, &mut s, &name, &words);
 				assert_eq!(expected.signal, libc::SIGTRAP, "{name}");
 				let (before, mut after) = (initial(), expected.state);
@@ -594,6 +617,7 @@ fn costs(d: &mut Dbt, s: &mut State) -> Costs {
 		})
 }
 
+mod extensions;
 mod pmu;
 
 #[test]
@@ -689,28 +713,44 @@ fn refuses_invalid_monitor_windows_and_short_fetches() {
 mod repeat;
 
 #[test]
-fn refuses_unpinned_inputs_and_shared_exclusives() {
+fn refuses_unpinned_inputs_and_shared_atomics() {
 	const CHILD: &str = "SWOLESIM_REFUSAL";
 	if let Ok(input) = std::env::var(CHILD) {
 		crate::IMAGE.set("refusal".into()).unwrap();
 		let (mut d, mut s) = machine();
 		// Each refusal below is the guest's, whatever this host has: a guest with every feature
-		// SwoleSim supports lacks the others, and one without the cryptographic extensions, those.
+		// SwoleSim supports lacks the others, and one without optional features lacks those.
 		let (input, hwcap) = match input.strip_prefix("baseline ") {
 			Some(input) => (input, libc::HWCAP_FP | libc::HWCAP_ASIMD),
 			None => (input.as_str(), super::super::SUPPORTED_HWCAP),
 		};
 		d.jit = crate::jit::Jit::new(hwcap, crate::state::CODE_SIZE as usize).unwrap();
 		let words = match input {
-			"shared" => {
+			"unaligned" => vec![0x9100_2021, 0x4822_7c24], // add x1,x1,#8; casp x2,x3,x4,x5,[x1]
+			"shared" | "shared lse" | "tagged lse" => {
+				if input == "tagged lse" {
+					s.cpu.guest.x[1] |= 0xab << 56;
+				}
 				d.mem
 					.update_flags(BSS, BSS + PAGE, mem::VmaFlags::SHARED, mem::VmaFlags::default());
-				vec![0x885f_fc20, 0x8803_fc20]
+				if input == "shared" {
+					vec![0x885f_fc20, 0x8803_fc20]
+				} else {
+					vec![0xaa01_03fe, 0xf8e3_03c4] // mov x30,x1; ldaddal x3,x4,[x30]
+				}
 			}
+			"pac" => vec![0xdac1_0020],
+			"mte" => vec![0xd920_0820],
+			"i8mm" => vec![0x4e83_a441],
+			"bf16" => vec![0x6e43_fc41],
+			"sm3" => vec![0xce62_c020],
+			"sm4" => vec![0xcec0_8420],
+			"rcpc" => vec![0xb8bf_c020],
 			"midr" => vec![0xd538_0000],
 			"sve" => vec![0x2518_e3e0],
 			"sme" => vec![0x8080_0000],
-			"lse" => vec![0xf8e3_0024],        // ldaddal x3, x4, [x1]
+			"lse" => vec![0xf8e3_0024], // ldaddal x3, x4, [x1]
+			"rdm" => vec![0x6e82_8420],
 			"dotprod" => vec![0x4e82_9420],    // sdot v0.4s, v1.16b, v2.16b
 			"crc32" => vec![NOP, 0x1ac2_4020], // crc32b w0, w1, w2, past one the baseline has
 			"sha3" => vec![0xce02_0020],       // eor3 v0.16b, v1.16b, v2.16b, v0.16b
@@ -727,6 +767,10 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 		d.copy_to_guest(PC, &bytes(&words)).unwrap();
 		protect(&mut d, RX);
 		d.execute(&mut s);
+		if matches!(input, "shared lse" | "tagged lse" | "unaligned") {
+			assert_eq!(s.next, PC + 4);
+			d.execute(&mut s);
+		}
 		panic!("unexpected execution of {input}");
 	}
 	let mut seed = 0xabe3_2cd1u32;
@@ -735,17 +779,27 @@ fn refuses_unpinned_inputs_and_shared_exclusives() {
 		((seed | 0x10000).to_string(), "unsupported syscall")
 	});
 	for (case, diagnostic) in [
-		("shared", "exclusive access to shared memory"),
+		("shared", "atomic access to shared memory"),
+		("shared lse", "atomic access to shared memory"),
+		("tagged lse", "atomic access to shared memory"),
+		("unaligned", "unaligned LSE atomic"),
 		("midr", "unsupported system register"),
+		("pac", "PAC"),
+		("mte", "MTE"),
+		("i8mm", "I8MM"),
+		("bf16", "BF16"),
+		("sm3", "SM3"),
+		("sm4", "SM4"),
+		("rcpc", "RCpc"),
 		("sve", "SVE/SME"),
 		("sme", "SVE/SME"),
 		// Each is refused when translated, before it could run, whatever the host has.
-		("lse", "outside the Armv8.0-A baseline"),
-		("dotprod", "outside the Armv8.0-A baseline"),
-		("crc32", "outside the Armv8.0-A baseline"),
-		("sha3", "outside the Armv8.0-A baseline"),
-		("sha512", "outside the Armv8.0-A baseline"),
-		("baseline lse", "outside the Armv8.0-A baseline"),
+		("baseline lse", "needs the CPU feature atomics, which"),
+		("baseline rdm", "needs the CPU feature asimdrdm, which"),
+		("baseline dotprod", "needs the CPU feature asimddp, which"),
+		("baseline crc32", "needs the CPU feature crc32, which"),
+		("baseline sha3", "needs the CPU feature sha3, which"),
+		("baseline sha512", "needs the CPU feature sha512, which"),
 		("baseline aes", "needs the CPU feature aes, which"),
 		("baseline pmull", "needs the CPU feature pmull, which"),
 		("baseline sha1", "needs the CPU feature sha1, which"),

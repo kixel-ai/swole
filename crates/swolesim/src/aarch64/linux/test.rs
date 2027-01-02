@@ -142,14 +142,19 @@ fn auxv(memory: &Mem, loaded: &Loaded) -> BTreeMap<u64, u64> {
 
 #[test]
 fn a_guest_has_what_swolesim_supports_of_the_host_alone() {
+	for bit in 0..64 {
+		let cap = 1 << bit;
+		assert_eq!(guest_auxv(cap).hwcap, cap & 0x32_11fb);
+		assert_eq!(guest_auxv(!cap).hwcap, !cap & 0x32_11fb);
+	}
 	const CRYPTO: u64 = libc::HWCAP_AES | libc::HWCAP_PMULL | libc::HWCAP_SHA1 | libc::HWCAP_SHA2;
 	for (host, guest) in [
-		(u64::MAX, 0x7b),
+		(u64::MAX, 0x32_11fb),
 		(libc::HWCAP_FP | libc::HWCAP_ASIMD, 0x3),
-		(libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_ATOMICS, 0x3),
+		(libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_ATOMICS, 0x103),
 		(
 			libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_AES | libc::HWCAP_SHA512,
-			0xb,
+			0x20_000b,
 		),
 		(libc::HWCAP_FP | libc::HWCAP_ASIMD | CRYPTO, 0x7b),
 	] {
@@ -158,8 +163,8 @@ fn a_guest_has_what_swolesim_supports_of_the_host_alone() {
 	}
 	// SAFETY: getauxval only reads this process's own vector.
 	let host = unsafe { libc::getauxval(libc::AT_HWCAP) };
-	assert_eq!(super::auxv().hwcap, host & 0x7b);
-	assert!(crate::cpu().starts_with(&format!("hwcap: {:016x}\nhwcap2: {:016x}\n", host & 0x7b, 0)));
+	assert_eq!(super::auxv().hwcap, host & 0x32_11fb);
+	assert!(crate::cpu().starts_with(&format!("hwcap: {:016x}\nhwcap2: {:016x}\n", host & 0x32_11fb, 0)));
 }
 
 #[test]

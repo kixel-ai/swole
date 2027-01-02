@@ -1,13 +1,13 @@
 //! OS-independent AArch64 translation primitives.
 
 mod cache;
-mod crypto;
 mod decode;
 mod emit;
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
 pub(crate) mod linux;
 #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
 mod native_test;
+mod simd;
 #[cfg(test)]
 mod test;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -18,10 +18,10 @@ mod test;
 pub(crate) mod trampoline;
 
 pub use cache::{CodeCache, flush_icache};
-pub use crypto::{Crypto, CryptoFeature, crypto};
 pub use decode::{decode_client_request, decode_function, decode_one};
 pub use emit::ThreadState;
 use emit::*;
+use simd::simd;
 
 use super::trace::{BlockInfo, Event, Flow, Kind};
 use std::fmt;
@@ -114,6 +114,10 @@ pub enum InstructionKind {
 	},
 	IntegerLoadStore,
 	NeonLoadStore,
+	LseAtomic {
+		compare: bool,
+		pair: bool,
+	},
 	OrderedLoadStore {
 		load: bool,
 	},
@@ -711,6 +715,26 @@ fn emit_instruction(
 	if !needs[0] && !needs[1] {
 		return relocate_word(instruction, new_pc, cache_pc, offsets, instructions, function);
 	}
+	if matches!(instruction.kind, InstructionKind::LseAtomic { pair: true, .. }) {
+		// CASP implicitly uses the next register (including XZR after x30).
+		// Move the state pointer and link out of the way instead of rewriting
+		// a pair. Save their substitutes in the usual slots for fault undo.
+		let mut out = Vec::new();
+		if needs[1] {
+			out.extend([str_x(t1, 28, SCRATCH1), mov_reg(t1, 30), ldr_x(30, 28, GUEST_X30)]);
+		}
+		if needs[0] {
+			out.extend([str_x(t0, 28, SCRATCH0), mov_reg(t0, 28), ldr_x(28, t0, GUEST_X28)]);
+		}
+		out.push(instruction.word);
+		if needs[0] {
+			out.extend([str_x(28, t0, GUEST_X28), mov_reg(28, t0), ldr_x(t0, 28, SCRATCH0)]);
+		}
+		if needs[1] {
+			out.extend([str_x(30, 28, GUEST_X30), mov_reg(30, t1), ldr_x(t1, 28, SCRATCH1)]);
+		}
+		return Ok(out);
+	}
 	let (mapped, written) = remapped_instruction(instruction, [t0, t1]);
 	let mut out = Vec::new();
 	if needs[0] {
@@ -1206,6 +1230,11 @@ pub(crate) fn translate_block(
 			break;
 		}
 		let i = decode_one(u32::from_le_bytes(*word), pc, function)?;
+		// The dispatcher checks the effective address at block entry. Never
+		// use a stale base computed before a preceding guest instruction.
+		if matches!(i.kind, InstructionKind::LseAtomic { .. }) && len != 0 {
+			break;
+		}
 		if matches!(i.kind, InstructionKind::Exclusive { load: true, .. }) {
 			if len != 0 {
 				break;

@@ -1,4 +1,4 @@
-//! The instructions of the guest CPU: Armv8.0-A with FP and Advanced SIMD, and the cryptographic
+//! The instructions of the guest CPU: Armv8.0-A with FP and Advanced SIMD, and the optional
 //! extensions its `AT_HWCAP` names, as [`super::auxv`] advertises. SwoleSim runs the host's copy of
 //! an instruction, so one the guest CPU lacks would run on a host that has it and trap on a host that
 //! does not, and both would share a fingerprint.
@@ -6,27 +6,24 @@
 //! This lists what the guest has, by the Arm ARM's encoding classes, so an extension it has never
 //! heard of is refused too.
 
-use crate::aarch64::{CryptoFeature, DecodedInstruction, InstructionKind as Kind, crypto};
+use crate::aarch64::{
+	DecodedInstruction, InstructionKind as Kind,
+	simd::{Feature, simd},
+};
 
 /// Why the guest CPU has no such instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
 	/// SwoleSim supports the feature it needs, which this host, and so the guest, lacks.
-	Missing(CryptoFeature),
+	Missing(&'static str),
 	/// No guest CPU has it, whatever the host's does.
 	Unsupported,
 }
 
 impl std::fmt::Display for Refusal {
 	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-		let name = match self {
-			Self::Missing(CryptoFeature::Aes) => "aes",
-			Self::Missing(CryptoFeature::Pmull) => "pmull",
-			Self::Missing(CryptoFeature::Sha1) => "sha1",
-			Self::Missing(CryptoFeature::Sha2) => "sha2",
-			Self::Unsupported => {
-				return f.write_str("is outside the Armv8.0-A baseline and cryptographic extensions SwoleSim presents");
-			}
+		let Self::Missing(name) = self else {
+			return f.write_str("is outside the Armv8.0-A baseline and extensions SwoleSim supports");
 		};
 		write!(f, "needs the CPU feature {name}, which this host's AT_HWCAP lacks")
 	}
@@ -35,19 +32,30 @@ impl std::fmt::Display for Refusal {
 /// Whether the guest CPU whose `AT_HWCAP` is `hwcap` has `instruction`, or SwoleSim answers it
 /// without the host's CPU.
 pub fn check(instruction: &DecodedInstruction, hwcap: u64) -> Result<(), Refusal> {
-	if let Kind::FpNeon { .. } = instruction.kind
-		&& let Some(crypto) = crypto(instruction.word)
-	{
-		let bit = match crypto.feature {
-			CryptoFeature::Aes => libc::HWCAP_AES,
-			CryptoFeature::Pmull => libc::HWCAP_PMULL,
-			CryptoFeature::Sha1 => libc::HWCAP_SHA1,
-			CryptoFeature::Sha2 => libc::HWCAP_SHA2,
-		};
+	let word = instruction.word;
+	let extension = match instruction.kind {
+		Kind::LseAtomic { .. } => Some((libc::HWCAP_ATOMICS, "atomics")),
+		// CRC32 and CRC32C, opcodes 16..=23. Only the X forms set sf.
+		Kind::Alu if word & 0x7fe0_e000 == 0x1ac0_4000 && bit(word, 31) == (field(word, 10, 2) == 3) => {
+			Some((libc::HWCAP_CRC32, "crc32"))
+		}
+		Kind::FpNeon { .. } => simd(word).map(|(feature, _)| match feature {
+			Feature::Aes => (libc::HWCAP_AES, "aes"),
+			Feature::Pmull => (libc::HWCAP_PMULL, "pmull"),
+			Feature::Sha1 => (libc::HWCAP_SHA1, "sha1"),
+			Feature::Sha2 => (libc::HWCAP_SHA2, "sha2"),
+			Feature::Sha3 => (libc::HWCAP_SHA3, "sha3"),
+			Feature::Sha512 => (libc::HWCAP_SHA512, "sha512"),
+			Feature::DotProd => (libc::HWCAP_ASIMDDP, "asimddp"),
+			Feature::Rdm => (libc::HWCAP_ASIMDRDM, "asimdrdm"),
+		}),
+		_ => None,
+	};
+	if let Some((bit, name)) = extension {
 		return if hwcap & bit != 0 {
 			Ok(())
 		} else {
-			Err(Refusal::Missing(crypto.feature))
+			Err(Refusal::Missing(name))
 		};
 	}
 	if has(instruction) {
@@ -78,6 +86,7 @@ fn has(instruction: &DecodedInstruction) -> bool {
 		| Kind::Adr { .. }
 		| Kind::Clrex => true,
 		Kind::Barrier => field(word, 5, 3) != 7, // SB
+		Kind::LseAtomic { .. } => false,
 		Kind::Exclusive { .. } | Kind::OrderedLoadStore { .. } => exclusive(word),
 		Kind::LiteralLoad { .. } => field(word, 30, 2) != 3,
 		Kind::IntegerLoadStore | Kind::NeonLoadStore => memory(word),

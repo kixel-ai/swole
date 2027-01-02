@@ -624,18 +624,22 @@ once both sides are counted, unless `--allow-missing`, which skips it with the s
 lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.
 `swole inspect` lists the same way, and fails on a name only the host lists.
 
-On aarch64 the guest is Armv8.0-A with floating point and Advanced SIMD, and with those of its
-cryptographic extensions the host has: AES, 64-bit polynomial multiplication, SHA-1, and SHA-256.
-Its `AT_HWCAP` names `fp` and `asimd`, and `aes`, `pmull`, `sha1`, and `sha2` where the host's does,
-and its `AT_HWCAP2` nothing. So LSE atomics, SVE, SHA-3, SHA-512, and the rest are hidden, by the
-names `/proc/cpuinfo` gives them, and Rust's and glibc's runtime detection picks the path without
-them: outlined atomics take their `ldxr`/`stxr` loops, glibc its generic string functions, and
-SHA-512 its software rounds. Code built to require a hidden feature, as `-C target-cpu=native` or
-`-C target-feature=+lse` asks, fails the run where it reaches an instruction the guest lacks, and so
-does code that runs one to see whether it traps, whatever the host has: otherwise two hosts could
-count different paths under one fingerprint. On a host without a cryptographic extension, an
-instruction of it fails the run the same way, naming the feature. So does a guest's own cache maintenance (`dc cvau`, `ic ivau`), which a JIT issues after it writes code, and a host whose pages
-are not 4 KiB.
+On aarch64 the guest starts with Armv8.0-A, floating point and Advanced SIMD. Its
+`AT_HWCAP` is the host's mask intersected with `fp`, `asimd`, `aes`, `pmull`, `sha1`, `sha2`,
+`crc32`, `atomics` (LSE), `asimdrdm` (rounding doubling multiply accumulate), `sha3`,
+`asimddp` (dot product) and `sha512`. Each bit is independent. With all of them the mask is
+`0x3211fb`. `AT_HWCAP2` is always zero. Rust and glibc can therefore select the hardware
+path for an extension the host has. For example, outlined atomics take the LSE path where
+available and the load-exclusive/store-exclusive loop elsewhere. Each LSE instruction counts
+as one write, including a compare-and-swap that misses. SwoleSim refuses LSE on shared memory
+and at addresses that are not naturally aligned to the full access width.
+
+Other features, including SVE, SME, I8MM, BF16, pointer authentication and memory tagging,
+stay hidden. Code built to require a missing feature, for example with `-C target-cpu=native`,
+fails the run when it reaches such an instruction, even if it intended to catch a trap.
+Otherwise two hosts could count different paths under one fingerprint. A guest's own cache
+maintenance (`dc cvau`, `ic ivau`), which a JIT issues after it writes code, and hosts whose
+pages are not 4 KiB also fail the run.
 
 ## Bench
 
@@ -882,7 +886,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens on x86_64 and aarch64 Linux with glibc. A VM without PMU passthrough reports `unsupported` once permissions allow the probe |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID, or on aarch64 its `AT_HWCAP` and `AT_HWCAP2`, beside the guest's, with SwoleSim's version and guest CPU policy; `unsupported` when it hides an ISA feature, such as AMX or LSE, and `available` when only random sources, hidden on every host |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID, or on aarch64 its `AT_HWCAP` and `AT_HWCAP2`, beside the guest's, with SwoleSim's version and guest CPU policy; `unsupported` when it hides an ISA feature, such as AMX or SVE, and `available` when only random sources, hidden on every host |
 | `stack_limit` | `bench` | whether the Linux stack limit or macOS `ARG_MAX` allows a 960 KiB padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
@@ -1150,8 +1154,8 @@ On x86_64 SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID
 APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
 So two x86_64 hosts share a fingerprint only when their CPUs present the same remaining leaves and
 the other inputs match. An aarch64 guest shows only the [few features](#cpu-features-swolesim-hides)
-SwoleSim supports, so every aarch64 host with all of the Armv8.0 cryptographic extensions presents
-the same guest CPU, and one that lacks any presents another. A change to SwoleSim that can move a count moves its version, its CPU
+SwoleSim supports, so two aarch64 hosts present the same guest CPU when their supported
+feature bits match. A change to SwoleSim that can move a count moves its version, its CPU
 policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
 series.
 

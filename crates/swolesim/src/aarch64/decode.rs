@@ -43,6 +43,38 @@ fn is_prefetch(word: u32) -> bool {
 			&& (word >> 22) & 3 == 2
 			&& (word & 0x3b00_0000) == 0x3900_0000)
 }
+/// Name neighboring extension classes for diagnostics. Unknown opcodes
+/// still have to pass the positive allow-list in linux::baseline.
+fn unsupported_extension(word: u32) -> Option<&'static str> {
+	let op = word & 0xffe0_fc00;
+	if word & 0xffff_0000 == 0xdac1_0000 || op == 0x9ac0_3000 {
+		Some("pointer authentication (PAC)")
+	} else if word & 0xff20_0000 == 0xd920_0000
+		|| word & 0xbfc0_0000 == 0x9180_0000
+		|| matches!(op, 0x9ac0_1000 | 0x9ac0_1400)
+	{
+		Some("memory tagging (MTE)")
+	} else if matches!(op, 0x4e80_a400 | 0x6e80_a400 | 0x4e80_ac00)
+		|| word & 0xbfe0_fc00 == 0x0e80_9c00
+		|| word & 0xbf40_f400 == 0x0f00_f000
+	{
+		Some("I8MM")
+	} else if matches!(op, 0x6e40_ec00 | 0x2ec0_fc00 | 0x6ec0_fc00)
+		|| word & 0xbfe0_fc00 == 0x2e40_fc00
+		|| word & 0xbf40_f400 == 0x0f40_f000
+		|| word & 0xbfff_fc00 == 0x0ea1_6800
+		|| word & 0xffff_fc00 == 0x1e63_4000
+	{
+		Some("BF16")
+	} else if word & 0xffe0_0000 == 0xce40_0000 || matches!(op, 0xce60_c000 | 0xce60_c400) {
+		Some("SM3")
+	} else if op == 0xce60_c800 || word & 0xffff_fc00 == 0xcec0_8400 {
+		Some("SM4")
+	} else {
+		None
+	}
+}
+
 fn is_unallocated(word: u32) -> bool {
 	(word & 0xff00_0000) == 0xdc00_0000
         || (word & 0xff00_0000) == 0xe800_0000
@@ -50,9 +82,6 @@ fn is_unallocated(word: u32) -> bool {
         || (word & 0xff80_0000) == 0xfd80_0000
         || (word & 0xffc0_0000) == 0xb9c0_0000
         || (word & 0xffc0_0000) == 0xf9c0_0000
-        || (word & 0xffff_fc00) == 0xdac1_0000
-        || (word & 0xffff_fc00) == 0xdac1_1000
-        || (word & 0xffff_fc00) == 0x9180_0000
         || (word & 0xffff_fc00) == 0x91c0_0000
         // SIMD load/store encodings with size != 00 and opc >= 2 are
         // unallocated.  They must not fall through as ordinary NEON memory.
@@ -89,13 +118,38 @@ fn is_ordered(word: u32) -> Option<bool> {
 		None
 	}
 }
-/// Armv8.1 LSE atomics, CAS and CASP included, and Armv8.3 LDAPR.
-fn is_atomic(word: u32) -> bool {
-	// LDXP and STXP share CASP's fields, but for bit 31.
-	(word & 0x3f20_7c00) == 0x0820_7c00 && (word & (1 << 23) != 0 || word & (1 << 31) == 0)
-		// Bit 21 tells these from LDURSB, LDURSH and LDURSW, whose offset may fill the same field.
-		|| (word & 0x3f20_0c00) == 0x3820_0000
+/// LSE leaves both ordering bits free. CASP shares its class with LDXP/STXP
+/// (bit 31 set) and encodes only the even first register of each pair.
+fn lse(word: u32) -> Option<InstructionKind> {
+	let (compare, pair) = if word & 0x3fa0_7c00 == 0x08a0_7c00 {
+		(true, false) // CAS
+	} else if word & 0xbfa1_7c01 == 0x0820_7c00 {
+		(true, true) // CASP
+	} else if word & 0x3f20_0c00 == 0x3820_0000 && (word >> 12) & 15 <= 8 {
+		(false, false) // LDADD through LDUMIN and SWP, including Rt=ZR
+	} else {
+		return None;
+	};
+	Some(InstructionKind::LseAtomic { compare, pair })
 }
+
+fn lse_uses(word: u32, compare: bool, pair: bool) -> Vec<RegisterUse> {
+	let mut uses = vec![gpr(word, 5, false)];
+	let mut operand = |shift, write| {
+		let first = gpr(word, shift, write);
+		uses.push(first);
+		if pair {
+			uses.push(RegisterUse::general(first.number + 1, write, shift));
+		}
+	};
+	operand(16, false);
+	if compare {
+		operand(16, true); // CAS returns the old value in Rs.
+	}
+	operand(0, !compare);
+	uses
+}
+
 fn is_exclusive(word: u32) -> Option<(bool, bool, bool)> {
 	if (word & 0x3f00_0000) != 0x0800_0000 || word & (1 << 23) != 0 {
 		return None;
@@ -183,6 +237,7 @@ fn memory_size(word: u32, kind: InstructionKind) -> u8 {
 			(3, false, _) => 8,    // PRFM is an eight-byte prefetch operand.
 			_ => 0,
 		},
+		InstructionKind::LseAtomic { pair, .. } => (if pair { 8 } else { 1 }) << (word >> 30),
 		InstructionKind::Exclusive { .. } | InstructionKind::OrderedLoadStore { .. } => {
 			let scalar = 1u8 << ((word >> 30) & 3);
 			if matches!(kind, InstructionKind::Exclusive { .. }) && word & (1 << 21) != 0 {
@@ -227,9 +282,10 @@ fn memory_access(word: u32, kind: InstructionKind) -> MemoryAccess {
 		InstructionKind::LiteralLoad { .. }
 		| InstructionKind::OrderedLoadStore { load: true }
 		| InstructionKind::Exclusive { load: true, .. } => MemoryAccess::Read,
-		InstructionKind::Exclusive { load: false, .. } | InstructionKind::OrderedLoadStore { load: false } => {
-			MemoryAccess::Write
-		}
+		// As for x86 LOCK, a read-modify-write counts once, even on a CAS mismatch.
+		InstructionKind::LseAtomic { .. }
+		| InstructionKind::Exclusive { load: false, .. }
+		| InstructionKind::OrderedLoadStore { load: false } => MemoryAccess::Write,
 		InstructionKind::IntegerLoadStore => {
 			let load = if is_pair(word) {
 				word & (1 << 22) != 0
@@ -352,13 +408,14 @@ fn fp_neon_uses(word: u32, scalar: bool) -> Vec<RegisterUse> {
 		return vec![vector(word, 0, true), gpr(word, 5, false)];
 	}
 
-	if let Some(crypto) = crypto(word) {
-		let mut uses = vec![vector(word, 0, true), vector(word, 5, false)];
-		if crypto.reads_destination {
-			uses.push(vector(word, 0, false));
-		}
-		if crypto.reads_second {
-			uses.push(vector(word, 16, false));
+	if let Some((_, op)) = simd(word) {
+		let mut uses = vec![vector(word, 0, true)];
+		for &shift in op.shifts {
+			let mut source = vector(word, shift, false);
+			if shift == 16 && op.halfword_lane {
+				source.number &= 15;
+			}
+			uses.push(source);
 		}
 		return uses;
 	}
@@ -464,6 +521,7 @@ fn uses_for(word: u32, kind: InstructionKind) -> Vec<RegisterUse> {
 		}],
 		InstructionKind::IntegerLoadStore => memory_uses(word, false),
 		InstructionKind::NeonLoadStore => memory_uses(word, true),
+		InstructionKind::LseAtomic { compare, pair } => lse_uses(word, compare, pair),
 		InstructionKind::OrderedLoadStore { load } => vec![gpr(word, 0, load), gpr(word, 5, false)],
 		InstructionKind::Exclusive { load, .. } => {
 			let pair = word & (1 << 21) != 0;
@@ -506,6 +564,13 @@ fn is_alu(word: u32) -> bool {
 }
 
 fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, DecodeError> {
+	if let Some(feature) = unsupported_extension(word) {
+		return Err(DecodeError::new(
+			function,
+			pc,
+			format!("unsupported {feature} encoding {word:#010x}"),
+		));
+	}
 	if is_unallocated(word) {
 		return Err(DecodeError::new(
 			function,
@@ -587,11 +652,13 @@ fn classify(word: u32, pc: u64, function: &str) -> Result<DecodedInstruction, De
 		InstructionKind::Clrex
 	} else if let Some(load) = is_ordered(word) {
 		InstructionKind::OrderedLoadStore { load }
-	} else if is_atomic(word) {
+	} else if let Some(kind) = lse(word) {
+		kind
+	} else if word & 0x3f20_0c00 == 0x3820_0000 {
 		return Err(DecodeError::new(
 			function,
 			pc,
-			"LSE atomics and LDAPR are outside the Armv8.0-A baseline",
+			"unsupported LDAPR (RCpc), LS64 or reserved atomic encoding",
 		));
 	} else if let Some((load, acquire, release)) = is_exclusive(word) {
 		InstructionKind::Exclusive { load, acquire, release }

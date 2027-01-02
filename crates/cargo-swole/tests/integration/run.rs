@@ -3061,9 +3061,9 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	#[cfg(target_arch = "aarch64")]
 	let (has, hidden, feature) = (
-		std::arch::is_aarch64_feature_detected!("lse"),
-		"!std::arch::is_aarch64_feature_detected!(\"lse\")",
-		"atomics",
+		std::arch::is_aarch64_feature_detected!("fp16"),
+		"!std::arch::is_aarch64_feature_detected!(\"fp16\")",
+		"fphp",
 	);
 	assert!(has, "this test gates a benchmark on {feature}, which this host lacks");
 	let repo = scratch("sim-hides");
@@ -6760,7 +6760,12 @@ fn swolesim_names_the_cpu_features_it_hides() {
 	}
 	#[cfg(target_arch = "aarch64")]
 	for (feature, detected) in [
-		("atomics", std::arch::is_aarch64_feature_detected!("lse")),
+		("atomics", false),
+		("crc32", false),
+		("asimdrdm", false),
+		("asimddp", false),
+		("sha3", false),
+		("sha512", false),
 		("sve", std::arch::is_aarch64_feature_detected!("sve")),
 		("fp", false),
 		("asimd", false),

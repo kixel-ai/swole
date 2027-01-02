@@ -244,7 +244,7 @@ fn dispatched() -> Vec<u8> {
 	#[cfg(target_arch = "x86_64")]
 	let wide = std::is_x86_feature_detected!("adx");
 	#[cfg(target_arch = "aarch64")]
-	let wide = std::arch::is_aarch64_feature_detected!("lse");
+	let wide = std::arch::is_aarch64_feature_detected!("fp16");
 	if wide { Vec::new() } else { black_box(vec![1; 64]) }
 }
 

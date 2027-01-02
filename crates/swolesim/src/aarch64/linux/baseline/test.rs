@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::{CryptoFeature, Refusal};
+use super::Refusal;
 use crate::aarch64::{decode_one, linux::SUPPORTED_HWCAP};
 
 const BASELINE: u64 = libc::HWCAP_FP | libc::HWCAP_ASIMD;
@@ -33,23 +33,22 @@ fn has_the_baseline_and_no_unsupported_extension() {
 		}
 	}
 	for (word, name) in [
-		(0xb821_0020, "ldadd w1, w0, [x1]"),
-		(0xc8a0_7c22, "cas x0, x2, [x1]"),
-		(0x4820_7c22, "casp x0, x1, x2, x3, [x1]"),
+		(0x4821_7c22, "odd CASP Rs"),
+		(0x0820_7c23, "odd CASP Rt"),
+		(0x1ac2_4c20, "CRC32X without sf"),
+		(0x9ac2_4020, "CRC32B with sf"),
+		(0x4e83_a441, "smmla v1.4s,v2.16b,v3.16b"),
+		(0x6e43_fc41, "bfdot v1.4s,v2.8h,v3.8h"),
+		(0xd920_0820, "stg x0,[x1]"),
 		(0xb8bf_c020, "ldapr w0, [x1]"),
 		(0x88df_7c20, "ldlar w0, [x1]"),
-		(0x1ac2_4020, "crc32b w0, w1, w2"),
 		(0x9ac2_3020, "pacga x0, x1, x2"),
 		(0xdac0_1c20, "cnt x0, x1"),
 		(0xd503_30ff, "sb"),
 		(0x1ee2_2820, "fadd h0, h1, h2"),
 		(0x1e7e_0020, "fjcvtzs w0, d1"),
 		(0x0e42_1420, "fadd v0.4h, v1.4h, v2.4h"),
-		(0x4e82_9420, "sdot v0.4s, v1.16b, v2.16b"),
-		(0x6e82_8420, "sqrdmlah v0.4s, v1.4s, v2.4s"),
 		(0x0e22_ec20, "fmlal v0.2s, v1.2h, v2.2h"),
-		(0xce02_0020, "eor3 v0.16b, v1.16b, v2.16b, v0.16b"),
-		(0xce62_8020, "sha512h q0, q1, v2.2d"),
 		(0xce62_c020, "sm3partw1 v0.4s, v1.4s, v2.4s"),
 		(0xcec0_8420, "sm4e v0.4s, v1.4s"),
 	] {
@@ -61,22 +60,33 @@ fn has_the_baseline_and_no_unsupported_extension() {
 }
 
 #[test]
-fn has_each_cryptographic_extension_with_its_hwcap_alone() {
-	for (feature, bit, name, words) in [
+fn has_each_extension_with_its_hwcap_alone() {
+	for (bit, name, words) in [
 		(
-			CryptoFeature::Aes,
+			libc::HWCAP_ATOMICS,
+			"atomics",
+			&[0xb821_0020, 0x4820_7c22, 0xc8a0_7c22, 0xf820_803f][..],
+		),
+		(libc::HWCAP_CRC32, "crc32", &[0x1ac2_4020, 0x9ac2_5c20]),
+		(libc::HWCAP_ASIMDDP, "asimddp", &[0x4e82_9420, 0x6fa2_e820]),
+		(libc::HWCAP_ASIMDRDM, "asimdrdm", &[0x6e82_8420, 0x7f72_f820]),
+		(
+			libc::HWCAP_SHA3,
+			"sha3",
+			&[0xce02_0020, 0xce22_0020, 0xce62_8c20, 0xce82_fc20],
+		),
+		(
+			libc::HWCAP_SHA512,
+			"sha512",
+			&[0xce62_8020, 0xce62_8420, 0xce62_8820, 0xcec0_8020],
+		),
+		(
 			libc::HWCAP_AES,
 			"aes",
 			&[0x4e28_4820, 0x4e28_5820, 0x4e28_6820, 0x4e28_7820][..],
 		),
+		(libc::HWCAP_PMULL, "pmull", &[0x0ee2_e020, 0x4ee2_e020]),
 		(
-			CryptoFeature::Pmull,
-			libc::HWCAP_PMULL,
-			"pmull",
-			&[0x0ee2_e020, 0x4ee2_e020],
-		),
-		(
-			CryptoFeature::Sha1,
 			libc::HWCAP_SHA1,
 			"sha1",
 			&[
@@ -89,7 +99,6 @@ fn has_each_cryptographic_extension_with_its_hwcap_alone() {
 			],
 		),
 		(
-			CryptoFeature::Sha2,
 			libc::HWCAP_SHA2,
 			"sha2",
 			&[0x5e02_4020, 0x5e02_5020, 0x5e02_6020, 0x5e28_2820],
@@ -99,7 +108,7 @@ fn has_each_cryptographic_extension_with_its_hwcap_alone() {
 			assert_eq!(check(word, BASELINE | bit), Ok(()), "{word:#x}");
 			for hwcap in [0, BASELINE, SUPPORTED_HWCAP & !bit, !bit] {
 				let refusal = check(word, hwcap).unwrap_err();
-				assert_eq!(refusal, Refusal::Missing(feature), "{word:#x}");
+				assert_eq!(refusal, Refusal::Missing(name), "{word:#x}");
 				let text = refusal.to_string();
 				assert!(text.contains(&format!("needs the CPU feature {name},")), "{text}");
 			}
@@ -124,12 +133,12 @@ fn has_each_cryptographic_extension_with_its_hwcap_alone() {
 	}
 }
 
-/// Every opcode of scalar FP and Advanced SIMD, and a seeded sample of every other, for a guest with
-/// no cryptographic extension, with each pair LLVM enables together, and with all of them. The list
-/// and `llvm-mc --disassemble --triple=aarch64 -mattr=+v8a,+fp-armv8,+neon` of LLVM 21.1.8, with
-/// `+aes` and `+sha2` as the guest has them, accept the same of these words, but for those SwoleSim
-/// answers itself and those its decoder refuses. To compare them again after a change, set
-/// `SWOLESIM_BASELINE` to a file for each word and its verdict for each guest.
+/// Every FP/SIMD opcode, every two-source integer opcode, the atomic classes
+/// (including both parities of each CASP register), and a seeded sample elsewhere.
+/// SWOLESIM_BASELINE dumps each word and verdict for comparison with LLVM 21.1.8
+/// llvm-mc --disassemble --triple=aarch64 -mattr=+v8a,+fp-armv8,+neon, adding
+/// +aes, +sha2, +lse, +crc, +dotprod, +rdm, +sha2,+sha3, then all of them.
+/// LLVM bundles SHA512 with SHA3. Linux can advertise each independently.
 #[test]
 fn matches_the_verdicts_compared_with_llvm() {
 	let mut seed = 0x6261_7365_6c69_6e65u64;
@@ -141,11 +150,39 @@ fn matches_the_verdicts_compared_with_llvm() {
 	};
 	let mut words: Vec<u32> = (0..256 * 2048).map(|n| (n % 256) << 24 | random() >> 8).collect();
 	for top in [
-		0x0e, 0x0f, 0x1e, 0x1f, 0x2e, 0x2f, 0x4e, 0x4f, 0x5e, 0x5f, 0x6e, 0x6f, 0x7e, 0x7f, 0x9e,
+		0x0e, 0x0f, 0x1e, 0x1f, 0x2e, 0x2f, 0x4e, 0x4f, 0x5e, 0x5f, 0x6e, 0x6f, 0x7e, 0x7f, 0x9e, 0xce, 0x1a, 0x9a,
 	] {
 		words.extend((0..1 << 14).map(|opcode| top << 24 | opcode << 10 | random() >> 22));
 	}
-	let guests = [BASELINE, BASELINE | AES, BASELINE | SHA, SUPPORTED_HWCAP];
+	for size in 0..4 {
+		for order in 0..4 {
+			for opcode in 0..16 {
+				words.push(size << 30 | 0x3820_0022 | order << 22 | opcode << 12);
+			}
+			for rs in 0..32 {
+				for rt in 0..32 {
+					let regs = rs << 16 | 4 << 5 | rt;
+					let cas = size << 30 | 0x0820_7c00 | (order >> 1) << 22 | (order & 1) << 15 | regs;
+					words.push(cas | 1 << 23);
+					if size < 2 {
+						words.push(cas);
+					}
+				}
+			}
+		}
+	}
+	let guests = [
+		0,
+		AES,
+		SHA,
+		libc::HWCAP_ATOMICS,
+		libc::HWCAP_CRC32,
+		libc::HWCAP_ASIMDDP,
+		libc::HWCAP_ASIMDRDM,
+		SHA | libc::HWCAP_SHA3 | libc::HWCAP_SHA512,
+		SUPPORTED_HWCAP,
+	]
+	.map(|extensions| BASELINE | extensions);
 	let mut verdicts = guests.map(|_| Vec::with_capacity(words.len()));
 	let mut text = String::new();
 	let out = std::env::var_os("SWOLESIM_BASELINE");
@@ -169,10 +206,15 @@ fn matches_the_verdicts_compared_with_llvm() {
 	assert_eq!(
 		verdicts.map(|verdicts| blake3::hash(&verdicts).to_hex().to_string()),
 		[
-			"6069f7e21701a01c0ed1ae50612906b0b3449dbe6144ce31a7f134ef953921bf",
-			"f9d42376e5b0b54e96a76ff44dbed362e38b613cf4cc8664c43eff884cb7b461",
-			"47fb303250e9cad22bd1cc2e795c1eb55d155bfb06c0d9f4e78000af72595879",
-			"3355483dd089ee3a25893fc7ab686ee7349fd7cd65470e386049394578021ab9",
+			"45ef8dd3347a44e81d8447aa294fd9cc51d5dbf15210746b4677aa5c4a086251",
+			"6ec49674da35dcc532b9c18d08f9c511d6d47ff92b87dfedb81a28584c69d467",
+			"f19595e4a83f1d3b3149dd2e90f3cfc14ea9c6352ee84d8ab49eb564ecda7f65",
+			"22b4d6a8ddcbf3c3b1b9161f30b277c875a0d267fd4e26edadf0136c784475b9",
+			"c279091409036acbb0543ec3958fdadcfee2d35e3d1fbc5c7f133a307bc9a02c",
+			"18775d5bc1a0c88e41ecbe00a84303de9dd927a344b482210b74f5837fc7daf4",
+			"cc255519ad05fe9317dcc918accdc04e308ddc182c9cd1eba68f72310cf08031",
+			"af660283e02abe7b42146b13221b0b11cd78d08a415c87399d8195ae73b3656d",
+			"4bf3bf726ca12cc26fe7d2c5256b22aed472252f40e83a7a24ee355993d596da"
 		],
 		"{accepted:?} accepted"
 	);

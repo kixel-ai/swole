@@ -195,6 +195,10 @@ fn repeatability() {
 	// fewer, which moves those fields alone: this program reads none of them.
 	let supported = crate::aarch64::linux::SUPPORTED_HWCAP;
 	let hwcap = crate::aarch64::linux::auxv().hwcap;
+	// Keep the raw host mask in the comparison log, outside the guest fingerprint.
+	// SAFETY: getauxval reads the auxiliary vector of this process.
+	let host = unsafe { libc::getauxval(libc::AT_HWCAP) };
+	eprintln!("host AT_HWCAP={host:#x}");
 	let mut pinned = include_str!("azure-arm.txt").trim_end().to_owned();
 	for (from, to) in [
 		(format!(" hwcap: {supported:016x} "), format!(" hwcap: {hwcap:016x} ")),

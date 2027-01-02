@@ -11,8 +11,18 @@ pub(crate) use signal::{SIGFRAME_SIZE, recover_signal_frame, write_signal_frame}
 pub(crate) use sysreg::read_system_register;
 
 /// What the guest CPU has wherever the host's does: every feature [`baseline`] knows.
-pub(crate) const SUPPORTED_HWCAP: u64 =
-	libc::HWCAP_FP | libc::HWCAP_ASIMD | libc::HWCAP_AES | libc::HWCAP_PMULL | libc::HWCAP_SHA1 | libc::HWCAP_SHA2;
+pub(crate) const SUPPORTED_HWCAP: u64 = libc::HWCAP_FP
+	| libc::HWCAP_ASIMD
+	| libc::HWCAP_AES
+	| libc::HWCAP_PMULL
+	| libc::HWCAP_SHA1
+	| libc::HWCAP_SHA2
+	| libc::HWCAP_ATOMICS
+	| libc::HWCAP_CRC32
+	| libc::HWCAP_ASIMDDP
+	| libc::HWCAP_ASIMDRDM
+	| libc::HWCAP_SHA3
+	| libc::HWCAP_SHA512;
 
 /// The auxiliary vector of a guest on this host.
 pub(crate) fn auxv() -> crate::loader::Auxv {

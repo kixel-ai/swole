@@ -49,6 +49,31 @@ fn missing_pmu_and_missing_permissions_have_distinct_remedies() {
 
 #[cfg(swole_sim)]
 #[test]
+fn arm_features_follow_each_guest_bit() {
+	for (name, bit) in [
+		("crc32", 7),
+		("atomics", 8),
+		("asimdrdm", 12),
+		("sha3", 17),
+		("asimddp", 20),
+		("sha512", 21),
+	] {
+		for host in [0x32_11fbu64, 0x32_11fb ^ (1 << bit)] {
+			let cpu = format!("hwcap: {host:016x}\nhwcap2: 0000000000000000\n");
+			let hidden = crate::fingerprint::hidden_cpu_features(&cpu, &cpu);
+			assert!(!hidden.contains(&name));
+			assert!(simulator(&cpu).contains(&format!("AT_HWCAP {host:#x},")));
+			let full = "hwcap: 00000000003211fb\n";
+			assert_eq!(
+				crate::fingerprint::hidden_cpu_features(full, &cpu).contains(&name),
+				host & (1 << bit) == 0
+			);
+		}
+	}
+}
+
+#[cfg(swole_sim)]
+#[test]
 fn simulator_names_what_the_fingerprint_pins() {
 	let check = sim_cpu_features();
 	for pinned in [crate::swolesim::BACKEND, crate::swolesim::POLICY] {
@@ -56,9 +81,8 @@ fn simulator_names_what_the_fingerprint_pins() {
 	}
 	#[cfg(target_arch = "aarch64")]
 	{
-		// FP, Advanced SIMD, AES, PMULL, SHA-1 and SHA-256, where the host has them.
 		// SAFETY: getauxval only reads this process's own vector.
-		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x7b;
+		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x32_11fb;
 		let caps = format!(", AT_HWCAP {guest:#x}, AT_HWCAP2 0x0)");
 		assert!(check.detail.contains(&caps), "{check:?}");
 	}

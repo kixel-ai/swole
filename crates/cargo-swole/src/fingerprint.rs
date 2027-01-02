@@ -532,8 +532,8 @@ pub(crate) const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 ];
 
 /// The aarch64 features a benchmark commonly picks a path by, each as Linux's `/proc/cpuinfo` names
-/// it, with the [`cpu`] line and bit reporting it. SwoleSim presents `fp`, `asimd`, and the first
-/// four where the host has them, and also hides `evtstrm` and `cpuid`, which report no instruction.
+/// it, with the [`cpu`] line and bit reporting it. Omit the baseline `fp` and `asimd`,
+/// and `evtstrm` and `cpuid`, which report no instruction.
 pub(crate) const HWCAPS: &[(&str, &str, u32)] = &[
 	("aes", "hwcap", 3),
 	("pmull", "hwcap", 4),
@@ -898,16 +898,17 @@ mod tests {
 	#[cfg(all(swole_sim, target_arch = "aarch64"))]
 	fn the_fingerprint_pins_the_guest_hwcaps() {
 		let probed = Fingerprint::probe().unwrap();
-		// FP, Advanced SIMD, AES, PMULL, SHA-1 and SHA-256.
 		// SAFETY: getauxval only reads this process's own vector.
-		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x7b;
+		let guest = unsafe { libc::getauxval(libc::AT_HWCAP) } & 0x32_11fb;
 		assert!(
 			probed
 				.cpu
 				.starts_with(&format!("hwcap: {guest:016x}\nhwcap2: 0000000000000000\n"))
 		);
 		let hidden = probed.hidden_cpu_features();
-		for feature in ["aes", "pmull", "sha1", "sha2"] {
+		for feature in [
+			"aes", "pmull", "sha1", "sha2", "atomics", "crc32", "asimddp", "asimdrdm", "sha3", "sha512",
+		] {
 			assert!(!hidden.contains(&feature), "{feature} in {hidden:?}");
 		}
 		let text = probed.describe();
@@ -920,7 +921,11 @@ mod tests {
 		other.host_cpu = "hwcap: ffffffffffffffff\nhwcap2: ffffffffffffffff\n".to_owned();
 		assert_eq!(other.label(), probed.label());
 		// Another guest's, such as a host without AES shows, starts a series of its own.
-		for (hwcap, hwcap2) in [(guest ^ 1 << 3, 0), (guest | 1 << 8, 0), (guest, 1)] {
+		for (hwcap, hwcap2) in [3, 7, 8, 12, 17, 20, 21]
+			.map(|bit| (guest ^ (1u64 << bit), 0))
+			.into_iter()
+			.chain([(guest, 1)])
+		{
 			let mut moved = probed.clone();
 			moved.cpu = probed.cpu.replace(
 				&format!("hwcap: {guest:016x}\nhwcap2: {:016x}\n", 0),

@@ -100,7 +100,7 @@ fn exact_operand_decoding_does_not_treat_immediates_as_registers() {
 }
 
 #[test]
-fn crypto_operands_are_the_registers_each_form_has() {
+fn optional_simd_operands_are_the_registers_each_form_has() {
 	// Every field names a register no other does, so an opcode bit read as one shows.
 	let (d, n, m) = (28, 30, 31);
 	for (word, name, reads_destination, reads_second) in [
@@ -120,6 +120,16 @@ fn crypto_operands_are_the_registers_each_form_has() {
 		(0x5e00_5000, "sha256h2", true, true),
 		(0x5e00_6000, "sha256su1", true, true),
 		(0x5e28_2800, "sha256su0", true, false),
+		(0xce60_8000, "sha512h", true, true),
+		(0xce60_8400, "sha512h2", true, true),
+		(0xce60_8800, "sha512su1", true, true),
+		(0xcec0_8000, "sha512su0", true, false),
+		(0xce60_8c00, "rax1", false, true),
+		(0xce80_fc00, "xar", false, true),
+		(0x0e80_9400, "sdot", true, true),
+		(0x6fa0_e800, "udot indexed", true, true),
+		(0x2e40_8400, "sqrdmlah", true, true),
+		(0x7fa0_f800, "sqrdmlsh indexed", true, true),
 	] {
 		let word = word | d | n << 5 | if reads_second { m << 16 } else { 0 };
 		let decoded = decode_one(word, 0x1000, name).unwrap();
@@ -312,22 +322,58 @@ fn decoder_rejects_unallocated_and_unsupported_op0_encodings() {
 	}
 }
 
-/// No host runs an atomic the pinned guest CPU lacks, nor mistakes it for the load or store whose
-/// encoding space it shares.
 #[test]
-fn atomics_past_the_baseline_are_refused() {
-	for (word, name) in [
-		(0xc8a0_7c41, "cas x0, x1, [x2]"),
-		(0x88e0_fc41, "casal w0, w1, [x2]"),
-		(0x0820_7c82, "casp w0, w1, w2, w3, [x4]"),
-		(0x4820_7c82, "casp x0, x1, x2, x3, [x4]"),
-		(0xb821_0020, "ldadd w1, w0, [x1]"),
-		(0xf8e3_0024, "ldaddal x3, x4, [x1]"),
-		(0xf820_803f, "swp x0, xzr, [x1]"),
-		(0xf8bf_c020, "ldapr x0, [x1]"),
+fn extension_operands_distinguish_registers_from_lane_bits_and_immediates() {
+	let v = RegisterUse::vector;
+	let x = RegisterUse::general;
+	for word in [0xce02_0c20, 0xce22_0c20] {
+		assert_eq!(
+			decode_one(word, 0, "eor3/bcax").unwrap().uses,
+			[v(0, true, 0), v(1, false, 5), v(2, false, 16), v(3, false, 10)]
+		);
+	}
+	// Lane 7, not v18.
+	assert_eq!(
+		decode_one(0x7f72_f820, 0, "sqrdmlsh").unwrap().uses,
+		[v(0, true, 0), v(1, false, 5), v(0, false, 0), v(2, false, 16)]
+	);
+	assert_eq!(
+		decode_one(0x9ac0_5f9e, 0, "crc32cx").unwrap().uses,
+		[x(30, true, 0), x(28, false, 5), x(0, false, 16)]
+	);
+}
+
+#[test]
+fn atomic_operands_and_sizes() {
+	let x = RegisterUse::general;
+	for (word, size, uses) in [
+		(
+			0xc8bc_7c3e,
+			8,
+			vec![x(1, false, 5), x(28, false, 16), x(28, true, 16), x(30, false, 0)],
+		),
+		(
+			0x4820_7c9e,
+			16,
+			vec![
+				x(4, false, 5),
+				x(0, false, 16),
+				x(1, false, 16),
+				x(0, true, 16),
+				x(1, true, 16),
+				x(30, false, 0),
+				x(31, false, 0),
+			],
+		),
+		(0xf8e3_0024, 8, vec![x(1, false, 5), x(3, false, 16), x(4, true, 0)]),
+		(0x3820_803f, 1, vec![x(1, false, 5), x(0, false, 16), x(31, true, 0)]),
 	] {
-		let error = decode_one(word, 0x1000, name).unwrap_err();
-		assert!(error.reason.contains("outside the Armv8.0-A baseline"), "{error}");
+		let i = decode_one(word, 0, "lse").unwrap();
+		assert!(matches!(i.kind, InstructionKind::LseAtomic { .. }));
+		assert_eq!((i.memory, i.memory_size, i.uses), (MemoryAccess::Write, size, uses));
+	}
+	for word in [0xf8bf_c020, 0xf83f_d020, 0x4821_7c82, 0x0820_7c83] {
+		assert!(decode_one(word, 0, "not LSE").is_err(), "{word:#x}");
 	}
 }
 

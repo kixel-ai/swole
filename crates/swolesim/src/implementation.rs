@@ -116,8 +116,8 @@ pub const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL
 	512-entry BTB, and one access per memory instruction, AArch64 v2";
 #[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
-pub const POLICY: &str = "Armv8.0-A with FP and Advanced SIMD, and the host's AES, PMULL, SHA1 and SHA2, every other \
-	HWCAP hidden, EL0 system registers pinned AArch64 v2";
+pub const POLICY: &str = "Armv8.0-A with FP and Advanced SIMD, and the host's AES, PMULL, SHA1, SHA2, SHA3, SHA512, \
+	LSE, CRC32, DOTPROD and RDM, every other HWCAP hidden, EL0 system registers pinned AArch64 v3";
 
 /// The CPU the guest sees: the features its auxiliary vector reports, which are the host's that
 /// SwoleSim supports, and the system registers it can read, which are the same on every host.
@@ -164,7 +164,7 @@ pub(crate) fn report_name(kind: &str) -> String {
 const NATIVE: &str = "run this benchmark natively with `swole bench`";
 const SETUP: &str = "move host environment/file reads (and lazy static initialization) into #[bench(setup = ...)], or time natively with `swole bench`";
 #[cfg(target_arch = "aarch64")]
-const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or target features, and detect aes, pmull, sha1, and sha2 at run time, or use `swole bench`";
+const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or target features, and detect the required CPU feature at run time, or use `swole bench`";
 #[cfg(target_arch = "x86_64")]
 const ISA: &str = "check RUSTFLAGS and .cargo/config.toml for -C target-cpu=native or AVX-512/AMX/APX target features, or use `swole bench` / `swole inspect --native`";
 const LOOPBACK: &str = "SwoleSim emulates loopback (127.0.0.1 / ::1) in memory only; bind/connect on loopback or use `swole bench` for real networking";

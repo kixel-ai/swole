@@ -66,9 +66,10 @@ on AArch64 today:
 
 - **Instructions.** The decoder that `crates/cargo-swole/src/inspect/disasm/arm.rs` prints with
   spelled every instruction `objdump` names in three rind benchmark executables (rind `99e900ca`).
-  They include the hand-written `aese`, `pmull`, `sha512h` and `eor3` kernels that SwoleSim hides. It cannot spell
-  SVE: `ptrue` and `cntd`, the check's control, both failed, and the listing would show them as
-  `.inst`.
+  They include the hand-written `aese`, `pmull`, `sha512h` and `eor3` kernels that the version of
+  SwoleSim used for the spike hid. [Current SwoleSim](reference.md#cpu-features-swolesim-hides)
+  exposes each on hosts that support it. The decoder could not spell the SVE controls `ptrue`
+  and `cntd`, which the listing would show as `.inst`.
 
   | executable | instructions | of them rind's | unspelled |
   |---|---:|---:|---:|

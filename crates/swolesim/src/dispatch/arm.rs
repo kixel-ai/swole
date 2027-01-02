@@ -104,14 +104,21 @@ impl Dbt {
 			self.translate(pc);
 		}
 		let block = &self.jit.blocks[&pc];
-		if let Some(base) = block.exclusive_base {
+		if let Some((base, alignment)) = block.atomic {
 			let addr = s.cpu.guest.x.get(base).copied().unwrap_or_else(|| s.sp());
+			// Hosts differ on unaligned atomics (FEAT_LSE2). Natural alignment
+			// also keeps the entire access in the mapping we check below.
+			if !addr.is_multiple_of(u64::from(alignment)) {
+				self.refuse_at(pc, "unaligned LSE atomic", crate::NATIVE);
+			}
+			// Linux ignores the top byte on user data accesses. A tag must
+			// not let an alias of shared memory evade the mapping check.
 			if self
 				.mem
-				.find(addr)
+				.find(addr & 0x00ff_ffff_ffff_ffff)
 				.is_some_and(|(_, map)| map.flags.contains(crate::mem::VmaFlags::SHARED))
 			{
-				self.refuse_at(pc, "exclusive access to shared memory", crate::NATIVE);
+				self.refuse_at(pc, "atomic access to shared memory", crate::NATIVE);
 			}
 		}
 		let start = s.cpu.trace_ptr;

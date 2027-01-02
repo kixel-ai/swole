@@ -330,8 +330,17 @@ fn programs(run: &mut impl FnMut(&str, &[u32], Path)) {
 		],
 		Return,
 	);
-	for (name, word, operands) in crypto_instructions() {
-		let op = word | 1 << 5 | if operands == 3 { 2 << 16 } else { 0 };
+	if extensions::supported(libc::HWCAP_CRC32, "crc32") {
+		for (name, op) in extensions::CRC {
+			run(name, &[op | 0x3_0020, RET], Return);
+		}
+	}
+	extensions::atomics(|name, op, _| {
+		let word = op | 4 << 16 | 1 << 5 | 6;
+		run(&format!("{name} {word:#x}"), &[word, word, RET], Return);
+	});
+	for (name, word, operands) in simd_instructions() {
+		let op = word | 1 << 5 | if operands >= 3 { 2 << 16 } else { 0 } | if operands == 4 { 3 << 10 } else { 0 };
 		run(name, &[op, RET], Return);
 	}
 	for (name, op) in [("faulting ldr", 0xf940_0080), ("faulting str d", 0xfd00_0086)] {

@@ -4,7 +4,7 @@
 
 Close the architectural performance gap between AArch64 SwoleSim ([#603](https://github.com/kixel-ai/swole/pull/603), [#611](https://github.com/kixel-ai/swole/pull/611)) and x86-64 SwoleSim—eliminating per-block full-state trampoline round-trips, full 256 MiB `mprotect` on every translated block, and instrumented setup execution—while preserving bit-exact AArch64 `sim` counts, traces, and `azure-arm.txt` parity.
 
-Non-goals: Apple Silicon macOS `MAP_JIT`/Mach-O support; changing AArch64 guest ISA policy (tracked in `/quest/m3/arm64-modern-isa-sim.md`); changing `estimated cycles` or `EVENTS` definitions.
+Non-goals: Apple Silicon macOS `MAP_JIT`/Mach-O support; changing AArch64 guest ISA policy; changing `estimated cycles` or `EVENTS` definitions.
 
 ## Plan
 

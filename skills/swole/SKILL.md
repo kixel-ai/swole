@@ -175,8 +175,9 @@ swole sim main -p my-crate --bench codec --features simd
 swole sim -- --locked                             # Cargo's other flags go after --
 ```
 
-`sim` exposes AVX-512 when the host supports it. It hides CPU features it cannot run, such as AMX, and on aarch64 every
-feature past Armv8.0-A and its crypto extensions (AES, PMULL, SHA-1, and SHA-256), such as LSE atomics, SHA-512, and SVE. Code that detects them at run time counts its fallback, a
+`sim` exposes AVX-512 when the host supports it. On aarch64 it exposes the host's AES, PMULL, SHA-1, SHA-256,
+SHA-3, SHA-512, CRC32, LSE atomics, dot product and RDM. It hides unsupported features such as AMX and SVE.
+Code that detects them at run time counts its fallback, a
 benchmark listed only where they exist is skipped with a warning (selected by name, it fails), and code built to
 require them fails. Time those with `bench`, or on x86_64 Linux sample them on real hardware with `swole inspect --native <benchmark>`,
 which takes no `<base>` and needs `perf_event_paranoid` at most 0 or `CAP_PERFMON`.
