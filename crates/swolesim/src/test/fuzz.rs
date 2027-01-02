@@ -324,6 +324,7 @@ fn encoded_control_flow_prefix_corpus() -> Vec<Vec<u8>> {
 		vec![0x2e, 0xe2, 0, 0xc3],                  // prefixed loop
 		vec![0x67, 0xe3, 0, 0xc3],                  // prefixed jecxz
 		vec![0x66, 0x48, 0xff, 0x15, 0, 0, 0, 0, 0xc3], // REX.W call keeps 64-bit width
+		vec![0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0, 0xc3], // __tls_get_addr REX.W call
 		vec![0xc2, 8, 0, 0xc3],                     // ret imm16
 		vec![0xf3, 0xa4, 0xc3],                    // rep movsb
 		vec![0xc8, 0, 0, 0, 0xc3],                 // enter imm16, 0
@@ -736,18 +737,26 @@ fn unsupported_control_flow_is_rejected_independently() {
 		&[0xcb][..],
 		&[0xff, 0x1b][..],
 		&[0xff, 0x2b][..],
-		&[0x48, 0x66, 0xff, 0xd0][..],       // call ax, its REX void
-		&[0x66, 0x48, 0x40, 0xff, 0xe0][..], // jmp ax, its REX.W overridden
+		&[0x48, 0x66, 0xff, 0xd0][..],         // call ax, its REX void
+		&[0x66, 0x48, 0x40, 0xff, 0xe0][..],   // jmp ax, its REX.W overridden
+		&[0x66, 0x74, 0, 0xc3][..],            // 16-bit jcc rel8
+		&[0x66, 0xeb, 0, 0xc3][..],            // 16-bit jmp rel8
+		&[0x66, 0xe3, 0, 0xc3][..],            // 16-bit jrcxz rel8
+		&[0x66, 0xe2, 0, 0xc3][..],            // 16-bit loop rel8
+		&[0x66, 0xe1, 0, 0xc3][..],            // 16-bit loope rel8
+		&[0x66, 0xe0, 0, 0xc3][..],            // 16-bit loopne rel8
+		&[0x66, 0xe8, 0, 0, 0, 0, 0xc3][..],   // 16-bit call rel32
+		&[0x66, 0xe9, 0, 0, 0, 0, 0xc3][..],   // 16-bit jmp rel32
+		&[0x66, 0x0f, 0x84, 0, 0, 0, 0, 0xc3], // 16-bit je rel32
+		&[0x48, 0x66, 0xe8, 0, 0, 0, 0, 0xc3], // REX before 66 is void
 	] {
 		assert!(!translate_and_check(&mut cache, bytes), "unsupported control flow was translated: {bytes:02x?}");
 	}
 	for bytes in [
-		&[0x66, 0x74, 0, 0xc3][..],
-		&[0x66, 0xeb, 0, 0xc3][..],
-		&[0x66, 0xe3, 0, 0xc3][..],
-		&[0x66, 0xe2, 0, 0xc3][..],
+		&[0x66, 0x48, 0xe8, 0, 0, 0, 0, 0xc3][..],     // REX.W overrides 66
+		&[0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0, 0xc3][..], // __tls_get_addr call
 	] {
-		assert!(translate_and_check(&mut cache, bytes), "valid short control flow was rejected: {bytes:02x?}");
+		assert!(translate_and_check(&mut cache, bytes), "valid REX.W control flow was rejected: {bytes:02x?}");
 	}
 }
 

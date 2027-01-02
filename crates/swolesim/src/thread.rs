@@ -82,6 +82,8 @@ pub struct Thread {
 	pub state: *mut State,
 	/// Its host thread, which a signal sent to the guest thread interrupts.
 	pub host: i32,
+	/// Lock-free per-thread wake slot read by the `WAKE` signal handler.
+	pub wake: &'static super::signal::Wake,
 	/// Where its id is cleared and woken when it ends, as `CLONE_CHILD_CLEARTID` asks.
 	pub clear_tid: u64,
 	/// Interrupted calls, innermost last, plus this thread's current calls while parked.
@@ -106,16 +108,29 @@ unsafe impl Send for Thread {}
 
 impl Thread {
 	pub fn new(state: *mut State, clear_tid: u64) -> Self {
+		// SAFETY: SYS_gettid has no preconditions.
+		let host = unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t };
 		Self {
 			sleep: None,
 			files: Vec::new(),
 			state,
-			// SAFETY: SYS_gettid has no preconditions.
-			host: unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t },
+			host,
+			wake: super::signal::Wake::register(host),
 			clear_tid,
 			saved: Vec::new(),
 			join: None,
 		}
+	}
+
+	pub fn set_host(&mut self, host: i32) {
+		self.host = host;
+		self.wake.set_host(host);
+	}
+}
+
+impl Drop for Thread {
+	fn drop(&mut self) {
+		self.wake.release();
 	}
 }
 

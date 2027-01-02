@@ -956,7 +956,7 @@ impl Dbt {
 		// The sole survivor is the child process leader, even for a fork from a worker.
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
 		// SAFETY: getpid has no preconditions.
-		me.host = unsafe { libc::getpid() };
+		me.set_host(unsafe { libc::getpid() });
 		#[cfg(target_arch = "x86_64")]
 		self.jit.unshare(me.state as u64);
 		#[cfg(target_arch = "aarch64")]

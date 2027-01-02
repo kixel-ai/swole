@@ -25,5 +25,4 @@ Non-goals: expanding SwoleSim's frozen kernel-emulation scope beyond Rust benchm
 ## Required
 
 - [snek-workspace-bootstrap](/quest/m4/snek-workspace-bootstrap.md) - establishes `snek.toml`, `rattle/`, and CI proving gates
-- [swolesim-host-isolation-and-wake-fixes](/quest/m3/swolesim-host-isolation-and-wake-fixes.md) - fixes `MAP_HUGETLB`/`MAP_LOCKED` host isolation and wake-signal exhaustion before porting
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - simplifies `dispatch/mod.rs` boundaries before porting

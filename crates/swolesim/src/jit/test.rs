@@ -138,14 +138,28 @@ fn legality_gate_refuses_each_unsupported_class() {
 }
 
 #[test]
-fn operand_size_prefix_rejects_only_16_bit_indirect_control_flow() {
+fn operand_size_prefix_rejects_16_bit_near_control_flow() {
 	let targets = [
-		&[0xff, 0xd0][..], // call ax
-		&[0xff, 0xe1],     // jmp cx
-		&[0xff, 0x10],     // call word ptr [rax]
-		&[0xff, 0x20],     // jmp word ptr [rax]
-		&[0xc3],           // retw
-		&[0xc2, 0, 0],     // retw imm16
+		&[0xff, 0xd0][..],                   // call ax
+		&[0xff, 0xe1],                       // jmp cx
+		&[0xff, 0x10],                       // call word ptr [rax]
+		&[0xff, 0x20],                       // jmp word ptr [rax]
+		&[0xc3],                             // retw
+		&[0xc2, 0, 0],                       // retw imm16
+		&[0xe8, 0, 0, 0, 0],                 // call rel32 (forward)
+		&[0xe8, 0xf0, 0xff, 0xff, 0xff],     // call rel32 (backward)
+		&[0xe9, 0, 0, 0, 0],                 // jmp rel32 (forward)
+		&[0xe9, 0xf0, 0xff, 0xff, 0xff],     // jmp rel32 (backward)
+		&[0x0f, 0x84, 0, 0, 0, 0],           // je rel32 (forward)
+		&[0x0f, 0x85, 0xf0, 0xff, 0xff, 0xff], // jne rel32 (backward)
+		&[0xeb, 0],                          // jmp rel8 (forward)
+		&[0xeb, 0xfe],                       // jmp rel8 (backward)
+		&[0x74, 0],                          // je rel8 (forward)
+		&[0x75, 0xfe],                       // jne rel8 (backward)
+		&[0xe0, 0],                          // loopne rel8
+		&[0xe1, 0],                          // loope rel8
+		&[0xe2, 0],                          // loop rel8
+		&[0xe3, 0],                          // jrcxz rel8
 	];
 	for target in targets {
 		for (prefixes, refused) in [
@@ -155,6 +169,7 @@ fn operand_size_prefix_rejects_only_16_bit_indirect_control_flow() {
 			(&[0x66, 0x48, 0x2e], true),       // any legacy prefix voids it
 			(&[0x66, 0x48, 0x66], true),
 			(&[0x66, 0x48], false),            // REX.W overrides 66
+			(&[0x66, 0x66, 0x48], false),      // __tls_get_addr sequence (data16 data16 rex64)
 			(&[0x66, 0x40, 0x48], false),
 			(&[0x48, 0x66, 0x48], false),
 			(&[0x48], false),
@@ -165,11 +180,20 @@ fn operand_size_prefix_rejects_only_16_bit_indirect_control_flow() {
 			assert_eq!(try_plan(&bytes).err(), expected, "{bytes:02x?}");
 		}
 	}
+	// Address-size prefix (67) combined with 66 still leaves 16-bit operand size unless REX.W follows.
 	for bytes in [
-		&[0x66, 0x74, 0][..], // jcc rel8
-		&[0x66, 0xeb, 0],     // jmp rel8
-		&[0x66, 0xe3, 0],     // jrcxz rel8
-		&[0x66, 0xe2, 0],     // loop rel8
+		&[0x66, 0x67, 0xe3, 0][..], // jecxz with 66
+		&[0x67, 0x66, 0xe2, 0],     // loop (ecx) with 66
+		&[0x66, 0x67, 0xe1, 0],     // loope (ecx) with 66
+		&[0x66, 0x67, 0xe0, 0],     // loopne (ecx) with 66
+	] {
+		assert_eq!(try_plan(bytes).err(), Some("16-bit near control flow"), "{bytes:02x?}");
+	}
+	for bytes in [
+		&[0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0][..], // __tls_get_addr call
+		&[0x66, 0x67, 0x48, 0xe8, 0, 0, 0, 0],     // REX.W overrides 66 after 67
+		&[0xf3, 0xc3],                             // repz ret
+		&[0x66, 0x0f, 0x05],                       // 66-prefixed syscall is unaffected
 	] {
 		assert!(try_plan(bytes).is_ok(), "rejected valid bytes {bytes:02x?}");
 	}

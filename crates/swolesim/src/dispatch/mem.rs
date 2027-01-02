@@ -63,6 +63,10 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	if !anon && off.checked_add(len).is_none() {
 		return -(libc::EOVERFLOW as i64);
 	}
+	// Never depend on the host's hugepage pool: answer deterministically like an empty pool.
+	if flags & libc::MAP_HUGETLB != 0 {
+		return -(libc::ENOMEM as i64);
+	}
 	let fixed = flags & (libc::MAP_FIXED | libc::MAP_FIXED_NOREPLACE) != 0;
 	let at = if fixed {
 		addr
@@ -83,7 +87,8 @@ pub(super) fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 			None => return -(libc::ENOMEM as i64),
 		}
 	};
-	let mut f = flags & !(libc::MAP_FIXED | MAP_32BIT | libc::MAP_GROWSDOWN);
+	// Drop MAP_LOCKED so host RLIMIT_MEMLOCK never fails a mapping or pins pages under sim.
+	let mut f = flags & !(libc::MAP_FIXED | MAP_32BIT | libc::MAP_GROWSDOWN | libc::MAP_LOCKED);
 	let Some(end) = at.checked_add(len) else {
 		return -(libc::ENOMEM as i64);
 	};

@@ -4,7 +4,7 @@
 //! guest instruction that faulted, and any signal the guest handles, which the next block
 //! boundary delivers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use super::dispatch::Dbt;
 #[cfg(target_arch = "x86_64")]
@@ -13,8 +13,12 @@ use super::jit;
 use super::state::{self, reg};
 use super::state::{Fault, State};
 
-/// Interrupts a host thread blocked for its guest thread when another sends it a signal.
-pub const WAKE: i32 = 64;
+/// Linux's highest signal number.
+const MAX_SIGNAL: i32 = 64;
+/// Interrupts a host thread blocked for its guest thread when another wakes or signals it.
+/// Using a standard signal (< SIGRTMIN) avoids `EAGAIN` when `RLIMIT_SIGPENDING` is exhausted
+/// because Linux still sets the pending bit and wakes the target without queuing a `siginfo`.
+pub const WAKE: i32 = libc::SIGUSR2;
 /// The signals a fault raises, which the host always catches to map back to the guest.
 const FAULTS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP];
 /// Linux's x86-64 `SA_RESTORER`, through which a handler returns.
@@ -57,6 +61,118 @@ const HANDLER_CLEARS: u64 = 0x100 | 0x400 | 0x1_0000;
 /// Signals the host caught for the guest, not yet taken by a guest thread.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
 
+/// Lock-free per-thread wake slot. Nodes are never freed (only recycled by clearing `host` to 0)
+/// so the `WAKE` handler can scan them without locks, allocation, or TLS/FS access on any stack.
+pub struct Wake {
+	host: AtomicI32,
+	pending: AtomicBool,
+	next: AtomicPtr<Wake>,
+}
+
+static WAKES: AtomicPtr<Wake> = AtomicPtr::new(std::ptr::null_mut());
+
+impl Wake {
+	/// Claims a recycled slot or allocates one for the live host thread `host`.
+	pub fn register(host: i32) -> &'static Self {
+		let mut cur = WAKES.load(Ordering::Acquire);
+		while !cur.is_null() {
+			// SAFETY: nodes pushed to `WAKES` live for the remainder of the process.
+			let node = unsafe { &*cur };
+			if node.host.load(Ordering::Relaxed) == 0
+				&& node
+					.host
+					.compare_exchange(0, host, Ordering::AcqRel, Ordering::Acquire)
+					.is_ok()
+			{
+				node.pending.store(false, Ordering::SeqCst);
+				return node;
+			}
+			cur = node.next.load(Ordering::Acquire);
+		}
+		let node: &'static Self = Box::leak(Box::new(Self {
+			host: AtomicI32::new(host),
+			pending: AtomicBool::new(false),
+			next: AtomicPtr::new(std::ptr::null_mut()),
+		}));
+		let ptr = std::ptr::from_ref(node).cast_mut();
+		let mut head = WAKES.load(Ordering::Acquire);
+		loop {
+			node.next.store(head, Ordering::Relaxed);
+			match WAKES.compare_exchange_weak(head, ptr, Ordering::AcqRel, Ordering::Acquire) {
+				Ok(_) => return node,
+				Err(actual) => head = actual,
+			}
+		}
+	}
+
+	/// Updates this slot's host tid (for the surviving thread after `fork()`).
+	pub fn set_host(&self, host: i32) {
+		self.pending.store(false, Ordering::SeqCst);
+		self.host.store(host, Ordering::SeqCst);
+	}
+
+	/// Releases this slot after its host thread has retired and masked host signals.
+	pub fn release(&self) {
+		self.pending.store(false, Ordering::SeqCst);
+		self.host.store(0, Ordering::Release);
+	}
+}
+
+/// Clears any pending internal wake flags registered for `tid`, returning whether one was set.
+fn take_wake_pending(tid: i32) -> bool {
+	let mut took = false;
+	let mut cur = WAKES.load(Ordering::Acquire);
+	while !cur.is_null() {
+		// SAFETY: nodes pushed to `WAKES` live for the remainder of the process.
+		let node = unsafe { &*cur };
+		if node.host.load(Ordering::Acquire) == tid {
+			took |= node.pending.swap(false, Ordering::SeqCst);
+		}
+		cur = node.next.load(Ordering::Acquire);
+	}
+	took
+}
+
+#[cfg(target_arch = "x86_64")]
+fn raw_syscall0(nr: i64) -> i64 {
+	let ret: i64;
+	// SAFETY: `SYS_getpid` and `SYS_gettid` take no pointers, touch no TLS/FS, and cannot fail.
+	unsafe {
+		std::arch::asm!(
+			"syscall",
+			in("rax") nr,
+			lateout("rax") ret,
+			out("rcx") _,
+			out("r11") _,
+			options(nostack),
+		);
+	}
+	ret
+}
+
+#[cfg(target_arch = "aarch64")]
+fn raw_syscall0(nr: i64) -> i64 {
+	let ret: i64;
+	// SAFETY: `SYS_getpid` and `SYS_gettid` take no pointers, touch no TLS, and cannot fail.
+	unsafe {
+		std::arch::asm!(
+			"svc #0",
+			in("x8") nr,
+			lateout("x0") ret,
+			options(nostack),
+		);
+	}
+	ret
+}
+
+fn host_pid() -> i32 {
+	raw_syscall0(libc::SYS_getpid) as i32
+}
+
+fn host_tid() -> i32 {
+	raw_syscall0(libc::SYS_gettid) as i32
+}
+
 pub fn bit(signal: i32) -> u64 {
 	1 << (signal - 1)
 }
@@ -78,6 +194,13 @@ pub struct Info {
 /// In a forked child, which inherits none of its parent's pending signals.
 pub fn forked(d: &mut Dbt, s: &mut State) {
 	CAUGHT.store(0, Ordering::SeqCst);
+	let mut cur = WAKES.load(Ordering::Acquire);
+	while !cur.is_null() {
+		// SAFETY: nodes pushed to `WAKES` live for the remainder of the process.
+		let node = unsafe { &*cur };
+		node.pending.store(false, Ordering::SeqCst);
+		cur = node.next.load(Ordering::Acquire);
+	}
 	d.pending = 0;
 	s.pending = 0;
 }
@@ -180,11 +303,9 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 		"a guest handler for signal {signal} without a restorer"
 	);
 	d.sigactions[signal as usize - 1] = action;
-	// glibc queries every disposition before spawning. Keep the guest's default
-	// and ignore actions virtual so the translator can still interrupt host waits.
-	if signal == WAKE {
-		require!(d, handler <= 1, "signal {WAKE} is SwoleSim's own");
-	} else if !FAULTS.contains(&signal) {
+	// Keep the host wake and fault handlers permanently installed so internal wakes work
+	// regardless of the guest's disposition while the guest's own `WAKE` handlers remain virtual.
+	if signal != WAKE && !FAULTS.contains(&signal) {
 		let keep = if signal == libc::SIGCHLD {
 			flags as i32 & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT)
 		} else {
@@ -209,7 +330,7 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 /// defaults the rest, whatever the worker inherited: a launcher's `nohup`, or the `SIGPIPE` std
 /// ignores as the worker starts.
 pub fn start(d: &mut Dbt, ignored: u64) {
-	for signal in (1..=WAKE).filter(|&signal| !matches!(signal, libc::SIGKILL | libc::SIGSTOP)) {
+	for signal in (1..=MAX_SIGNAL).filter(|&signal| !matches!(signal, libc::SIGKILL | libc::SIGSTOP)) {
 		let handler = if ignored & bit(signal) != 0 { libc::SIG_IGN } else { libc::SIG_DFL };
 		set(d, signal, [handler as u64, 0, 0, 0]);
 	}
@@ -230,7 +351,7 @@ pub fn start(d: &mut Dbt, ignored: u64) {
 
 /// The signals the guest ignores, which an `execve` keeps.
 pub fn ignored(d: &Dbt) -> u64 {
-	(1..=WAKE)
+	(1..=MAX_SIGNAL)
 		.filter(|&signal| d.sigactions[signal as usize - 1][0] == libc::SIG_IGN as u64)
 		.fold(0, |mask, signal| mask | bit(signal))
 }
@@ -240,7 +361,6 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 	let Ok(signal @ 0..=64) = i32::try_from(signal) else {
 		return -(libc::EINVAL as i64);
 	};
-	require!(d, signal != WAKE, "signal {WAKE} is SwoleSim's own");
 	let Some(tid) = tid else {
 		if signal != 0 {
 			process(d, s, bit(signal));
@@ -262,16 +382,40 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 		target.pending |= bit(signal);
 		if target.sigmask & bit(signal) == 0 {
 			thread.sleep = None;
-			interrupt(thread.host);
+			interrupt(thread);
 		}
 	}
 	0
 }
 
-pub fn interrupt(host: i32) {
+/// Before `execve`, mirror a guest-ignored `WAKE` onto the host so Linux keeps ignoring it
+/// across exec until the new worker runs `install()`.
+pub fn prepare_exec(ignored: u64) {
+	if ignored & bit(WAKE) != 0 {
+		host_action(WAKE, libc::SIG_IGN, 0);
+	}
+}
+
+/// Arms `wake` for an internal `tgkill`, returning `false` when one is already in flight.
+fn arm_wake(wake: &Wake) -> bool {
+	!wake.pending.swap(true, Ordering::SeqCst)
+}
+
+pub fn interrupt(thread: &super::thread::Thread) {
+	// An in-flight internal wake has not yet cleared `pending`, so it has not yet incremented
+	// `INTERRUPTS` either and will still interrupt any wait whose `epoch()` was read before the
+	// caller took the dispatcher lock. Skipping a redundant `tgkill` also keeps `pending` exact
+	// under `RLIMIT_SIGPENDING` exhaustion, where Linux coalesces standard signals with `si_pid=0`.
+	if !arm_wake(thread.wake) {
+		return;
+	}
 	// SAFETY: this registered host thread stays live while we hold the lock.
-	let result = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), host, WAKE) };
-	assert_eq!(result, 0, "cannot interrupt guest thread on host tid {host}");
+	let result = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), thread.host, WAKE) };
+	if result != 0 {
+		let err = std::io::Error::last_os_error();
+		thread.wake.pending.store(false, Ordering::SeqCst);
+		panic!("cannot interrupt guest thread on host tid {}: {err}", thread.host);
+	}
 }
 
 /// Keep process signals pending until delivery. When this thread masks one, another
@@ -290,7 +434,7 @@ fn process(d: &mut Dbt, s: &State, signals: u64) {
 		let eligible = masked & !unsafe { (*thread.state).sigmask };
 		if eligible != 0 {
 			thread.sleep = None;
-			interrupt(thread.host);
+			interrupt(thread);
 			masked &= !eligible;
 			if masked == 0 {
 				break;
@@ -780,12 +924,49 @@ pub fn wait(nr: i64, args: &[u64; 6], before: u64) -> i64 {
 }
 
 /// Notes a signal the host caught for the guest, which the next block boundary delivers.
-extern "C" fn caught(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+extern "C" fn caught(signal: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
 	CAUGHT.fetch_or(bit(signal), Ordering::SeqCst);
-	wake(signal, info, context);
+	wake_only(context);
 }
 
-extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+/// Handles `WAKE` (`SIGUSR2`), distinguishing internal wakes from real guest signals without
+/// touching TLS/FS or allocating. Clearing `pending` precedes incrementing `INTERRUPTS` so any
+/// sender seeing `pending == true` knows the handler has not yet advanced the epoch.
+extern "C" fn wake(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+	let internal = if !info.is_null() {
+		// SAFETY: SA_SIGINFO supplies a valid kernel siginfo_t.
+		let (code, sender) = unsafe { ((*info).si_code, (*info).si_pid()) };
+		let pid = host_pid();
+		if sender != 0 && sender != pid {
+			// An external `tgkill` shares this thread's private pending queue and can coalesce
+			// an in-flight internal `tgkill` into it; clear `pending` while still queueing the
+			// external signal in `CAUGHT`. Plain `kill()` uses the separate shared queue.
+			if code == SI_TKILL {
+				take_wake_pending(host_tid());
+			}
+			false
+		} else if code == SI_TKILL && sender == pid {
+			// Same-process tgkill from SwoleSim's interrupt (or test harness).
+			take_wake_pending(host_tid());
+			true
+		} else if sender == 0 {
+			// Under RLIMIT_SIGPENDING exhaustion, Linux synthesizes SI_USER with si_pid == 0
+			// when tgkill could not queue a siginfo; fall back to this thread's wake flag.
+			take_wake_pending(host_tid())
+		} else {
+			// Same-process non-tgkill (e.g. kill(getpid(), SIGUSR2)).
+			false
+		}
+	} else {
+		take_wake_pending(host_tid())
+	};
+	if !internal {
+		CAUGHT.fetch_or(bit(signal), Ordering::SeqCst);
+	}
+	wake_only(context);
+}
+
+fn wake_only(context: *mut libc::c_void) {
 	INTERRUPTS.fetch_add(1, Ordering::SeqCst);
 	#[cfg(target_arch = "aarch64")]
 	// SAFETY: SA_SIGINFO supplies the interrupted kernel context.
@@ -898,7 +1079,6 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	g[libc::REG_RIP as usize] = state::swolesim_fault as *const () as i64;
 }
 
-#[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;
 

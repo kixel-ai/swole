@@ -1,5 +1,4 @@
 use crate::aarch64::{self, linux, trampoline};
-use std::sync::atomic::AtomicPtr;
 
 // Only the guest holding the dispatcher lock can enter the cache. The signal
 // handler recognizes a guest fault by the active code range, never by trusting

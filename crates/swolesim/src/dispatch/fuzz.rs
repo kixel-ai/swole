@@ -514,7 +514,16 @@ impl<'a> Guest<'a> {
 		match kind {
 			0..=3 => {
 				let fixed = self.rng.pick(&[0, 0, libc::MAP_FIXED, libc::MAP_FIXED, libc::MAP_FIXED_NOREPLACE]);
-				let extra = self.rng.pick(&[0, 0, 0, libc::MAP_NORESERVE, libc::MAP_GROWSDOWN, libc::MAP_STACK]);
+				let extra = self.rng.pick(&[
+					0,
+					0,
+					0,
+					libc::MAP_NORESERVE,
+					libc::MAP_GROWSDOWN,
+					libc::MAP_STACK,
+					libc::MAP_LOCKED,
+					libc::MAP_HUGETLB,
+				]);
 				let flags = (fixed | extra) as u64;
 				if self.rng.one_in(3) {
 					// A file page, or a private copy of one, over whatever lies there.

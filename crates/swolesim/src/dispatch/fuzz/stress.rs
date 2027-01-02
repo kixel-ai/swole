@@ -159,9 +159,8 @@ fn child(guest: &mut Guest, before: &Host, secret: u64) {
 	assert_eq!(Host::now().fds, before.fds, "a file the child closed is still open");
 }
 
-/// Signals a thread of this process and returns once it handled that, it ended, or `stopped`.
-/// Realtime signals queue, and the host limits how many all of a user's processes have queued
-/// together, so a sender that did not wait would starve every other process of theirs.
+/// Signals a thread of this process and waits until it handles that, it ends, or `stopped`,
+/// pacing repeated standard-signal interrupts instead of spinning `tgkill`.
 pub fn interrupt(thread: i32, signal: i32, stopped: &AtomicBool) {
 	let handled = signal::epoch();
 	// SAFETY: a signal with a handler, or none, and an ended thread is only an error.

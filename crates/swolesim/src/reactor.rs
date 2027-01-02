@@ -418,7 +418,7 @@ fn wake(d: &mut Dbt) {
 	for t in d.threads.values_mut() {
 		if matches!(t.sleep, Some(Sleep::Io { .. })) {
 			t.sleep = None;
-			signal::interrupt(t.host);
+			signal::interrupt(t);
 		}
 	}
 }
@@ -761,7 +761,7 @@ pub fn check_deadlock(d: &mut Dbt, current: u64) {
 		for (&tid, thread) in &mut d.threads {
 			if tid != current && matches!(thread.sleep, Some(Sleep::Futex)) {
 				thread.sleep = None;
-				signal::interrupt(thread.host);
+				signal::interrupt(thread);
 				verifying = true;
 			}
 		}

@@ -187,9 +187,9 @@ pub fn fork(d: &mut Dbt, s: &mut State, fork: &Fork) -> i64 {
 	// The parent's threads do not exist here, so their handles name nothing to detach.
 	std::mem::forget(me.join.take());
 	let mut waited = std::collections::BTreeSet::new();
-	for thread in std::mem::take(&mut d.threads).into_values() {
-		std::mem::forget(thread.join);
-		waited.extend(thread.files);
+	for mut thread in std::mem::take(&mut d.threads).into_values() {
+		std::mem::forget(thread.join.take());
+		waited.extend(std::mem::take(&mut thread.files));
 	}
 	d.threads.insert(vpid, me);
 	s.tid = vpid;
@@ -365,7 +365,6 @@ impl Reaped {
 /// `kill` of a process other than the guest's own: its parent or a child, and no other process of
 /// the host's, whose ids mean nothing to the guest.
 pub fn kill(d: &Dbt, id: u64, signal: u64) -> i64 {
-	require!(d, signal != signal::WAKE as u64, "signal {signal} is SwoleSim's own");
 	let host = if id == d.launch.parent {
 		let parent = d
 			.launch
@@ -549,6 +548,7 @@ fn exec(request: &super::Request) -> ! {
 	let worker = CString::new(super::WORKER).expect("no NUL");
 	let argv = [exe.as_ptr(), worker.as_ptr(), fd.as_ptr(), std::ptr::null()];
 	let envp = [std::ptr::null()];
+	signal::prepare_exec(request.launch.ignored);
 	// SAFETY: NUL-terminated arrays of NUL-terminated strings.
 	unsafe { libc::execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
 	panic!(

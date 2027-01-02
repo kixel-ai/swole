@@ -220,3 +220,69 @@ fn a_poll_outlives_the_hosts_signals() {
 		drop(altstack);
 	});
 }
+
+/// Guest `MAP_HUGETLB` always answers `-ENOMEM` without depending on the host's hugepage pool
+/// or leaking host alignment errors (`-EINVAL`), and leaves existing mappings untouched.
+#[test]
+fn mmap_hugetlb_returns_enomem_and_preserves_ledger() {
+	isolated(|| {
+		with_guest(|guest| {
+			// Shift the next anonymous gap to a non-2MiB-aligned address (`ANON + PAGE`).
+			let existing = guest.must(libc::SYS_mmap, [0, PAGE, RW as u64, ANON, u64::MAX, 0]);
+			guest.d.write_guest(existing, 0xdead_beef_u64).unwrap();
+			let hugetlb = libc::MAP_HUGETLB as u64;
+			let huge_2mb = 21u64 << 26;
+			for (addr, len, extra) in [
+				(0, PAGE, hugetlb),
+				(0, 2 << 20, hugetlb),
+				(0, 2 << 20, hugetlb | huge_2mb),
+				(0, 2 << 20, hugetlb | libc::MAP_LOCKED as u64),
+				(existing, PAGE, FIXED | hugetlb),
+				(existing, PAGE, libc::MAP_FIXED_NOREPLACE as u64 | hugetlb),
+			] {
+				let got = ret(guest, libc::SYS_mmap, [addr, len, RW as u64, ANON | extra, u64::MAX, 0]);
+				assert_eq!(got, -(libc::ENOMEM as i64), "flags={extra:#x}");
+			}
+			// Existing mapping and normal fallback allocation remain intact.
+			assert_eq!(guest.d.read_guest::<u64>(existing).unwrap(), 0xdead_beef);
+			let fallback = guest.must(libc::SYS_mmap, [0, PAGE, RW as u64, ANON, u64::MAX, 0]);
+			guest.d.write_guest(fallback, 0xcafe_babe_u64).unwrap();
+			assert_eq!(guest.d.read_guest::<u64>(fallback).unwrap(), 0xcafe_babe);
+		});
+	});
+}
+
+/// Guest `MAP_LOCKED` succeeds without pinning host memory or failing when `RLIMIT_MEMLOCK` is 0.
+#[test]
+fn mmap_locked_succeeds_without_pinning_under_zero_rlimit_memlock() {
+	isolated(|| {
+		let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: lowers only this isolated child process's RLIMIT_MEMLOCK.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &zero) }, 0);
+		with_guest(|guest| {
+			let locked = libc::MAP_LOCKED as u64;
+			let priv_map = guest.must(libc::SYS_mmap, [0, PAGE, RW as u64, ANON | locked, u64::MAX, 0]);
+			guest.d.write_guest(priv_map, 0x1122_3344_u64).unwrap();
+			assert_eq!(guest.d.read_guest::<u64>(priv_map).unwrap(), 0x1122_3344);
+
+			let shared = (libc::MAP_SHARED | libc::MAP_ANONYMOUS) as u64;
+			let shared_map = guest.must(libc::SYS_mmap, [0, PAGE, RW as u64, shared | locked, u64::MAX, 0]);
+			guest.d.write_guest(shared_map, 0x5566_7788_u64).unwrap();
+			assert_eq!(guest.d.read_guest::<u64>(shared_map).unwrap(), 0x5566_7788);
+
+			let replaced = guest.must(
+				libc::SYS_mmap,
+				[priv_map, PAGE, RW as u64, ANON | FIXED | locked, u64::MAX, 0],
+			);
+			assert_eq!(replaced, priv_map);
+			assert_eq!(guest.d.read_guest::<u64>(replaced).unwrap(), 0);
+
+			let status = std::fs::read_to_string("/proc/self/status").unwrap();
+			let vmlck = status
+				.lines()
+				.find(|line| line.starts_with("VmLck:"))
+				.expect("VmLck line in /proc/self/status");
+			assert!(vmlck.ends_with(" 0 kB") || vmlck.ends_with("\t0 kB"), "unexpected pinned pages: {vmlck}");
+		});
+	});
+}

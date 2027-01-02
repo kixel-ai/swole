@@ -519,10 +519,11 @@ fn validate_instruction(
 	if i.op0_kind() == OpKind::NearBranch16 {
 		return Err("16-bit near control flow");
 	}
-	if matches!(
-		i.code(),
-		Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq | Code::Retnq_imm16
-	) && has_effective_operand_size_16(bytes)
+	if (i.op0_kind() == OpKind::NearBranch64
+		|| matches!(
+			i.code(),
+			Code::Call_rm64 | Code::Jmp_rm64 | Code::Retnq | Code::Retnq_imm16
+		)) && has_effective_operand_size_16(bytes)
 	{
 		return Err("16-bit near control flow");
 	}

@@ -29,6 +29,5 @@ Non-goals: implementing a general-purpose x86-16/x86-32/system-mode assembler ou
 ## Required
 
 - [snek-workspace-bootstrap](/quest/m4/snek-workspace-bootstrap.md) - establishes `snek.toml`, `rattle/`, and CI proving gates
-- [swolesim-host-isolation-and-wake-fixes](/quest/m3/swolesim-host-isolation-and-wake-fixes.md) - lands `#642` fail-closed 16-bit relative near branch rejection in `jit.rs` first
 - [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) - completes `K0`/`MXCSR`/`x87` checks in `oracle::Snapshot` and hardens x86-64 PMU validation before porting
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - moves x86-64 execution out of `dispatch/mod.rs` before porting
