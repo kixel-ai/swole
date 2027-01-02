@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/kixel-ai/swole/compare/swolesim-v0.6.1...swolesim-v0.6.2) - 2027-01-02
+
+### Fixed
+
+- *(swolesim)* fuzz the loader, symbols, and syscall boundary, and fix what it found ([#635](https://github.com/kixel-ai/swole/pull/635))
+
 ## [0.6.1](https://github.com/kixel-ai/swole/compare/swolesim-v0.6.0...swolesim-v0.6.1) - 2027-01-02
 
 ### Added

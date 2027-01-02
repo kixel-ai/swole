@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.6.1...cargo-swole-v0.6.2) - 2027-01-02
+
+### Fixed
+
+- *(test)* preserve static glibc relocations with mold on AArch64 ([#650](https://github.com/kixel-ai/swole/pull/650))
+- *(swolesim)* fuzz the loader, symbols, and syscall boundary, and fix what it found ([#635](https://github.com/kixel-ai/swole/pull/635))
+
+### Other
+
+- *(ci)* fix bench-lock contention, justfile ETXTBSY, and /scratch path ([#658](https://github.com/kixel-ai/swole/pull/658))
+
 ## [0.6.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.6.0...cargo-swole-v0.6.1) - 2027-01-02
 
 ### Added
