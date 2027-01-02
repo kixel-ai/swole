@@ -4,7 +4,7 @@
 
 Close the remaining CI scoping, caching, and dev-shell efficiency gaps from [#631](https://github.com/kixel-ai/swole/pull/631), [#633](https://github.com/kixel-ai/swole/pull/633), [#634](https://github.com/kixel-ai/swole/pull/634), and [#621](https://github.com/kixel-ai/swole/pull/621): prevent stale cached `.d` files from breaking `native-scope.sh verify`, verify Apple preload dep-info roots on macOS, expand fail-closed `unaffected` paths, isolate `_lint-arm` from shared cross-build targets, eliminate nested `nix shell` overhead in `just _lint-site` with a dedicated `site/**` fast path, and tighten `toolchain_cargo()` in `cargo.rs` unit tests.
 
-Non-goals: refreshing `site/evidence/` or editing landing-page HTML/JS (owned by [polish-site-and-refresh-evidence](/quest/m2/polish-site-and-refresh-evidence.md)); modifying frozen production target-directory resolution in `cargo.rs`; relaxing any fail-closed CI proof.
+Non-goals: refreshing `site/evidence/` or editing landing-page HTML/JS (owned by [polish-site-and-refresh-evidence](https://github.com/kixel-ai/swole/pull/654)); modifying frozen production target-directory resolution in `cargo.rs`; relaxing any fail-closed CI proof.
 
 ## Plan
 
@@ -35,7 +35,3 @@ Implementation steps:
 - linux
 - macos
 - windows
-
-## Related
-
-- [polish-site-and-refresh-evidence](/quest/m2/polish-site-and-refresh-evidence.md) - refreshes `site/evidence/` and visitor-facing landing-page HTML/JS

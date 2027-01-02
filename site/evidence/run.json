@@ -1,1 +1,1 @@
-{"date": "December 31, 2026", "version": "0.5.0", "load_low": 77, "load_high": 106}
+{"date": "January 1, 2027", "version": "0.6.1", "criterion": "0.8.2", "host": "shared 128-thread Xeon 6973P-C VM", "load_low": 69, "load_high": 106}

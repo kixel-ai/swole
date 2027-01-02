@@ -37,7 +37,7 @@
 				<p>Timings shift with whatever else the machine is doing. swole counts what your code executes, so the number moves only when the code does.</p>
 				<div class="actions">
 					<button class="solid" type="button" data-copy="#prompt" hidden>Copy agent prompt</button>
-					<button class="code" type="button" data-copy="cargo binstall cargo-swole">cargo binstall cargo-swole</button>
+					<code class="code" data-copy="cargo binstall cargo-swole">cargo binstall cargo-swole</code>
 				</div>
 			</div>
 		</div>
@@ -70,7 +70,7 @@
 				<p>We measured one function {{runs}} times on a busy shared server, without changing a byte between runs. Criterion still called {{criterion_false}} of {{comparisons}} comparisons an improvement or a regression. An agent acting on those would keep bad edits and throw out good ones.</p>
 			</div>
 			<!-- build:noise -->
-			<p class="note">{{date}}, 128-thread Xeon VM, load average {{load_low}} to {{load_high}}, Criterion 0.8.2 and swole {{version}} with default settings, taking turns. Criterion does much better on a quiet, dedicated machine, which agents and CI rarely get. <a href="https://github.com/criterion-rs/criterion.rs/blob/master/book/src/faq.md">Its own FAQ</a> says of cloud CI, “You probably shouldn’t (or, if you do, don’t rely on the results).” <a href="https://github.com/kixel-ai/swole/tree/main/site/evidence">See the raw output</a>.</p>
+			<p class="note">{{date}}, {{host}}, load average {{load_low}} to {{load_high}}, Criterion {{criterion}} and swole {{version}} with default settings, taking turns. Criterion does much better on a quiet, dedicated machine, which agents and CI rarely get. <a href="https://github.com/criterion-rs/criterion.rs/blob/master/book/src/faq.md">Its own FAQ</a> says of cloud CI, “You probably shouldn’t (or, if you do, don’t rely on the results).” <a href="https://github.com/kixel-ai/swole/tree/main/site/evidence">See the raw output</a>.</p>
 		</section>
 
 		<section id="cause" class="wrap">
@@ -168,7 +168,7 @@
 						<tr><th scope="row">Times real hardware</th><td>Yes, in pairs</td><td>Yes</td><td>Yes</td><td class="no">CPU time only, with Linux perf</td><td>Yes</td></tr>
 						<tr><th scope="row">Compares with a commit</th><td>One command</td><td class="no">Check out, save a baseline, switch back, rerun</td><td class="no">No</td><td class="no">Check out, save a baseline, switch back, rerun</td><td>Against uploaded runs</td></tr>
 						<tr><th scope="row">Names the function at fault</th><td>Yes, as text</td><td class="no">No</td><td class="no">No</td><td>Callgrind profiles and flamegraphs</td><td>Yes, in hosted flamegraphs or over MCP</td></tr>
-						<tr><th scope="row">Counts heap allocations</th><td>Yes, with call sites</td><td class="no">No</td><td>Totals</td><td>Yes, with DHAT</td><td>Yes</td></tr>
+						<tr><th scope="row">Counts heap allocations</th><td>Call sites in <code>sim</code>, totals in <code>bench</code></td><td class="no">No</td><td>Totals</td><td>Yes, with DHAT</td><td>Yes</td></tr>
 						<tr><th scope="row">Also needs</th><td>Nothing</td><td>Nothing</td><td>Nothing</td><td class="no">Valgrind or Linux perf</td><td class="no">An account, except to time locally</td></tr>
 						<tr><th scope="row">Languages</th><td class="no">Rust</td><td class="no">Rust</td><td class="no">Rust</td><td class="no">Rust</td><td>Rust, C++, Python, Node.js, Go, Java, and more</td></tr>
 					</tbody>

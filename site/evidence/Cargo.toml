@@ -30,6 +30,6 @@ name = "sum"
 
 [dev-dependencies]
 criterion = { version = "=0.8.2", default-features = false }
-swole = "=0.5.0"
+swole = "=0.6.1"
 
 [workspace]

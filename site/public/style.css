@@ -45,11 +45,12 @@ nav { display: flex; flex-wrap: wrap; gap: .25rem 2rem }
 nav a { text-decoration: none; font-weight: 600; padding-block: .4rem }
 nav a:hover { text-decoration: underline; text-decoration-thickness: .16em }
 
-button { font: 700 1.125rem/1.2 Atkinson, system-ui, sans-serif; border: 0; border-radius: 6px; padding: .95rem 1.35rem; cursor: pointer; color: inherit }
+button, .code { font: 700 1.125rem/1.2 Atkinson, system-ui, sans-serif; border: 0; border-radius: 6px; padding: .95rem 1.35rem; max-width: 100%; color: inherit }
+button { cursor: pointer }
 .solid { background: var(--iron); color: #fff }
 .solid:hover { background: #33383f }
 .code { background: none; box-shadow: inset 0 0 0 2px var(--iron); font-family: var(--mono); font-weight: 500 }
-.code:hover { background: #0000001a }
+button.code:hover { background: #0000001a }
 
 /* Hero */
 .hero { background: var(--yellow); overflow: hidden }
@@ -196,7 +197,7 @@ footer p { color: #c9ced4 }
 	.wide { display: none }
 	.lift text { display: none }
 	.edit pre, .steps pre, .start pre { font-size: .85rem }
-	.actions button { width: 100% }
+	.actions > * { width: 100%; text-align: center }
 }
 
 @media (prefers-reduced-motion: reduce) {

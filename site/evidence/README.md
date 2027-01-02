@@ -3,8 +3,8 @@
 The runs behind [swole.kixel.me](https://swole.kixel.me). `just site` reads the page's numbers from them. The edit's three files are whole
 outputs, and the others keep only the lines or fields the page needs.
 
-They ran on December 31, 2026 with swole 0.5.0 and Criterion 0.8.2, on a shared 128-thread Xeon 6973P-C VM that other
-jobs kept at a load average between 77 and 106.
+They ran on January 1, 2027 with swole 0.6.1 and Criterion 0.8.2, on a shared 128-thread Xeon 6973P-C VM that other
+jobs kept at a load average between 69 and 106.
 
 | file | run |
 |---|---|

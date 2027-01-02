@@ -49,7 +49,7 @@ def noise():
 		verdict = find(r"Performance has (improved|regressed)|(No change|Change within)", run, 1)[0][0]
 		criterion.append((change, {"improved": "faster", "regressed": "slower"}.get(verdict, "")))
 	bench = []
-	for change, label in find(rf"^\| {BENCH} \|[^|]+\|[^|]+\| (\S+)%( \(\w+\))? \|", read("bench-unchanged.md")):
+	for change, label in find(rf"^\| {re.escape(BENCH)} \|[^|]+\|[^|]+\| (\S+)%( \(\w+\))? \|", read("bench-unchanged.md")):
 		change = number(change)
 		# swole leaves a change it calls real unlabeled.
 		bench.append((change, "" if label else "faster" if change < 0 else "slower"))
@@ -82,7 +82,7 @@ def strip(points, limit):
 	for i, (change, call) in enumerate(points):
 		title = f"Run {i + 2}: {signed(change)}, {'called ' + call if call else 'no change called'}"
 		svg.append(
-			f'<g transform="translate({x(i):.1f} {y(change):.1f})"><title>{title}</title><circle class="hit" r="14"/>'
+			f'<g transform="translate({x(i):.1f} {y(change):.1f})"><title>{html.escape(title)}</title><circle class="hit" r="14"/>'
 			f'<path class="mark {call or "none"}" d="{marks[call]}"/></g>'
 		)
 	return "".join(svg) + "</svg>"
@@ -92,14 +92,21 @@ def noise_figure(criterion, bench, sim, counts):
 	limit = 10 * max(1, math.ceil(max(abs(change) for change, _ in criterion + bench) / 10))
 	wrong = [sum(1 for _, call in points if call) for points in (criterion, bench)]
 	total = len(criterion)
+
+	def false_calls(n):
+		return f"{n} false call{'' if n == 1 else 's'} in {total}"
+
 	panels = (
-		("Criterion", f"{wrong[0]} false calls in {total}", "Compares each run with the one before it.", criterion),
-		("swole bench", f"{wrong[1]} false calls in {total}", "Times two builds of the same code in alternation.", bench),
+		("Criterion", false_calls(wrong[0]), "Compares each run with the one before it.", criterion),
+		("swole bench", false_calls(wrong[1]), "Times two builds of the same code in alternation.", bench),
 		("swole sim", f"{counts['instructions']:,} instructions, every time", f"All {total + 1} runs gave the same count.", sim),
 	)
 	out = ['<div class="panels">']
 	for name, headline, detail, points in panels:
-		out.append(f"<figure><figcaption><h3>{name}</h3><strong>{headline}</strong><span>{detail}</span></figcaption>{strip(points, limit)}</figure>")
+		out.append(
+			f"<figure><figcaption><h3>{html.escape(name)}</h3><strong>{html.escape(headline)}</strong>"
+			f"<span>{html.escape(detail)}</span></figcaption>{strip(points, limit)}</figure>"
+		)
 	out.append(
 		'</div><div class="legend"><span><svg viewBox="-9 -9 18 18" aria-hidden="true"><path class="mark slower" d="M0-8 8 6H-8Z"/></svg>called slower</span>'
 		'<span><svg viewBox="-9 -9 18 18" aria-hidden="true"><path class="mark faster" d="M0 8 8-6H-8Z"/></svg>called faster</span>'
@@ -108,7 +115,10 @@ def noise_figure(criterion, bench, sim, counts):
 		'<th scope="col">swole bench</th><th scope="col">swole sim</th></tr></thead><tbody>'
 	)
 	for i, row in enumerate(zip(criterion, bench, sim)):
-		cells = "".join(f"<td>{signed(change, 2) if change else '0'}{', ' + call if call else ''}</td>" for change, call in row)
+		cells = "".join(
+			f"<td>{html.escape((signed(change, 2) if change else '0') + (', ' + call if call else ''))}</td>"
+			for change, call in row
+		)
 		out.append(f'<tr><th scope="row">{i + 2}</th>{cells}</tr>')
 	out.append("</tbody></table></div></details>")
 	return "".join(out), wrong[0]
@@ -117,7 +127,7 @@ def noise_figure(criterion, bench, sim, counts):
 def plates():
 	"""Each hot function's base and head cycles, heaviest first, and a last entry for the rest."""
 	inspect = read("inspect-edit.md")
-	base, head = (int(number(n)) for n in find(rf"^{BENCH}: ([\d,]+) → ([\d,]+) \(", inspect, 1)[0])
+	base, head = (int(number(n)) for n in find(rf"^{re.escape(BENCH)}: ([\d,]+) → ([\d,]+) \(", inspect, 1)[0])
 	rows = []
 	table = inspect.split("Hottest functions")[1].split("Whole executable")[0]
 	for name, was, now, side in find(r"^\| ([^|`]+) \| ([\d,]+)(?: → ([\d,]+))? \(([^)|]*)\) \| [^|]+ \| [^|]+ \|$", table):
@@ -137,6 +147,8 @@ def plates():
 def barbell(rows):
 	"""A lifter holding the base's functions on the left and the head's on the right, 1,000 cycles a unit."""
 	colors = ("red", "blue", "green", "white", "steel", "black")
+	if len(rows) > len(colors):
+		raise SystemExit(f"site/build.py: {len(rows)} barbell rows exceed {len(colors)} colors")
 	y, tall, center, reach = 292, 204, 640, 300
 
 	def short(name):
@@ -192,23 +204,45 @@ def main():
 	timed = read("bench-edit.md")
 	refusals = read("refusals.txt")
 	meta = json.loads(read("run.json"))
+	manifest = read("Cargo.toml")
+	pinned_swole = find(r'^swole\s*=\s*"=([^"]+)"', manifest, 1)[0]
+	pinned_criterion = find(r'^criterion\s*=\s*\{[^}]*version\s*=\s*"=([^"]+)"', manifest, 1)[0]
+	if meta["version"] != pinned_swole or meta["criterion"] != pinned_criterion:
+		raise SystemExit(
+			f"site/build.py: run.json ({meta['version']}, Criterion {meta['criterion']}) "
+			f"does not match site/evidence/Cargo.toml ({pinned_swole}, Criterion {pinned_criterion})"
+		)
 	if counts["estimated cycles"] != base:
 		raise SystemExit("site/build.py: the unchanged runs and the edit's base differ")
 
-	total = find(rf"^\| {BENCH} \| (\d+) \| (\d+) \| (\S+%), cycles (\S+%) \|", edit, 1)[0]
-	functions = [f"<b>instructions    {int(total[0]):>7,}  →  {int(total[1]):>7,}   {total[2]}</b>"]
-	for name, mark, before, after, delta in find(rf"^\| {BENCH} \| instructions \| `([^`]+)`( \(not in base\))? \| (\d+) \| (\d+) \| (\S+) \(", edit):
-		functions.append(f"  {name:<13} {int(before):>7,}  →  {int(after):>7,}   {int(delta):+,}{'  new' if mark else ''}")
-	site, callee, allocs = find(rf"^\| {BENCH} \| `([^`]+)` → `([^`]+)` \(not in base\) \| 0 \| (\d+) \|", edit, 1)[0]
-	size = find(rf"^\| {BENCH} \| alloc_bytes \| 0 bytes \| (\d+) bytes", edit, 1)[0]
+	total = find(rf"^\| {re.escape(BENCH)} \| (\d+) \| (\d+) \| (\S+%), cycles (\S+%) \|", edit, 1)[0]
+	functions = [
+		f"<b>{html.escape(f'instructions    {int(total[0]):>7,}  →  {int(total[1]):>7,}   {total[2]}')}</b>"
+	]
+	for name, mark, before, after, delta in find(
+		rf"^\| {re.escape(BENCH)} \| instructions \| `([^`]+)`( \(not in base\))? \| (\d+) \| (\d+) \| (\S+) \(", edit
+	):
+		line = f"  {name:<13} {int(before):>7,}  →  {int(after):>7,}   {int(delta):+,}{'  new' if mark else ''}"
+		functions.append(html.escape(line))
+	site, callee, allocs = find(rf"^\| {re.escape(BENCH)} \| `([^`]+)` → `([^`]+)` \(not in base\) \| 0 \| (\d+) \|", edit, 1)[0]
+	size = find(rf"^\| {re.escape(BENCH)} \| alloc_bytes \| 0 bytes \| (\d+) bytes", edit, 1)[0]
 	assembly = []
-	for executed, cycles, code, source in find(r"^ +[0-9a-f]+ +(\d+) +(\d+)  (\S.*?)  \((\S+)\)$", read("inspect-edit.md").split("__rustc::__rdl_alloc (")[1].split("\n```\n")[1]):
-		assembly.append(f"{int(cycles):>5,}  {code:<20} <i>{source.replace('library/', '')}</i>")
-	change, low, high = find(rf"^\| {BENCH} \|[^|]+µs \|[^|]+µs \| (\S+%)[^|]*\| (\S+%) to (\S+%) \|", timed, 1)[0]
+	for executed, cycles, code, source in find(
+		r"^ +[0-9a-f]+ +(\d+) +(\d+)  (\S.*?)  \((\S+)\)$",
+		read("inspect-edit.md").split("__rustc::__rdl_alloc (")[1].split("\n```\n")[1],
+	):
+		assembly.append(
+			f"{int(cycles):>5,}  {html.escape(f'{code:<20}')} <i>{html.escape(source.replace('library/', ''))}</i>"
+		)
+	change, low, high = find(rf"^\| {re.escape(BENCH)} \|[^|]+µs \|[^|]+µs \| (\S+%)[^|]*\| (\S+%) to (\S+%) \|", timed, 1)[0]
 	folded = find(r"(SwoleSim measured no work) for \"\S+\": (.*) (\(.*\))$", refusals, 1)[0]
 	opened = find(r"its (measured call called openat on /etc/hostname)", refusals, 1)[0]
 	hint = find(r"^hint: (move host environment/file reads).* (into #\[bench\(setup = \.\.\.\)\])", refusals, 1)[0]
-	threads = find(r"^\| benches/threads.rs::(\S+) \|[^|]+\| (~\d+) \((\d+ to \d+)\) \|", refusals, 1)[0]
+	thread_bench, thread_val, thread_low, thread_high = find(
+		r"^\| benches/threads\.rs::(\S+) \|[^|]+\| (~\d+) \((\d+) to (\d+)\) \|", refusals, 1
+	)[0]
+	if int(thread_low) >= int(thread_high):
+		raise SystemExit(f"site/build.py: degenerate sampled range for {thread_bench}: {thread_low} to {thread_high}")
 
 	lifter, legend = barbell(rows)
 	blocks = {
@@ -216,12 +250,19 @@ def main():
 		"legend": legend,
 		"noise": figure,
 		"functions": "\n".join(functions),
-		"sites": f"<b>alloc_count   0 → {allocs}</b>\n<b>alloc_bytes   0 → {int(size):,}</b>\n  {site} → {callee}  new",
-		"assembly": "cycles  <b>__rustc::__rdl_alloc, new</b>\n" + "\n".join(line.replace("&", "&amp;") for line in assembly[-4:]),
-		"refuse-folded": f"{folded[0]}: {folded[1]}\n<i>{folded[2]}</i>",
-		"refuse-read": f"its {opened}\n<i>hint: {hint[0]} {hint[1]}</i>",
+		"sites": (
+			f"<b>{html.escape(f'alloc_count   0 → {allocs}')}</b>\n"
+			f"<b>{html.escape(f'alloc_bytes   0 → {int(size):,}')}</b>\n"
+			f"  {html.escape(site)} → {html.escape(callee)}  new"
+		),
+		"assembly": "cycles  <b>__rustc::__rdl_alloc, new</b>\n" + "\n".join(assembly[-4:]),
+		"refuse-folded": f"{html.escape(folded[0])}: {html.escape(folded[1])}\n<i>{html.escape(folded[2])}</i>",
+		"refuse-read": f"its {html.escape(opened)}\n<i>hint: {html.escape(hint[0])} {html.escape(hint[1])}</i>",
 		"sample": html.escape(read("benches/sum.rs").strip()),
-		"refuse-threads": f"{threads[0]}   estimated cycles\n{threads[1]} ({threads[2]})",
+		"refuse-threads": (
+			f"{html.escape(thread_bench)}   estimated cycles\n"
+			f"{html.escape(f'{thread_val} ({thread_low} to {thread_high})')}"
+		),
 	}
 	values = {
 		"base_cycles": f"{base:,}",
@@ -237,7 +278,7 @@ def main():
 		**meta,
 	}
 	page = re.sub(r"<!-- build:([\w-]+) -->", lambda match: blocks.pop(match[1]), page)
-	page = re.sub(r"\{\{(\w+)\}\}", lambda match: str(values[match[1]]), page)
+	page = re.sub(r"\{\{(\w+)\}\}", lambda match: html.escape(str(values[match[1]]), quote=True), page)
 	if blocks:
 		raise SystemExit(f"site/build.py: the page leaves out {', '.join(blocks)}")
 

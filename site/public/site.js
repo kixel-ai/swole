@@ -44,7 +44,16 @@ if (!calm) {
 
 // Copy buttons hold their text, or the selector of the element that does.
 const status = document.querySelector("#status");
-for (const button of document.querySelectorAll("[data-copy]")) {
+for (const el of document.querySelectorAll("[data-copy]")) {
+	let button = el;
+	if (el.tagName !== "BUTTON") {
+		button = document.createElement("button");
+		button.type = "button";
+		button.className = el.className;
+		button.dataset.copy = el.dataset.copy;
+		button.textContent = el.textContent;
+		el.replaceWith(button);
+	}
 	button.hidden = false;
 	const label = button.textContent;
 	let reset;
@@ -57,12 +66,13 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 		} catch {
 			message = "Couldn’t copy";
 		}
-		button.style.minWidth = `${button.offsetWidth}px`;
+		if (!button.style.minWidth) button.style.minWidth = `${button.offsetWidth}px`;
 		button.textContent = message;
 		status.textContent = message;
 		clearTimeout(reset);
 		reset = setTimeout(() => {
 			button.textContent = label;
+			button.style.minWidth = "";
 			status.textContent = "";
 		}, 1600);
 	});

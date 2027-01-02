@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.6.2"
 edition = "2024"
-homepage = "https://github.com/kixel-ai/swole"
+homepage = "https://swole.kixel.me"
 repository = "https://github.com/kixel-ai/swole"
 license = "MIT OR Apache-2.0"
 

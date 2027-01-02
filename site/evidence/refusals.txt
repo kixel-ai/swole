@@ -1,4 +1,4 @@
 swole: benches/checksum.rs::checksum: SwoleSim measured no work for "benches/checksum.rs::checksum": body folded to returning a constant (pass constant inputs through swole::black_box)
-swole: SwoleSim running config-559d8eae2f7c17d0: its measured call called openat on /etc/hostname [syscall 257 (openat)] in open (called from config::parse)
+swole: SwoleSim running config-1d44db518e04e952: its measured call called openat on /etc/hostname [syscall 257 (openat)] in open (called from config::parse)
 hint: move host environment/file reads (and lazy static initialization) into #[bench(setup = ...)], or time natively with `swole bench`
-| benches/threads.rs::fan_out | ~54452 (54452 to 54452) | ~163732 (163732 to 163732) |
+| benches/threads.rs::fan_out | ~754682 (753628 to 756716) | ~883742 (868578 to 886616) |
