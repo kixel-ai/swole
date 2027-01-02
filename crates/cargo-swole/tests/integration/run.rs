@@ -905,19 +905,13 @@ fn refuses_a_kernel_read_in_the_measured_call() {
 fn bench_refuses_a_static_executable_in_the_heap_pass() {
 	let repo = scratch("static-heap");
 	checkout(&repo, repo.name());
-	let mut flags = "-Ctarget-feature=+crt-static".to_owned();
-	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC")
-		&& !path.is_empty()
-	{
-		flags.push_str(&format!(" -Lnative={path}"));
-	}
 	// Run the public command end to end. On a PMU host the preceding counter pass can already
 	// reject a static executable for ignoring the thread preload.
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
 	let out = command
 		.current_dir(&*repo)
-		.env("RUSTFLAGS", flags)
+		.env("CARGO_ENCODED_RUSTFLAGS", common::static_rustflags().join("\x1f"))
 		.args([
 			"bench",
 			"--report",

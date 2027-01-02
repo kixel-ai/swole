@@ -25,6 +25,23 @@ pub const TARGET: &str = if cfg!(target_arch = "aarch64") {
 	"x86_64-unknown-linux-gnu"
 };
 
+/// Link the Linux fixtures that must run without a preload. Rustc switches back to
+/// `-Bdynamic` after the static libraries. End in static mode so mold also defines
+/// glibc's `__rela_iplt_{start,end}` bounds for IFUNC resolution before main.
+#[cfg(swole_sim)]
+pub fn static_rustflags() -> Vec<String> {
+	let mut flags = vec![
+		"-Ctarget-feature=+crt-static".to_owned(),
+		"-Clink-arg=-Wl,-Bstatic".to_owned(),
+	];
+	if let Ok(path) = std::env::var("SWOLE_TEST_STATIC_LIBC")
+		&& !path.is_empty()
+	{
+		flags.push(format!("-Lnative={path}"));
+	}
+	flags
+}
+
 /// The fixture benchmarks whose measured calls run another thread.
 #[cfg(unix)]
 pub const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];

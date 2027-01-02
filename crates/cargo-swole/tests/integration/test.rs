@@ -1193,12 +1193,7 @@ mod native {
 		std::fs::write(&src, source).unwrap();
 		let mut rustc = Command::new("rustc");
 		if static_link {
-			rustc.arg("-Ctarget-feature=+crt-static");
-			if let Ok(libc) = std::env::var("SWOLE_TEST_STATIC_LIBC")
-				&& !libc.is_empty()
-			{
-				rustc.arg(format!("-Lnative={libc}"));
-			}
+			rustc.args(common::static_rustflags());
 		}
 		let out = rustc.arg(src).arg("-o").arg(path).output().unwrap();
 		assert!(out.status.success(), "{}", text(&out));
