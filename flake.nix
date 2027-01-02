@@ -94,6 +94,7 @@
               cargo-shear
               cargo-deny
               cargo-semver-checks
+              python3
               release-plz
               yq-go
               tombi

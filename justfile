@@ -66,7 +66,7 @@ _lint-preloads:
 # The runner builds native cdylibs. Setting blake3's `no_neon` feature for its build script alone
 # leaves out the C code an ARM compiler would build, while shipped builds keep it.
 _lint-arm target:
-    CARGO_FEATURE_NO_NEON=1 cargo clippy --locked -p swole -p swole-macros -p swolesim --all-targets --target {{quote(target)}} -- -D warnings
+    CARGO_FEATURE_NO_NEON=1 cargo clippy --locked -p swole -p swole-macros -p swolesim --all-targets --target {{quote(target)}} --target-dir target/lint-arm -- -D warnings
 
 _lint-windows:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
@@ -159,27 +159,46 @@ doc:
 # Run both test suites.
 test-doc: test doc
 
-# Run what CI runs: `ci-full`, or only the quest tree check when nothing but docs changed since main.
+# Run what CI runs: `ci-full`, or only the relevant linters when only docs or `site/` changed since main.
 ci:
     #!/usr/bin/env bash
     set -euo pipefail
     # Only Markdown that no recipe in ci-full reads. READMEs and SKILL.md compile into the crates.
     docs='^((quest|docs)/.+|AGENTS|CLAUDE|CONTRIBUTING|VISION|crates/[^/]+/CHANGELOG)\.md$'
+    site='^site/'
     # A Git failure, an empty diff, or any other path, including either end of a rename, runs it all.
-    docs_only() {
-        local base tracked untracked path
+    scope() {
+        local base tracked untracked path has_site=0
         base=$(git merge-base origin/main HEAD) || return
         tracked=$(git diff --no-renames --name-only "$base") || return
         untracked=$(git ls-files --others --exclude-standard) || return
         [[ -n $tracked$untracked ]] || return
         while IFS= read -r path; do
-            [[ -z $path || $path =~ $docs ]] || return
+            [[ -z $path ]] && continue
+            if [[ $path =~ $docs ]]; then
+                continue
+            elif [[ $path =~ $site ]]; then
+                has_site=1
+            else
+                return 1
+            fi
         done <<< "$tracked"$'\n'"$untracked"
+        if (( has_site )); then
+            echo site
+        else
+            echo docs
+        fi
     }
-    if docs_only; then
-        echo "just ci: only docs changed since origin/main, so checking only the quest tree (just ci-full checks everything)" >&2
-        exec just _lint-quest
-    fi
+    case $(scope || true) in
+        docs)
+            echo "just ci: only docs changed since origin/main, so checking only the quest tree (just ci-full checks everything)" >&2
+            exec just _lint-quest
+            ;;
+        site)
+            echo "just ci: only site/docs changed since origin/main, so checking quest, site, and TOML (just ci-full checks everything)" >&2
+            exec just _lint-env _lint-quest _lint-site _lint-tombi
+            ;;
+    esac
     exec just ci-full
 
 # Lint, check a release's semver, then test, whatever changed.
@@ -259,7 +278,7 @@ release:
 
 # Build swole.kixel.me into .tmp/site from site/public and the runs in site/evidence.
 site:
-    nix shell --inputs-from . nixpkgs#python3 -c python3 site/build.py
+    python3 site/build.py
 
 # Publish it. Needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 deploy-site *args: site
