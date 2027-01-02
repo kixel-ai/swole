@@ -11,6 +11,12 @@ use std::path::Path;
 
 use crate::perf;
 
+mod select;
+
+#[cfg(test)]
+use select::highest_capacity;
+use select::{performance_cpus, preferred_cpu};
+
 /// The lock every swole run on the host shares: a tmpfs every user may write.
 const LOCK: &str = "/dev/shm/swole-bench.lock";
 
@@ -27,36 +33,6 @@ pub struct Reservation {
 	governor: String,
 	#[expect(dead_code, reason = "held for its lock, which closing it releases")]
 	lock: crate::lifecycle::LockedFile,
-}
-
-fn preferred_cpu(cpus: &[usize], isolated: Option<&[usize]>) -> Option<(usize, bool)> {
-	let cpu = isolated
-		.and_then(|isolated| cpus.iter().rev().find(|cpu| isolated.contains(cpu)))
-		.copied()
-		.or_else(|| cpus.last().copied())?;
-	Some((cpu, isolated.is_some_and(|isolated| isolated.contains(&cpu))))
-}
-
-#[cfg_attr(
-	not(target_arch = "aarch64"),
-	allow(
-		dead_code,
-		reason = "used by the Arm CPU-capacity fallback and its platform-independent test"
-	)
-)]
-fn highest_capacity(cpus: &[usize], capacity: impl Fn(usize) -> Option<u32>) -> Option<Vec<usize>> {
-	let ranked: Vec<_> = cpus
-		.iter()
-		.copied()
-		.map(|cpu| Some((cpu, capacity(cpu)?)))
-		.collect::<Option<Vec<_>>>()?;
-	let max = ranked.iter().map(|(_, capacity)| *capacity).max()?;
-	Some(
-		ranked
-			.into_iter()
-			.filter_map(|(cpu, capacity)| (capacity == max).then_some(cpu))
-			.collect(),
-	)
 }
 
 impl Reservation {
@@ -123,27 +99,18 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 pub(crate) fn performance() -> Result<Vec<usize>, String> {
 	let allowed = perf::allowed()?;
 	let path = Path::new(perf::PMUS).join(perf::PERFORMANCE).join("cpus");
-	let Ok(list) = std::fs::read_to_string(&path) else {
-		#[cfg(target_arch = "aarch64")]
-		{
-			if let Some(cpus) = highest_capacity(&allowed, |cpu| {
-				std::fs::read_to_string(format!("{SYS}/cpu{cpu}/cpu_capacity"))
-					.ok()?
-					.trim()
-					.parse()
-					.ok()
-			}) {
-				return Ok(cpus);
-			}
+	let list = std::fs::read_to_string(&path).ok();
+	performance_cpus(allowed, list.as_deref(), |cpu| {
+		if !cfg!(target_arch = "aarch64") {
+			return None;
 		}
-		return Ok(allowed);
-	};
-	let cores: Vec<usize> = perf::cpus(&list)
-		.map_err(|err| format!("{}: {err}", path.display()))?
-		.into_iter()
-		.filter(|cpu| allowed.contains(cpu))
-		.collect();
-	Ok(if cores.is_empty() { allowed } else { cores })
+		std::fs::read_to_string(format!("{SYS}/cpu{cpu}/cpu_capacity"))
+			.ok()?
+			.trim()
+			.parse()
+			.ok()
+	})
+	.map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// Takes the lock at `path`, saying so and waiting while another run holds it.

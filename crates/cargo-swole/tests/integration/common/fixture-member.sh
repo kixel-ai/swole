@@ -16,13 +16,21 @@ if [ -n "$out" ]; then
     # Two tests building one package at once would replace each other's executables.
     owner=$out/$crate$extra.owner
     if [ -f "$owner" ]; then
-        read -r run test <"$owner"
-        if [ "$run" = "$FIXTURE_RUN" ] && [ "$test" != "$FIXTURE_TEST" ]; then
+        run=''
+        test=''
+        { read -r run test <"$owner"; } 2>/dev/null || :
+        if [ -n "$run" ] && [ -n "$test" ] && [ "$run" = "$FIXTURE_RUN" ] && [ "$test" != "$FIXTURE_TEST" ]; then
             echo "error: $test and $FIXTURE_TEST both build $CARGO_PKG_NAME: name each test's packages apart" >&2
             exit 1
         fi
     fi
-    echo "$FIXTURE_RUN $FIXTURE_TEST" >"$owner"
+    tmp=$owner.$$
+    if printf '%s %s\n' "$FIXTURE_RUN" "$FIXTURE_TEST" >"$tmp" && mv -f -- "$tmp" "$owner"; then
+        :
+    else
+        rm -f -- "$tmp"
+        exit 1
+    fi
 fi
 (
     IFS=$(printf '\037')

@@ -244,14 +244,18 @@ impl Drop for Scratch {
 	}
 }
 
-/// Writes an executable script at `path` from a child process, so this process never holds a
-/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
-/// it execs, and running the script then fails with `ETXTBSY`.
+/// Writes an executable script at `path` atomically from a child process, so this process never
+/// holds a writable descriptor to it and parallel readers or test processes never observe a
+/// truncated file or `ETXTBSY`.
 #[cfg(unix)]
 pub fn script(path: &Path, text: &str) {
 	use std::io::Write;
 	let mut child = std::process::Command::new("sh")
-		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.args([
+			"-c",
+			"set -eu; tmp=\"$1.$$\"; trap 'rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\"; chmod 755 \"$tmp\"; mv -f -- \"$tmp\" \"$1\"; trap - EXIT",
+			"sh",
+		])
 		.arg(path)
 		.stdin(std::process::Stdio::piped())
 		.spawn()
@@ -324,4 +328,263 @@ pub fn allowed() -> Vec<usize> {
 	(0..mask.len() * 64)
 		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
 		.collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn fixture_member_survives_torn_owner_and_replaces_owner_atomically() {
+	use std::io::Read;
+	use std::os::unix::fs::MetadataExt;
+
+	let dir = scratch("fixture-member-atomic");
+	let member = dir.join("member");
+	script(&member, include_str!("fixture-member.sh"));
+	let out = dir.join("out");
+	std::fs::create_dir_all(&out).unwrap();
+	let owner = out.join("demo-hash.owner");
+
+	let run_member = |run: &str, test: &str| {
+		Command::new(&member)
+			.args(["true", "--crate-name", "demo", "--out-dir"])
+			.arg(&out)
+			.args(["-C", "extra-filename=-hash"])
+			.env("FIXTURE_RUN", run)
+			.env("FIXTURE_TEST", test)
+			.env("FIXTURE_REMAP", "")
+			.env("CARGO_PKG_NAME", "demo")
+			.output()
+			.unwrap()
+	};
+
+	// 1. A truncated 0-byte owner file (as an in-place `>` write briefly exposes) must not make
+	// `read -r` abort silently under `set -efu`.
+	std::fs::write(&owner, "").unwrap();
+	let status = run_member("100", "test_after_empty");
+	assert!(
+		status.status.success(),
+		"empty owner aborted: {}",
+		String::from_utf8_lossy(&status.stderr)
+	);
+	assert_eq!(std::fs::read_to_string(&owner).unwrap(), "100 test_after_empty\n");
+
+	// 2. A half-written owner missing the test name must not trigger a bogus conflict.
+	std::fs::write(&owner, "100").unwrap();
+	let status = run_member("100", "test_after_partial");
+	assert!(
+		status.status.success(),
+		"partial owner aborted: {}",
+		String::from_utf8_lossy(&status.stderr)
+	);
+	assert_eq!(std::fs::read_to_string(&owner).unwrap(), "100 test_after_partial\n");
+
+	// 3. Rewriting the owner must replace via atomic rename (new inode), leaving an already-open
+	// reader's inode intact rather than truncating it in place.
+	let before_ino = std::fs::metadata(&owner).unwrap().ino();
+	let mut open_reader = std::fs::File::open(&owner).unwrap();
+	let status = run_member("200", "other_run_test");
+	assert!(
+		status.status.success(),
+		"rewrite failed: {}",
+		String::from_utf8_lossy(&status.stderr)
+	);
+	let after_ino = std::fs::metadata(&owner).unwrap().ino();
+	assert_ne!(
+		before_ino, after_ino,
+		"owner was overwritten in place instead of renamed"
+	);
+	let mut open_contents = String::new();
+	open_reader.read_to_string(&mut open_contents).unwrap();
+	assert_eq!(open_contents, "100 test_after_partial\n");
+	assert_eq!(std::fs::read_to_string(&owner).unwrap(), "200 other_run_test\n");
+	let entries: Vec<_> = std::fs::read_dir(&out)
+		.unwrap()
+		.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+		.collect();
+	assert_eq!(entries, ["demo-hash.owner"], "temp owner file left behind: {entries:?}");
+
+	// 4. Real same-run conflicts are still rejected (both with and without a trailing newline).
+	let conflict = run_member("200", "conflicting_test");
+	assert!(!conflict.status.success(), "expected same-run conflict to fail");
+	assert!(
+		String::from_utf8_lossy(&conflict.stderr).contains("other_run_test and conflicting_test both build demo"),
+		"{}",
+		String::from_utf8_lossy(&conflict.stderr)
+	);
+	std::fs::write(&owner, "200 other_run_test").unwrap();
+	let conflict_no_nl = run_member("200", "conflicting_test");
+	assert!(
+		!conflict_no_nl.status.success(),
+		"expected newline-less same-run conflict to fail"
+	);
+	assert!(
+		String::from_utf8_lossy(&conflict_no_nl.stderr).contains("other_run_test and conflicting_test both build demo"),
+		"{}",
+		String::from_utf8_lossy(&conflict_no_nl.stderr)
+	);
+
+	// 5. Parallel invocations from distinct test runs never observe a truncated owner or abort.
+	std::thread::scope(|scope| {
+		for worker in 0..2 {
+			let member = &member;
+			let out = &out;
+			scope.spawn(move || {
+				let run = format!("{}", 300 + worker);
+				let test = format!("parallel_worker_{worker}");
+				for i in 0..20 {
+					let status = Command::new(member)
+						.args(["true", "--crate-name", "demo", "--out-dir"])
+						.arg(out)
+						.args(["-C", "extra-filename=-hash"])
+						.env("FIXTURE_RUN", &run)
+						.env("FIXTURE_TEST", &test)
+						.env("FIXTURE_REMAP", "")
+						.env("CARGO_PKG_NAME", "demo")
+						.output()
+						.unwrap();
+					assert!(
+						status.status.success(),
+						"worker {worker} iter {i} failed: {}",
+						String::from_utf8_lossy(&status.stderr)
+					);
+				}
+			});
+		}
+	});
+}
+
+#[cfg(unix)]
+#[test]
+fn script_replaces_atomically_without_truncating_open_readers_or_etxtbsy() {
+	use std::io::Read;
+	use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+	let dir = scratch("script-atomic");
+	let target = dir.join("tool");
+
+	// 1. Overwriting an existing script must replace its inode atomically so an open reader
+	// never observes a truncated file and no sibling temp file remains.
+	let first = "#!/bin/sh\necho first\n";
+	let second = "#!/bin/sh\necho second\n";
+	script(&target, first);
+	let before_ino = std::fs::metadata(&target).unwrap().ino();
+	let mut open_reader = std::fs::File::open(&target).unwrap();
+	script(&target, second);
+	let after_ino = std::fs::metadata(&target).unwrap().ino();
+	assert_ne!(
+		before_ino, after_ino,
+		"script was overwritten in place instead of renamed"
+	);
+	let mut open_contents = String::new();
+	open_reader.read_to_string(&mut open_contents).unwrap();
+	assert_eq!(open_contents, first);
+	assert_eq!(std::fs::read_to_string(&target).unwrap(), second);
+	assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+	let entries: Vec<_> = std::fs::read_dir(&*dir)
+		.unwrap()
+		.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+		.collect();
+	assert_eq!(entries, ["tool"], "temp script file left behind: {entries:?}");
+
+	// 2. On Linux, overwriting a live executing binary in place fails with ETXTBSY; atomic
+	// rename succeeds without disturbing the running process. Copy in a child process so this
+	// multi-threaded test process never holds a writable descriptor to `live` across a sibling fork.
+	#[cfg(target_os = "linux")]
+	{
+		use std::io::{BufRead, BufReader};
+		use std::process::Stdio;
+
+		let live = dir.join("live");
+		assert!(
+			Command::new("sh")
+				.args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh", "/bin/sh"])
+				.arg(&live)
+				.status()
+				.unwrap()
+				.success()
+		);
+		let mut child = Command::new(&live)
+			.args(["-c", "echo ready; read dummy || true"])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		BufReader::new(child.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		assert_eq!(line, "ready\n");
+		script(&live, "#!/bin/sh\necho replaced\n");
+		drop(child.stdin.take());
+		assert!(child.wait().unwrap().success());
+		let out = Command::new(&live).output().unwrap();
+		assert!(out.status.success());
+		assert_eq!(String::from_utf8_lossy(&out.stdout), "replaced\n");
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn script_concurrent_readers_never_observe_half_written_body_or_etxtbsy() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	let dir = scratch("script-concurrent-read");
+	let target = dir.join("tool");
+	let padding = "# ".to_owned() + &"x".repeat(120) + "\n";
+	let body_a = format!("#!/bin/sh\n{}echo complete-a\n", padding.repeat(2048));
+	let body_b = format!("#!/bin/sh\n{}echo complete-b\n", padding.repeat(2048));
+	script(&target, &body_a);
+	let done = AtomicBool::new(false);
+	struct SetOnDrop<'a>(&'a AtomicBool);
+	impl Drop for SetOnDrop<'_> {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::Relaxed);
+		}
+	}
+	std::thread::scope(|scope| {
+		let target = &target;
+		let done = &done;
+		let body_a = &body_a;
+		let body_b = &body_b;
+		let reader = scope.spawn(move || {
+			let mut reads = 0usize;
+			while !done.load(Ordering::Relaxed) || reads < 10 {
+				let content = std::fs::read_to_string(target).unwrap();
+				assert!(
+					content == *body_a || content == *body_b,
+					"observed half-written script ({} bytes vs expected {}) after {reads} reads",
+					content.len(),
+					body_a.len()
+				);
+				reads += 1;
+			}
+		});
+		let runner = scope.spawn(move || {
+			let mut runs = 0usize;
+			while !done.load(Ordering::Relaxed) || runs < 5 {
+				let out = Command::new(target).output().unwrap_or_else(|e| {
+					panic!("concurrent exec failed after {runs} runs: {e}");
+				});
+				assert!(
+					out.status.success(),
+					"concurrent exec exited {}: {}",
+					out.status,
+					String::from_utf8_lossy(&out.stderr)
+				);
+				let stdout = String::from_utf8_lossy(&out.stdout);
+				assert!(
+					stdout == "complete-a\n" || stdout == "complete-b\n",
+					"observed truncated/half-written script output after {runs} runs: {stdout:?}"
+				);
+				runs += 1;
+			}
+		});
+		{
+			let _signal = SetOnDrop(done);
+			for i in 0..20 {
+				script(target, if i % 2 == 0 { body_b } else { body_a });
+			}
+		}
+		reader.join().unwrap();
+		runner.join().unwrap();
+	});
 }
