@@ -48,6 +48,12 @@ Implementation steps:
 - linux
 - x86_64
 
+## Waiting
+
+- Maintainer: paused per the 2027-01-01 audit decision while [#637](https://github.com/kixel-ai/swole/pull/637) (`quest/m4/` Rattle/snek rewrite) is settled—run this Rust x86-64 JIT/Sim physics rewrite before porting, or fold the design directly into `m4` and drop this Rust quest?
+  - Fold into `m4` and drop after `#637` lands (Recommended) - avoids optimizing Rust `iced-x86`/`Sim` code that `m4` replaces with Rattle
+  - Unpause and run in Rust before `m4` - validates and ships the x86-64 physics wins in Rust before porting
+
 ## Required
 
 - [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) - adds `K0`, `MXCSR`, and `x87` checks to `oracle::Snapshot` before `xsaveopt64`/`xsavec64` trampoline changes

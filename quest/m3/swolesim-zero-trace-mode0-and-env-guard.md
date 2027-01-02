@@ -49,6 +49,12 @@ Implementation steps:
 - linux
 - x86_64
 
+## Waiting
+
+- Maintainer: paused per the 2027-01-01 audit decision while [#637](https://github.com/kixel-ai/swole/pull/637) (`quest/m4/` Rattle/snek rewrite) is settled—run this Rust `mode == 0` page-guard rewrite before porting, or fold the design directly into `m4` and drop this Rust quest?
+  - Fold into `m4` and drop after `#637` lands (Recommended) - avoids rewriting Rust `dispatch`/`signal` twice if the Rattle/C11 port proceeds immediately
+  - Unpause and run in Rust before `m4` - captures the `mode == 0` speedup on the Rust codebase before porting
+
 ## Required
 
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `dispatch/mod.rs` and `signal.rs` cleanly before modifying fault mediation

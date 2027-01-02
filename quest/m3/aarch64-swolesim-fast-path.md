@@ -55,6 +55,12 @@ Implementation steps:
 - linux
 - aarch64
 
+## Waiting
+
+- Maintainer: paused per the 2027-01-01 audit decision while [#637](https://github.com/kixel-ai/swole/pull/637) (`quest/m4/` Rattle/snek rewrite) is settled—run this Rust AArch64 block-chaining/fast-path rewrite before porting, or fold the design directly into `m4` and drop this Rust quest?
+  - Fold into `m4` and drop after `#637` lands (Recommended) - avoids rewriting Rust AArch64 codegen twice if `rattle-swolesim-arm64-translator` proceeds immediately
+  - Unpause and run in Rust before `m4` - closes the AArch64 Rust turnaround gap before porting
+
 ## Required
 
 - [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) - splits `aarch64/mod.rs` and `dispatch`/`signal` arch modules cleanly before modifying codegen and dispatch
