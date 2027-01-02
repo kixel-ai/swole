@@ -4,7 +4,7 @@
 
 Fix two test-harness concurrency bugs introduced in [#632](https://github.com/kixel-ai/swole/pull/632) and [#634](https://github.com/kixel-ai/swole/pull/634): `bench_lock.rs` panicking or colliding on `isolcpus` and big.LITTLE AArch64 hosts (plus SMT sibling contention and head-of-line waiter blocking), and non-atomic in-place file truncation in `fixture-member.sh` and `common::script` under concurrent test execution.
 
-Non-goals: routing `run.rs`'s five non-timing `bench` tests off `LOCK_EX` (owned by [ci-lock-etxtbsy-and-scratch-test-fixes](/quest/m3/ci-lock-etxtbsy-and-scratch-test-fixes.md)); modifying production `swole bench` core selection in `cores.rs`.
+Non-goals: routing `run.rs`'s five non-timing `bench` tests off `LOCK_EX` (owned by ci-lock-etxtbsy-and-scratch-test-fixes); modifying production `swole bench` core selection in `cores.rs`.
 
 ## Plan
 
@@ -34,7 +34,3 @@ Implementation steps:
 - linux
 - x86_64
 - aarch64
-
-## Related
-
-- [ci-lock-etxtbsy-and-scratch-test-fixes](/quest/m3/ci-lock-etxtbsy-and-scratch-test-fixes.md) - routes `run.rs` non-timing `bench` tests off `LOCK_EX`

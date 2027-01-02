@@ -909,7 +909,7 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 	// reject a static executable for ignoring the thread preload.
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	common::clean_cargo_env(&mut command);
-	let out = command
+	command
 		.current_dir(&*repo)
 		.env("CARGO_ENCODED_RUSTFLAGS", common::static_rustflags().join("\x1f"))
 		.args([
@@ -922,9 +922,8 @@ fn bench_refuses_a_static_executable_in_the_heap_pass() {
 			"x",
 			"--target",
 			common::TARGET,
-		])
-		.output()
-		.unwrap();
+		]);
+	let out = common::non_timing(command);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
 	assert!(
@@ -1471,7 +1470,7 @@ fn rejects_recorded_counter_overflow() {
 	std::fs::write(&list, format!("{name}\n")).unwrap();
 	for mode in ["sim", "bench"] {
 		let metrics = dir.join(format!("{mode}.json"));
-		let out = target(
+		let mut command = target(
 			"recorded",
 			&[
 				mode,
@@ -1480,10 +1479,9 @@ fn rejects_recorded_counter_overflow() {
 				"--out",
 				metrics.to_str().unwrap(),
 			],
-		)
-		.env(COUNTER_OVERFLOW, "1")
-		.output()
-		.unwrap();
+		);
+		command.env(COUNTER_OVERFLOW, "1");
+		let out = common::non_timing(command);
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{mode} reported a wrapped count: {err}");
 		assert!(
@@ -3927,12 +3925,12 @@ fn main() { swole::main(); }
 	.unwrap();
 
 	let run_swole = |args: &[&str]| {
-		common::fixture()
+		let mut command = common::fixture();
+		command
 			.args(args)
 			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", dir.join("cache"))
-			.output()
-			.unwrap()
+			.env("XDG_CACHE_HOME", dir.join("cache"));
+		common::non_timing(command)
 	};
 
 	let list = dir.join("c11");
@@ -4009,9 +4007,8 @@ fn swole(dir: &Path, args: &[&str]) -> Output {
 		.args(args)
 		.current_dir(dir)
 		.env("CARGO_NET_OFFLINE", "true")
-		.env_remove("GITHUB_STEP_SUMMARY")
-		.output()
-		.unwrap()
+		.env_remove("GITHUB_STEP_SUMMARY");
+	common::non_timing(command)
 }
 
 #[test]

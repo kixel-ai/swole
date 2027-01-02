@@ -59,10 +59,8 @@ _lint-swole-dependencies:
 
 # build.rs invokes rustc directly for these libraries, bypassing Cargo's workspace lints.
 _lint-preloads:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    out=$(mktemp -d)
-    trap 'rm -rf "$out"' EXIT
+    out=$(mktemp -d); \
+    trap 'rm -rf "$out"' EXIT; \
     .github/lint-preloads.sh "$out"
 
 # The runner builds native cdylibs. Setting blake3's `no_neon` feature for its build script alone

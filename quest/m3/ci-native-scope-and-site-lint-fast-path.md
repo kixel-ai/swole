@@ -10,7 +10,7 @@ Non-goals: refreshing `site/evidence/` or editing landing-page HTML/JS (owned by
 
 Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit):
 
-- ✅ Plan one `[S]` cross-platform CI/dev-shell hygiene quest (`linux`, `macos`, `windows`), requiring [ci-lock-etxtbsy-and-scratch-test-fixes](/quest/m3/ci-lock-etxtbsy-and-scratch-test-fixes.md) (`[XS]`, edits `justfile`) so both `justfile` edits serialize cleanly and `site/**` fast-pathing runs `_lint-site`, `_lint-tombi`, and `_lint-quest` without skipping site checks (rejected: keeping `site/**` on full Rust + macOS/Windows/ARM64 CI; skipping `_lint-site` or `_lint-tombi` in `docs_only`; keeping nested `nix shell nixpkgs#python3` on every `just ci`).
+- ✅ Plan one `[S]` cross-platform CI/dev-shell hygiene quest (`linux`, `macos`, `windows`), requiring ci-lock-etxtbsy-and-scratch-test-fixes (`[XS]`, edits `justfile`) so both `justfile` edits serialize cleanly and `site/**` fast-pathing runs `_lint-site`, `_lint-tombi`, and `_lint-quest` without skipping site checks (rejected: keeping `site/**` on full Rust + macOS/Windows/ARM64 CI; skipping `_lint-site` or `_lint-tombi` in `docs_only`; keeping nested `nix shell nixpkgs#python3` on every `just ci`).
 
 Implementation steps:
 
@@ -35,10 +35,6 @@ Implementation steps:
 - linux
 - macos
 - windows
-
-## Required
-
-- [ci-lock-etxtbsy-and-scratch-test-fixes](/quest/m3/ci-lock-etxtbsy-and-scratch-test-fixes.md) - edits `justfile` parallel recipes first
 
 ## Related
 

@@ -369,10 +369,15 @@ fn verifies_both_the_file_and_the_path_setup_used() {
 	let dir = std::env::current_exe()
 		.unwrap()
 		.with_file_name(format!("swole-open-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
 	let first = dir.join("first");
 	let other = dir.join("other");
 	let link = dir.join("link");
+	let checkout = dir.join("checkout");
+	let scratch = dir.join("scratch");
+	std::fs::create_dir_all(&checkout).unwrap();
+	std::fs::create_dir_all(&scratch).unwrap();
 	std::fs::write(&first, "first").unwrap();
 	std::fs::write(&other, "other").unwrap();
 	std::os::unix::fs::symlink(&first, &link).unwrap();
@@ -401,7 +406,7 @@ fn verifies_both_the_file_and_the_path_setup_used() {
 	assert!(descriptor.digest(&mut Digests::new()).is_ok() && descriptor.current(&expected));
 	let trace = trace_of([open("/dev/fd/9", &resolved, stamp.clone())]);
 	let owned = BTreeMap::new();
-	let roots = Roots::new(&owned, Path::new("/checkout"), [PathBuf::from("/scratch")]);
+	let roots = Roots::new(&owned, &checkout, [scratch.clone()]);
 	let mut digests = Digests::new();
 	let host = trace.host(&roots, true, &mut digests).unwrap();
 	let digest = format!("open 0 {} digest=", path_text(descriptor.resolved));
@@ -409,6 +414,43 @@ fn verifies_both_the_file_and_the_path_setup_used() {
 		host.len() == 1 && host.first().unwrap().starts_with(&digest),
 		"{host:?}"
 	);
+	// Canonical ownership under a temporary root: a real target inside it is launch-owned, while
+	// a symlinked target resolving outside it still hashes its external file.
+	let real_target = scratch.join("real/target");
+	std::fs::create_dir_all(&real_target).unwrap();
+	let nested = real_target.join("fixture");
+	std::fs::write(&nested, "nested").unwrap();
+	let nested_resolved = nested.canonicalize().unwrap();
+	let nested_stamp = Stamp::Regular(super::stamp(&nested.metadata().unwrap()));
+	let external_target = dir.join("external-target");
+	std::fs::create_dir_all(&external_target).unwrap();
+	let linked_checkout = scratch.join("linked");
+	std::fs::create_dir_all(&linked_checkout).unwrap();
+	let linked_target = linked_checkout.join("target");
+	std::os::unix::fs::symlink(&external_target, &linked_target).unwrap();
+	let via_link = linked_target.join("fixture");
+	std::fs::write(&via_link, "external").unwrap();
+	let via_link_resolved = via_link.canonicalize().unwrap();
+	let via_link_stamp = Stamp::Regular(super::stamp(&via_link.metadata().unwrap()));
+	let scratch_link = dir.join("scratch-link");
+	std::os::unix::fs::symlink(&scratch, &scratch_link).unwrap();
+	for temp_root in [scratch, scratch_link] {
+		let roots = Roots::new(&owned, &checkout, [temp_root]);
+		assert!(roots.launch(&nested_resolved));
+		assert!(!roots.launch(&via_link_resolved));
+		let nested_host = trace_of([open("/dev/fd/9", &nested_resolved, nested_stamp.clone())])
+			.host(&roots, true, &mut Digests::new())
+			.unwrap();
+		assert_eq!(nested_host, BTreeSet::from(["open 0 /dev/fd/9".to_owned()]));
+		let external_host = trace_of([open("/dev/fd/9", &via_link_resolved, via_link_stamp.clone())])
+			.host(&roots, true, &mut Digests::new())
+			.unwrap();
+		let expected_prefix = format!("open 0 {} digest=", path_text(&via_link_resolved));
+		assert!(
+			external_host.len() == 1 && external_host.first().unwrap().starts_with(&expected_prefix),
+			"{external_host:?}"
+		);
+	}
 	// A run streams each file once, so a digest it already took stands without a reread.
 	let key = (resolved.clone(), expected.clone());
 	digests.insert(key, "memo".to_owned());
