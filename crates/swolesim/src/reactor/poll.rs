@@ -88,6 +88,10 @@ pub fn poll_fds(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> 
 }
 
 impl Poll {
+	pub fn files(&self) -> Vec<i32> {
+		self.held.iter().map(|file| file.as_raw_fd()).collect()
+	}
+
 	/// A pipe can become ready even when every guest thread is asleep.
 	pub fn can_finish(&self) -> bool {
 		!self.held.is_empty() || self.deadline.is_some()
@@ -123,9 +127,13 @@ impl Poll {
 	pub fn resume(mut self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
 		// Sample both sources under the dispatcher lock, including after a wake.
 		if !self.held.is_empty() {
+			// Linux interrupts even a scan that does not wait, when it finds nothing ready and the
+			// host has a signal for this thread, which its handler then takes.
 			// SAFETY: the private array stays live and writable throughout the call.
-			let n = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, 0) };
-			assert!(n >= 0, "host poll failed: {}", std::io::Error::last_os_error());
+			while unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, 0) } < 0 {
+				let err = std::io::Error::last_os_error();
+				assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "host poll failed: {err}");
+			}
 		}
 		for &(i, fd) in &self.reactor {
 			let p = &mut self.fds[i];

@@ -10,7 +10,7 @@ Non-goals: adding an unset `SWOLESIM_REQUIRE_PMU` environment variable (only gat
 
 Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit):
 
-- ✅ Plan one `[S]` `x86_64` oracle/PMU hardening quest sequenced after [swolesim-loader-and-syscall-fuzzing](/quest/m3/swolesim-loader-and-syscall-fuzzing.md) (open PR `#635` touches `test_support.rs`) and gating [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md) so `K0`, `MXCSR`, and `x87` are verified by the differential oracle before `xsaveopt64`/`xsavec64` trampoline work starts, without adding an unused `SWOLESIM_REQUIRE_PMU` env var (rejected: touching `x86_state.rs` while `MXCSR`/x87 are unchecked; adding a dead env var that no CI host sets).
+- ✅ Plan one `[S]` `x86_64` oracle/PMU hardening quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `test_support.rs`) and gating [swolesim-x86-jit-and-sim-physics](/quest/m3/swolesim-x86-jit-and-sim-physics.md) so `K0`, `MXCSR`, and `x87` are verified by the differential oracle before `xsaveopt64`/`xsavec64` trampoline work starts, without adding an unused `SWOLESIM_REQUIRE_PMU` env var (rejected: touching `x86_state.rs` while `MXCSR`/x87 are unchecked; adding a dead env var that no CI host sets).
 
 Implementation steps:
 
@@ -36,7 +36,3 @@ Implementation steps:
 
 - linux
 - x86_64
-
-## Required
-
-- [swolesim-loader-and-syscall-fuzzing](/quest/m3/swolesim-loader-and-syscall-fuzzing.md) - open PR `#635` touches `crates/swolesim/src/test_support.rs`

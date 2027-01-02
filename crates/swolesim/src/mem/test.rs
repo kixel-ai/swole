@@ -37,24 +37,26 @@ fn checked_ranges_and_strings_cross_mappings_without_host_faults() {
 
 #[test]
 fn page_table_operations_preserve_nonoverlap_offsets_permissions_and_flags() {
+	let mut storage = memmap2::MmapMut::map_anon(8 * PAGE as usize).unwrap();
+	let base = storage.as_mut_ptr() as u64;
 	let mut mem = Mem::default();
-	mem.insert_flags(0x10_000, 0x18_000, RW, VmaFlags::SHARED, Some(("fixture".into(), 0x2000)));
-	mem.protect(0x12_000, 0x14_000, libc::PROT_READ);
-	mem.update_flags(0x14_000, 0x16_000, VmaFlags::DONTFORK, VmaFlags::default());
-	mem.remove(0x16_000, 0x17_000);
-	assert!(mem.covers_prot(0x10_000, 0x12_000, RW));
-	assert!(mem.covers_prot(0x12_000, 0x14_000, libc::PROT_READ));
-	assert!(!mem.covers_prot(0x12_000, 0x14_000, libc::PROT_WRITE));
-	assert_eq!(mem.find(0x14_000).unwrap().1.flags, VmaFlags::SHARED.insert(VmaFlags::DONTFORK));
-	assert_eq!(mem.find(0x17_000).unwrap().1.file.as_ref().unwrap().1, 0x9000);
+	mem.insert_flags(base, base + 8 * PAGE, RW, VmaFlags::SHARED, Some(("fixture".into(), 0x2000)));
+	mem.protect(base + 2 * PAGE, base + 4 * PAGE, libc::PROT_READ);
+	mem.update_flags(base + 4 * PAGE, base + 6 * PAGE, VmaFlags::DONTFORK, VmaFlags::default());
+	mem.remove(base + 6 * PAGE, base + 7 * PAGE);
+	assert!(mem.covers_prot(base, base + 2 * PAGE, RW));
+	assert!(mem.covers_prot(base + 2 * PAGE, base + 4 * PAGE, libc::PROT_READ));
+	assert!(!mem.covers_prot(base + 2 * PAGE, base + 4 * PAGE, libc::PROT_WRITE));
+	assert_eq!(mem.find(base + 4 * PAGE).unwrap().1.flags, VmaFlags::SHARED.insert(VmaFlags::DONTFORK));
+	assert_eq!(mem.find(base + 7 * PAGE).unwrap().1.file.as_ref().unwrap().1, 0x9000);
 	let mut previous = 0;
 	for (&start, map) in &mem.maps {
 		assert!(start >= previous);
 		assert!(start < map.end);
 		previous = map.end;
 	}
-	assert_eq!(mem.writable_prefix(0x11_ff0, 0x30), 0x10);
-	assert_eq!(mem.writable_prefix(0x12_000, PAGE), 0);
+	assert_eq!(mem.writable_prefix(base + 2 * PAGE - 0x10, 0x30), 0x10);
+	assert_eq!(mem.writable_prefix(base + 2 * PAGE, PAGE), 0);
 }
 
 #[test]

@@ -14,6 +14,34 @@ pub struct Map {
 	pub file: Option<(String, u64)>,
 }
 
+impl Map {
+	/// Where memory ends in [at, end), which this mapping covers: a file mapping reaches past its
+	/// file's end, where an access is a `SIGBUS` whatever the page allows. The file's size can
+	/// change under the mapping, so this asks the host each time.
+	fn held(&self, at: u64, end: u64) -> u64 {
+		// The host refuses every access to a page with neither, and says nothing about its file.
+		if self.file.is_none() || self.prot & (libc::PROT_READ | libc::PROT_WRITE) == 0 || at >= end {
+			return end;
+		}
+		// Only the pages after some point are missing, and nearly always none is.
+		let pages = (end - 1 - down(at)) / PAGE + 1;
+		let page = |n| down(at) + n * PAGE;
+		if present(page(pages - 1)) {
+			return end;
+		}
+		let (mut held, mut missing) = (0, pages - 1);
+		while held < missing {
+			let mid = held + (missing - held) / 2;
+			if present(page(mid)) {
+				held = mid + 1;
+			} else {
+				missing = mid;
+			}
+		}
+		page(held).max(at)
+	}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmaFlags(u8);
 
@@ -51,6 +79,10 @@ pub struct Mem {
 
 pub const PAGE: u64 = 4096;
 
+/// The protection a page can have. Linux's `mmap` ignores every other bit, which its `mprotect`
+/// then refuses, so the ledger holds none.
+const ACCESS: i32 = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+
 pub fn try_up(x: u64) -> Option<u64> {
 	x.checked_add(PAGE - 1).map(|x| x & !(PAGE - 1))
 }
@@ -67,18 +99,32 @@ impl Mem {
 
 	/// Whether the entire non-empty range is mapped with all of `prot` permissions.
 	pub fn covers_prot(&self, start: u64, end: u64, prot: i32) -> bool {
-		if start >= end {
-			return false;
-		}
+		start < end && self.reach(start, end, prot) == end
+	}
+
+	/// Where the memory from `start` that allows all of `prot` ends, at most `end`. Inaccessible
+	/// pages count when `prot` is empty.
+	pub fn reach(&self, start: u64, end: u64, prot: i32) -> u64 {
 		let mut at = start;
 		while at < end {
-			let Some((_, map)) = self.find(at) else { return false };
-			if map.prot & prot != prot {
-				return false;
+			let Some((_, map)) = self.find(at).filter(|(_, map)| map.prot & prot == prot) else { break };
+			let to = map.end.min(end);
+			at = if prot == 0 { to } else { map.held(at, to) };
+			if at < to {
+				break;
 			}
-			at = map.end;
 		}
-		true
+		at
+	}
+
+	/// The signal an instruction fetch that `at` does not allow raises, and its `si_code`.
+	pub fn fetch_fault(&self, at: u64) -> (i32, u64) {
+		// SEGV_MAPERR, BUS_ADRERR, and SEGV_ACCERR.
+		match self.find(at) {
+			None => (libc::SIGSEGV, 1),
+			Some((_, map)) if map.prot & libc::PROT_EXEC != 0 && map.held(at, at + 1) == at => (libc::SIGBUS, 2),
+			Some(_) => (libc::SIGSEGV, 2),
+		}
 	}
 
 	/// Syscalls accept empty buffers without accessing their pointers.
@@ -97,19 +143,8 @@ impl Mem {
 	/// The writable prefix of a guest output buffer. This is used by Linux syscalls whose
 	/// result may stop at an inaccessible page after returning the bytes before it.
 	pub fn writable_prefix(&self, start: u64, len: u64) -> u64 {
-		if len == 0 {
-			return 0;
-		}
 		let Some(end) = start.checked_add(len) else { return 0 };
-		let mut at = start;
-		while at < end {
-			let Some((_, map)) = self.find(at) else { break };
-			if map.prot & libc::PROT_WRITE == 0 {
-				break;
-			}
-			at = map.end.min(end);
-		}
-		at - start
+		self.reach(start, end, libc::PROT_WRITE) - start
 	}
 
 	/// Returns a checked readable guest byte slice.
@@ -151,11 +186,12 @@ impl Mem {
 		let mut at = start;
 		let mut consumed = 0;
 		while consumed < limit {
-			let (_, map) = self
-				.find(at)
-				.filter(|(_, m)| m.prot & libc::PROT_READ != 0)
-				.ok_or(-(libc::EFAULT as i64))?;
-			let len = (map.end - at).min(limit - consumed);
+			// One page at a time, since most strings end in their first.
+			let end = down(at).saturating_add(PAGE).min(at.saturating_add(limit - consumed));
+			let len = self.reach(at, end, libc::PROT_READ) - at;
+			if len == 0 {
+				return Err(-(libc::EFAULT as i64));
+			}
 			// SAFETY: this chunk is readable, and the guest cannot change it during dispatch.
 			let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
 			if let Some(n) = bytes.iter().position(|&b| b == 0) {
@@ -164,7 +200,7 @@ impl Mem {
 				// SAFETY: the slice ends at the first NUL found by the scan.
 				return Ok(unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(bytes) });
 			}
-			// len is bounded by both the remaining limit and the mapping end.
+			// len is bounded by both the remaining limit and the page end.
 			consumed += len;
 			at += len;
 		}
@@ -186,6 +222,7 @@ impl Mem {
 		file: Option<(String, u64)>,
 	) {
 		self.remove(start, end);
+		let prot = prot & ACCESS;
 		self.maps.insert(start, Map { end, prot, flags, file });
 	}
 
@@ -245,6 +282,7 @@ impl Mem {
 	}
 
 	pub fn protect(&mut self, start: u64, end: u64, prot: i32) {
+		let prot = prot & ACCESS;
 		let parts: Vec<(u64, Map)> = self
 			.maps
 			.range(..end)
@@ -373,6 +411,19 @@ impl Mem {
 			);
 		}
 		out
+	}
+}
+
+/// Whether the host has memory for a page whose protection allows an access.
+fn present(page: u64) -> bool {
+	// SAFETY: the kernel reads eight bytes, reporting a fault rather than raising it, before it
+	// refuses the operation, which does not exist, and so changes no mask.
+	let ret = unsafe { libc::syscall(libc::SYS_rt_sigprocmask, -1, page, 0u64, 8u64) };
+	assert_eq!(ret, -1, "an unknown signal mask operation succeeded");
+	match std::io::Error::last_os_error().raw_os_error() {
+		Some(libc::EINVAL) => true,
+		Some(libc::EFAULT) => false,
+		err => panic!("cannot probe guest page {page:#x}: {err:?}"),
 	}
 }
 

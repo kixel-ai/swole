@@ -266,7 +266,7 @@ SwoleSim fails a job loudly rather than count what it cannot run faithfully: a s
 does not handle (`unsupported syscall N (name)` when known), a file a measured call opens for writing, a kernel file
 other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
 SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), `mremap` of
-executable code, and an instruction it cannot trace, such as an AMX tile access. Both W^X
+executable code or to grow shared memory, and an instruction it cannot trace, such as an AMX tile access. Both W^X
 and writable-executable (RWX) JIT or self-modifying code pages are supported: translated RWX pages
 stay read-only on the host so a guest store traps and drops their translations before retranslating
 (failing if a dropped page holds a hooked allocator or environment entry point).

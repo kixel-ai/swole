@@ -1,5 +1,7 @@
 use super::*;
 
+mod fuzz;
+
 #[test]
 fn rejects_stack_inputs_before_mapping_or_writing() {
 	let huge = CString::new(vec![b'x'; STACK_BUDGET]).unwrap();
@@ -14,47 +16,6 @@ fn rejects_short_and_non_little_endian_elf_headers() {
 	let mut header_bytes = vec![0; size_of::<libc::Elf64_Ehdr>()];
 	header_bytes[..7].copy_from_slice(b"\x7fELF\x02\x02\x01");
 	assert!(!valid_header(&header_bytes));
-}
-
-#[test]
-fn malformed_elf_corpus_refuses_without_mapping() {
-	let root = std::env::temp_dir().join(format!("swolesim-loader-{}", std::process::id()));
-	std::fs::create_dir_all(&root).unwrap();
-	let mut seed = 0x6c6f_6164_6572_5f31u64;
-	for n in 0..128 {
-		seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
-		let len = (seed as usize) % size_of::<libc::Elf64_Ehdr>();
-		let mut bytes = vec![0u8; len];
-		for byte in &mut bytes {
-			seed ^= seed << 7;
-			seed ^= seed >> 9;
-			*byte = seed as u8;
-		}
-		// Keep the corpus on the invalid-header side even when the random bytes happen to start
-		// with a valid ELF magic sequence.
-		if bytes.len() >= 4 {
-			bytes[..4].copy_from_slice(b"NOPE");
-		}
-		let path = root.join(format!("{n}.elf"));
-		std::fs::write(&path, bytes).unwrap();
-		let mut mem = Mem::default();
-		let result = load(
-			path.to_str().unwrap(),
-			&[CString::new("fixture").unwrap()],
-			&[],
-			Auxv {
-				hwcap: 0,
-				#[cfg(target_arch = "aarch64")]
-				hwcap2: 0,
-				minsigstksz: 0,
-			},
-			None,
-			&mut mem,
-		);
-		assert!(result.is_err(), "malformed ELF {n} was accepted");
-		assert!(mem.maps.is_empty(), "malformed ELF {n} mapped guest memory");
-	}
-	let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

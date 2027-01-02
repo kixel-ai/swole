@@ -10,7 +10,7 @@ Non-goals: AArch64 block chaining or `mode == 0` execution (owned by [aarch64-sw
 
 Decided 2027-01-01 (orchestrator, `/quest-plan` after post-`#623` PR audit):
 
-- ✅ Plan one `[S]` `aarch64` soundness quest sequenced after [swolesim-loader-and-syscall-fuzzing](/quest/m3/swolesim-loader-and-syscall-fuzzing.md) (open PR `#635` touches `dispatch/arm.rs`) and [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) (provides shared `test_support` PMU helpers) and gating [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) (and transitively [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md)) so all three exclusive-monitor bugs are proved fixed before `aarch64/mod.rs` is split (rejected: deferring exclusive-monitor soundness behind the monolith split; bundling with x86-64 oracle hardening).
+- ✅ Plan one `[S]` `aarch64` soundness quest sequenced after swolesim-loader-and-syscall-fuzzing (open PR `#635` touches `dispatch/arm.rs`) and [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) (provides shared `test_support` PMU helpers) and gating [split-swolesim-arch-and-monoliths](/quest/m3/split-swolesim-arch-and-monoliths.md) (and transitively [aarch64-swolesim-fast-path](/quest/m3/aarch64-swolesim-fast-path.md)) so all three exclusive-monitor bugs are proved fixed before `aarch64/mod.rs` is split (rejected: deferring exclusive-monitor soundness behind the monolith split; bundling with x86-64 oracle hardening).
 
 Implementation steps:
 
@@ -41,5 +41,4 @@ Implementation steps:
 
 ## Required
 
-- [swolesim-loader-and-syscall-fuzzing](/quest/m3/swolesim-loader-and-syscall-fuzzing.md) - open PR `#635` touches `crates/swolesim/src/dispatch/arm.rs`
 - [x86-oracle-full-state-and-pmu-hardening](/quest/m3/x86-oracle-full-state-and-pmu-hardening.md) - extracts shared PMU helpers into `crates/swolesim/src/test_support.rs` for `aarch64/linux/test/oracle/pmu.rs` to adopt

@@ -18,19 +18,13 @@ impl ReturnKind {
 	/// Only called for a single executed block. Decode up to the readable boundary so a
 	/// return at the last byte of a mapping needs no readable padding after it.
 	pub fn classify(mem: &Mem, addr: u64, instrs: u32) -> Self {
-		let mut end = addr;
 		let limit = 15 * u64::from(instrs); // x86 instructions are at most 15 bytes.
-		while end - addr < limit {
-			let Some((_, map)) = mem.find(end).filter(|(_, m)| m.prot & libc::PROT_READ != 0) else {
-				break;
-			};
-			end = map.end;
-		}
+		let end = mem.reach(addr, addr.saturating_add(limit), libc::PROT_READ);
 		if end == addr {
 			return Self::Work;
 		}
 		// SAFETY: the guest is stopped and every mapping in this prefix is readable.
-		let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, (end - addr).min(limit) as usize) };
+		let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, (end - addr) as usize) };
 		let mut decoder = Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE);
 		let mut kind = Self::Empty;
 		let mut known = [false; 256]; // Indexed by iced's byte-sized Register, keeping aliases distinct.

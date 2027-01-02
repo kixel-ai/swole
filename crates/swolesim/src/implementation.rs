@@ -34,6 +34,8 @@ macro_rules! with_legacy {
 mod body;
 mod dispatch;
 mod fds;
+#[cfg(test)]
+mod fuzzing;
 mod heap;
 #[cfg(target_arch = "x86_64")]
 mod jit;

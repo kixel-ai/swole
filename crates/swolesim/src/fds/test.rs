@@ -75,3 +75,36 @@ fn an_exec_keeps_shared_files_shared() {
 	// SAFETY: F_GETFD only reads a flag.
 	assert_eq!(unsafe { libc::fcntl(host(5).as_raw_fd(), libc::F_GETFD) }, libc::FD_CLOEXEC);
 }
+
+/// A file the guest closed while another thread's call waited on it has no descriptor to copy, so
+/// the child of a fork then keeps none of the host's either.
+#[test]
+fn a_forked_child_closes_what_only_a_lost_call_held() {
+	// SAFETY: room for both descriptors, which the call makes and these then own.
+	let pipe = || unsafe {
+		let mut ends = [0; 2];
+		assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
+		ends.map(|end| OwnedFd::from_raw_fd(end))
+	};
+	// Whether every copy of the other end is closed, which a concurrent test's spawn holds briefly.
+	let hung_up = |end: &OwnedFd, timeout| {
+		let mut poll = libc::pollfd {
+			fd: end.as_raw_fd(),
+			events: 0,
+			revents: 0,
+		};
+		// SAFETY: one pollfd on a live descriptor.
+		unsafe { libc::poll(&mut poll, 1, timeout) == 1 && poll.revents & libc::POLLHUP != 0 }
+	};
+	let ([kept_read, kept], [lost_read, lost]) = (pipe(), pipe());
+	let waited = [kept.as_raw_fd(), lost.as_raw_fd()];
+	let mut table = Table::launch();
+	table.insert(3, false, Target::Host(Rc::new(kept), Object::Pipe(Pipe::Bytes)));
+	// The thread waiting on it, whose stack the child never runs.
+	std::mem::forget(lost);
+	table.forked(waited);
+	assert!(hung_up(&lost_read, 10_000), "the child kept a file its guest cannot reach");
+	assert!(!hung_up(&kept_read, 0), "the child lost a file its guest holds");
+	table.remove(3);
+	assert!(hung_up(&kept_read, 10_000), "the table does not own its file");
+}

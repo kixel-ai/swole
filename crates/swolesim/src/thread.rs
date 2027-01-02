@@ -77,6 +77,8 @@ pub fn forked() {
 /// let another thread run.
 pub struct Thread {
 	pub sleep: Option<super::reactor::Sleep>,
+	/// The host descriptors its call in flight holds while it waits.
+	pub files: Vec<i32>,
 	pub state: *mut State,
 	/// Its host thread, which a signal sent to the guest thread interrupts.
 	pub host: i32,
@@ -106,6 +108,7 @@ impl Thread {
 	pub fn new(state: *mut State, clear_tid: u64) -> Self {
 		Self {
 			sleep: None,
+			files: Vec::new(),
 			state,
 			// SAFETY: SYS_gettid has no preconditions.
 			host: unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t },

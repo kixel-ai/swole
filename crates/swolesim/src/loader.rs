@@ -246,7 +246,7 @@ impl Elf {
 				let file_end = addr.checked_add(p.filesz).ok_or_else(overflow)?;
 				let map_end = mem::try_up(file_end).ok_or_else(overflow)?;
 				let mem_end = addr.checked_add(p.memsz).and_then(mem::try_up).ok_or_else(overflow)?;
-				if cfg!(target_arch = "aarch64") && mem_end > FILES_END {
+				if mem_end > FILES_END {
 					return Err("ELF segment exceeds guest image space".into());
 				}
 				if p.filesz > 0 {

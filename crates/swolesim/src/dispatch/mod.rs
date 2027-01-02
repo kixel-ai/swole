@@ -162,12 +162,21 @@ pub enum Blocked {
 pub enum Held {
 	None,
 	/// The file it reads or writes, as Linux holds it past another thread's close.
-	File(#[expect(dead_code, reason = "held only to keep it open")] Rc<OwnedFd>),
+	File(Rc<OwnedFd>),
 	/// Where a `wait` call reports its child, which the guest sees under its virtual id.
 	Child(Box<process::Reaped>),
 }
 
 impl Blocked {
+	/// The host descriptors it holds past another thread's close.
+	fn files(&self) -> Vec<i32> {
+		match self {
+			Self::Poll(poll) => poll.files(),
+			Self::Syscall { held: Held::File(file), .. } => vec![file.as_raw_fd()],
+			_ => Vec::new(),
+		}
+	}
+
 	fn run(&mut self, before: u64) -> i64 {
 		match self {
 			Self::Yield { .. } => 0,
@@ -443,12 +452,12 @@ impl Dbt {
 	#[cfg(target_arch = "x86_64")]
 	fn translate(&mut self, s: &mut State, key: u64, mode: usize) -> Option<u64> {
 		let rip = key & !jit::BODY;
-		if !self.mem.find(rip).is_some_and(|(_, map)| {
-			map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ)
-		}) {
+		// W^X reprotection splits a code arena into separate mappings, and an instruction may
+		// straddle two of them.
+		let end = self.mem.reach(rip, rip.saturating_add(4096), libc::PROT_EXEC | libc::PROT_READ);
+		if end == rip {
 			return None;
 		}
-		let (_, map) = self.mem.find(rip).expect("executable mapping checked above");
 		if key == rip {
 			let hook = self
 				.heap
@@ -463,25 +472,9 @@ impl Dbt {
 				return Some(code);
 			}
 		}
-		// W^X reprotection splits a code arena into separate mappings, and an instruction may
-		// straddle two of them.
-		let mut end = map.end;
-		let mut writable = (map.prot & libc::PROT_WRITE != 0).then_some(rip);
-		while end - rip < 4096 {
-			match self.mem.find(end) {
-				Some((s, m))
-					if s == end
-						&& m.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ) =>
-				{
-					if m.prot & libc::PROT_WRITE != 0 {
-						writable = writable.or(Some(s));
-					}
-					end = m.end
-				}
-				_ => break,
-			}
-		}
-		let len = (end - rip).min(4096) as usize;
+		let writable = (self.mem.ranges(rip, end).iter().map(|range| range.start))
+			.find(|&at| self.mem.find(at).is_some_and(|(_, map)| map.prot & libc::PROT_WRITE != 0));
+		let len = (end - rip) as usize;
 		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
 		let (code, end) = self
@@ -516,9 +509,10 @@ impl Dbt {
 		};
 		if !self.executable(key) {
 			let rip = key & !jit::BODY;
+			let (signal, code) = self.mem.fetch_fault(rip);
 			let fault = state::Fault {
-				signal: libc::SIGSEGV as u64,
-				code: u64::from(self.mem.find(rip).is_some()) + 1,
+				signal: signal as u64,
+				code,
 				addr: rip,
 				rip,
 				trapno: 14,
@@ -536,9 +530,9 @@ impl Dbt {
 		if self.jit.blocks[self.mode].contains_key(&key) {
 			return true;
 		}
-		self.mem.find(key & !jit::BODY).is_some_and(|(_, map)| {
-			map.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ)
-		})
+		let rip = key & !jit::BODY;
+		self.mem
+			.covers_prot(rip, rip.saturating_add(1), libc::PROT_EXEC | libc::PROT_READ)
 	}
 
 	#[cfg(target_arch = "x86_64")]
@@ -1113,7 +1107,9 @@ fn complete(at: *mut State, mut step: Step) -> bool {
 				let s = unsafe { &mut *at };
 				// SAFETY: the dispatcher is exclusively ours again after reacquiring the lock.
 				let d = unsafe { &mut *s.dbt };
-				d.threads.get_mut(&s.tid).unwrap().sleep = None;
+				let thread = d.threads.get_mut(&s.tid).unwrap();
+				thread.sleep = None;
+				thread.files.clear();
 				d.unpark(s);
 				step = unblocked(d, s, blocked, ret);
 			}
@@ -1155,6 +1151,7 @@ fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> 
 		d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
 		reactor::check_deadlock(d, s.tid);
 	}
+	d.threads.get_mut(&s.tid).unwrap().files = blocked.files();
 	d.park(s, None);
 	Ok(blocked)
 }
@@ -1744,6 +1741,9 @@ fn futex_unwatched(d: &Dbt, a: [u64; 6]) {
 #[cfg(target_arch = "x86_64")]
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 pub(crate) fn test_dbt() -> (Option<memmap2::MmapMut>, Dbt) {

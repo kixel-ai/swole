@@ -159,18 +159,18 @@ impl Table {
 
 	/// In a forked child: leaves each reactor file with the parent, and makes the table the only
 	/// owner of every host descriptor in it. A call another of the parent's threads was waiting in
-	/// held its own, on a stack that never runs here and so would never close it.
-	pub fn forked(&mut self) {
-		let mut hosts: BTreeMap<i32, Rc<OwnedFd>> = BTreeMap::new();
+	/// held its own, which `waited` names, on a stack that never runs here. One the table no longer
+	/// holds closes here, as Linux copies no file to the child that no descriptor names.
+	pub fn forked(&mut self, waited: impl IntoIterator<Item = i32>) {
+		// SAFETY: every other owner is forgotten, here or with its thread.
+		let own = |fd| Rc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+		let mut hosts: BTreeMap<i32, Rc<OwnedFd>> = waited.into_iter().map(|fd| (fd, own(fd))).collect();
 		for entry in self.entries.values_mut() {
 			match &mut entry.target {
 				Target::Reactor(file) => entry.target = Target::Forked(file.name()),
 				Target::Host(host, _) => {
 					let fd = host.as_raw_fd();
-					let owned = hosts.entry(fd).or_insert_with(|| {
-						// SAFETY: every other owner is forgotten, here or with its thread.
-						Rc::new(unsafe { OwnedFd::from_raw_fd(fd) })
-					});
+					let owned = hosts.entry(fd).or_insert_with(|| own(fd));
 					std::mem::forget(std::mem::replace(host, owned.clone()));
 				}
 				Target::Forked(_) => {}

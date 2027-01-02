@@ -47,7 +47,3 @@ Implementation steps:
 - [#643](https://github.com/kixel-ai/swole/issues/643) - replace RT wake signal 64 so `tgkill` cannot fail with `EAGAIN`
 - [#639](https://github.com/kixel-ai/swole/issues/639) - make `MAP_HUGETLB` and `MAP_LOCKED` host-independent
 - [#642](https://github.com/kixel-ai/swole/issues/642) - fail closed on 16-bit `66`-prefixed relative near branches
-
-## Related
-
-- [swolesim-loader-and-syscall-fuzzing](/quest/m3/swolesim-loader-and-syscall-fuzzing.md) - also touches `crates/swolesim/src/dispatch/mem.rs`

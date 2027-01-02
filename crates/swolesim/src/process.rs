@@ -186,8 +186,10 @@ pub fn fork(d: &mut Dbt, s: &mut State, fork: &Fork) -> i64 {
 	me.clear_tid = fork.clear_tid;
 	// The parent's threads do not exist here, so their handles name nothing to detach.
 	std::mem::forget(me.join.take());
+	let mut waited = std::collections::BTreeSet::new();
 	for thread in std::mem::take(&mut d.threads).into_values() {
 		std::mem::forget(thread.join);
+		waited.extend(thread.files);
 	}
 	d.threads.insert(vpid, me);
 	s.tid = vpid;
@@ -200,7 +202,7 @@ pub fn fork(d: &mut Dbt, s: &mut State, fork: &Fork) -> i64 {
 	d.launch.image = 0;
 	super::identify(vpid, 0);
 	d.vfork = held.map(|[_, closes]| closes);
-	d.fds.forked();
+	d.fds.forked(waited);
 	// MADV_DONTFORK mappings are copied by the host fork, so remove them from the child before
 	// any guest code can observe the address space. Shared mappings remain in both ledgers.
 	for range in d.mem.dontfork_ranges() {

@@ -6,9 +6,13 @@
 /// The child keeps those effects away from libtest and lets the body compare native and
 /// translated execution in one process.
 pub(crate) fn isolated(test: impl FnOnce()) {
-	const CHILD: &str = "SWOLESIM_ISOLATED_TEST";
 	let thread = std::thread::current();
-	let name = thread.name().expect("isolated test must have a libtest name");
+	isolated_as(thread.name().expect("isolated test must have a libtest name"), test);
+}
+
+/// [`isolated`] for a caller that knows the full path of its libtest test.
+pub(crate) fn isolated_as(name: &str, test: impl FnOnce()) {
+	const CHILD: &str = "SWOLESIM_ISOLATED_TEST";
 	if std::env::var(CHILD).as_deref() == Ok(name) {
 		test();
 		return;

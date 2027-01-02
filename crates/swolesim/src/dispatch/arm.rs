@@ -21,7 +21,7 @@ impl Dbt {
 		Step::Resume
 	}
 
-	fn translate(&mut self, pc: u64) {
+	pub(super) fn translate(&mut self, pc: u64) {
 		if !self.try_translate(pc) {
 			self.flush_code();
 			assert!(self.try_translate(pc), "a single block fits in an empty cache");
@@ -38,7 +38,8 @@ impl Dbt {
 		let mut end = if writable {
 			pc + 4
 		} else {
-			map.end.min(pc + 4 * aarch64::MAX_INSTRS as u64)
+			let end = map.end.min(pc + 4 * aarch64::MAX_INSTRS as u64);
+			self.mem.reach(pc, end, libc::PROT_READ | libc::PROT_EXEC)
 		};
 		if end < pc + 20
 			&& self.mem.covers_prot(pc, pc + 20, libc::PROT_READ | libc::PROT_EXEC)
@@ -63,18 +64,23 @@ impl Dbt {
 		true
 	}
 
-	pub(crate) fn execute(&mut self, s: &mut State) -> Step {
-		let pc = s.next;
-		if pc & 3 != 0
-			|| !self
+	/// Every block passes here, so only one not yet translated asks the host about its file.
+	fn executable(&self, pc: u64) -> bool {
+		self.jit.blocks.contains_key(&pc)
+			|| self
 				.mem
 				.covers_prot(pc, pc.saturating_add(4), libc::PROT_EXEC | libc::PROT_READ)
-		{
+	}
+
+	pub(crate) fn execute(&mut self, s: &mut State) -> Step {
+		let pc = s.next;
+		if pc & 3 != 0 || !self.executable(pc) {
+			let (signal, code) = if pc & 3 != 0 { (libc::SIGBUS, 1) } else { self.mem.fetch_fault(pc) };
 			let fault = Fault {
-				signal: if pc & 3 != 0 { libc::SIGBUS } else { libc::SIGSEGV } as u64,
+				signal: signal as u64,
 				addr: pc,
 				rip: pc,
-				code: 1 + u64::from(pc & 3 == 0 && self.mem.find(pc).is_some()),
+				code,
 				trapno: 0,
 				err: 0,
 			};

@@ -196,6 +196,11 @@ pub(super) fn mremap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		"mremap of guest code is unsupported"
 	);
 	require!(d, flags & !(libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED) as u64 == 0, "unsupported mremap flags");
+	require!(
+		d,
+		new_len <= old_len || map.file.is_some() || !map.flags.contains(guest_mem::VmaFlags::SHARED),
+		"unsupported mremap of shared memory past what it holds"
+	);
 	if flags & libc::MREMAP_FIXED as u64 != 0 && flags & libc::MREMAP_MAYMOVE as u64 == 0 {
 		return -(libc::EINVAL as i64);
 	}
@@ -364,7 +369,12 @@ pub(super) fn brk(d: &mut Dbt, want: u64) -> i64 {
 		// protection.
 		let (start, flags) = m
 			.find(old.saturating_sub(1))
-			.filter(|(s, map)| *s >= m.brk_start && map.prot == rw && map.flags == guest_mem::VmaFlags::default())
+			.filter(|(s, map)| {
+				*s >= m.brk_start
+					&& map.prot == rw
+					&& map.flags == guest_mem::VmaFlags::default()
+					&& map.file.is_none()
+			})
 			.map_or((old, guest_mem::VmaFlags::default()), |(s, map)| (s, map.flags));
 		m.insert_flags(start, new, rw, flags, None);
 	} else if new < old && unmap_guest(m, new, old).is_err() {

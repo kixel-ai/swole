@@ -124,7 +124,7 @@ fn read(data: &[u8]) -> Option<Symbols> {
 		.chain(file.dynamic_symbols())
 		.filter(|s| s.kind() == SymbolKind::Text && s.size() > 0)
 		.filter_map(|s| {
-			let name = s.name().ok()?;
+			let name = s.name().ok().filter(|name| !name.is_empty())?;
 			let underscores = name.len() - name.trim_start_matches('_').len();
 			Some((s.address(), !s.is_global(), underscores, name.len(), name, s.size()))
 		})
@@ -254,3 +254,6 @@ impl Symbolizer {
 		(vaddr, file, line)
 	}
 }
+
+#[cfg(test)]
+mod test;

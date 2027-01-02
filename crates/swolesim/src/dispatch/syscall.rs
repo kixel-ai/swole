@@ -249,25 +249,26 @@ fn try_syscall(d: &mut Dbt, s: &mut State, next: u64) -> Result<Outcome, i64> {
 			if !d.mem.covers(a[0], end) {
 				return Err(-(libc::ENOMEM as i64));
 			}
-			// The guest's code runs from translations alone, so its pages never execute.
-			let r = raw(nr, [a[0], a[1], a[2] & !(libc::PROT_EXEC as u64), 0, 0, 0]);
-			if r == 0 {
-				if a[2] & libc::PROT_EXEC as u64 != 0 {
-					let files: Vec<_> = d
-						.mem
-						.ranges(a[0], end)
-						.into_iter()
-						.filter_map(|range| d.mem.find(range.start).and_then(|(_, map)| map.file.as_ref()).map(|(path, _)| path.clone()))
-						.collect();
-					for path in files {
-						let path = Path::new(&path);
-						require!(d, path.is_file(), "cannot identify loaded object {}", path.display());
-						d.observe.library(path, path);
-					}
+			// The host refuses a range at its first mapping that cannot take the protection, after
+			// it changed those before, so the ledger follows one mapping at a time.
+			for range in d.mem.ranges(a[0], end) {
+				// The guest's code runs from translations alone, so its pages never execute.
+				let prot = a[2] & !(libc::PROT_EXEC as u64);
+				let r = raw(nr, [range.start, range.end - range.start, prot, 0, 0, 0]);
+				if r != 0 {
+					return Err(r);
 				}
-				d.mem.protect(a[0], end, a[2] as i32);
+				let file = d.mem.find(range.start).and_then(|(_, map)| map.file.as_ref());
+				if a[2] & libc::PROT_EXEC as u64 != 0
+					&& let Some((path, _)) = file
+				{
+					let path = Path::new(path);
+					require!(d, path.is_file(), "cannot identify loaded object {}", path.display());
+					d.observe.library(path, path);
+				}
+				d.mem.protect(range.start, range.end, a[2] as i32);
 			}
-			r
+			0
 		}
 		libc::SYS_mremap => mremap(d, a),
 		libc::SYS_brk => brk(d, a[0]),
