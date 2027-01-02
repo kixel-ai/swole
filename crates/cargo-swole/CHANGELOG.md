@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.6.3...cargo-swole-v0.6.4) - 2027-01-02
+
+### Other
+
+- *(swolesim)* compare x86 mask and floating-point state and harden PMU checks ([#667](https://github.com/kixel-ai/swole/pull/667))
+
 ## [0.6.3](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.6.2...cargo-swole-v0.6.3) - 2027-01-02
 
 ### Fixed
