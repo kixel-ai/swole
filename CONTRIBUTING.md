@@ -6,7 +6,7 @@ Keep the PR body short and structured, and list every public surface change: the
 
 # Landing
 
-Pull requests run no CI, so run `just ci` locally before `quest review`. Queue the reviewed head with `quest pr land <pr> <reviewed head's full SHA>`, which runs `Queue / Check` (`just ci` on `quest-queue/main/candidate`) and squashes into `main`. When only docs changed, `just ci` checks only the quest tree; `just ci-full` always checks everything. The admin bypass of `main`'s rulesets is for emergencies only.
+Pull requests run no CI, so run `just ci` locally before `quest review`. Queue the reviewed head with `quest pr land <pr> <reviewed head's full SHA>`, which runs `Queue / Check` (`just ci` on `quest-queue/main/candidate`) and squashes into `main`. When only docs changed, `just ci` checks only the quest tree; when only `site/` (or docs and `site/`) changed, it runs the quest, site, and TOML linters; `just ci-full` always checks everything. The admin bypass of `main`'s rulesets is for emergencies only.
 
 # Website
 

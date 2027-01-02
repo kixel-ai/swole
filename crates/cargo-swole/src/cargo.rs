@@ -2701,11 +2701,13 @@ fn same_protocol(harness: Option<u32>) -> Result<(), String> {
 }
 
 /// The toolchain's own Cargo, for a unit test's disposable crate. Its path names this process, so a
-/// compiler cache that a host's `cargo` shim or `RUSTC_WRAPPER` puts in front could never reuse it.
+/// compiler cache that a host's `cargo` shim, `RUSTC_WRAPPER`, or `RUSTC_WORKSPACE_WRAPPER` puts
+/// in front could never reuse it.
 #[cfg(test)]
 fn toolchain_cargo() -> Command {
-	let mut cargo = Command::new(std::env::var_os("CARGO").expect("Cargo sets CARGO for tests"));
+	let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
 	cargo.env_remove("RUSTC_WRAPPER");
+	cargo.env_remove("RUSTC_WORKSPACE_WRAPPER");
 	cargo
 }
 
@@ -2855,7 +2857,7 @@ mod tests {
 		for (files, env, args) in cases {
 			let fixture = Fixture::new(files);
 			let env = fixture.env(env);
-			let output = Command::new("cargo")
+			let output = toolchain_cargo()
 				.args(["metadata", "--format-version=1", "--no-deps", "--offline"])
 				.args(args)
 				.current_dir(fixture.dir())

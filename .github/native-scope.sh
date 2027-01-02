@@ -11,9 +11,10 @@ export LC_ALL=C
 
 # Git glob pathspecs.
 unaffected=(
-	# Docs, which a push check.yml's paths-ignore skips leaves in the next one's diff.
+	# Docs and site, which a push check.yml's paths-ignore skips leaves in the next one's diff.
 	'quest/**'
 	'docs/**'
+	'site/**'
 	AGENTS.md
 	CLAUDE.md
 	CONTRIBUTING.md
@@ -28,13 +29,18 @@ unaffected=(
 	# Modules declared under a Linux `cfg`.
 	crates/cargo-swole/src/cores.rs
 	'crates/cargo-swole/src/cores/**'
+	crates/cargo-swole/src/inspect/disasm/{arm,x86,table}.rs
+	crates/cargo-swole/src/inspect/disasm/{arm,x86}/'**'
+	crates/cargo-swole/src/mapped_libc.rs
 	'crates/cargo-swole/src/swolesim/**'
+	crates/cargo-swole/tests/integration/common/bench_lock.rs
+	crates/cargo-swole/tests/integration/inspect.rs
 	crates/cargo-swole/tests/integration/run.rs
 	'crates/cargo-swole/tests/integration/run/**'
 	# implementation.rs and its modules.
 	crates/swolesim/src/implementation.rs
 	crates/swolesim/src/{body,cpuid,fds,heap,jit,loader,mem,observe,process,reactor,signal}.rs
-	crates/swolesim/src/{state,symbols,syscall,test,thread,x86_state}.rs
+	crates/swolesim/src/{state,symbols,syscall,test,test_support,thread,x86_state}.rs
 	crates/swolesim/src/{body,dispatch,fds,jit,loader,mem,process,reactor,signal,syscall,test}/'**'
 	'crates/swolesim/src/aarch64/linux/**'
 )
@@ -56,13 +62,28 @@ case ${1-} in
 		;;
 	verify)
 		shift
+		[[ $# -gt 0 ]] || {
+			echo "usage: $0 skip <base> | verify <dep>..." >&2
+			exit 2
+		}
 		listed=$(git ls-files -- "${unaffected[@]/#/:(glob)}" | sort)
 		# Split the Makefile rules into paths with `/` separators and no `..`.
 		# shellcheck disable=SC2020 # Each character maps to the one at its position.
 		compiled=$(cat "$@" | tr -s '\\ \r' '/\n\n' |
 			sed -E -e 's/:$//' -e ':a' -e 's#[^/]+/\.\./##' -e 'ta' | sort -u)
-		for root in crates/swole/src/lib.rs crates/swolesim/src/lib.rs crates/cargo-swole/src/lib.rs \
-			crates/cargo-swole/tests/integration/main.rs; do
+		roots=(
+			crates/swole/src/lib.rs
+			crates/swolesim/src/lib.rs
+			crates/cargo-swole/src/lib.rs
+			crates/cargo-swole/tests/integration/main.rs
+		)
+		if [[ $(uname -s) == Darwin ]]; then
+			roots+=(
+				crates/cargo-swole/interpose.rs
+				crates/cargo-swole/test_interpose.rs
+			)
+		fi
+		for root in "${roots[@]}"; do
 			grep -qxF "$root" <<<"$compiled" || {
 				echo "no dep-info names $root, so it proves nothing" >&2
 				exit 1

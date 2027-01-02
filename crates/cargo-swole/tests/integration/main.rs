@@ -5,9 +5,10 @@ mod bench;
 mod check;
 mod common;
 mod help;
+// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone. Gated here, not inside the files, so
+// no other host opens them: see .github/native-scope.sh.
+#[cfg(swole_sim)]
 mod inspect;
-// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone. Gated here, not inside the file, so no
-// other host opens it: see .github/native-scope.sh.
 #[cfg(swole_sim)]
 mod run;
 mod test;

@@ -1,8 +1,5 @@
 //! `swole inspect` end to end under SwoleSim: comparing hot code and diagnosing inputs.
 
-// SwoleSim runs on x86_64 and aarch64 Linux with glibc alone.
-#![cfg(swole_sim)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

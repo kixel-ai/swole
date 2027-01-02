@@ -29,7 +29,3 @@ Non-goals: migrating any production `swole`, `swolesim`, or `cargo-swole` logic 
 - aarch64 - verify `snek prove --check` and `check.yml` job on ARM64 Linux, and measure setup tracing there
 - macos - verify `snek prove --check` and `check.yml` job on ARM64 macOS
 - nix - `flake.nix` (`shell` and `devShells.ci`) `snek` input wiring
-
-## Required
-
-- [ci-native-scope-and-site-lint-fast-path](/quest/m3/ci-native-scope-and-site-lint-fast-path.md) - edits `check.yml`, `flake.nix`, and `justfile` first

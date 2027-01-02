@@ -5,12 +5,13 @@ name: Check
 on:
   push:
     branches: [main]
-    # Skip post-merge checks on quest-, docs-, and repo-guidance-only pushes; default
+    # Skip post-merge checks on quest-, docs-, site-, and repo-guidance-only pushes; default
     # to running on everything else so build- or checkout-affecting files (such as `.gitattributes`)
     # cannot be missed.
     paths-ignore:
       - "quest/**"
       - "docs/**"
+      - "site/**"
       - "VISION.md"
       - "AGENTS.md"
       - "CLAUDE.md"
@@ -105,7 +106,13 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           echo "RUSTUP_TOOLCHAIN=${channel:?rust-toolchain.toml has no channel}" >> "$GITHUB_ENV"
           rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
-      - run: .github/lint-preloads.sh target/preloads/deps
+      # Drop cached dep-info and workspace artifacts so `verify` sees only this commit's build,
+      # keeping cached dependencies intact.
+      - run: |
+          rm -rf target/preloads
+          rm -f target/debug/deps/*.d target/release/deps/*.d
+          cargo clean --locked --workspace
+          .github/lint-preloads.sh target/preloads/deps
       # `just test` and `just doc`, which also fail on the build script's warnings.
       - name: Test
         run: |
