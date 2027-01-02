@@ -9,7 +9,7 @@
 //! count summed by `read()`.
 
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// The counters swole opened, in the order it opened them, which is the order of their
 /// descriptors: each takes the lowest free one.
@@ -330,7 +330,8 @@ pub fn toggle(on: bool) {
 /// A counter's value, refusing one that did not count the whole time it was enabled.
 fn read(fd: &OwnedFd) -> Result<u64, String> {
 	let mut bytes = [0u8; 24];
-	let mut file = std::fs::File::from(fd.try_clone().map_err(|e| format!("cannot read a perf counter: {e}"))?);
+	// SAFETY: `fd` stays open past this File, which borrows it without closing it.
+	let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) });
 	file.read_exact(&mut bytes)
 		.map_err(|e| format!("cannot read a perf counter: {e}"))?;
 	let [count, enabled, running] =
@@ -394,5 +395,14 @@ mod tests {
 	#[test]
 	fn a_short_read_fails() {
 		assert!(read(&counter(&record(1, 2, 2)[..16])).is_err());
+	}
+
+	#[test]
+	fn reading_twice_keeps_the_descriptor_open() {
+		let mut both = record(100, 500, 500);
+		both.extend(record(250, 800, 800));
+		let fd = counter(&both);
+		assert_eq!(read(&fd), Ok(100));
+		assert_eq!(read(&fd), Ok(250));
 	}
 }

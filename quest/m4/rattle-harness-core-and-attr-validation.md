@@ -23,4 +23,3 @@ Non-goals: removing `crates/swole` or `crates/swole-macros` from crates.io (Rust
 ## Required
 
 - [snek-workspace-bootstrap](/quest/m4/snek-workspace-bootstrap.md) - establishes `snek.toml`, `rattle/`, and CI proving gates
-- [runner-and-harness-hot-path-cleanup](/quest/m3/runner-and-harness-hot-path-cleanup.md) - cache-line aligns `Recorded` and cleans up `crates/swole` perf reads before porting

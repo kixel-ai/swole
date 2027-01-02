@@ -622,7 +622,7 @@ pub(crate) struct Job {
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
-	owned: BTreeMap<PathBuf, String>,
+	owned: std::sync::Arc<BTreeMap<PathBuf, String>>,
 	/// Where setup writes scratch files under the build, as [`inputs::Units::scratch`] names it.
 	scratch: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
@@ -731,6 +731,12 @@ impl Launch {
 		let name = program
 			.file_name()
 			.ok_or_else(|| format!("{} names no file", program.display()))?;
+		Self::at_name(name, native, true)
+	}
+
+	/// Own the destination for an executable named `name`.
+	#[cfg(unix)]
+	fn at_name(name: &OsStr, native: Option<&Path>, check_noexec: bool) -> Result<Self, String> {
 		let dir = match native {
 			Some(dir) => {
 				// Absolute, since the process runs in its package's directory.
@@ -738,7 +744,7 @@ impl Launch {
 				std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 				dir
 			}
-			None => Self::sim_dir()?,
+			None => Self::sim_dir(check_noexec)?,
 		};
 		Ok(Self {
 			path: dir.join(name),
@@ -750,10 +756,12 @@ impl Launch {
 
 	/// A private directory of fixed path length, even across hosts.
 	#[cfg(unix)]
-	fn sim_dir() -> Result<PathBuf, String> {
+	fn sim_dir(check_noexec: bool) -> Result<PathBuf, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-		noexec()?;
+		if check_noexec {
+			noexec()?;
+		}
 		loop {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			// A pid fits in 8 hex digits, so every link's path is as long.
@@ -771,14 +779,42 @@ impl Launch {
 	/// and links each entry of its loader's search path under one of the directories `owned`.
 	#[cfg(unix)]
 	pub(crate) fn new(command: &Command, owned: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
-		let program = executable(command)?;
-		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
-		// whose relative target then names a file beside the link that does not exist.
-		let target =
-			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
-		let mut launch = Self::at(&program, None)?;
-		match std::fs::hard_link(&target, &launch.path) {
-			Ok(()) => {}
+		let resolved = ResolvedProgram::resolve(command)?;
+		let mut launch = Self::at_name(&resolved.name, None, true)?;
+		Self::stage_binary(&resolved.target, &launch.path)?;
+		if let Some(paths) = command_env(command, LIBRARY_PATH) {
+			launch.library_path = Some(link_library_path(&paths, &launch.aliases(), owned)?);
+		}
+		Ok(launch)
+	}
+
+	/// Same as [`Self::new`], reusing invariant `/tmp` `noexec`, executable canonicalization, and
+	/// `LD_LIBRARY_PATH` classification cached across jobs in one `sim` run.
+	#[cfg(unix)]
+	#[cfg_attr(
+		not(swole_sim),
+		allow(dead_code, reason = "only SwoleSim reuses a launch cache across jobs")
+	)]
+	pub(crate) fn new_cached(
+		command: &Command,
+		owned: &std::sync::Arc<BTreeMap<PathBuf, String>>,
+		cache: &LaunchCache,
+	) -> Result<Self, String> {
+		let resolved = cache.resolve_program(command)?;
+		cache.check_noexec()?;
+		let mut launch = Self::at_name(&resolved.name, None, false)?;
+		Self::stage_binary(&resolved.target, &launch.path)?;
+		if let Some(paths) = command_env(command, LIBRARY_PATH) {
+			let plan = cache.library_path_plan(paths, owned);
+			launch.library_path = Some(plan.materialize(&launch.aliases())?);
+		}
+		Ok(launch)
+	}
+
+	#[cfg(unix)]
+	fn stage_binary(target: &Path, path: &Path) -> Result<(), String> {
+		match std::fs::hard_link(target, path) {
+			Ok(()) => Ok(()),
 			// `/tmp` on another filesystem, or a file another user owns under
 			// `fs.protected_hardlinks`, such as a Nix store's `sh`. macOS reports its system volume,
 			// which holds `/usr/bin`, as read-only instead.
@@ -790,20 +826,10 @@ impl Launch {
 						| std::io::ErrorKind::ReadOnlyFilesystem
 				) =>
 			{
-				copy(&target, &launch.path)?;
+				copy(target, path)
 			}
-			Err(e) => {
-				return Err(format!(
-					"cannot link {} to {}: {e}",
-					launch.path.display(),
-					target.display()
-				));
-			}
+			Err(e) => Err(format!("cannot link {} to {}: {e}", path.display(), target.display())),
 		}
-		if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
-			launch.library_path = Some(link_library_path(paths, &launch.aliases(), owned)?);
-		}
-		Ok(launch)
 	}
 
 	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
@@ -861,46 +887,251 @@ impl Launch {
 #[cfg_attr(windows, allow(dead_code, reason = "only Unix launches rewrite LD_LIBRARY_PATH"))]
 pub(crate) const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
+/// Reads a single environment variable from `command`'s overrides, falling back to this process's
+/// environment without copying the entire environment map.
+#[cfg(unix)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim launches cached sim jobs"))]
+fn command_env(command: &Command, name: &str) -> Option<OsString> {
+	let mut found = None;
+	for (key, value) in command.get_envs() {
+		if key == name {
+			found = Some(value.map(OsStr::to_owned));
+		}
+	}
+	match found {
+		Some(value) => value,
+		None => std::env::var_os(name),
+	}
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim launches cached sim jobs"))]
+#[derive(Clone)]
+struct ResolvedProgram {
+	name: OsString,
+	target: PathBuf,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim launches cached sim jobs"))]
+impl ResolvedProgram {
+	fn resolve(command: &Command) -> Result<Self, String> {
+		let program = executable(command)?;
+		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+		// whose relative target then names a file beside the link that does not exist.
+		let target =
+			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		let name = program
+			.file_name()
+			.ok_or_else(|| format!("{} names no file", program.display()))?
+			.to_owned();
+		Ok(Self { name, target })
+	}
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct LibraryPathPlan {
+	width: usize,
+	capacity: usize,
+	segments: Vec<LibrarySegment>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+enum LibrarySegment {
+	Link {
+		index: usize,
+		target: Vec<u8>,
+		sep: Option<u8>,
+	},
+	Keep {
+		raw: Vec<u8>,
+		sep: Option<u8>,
+	},
+}
+
+#[cfg(unix)]
+impl LibraryPathPlan {
+	fn prepare(paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Self {
+		use std::os::unix::ffi::OsStrExt;
+		let bytes = paths.as_bytes();
+		let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
+		let width = entries.len().saturating_sub(1).to_string().len();
+		let mut separators = bytes.iter().copied().filter(|byte| matches!(byte, b':' | b';'));
+		let mut segments = Vec::with_capacity(entries.len());
+		for (i, raw) in entries.into_iter().enumerate() {
+			let entry = Path::new(OsStr::from_bytes(raw));
+			let links = entry.is_absolute() && !raw.contains(&b'$') && {
+				// Fast path: most owned build entries already start with an owned root, avoiding
+				// a `canonicalize` syscall. Fall back to canonicalization for links or `..`.
+				owned.keys().any(|root| entry.starts_with(root))
+					|| entry
+						.canonicalize()
+						.ok()
+						.is_some_and(|real| owned.keys().any(|root| real.starts_with(root)))
+			};
+			let sep = separators.next();
+			if links {
+				segments.push(LibrarySegment::Link {
+					index: i,
+					target: raw.to_vec(),
+					sep,
+				});
+			} else {
+				segments.push(LibrarySegment::Keep { raw: raw.to_vec(), sep });
+			}
+		}
+		Self {
+			width,
+			capacity: bytes.len(),
+			segments,
+		}
+	}
+
+	fn materialize(&self, aliases: &Path) -> Result<OsString, String> {
+		use std::os::unix::ffi::{OsStrExt, OsStringExt};
+		use std::os::unix::fs::DirBuilderExt;
+		let mut linked = Vec::with_capacity(self.capacity);
+		let mut created = false;
+		let width = self.width;
+		for segment in &self.segments {
+			match segment {
+				LibrarySegment::Link { index, target, sep } => {
+					if !created {
+						std::fs::DirBuilder::new()
+							.mode(0o700)
+							.create(aliases)
+							.map_err(|e| format!("cannot create {}: {e}", aliases.display()))?;
+						created = true;
+					}
+					let entry = Path::new(OsStr::from_bytes(target));
+					let link = aliases.join(format!("{index:0width$}"));
+					// The entry as given, which the kernel resolves as the loader would have.
+					std::os::unix::fs::symlink(entry, &link)
+						.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+					linked.extend_from_slice(link.as_os_str().as_bytes());
+					linked.extend(*sep);
+				}
+				LibrarySegment::Keep { raw, sep } => {
+					linked.extend_from_slice(raw);
+					linked.extend(*sep);
+				}
+			}
+		}
+		Ok(OsString::from_vec(linked))
+	}
+}
+
+/// Identity-keyed wrapper retaining the strong `Arc` so its address cannot be reused while cached.
+#[cfg(unix)]
+#[cfg_attr(
+	not(swole_sim),
+	allow(dead_code, reason = "only SwoleSim reuses a launch cache across jobs")
+)]
+#[derive(Clone)]
+struct OwnedKey(std::sync::Arc<BTreeMap<PathBuf, String>>);
+
+#[cfg(unix)]
+impl PartialEq for OwnedKey {
+	fn eq(&self, other: &Self) -> bool {
+		std::sync::Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+#[cfg(unix)]
+impl Eq for OwnedKey {}
+
+#[cfg(unix)]
+impl PartialOrd for OwnedKey {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+#[cfg(unix)]
+impl Ord for OwnedKey {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+		std::sync::Arc::as_ptr(&self.0).cmp(&std::sync::Arc::as_ptr(&other.0))
+	}
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim launches cached sim jobs"))]
+type ProgramKey = (OsString, Option<PathBuf>, Option<OsString>);
+
+/// Per-run cache hoisting invariant `/tmp` `noexec` checks, executable canonicalization, and
+/// `LD_LIBRARY_PATH` entry classification out of per-job `Launch::new` calls.
+#[cfg(unix)]
+#[cfg_attr(
+	not(swole_sim),
+	allow(dead_code, reason = "only SwoleSim reuses a launch cache across jobs")
+)]
+#[derive(Default)]
+pub(crate) struct LaunchCache {
+	noexec_checked: AtomicBool,
+	programs: Mutex<BTreeMap<ProgramKey, ResolvedProgram>>,
+	library_paths: Mutex<BTreeMap<(OsString, OwnedKey), LibraryPathPlan>>,
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+	not(swole_sim),
+	allow(dead_code, reason = "only SwoleSim reuses a launch cache across jobs")
+)]
+impl LaunchCache {
+	fn check_noexec(&self) -> Result<(), String> {
+		if self.noexec_checked.load(Ordering::Acquire) {
+			return Ok(());
+		}
+		noexec()?;
+		self.noexec_checked.store(true, Ordering::Release);
+		Ok(())
+	}
+
+	fn resolve_program(&self, command: &Command) -> Result<ResolvedProgram, String> {
+		let program = command.get_program();
+		let key = if Path::new(program).is_absolute() {
+			(program.to_owned(), None, None)
+		} else {
+			(
+				program.to_owned(),
+				command.get_current_dir().map(Path::to_owned),
+				command_env(command, "PATH"),
+			)
+		};
+		if let Some(cached) = self.programs.lock().expect("launch cache lock").get(&key).cloned() {
+			return Ok(cached);
+		}
+		let resolved = ResolvedProgram::resolve(command)?;
+		self.programs
+			.lock()
+			.expect("launch cache lock")
+			.insert(key, resolved.clone());
+		Ok(resolved)
+	}
+
+	fn library_path_plan(&self, paths: OsString, owned: &std::sync::Arc<BTreeMap<PathBuf, String>>) -> LibraryPathPlan {
+		let key = (paths, OwnedKey(std::sync::Arc::clone(owned)));
+		if let Some(cached) = self.library_paths.lock().expect("launch cache lock").get(&key).cloned() {
+			return cached;
+		}
+		let plan = LibraryPathPlan::prepare(&key.0, owned);
+		self.library_paths
+			.lock()
+			.expect("launch cache lock")
+			.insert(key, plan.clone());
+		plan
+	}
+}
+
 /// `paths`, with each entry under a directory `owned` replaced by a link to it at
 /// `<aliases>/<index>`, its index padded to the width of the last one's, so every such entry is as
 /// long wherever the build is. Split as glibc splits it, on `:` and `;`, each separator kept; an
 /// entry naming a token the loader expands, such as `$LIB`, stays.
 #[cfg(unix)]
 fn link_library_path(paths: &OsStr, aliases: &Path, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
-	use std::os::unix::ffi::{OsStrExt, OsStringExt};
-	use std::os::unix::fs::DirBuilderExt;
-	let bytes = paths.as_bytes();
-	let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
-	let width = entries.len().saturating_sub(1).to_string().len();
-	let mut linked = Vec::with_capacity(bytes.len());
-	let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
-	for (i, raw) in entries.into_iter().enumerate() {
-		let entry = Path::new(OsStr::from_bytes(raw));
-		let links = entry.is_absolute() && !raw.contains(&b'$') && {
-			// An entry may reach the build through a link, or a `..` past one.
-			let real = entry.canonicalize().ok();
-			owned
-				.keys()
-				.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)))
-		};
-		if links {
-			if !aliases.exists() {
-				std::fs::DirBuilder::new()
-					.mode(0o700)
-					.create(aliases)
-					.map_err(|e| format!("cannot create {}: {e}", aliases.display()))?;
-			}
-			let link = aliases.join(format!("{i:0width$}"));
-			// The entry as given, which the kernel resolves as the loader would have.
-			std::os::unix::fs::symlink(entry, &link)
-				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
-			linked.extend_from_slice(link.as_os_str().as_bytes());
-		} else {
-			linked.extend_from_slice(raw);
-		}
-		linked.extend(separators.next());
-	}
-	Ok(OsString::from_vec(linked))
+	LibraryPathPlan::prepare(paths, owned).materialize(aliases)
 }
 
 #[cfg(unix)]
@@ -1404,6 +1635,8 @@ struct Prepared {
 	skipped: BTreeSet<String>,
 	/// The targets of other harnesses, when neither lists a benchmark.
 	foreign: Vec<String>,
+	/// The workspace's own crate names, reused from `cargo::discover` without a second metadata run.
+	crates: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs. Under `sim`, a
@@ -1417,6 +1650,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 	#[cfg_attr(not(swole_sim), expect(unused_mut, reason = "only SwoleSim skips a benchmark"))]
 	let mut skipped = BTreeSet::new();
 	let mut foreign = Vec::new();
+	let mut crates = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
 		let mut build = options.build_args(&options.cargo, check_harness);
 		// Each metrics.json series hashes the variables read by *all* compiled
@@ -1434,7 +1668,9 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		if skipped.is_empty() {
 			foreign = found.foreign().to_vec();
 		}
-		found.jobs()
+		let jobs = found.jobs();
+		crates = found.crates;
+		jobs
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
@@ -1446,6 +1682,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 				return Err(format!("{build} failed ({status})"));
 			}
 		}
+		let owned = std::sync::Arc::new(BTreeMap::new());
 		options
 			.programs
 			.iter()
@@ -1460,7 +1697,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 				},
 				expect: None,
 				build: BTreeSet::new(),
-				owned: BTreeMap::new(),
+				owned: std::sync::Arc::clone(&owned),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
@@ -1471,6 +1708,7 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter, check_harness: bool
 		jobs,
 		skipped,
 		foreign,
+		crates,
 	})
 }
 
@@ -1500,6 +1738,7 @@ pub(crate) fn measure(
 		jobs,
 		skipped,
 		foreign,
+		crates,
 	} = prepare(dir, options, counter, check_harness)?;
 	if strict && !foreign.is_empty() {
 		return Err(cargo::foreign("no benchmark ran", &foreign));
@@ -1536,7 +1775,8 @@ pub(crate) fn measure(
 		.jobs
 		.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
 	let work = work(dir)?;
-	let first = run(&jobs, &work.job("1"), parallel, counter)?;
+	let sim_run = SimRun::default();
+	let first = run(&jobs, &work.job("1"), parallel, counter, &sim_run)?;
 	let mut counts = Counts::none(counter);
 	counts.skipped = skipped.clone();
 	counts.foreign = foreign;
@@ -1608,7 +1848,13 @@ pub(crate) fn measure(
 		if repeated.is_empty() {
 			break;
 		}
-		let more = run(&repeated, &work.job((round + 1).to_string()), parallel, counter)?;
+		let more = run(
+			&repeated,
+			&work.job((round + 1).to_string()),
+			parallel,
+			counter,
+			&sim_run,
+		)?;
 		// Each job counts again exactly what its first round did, so every median is of
 		// SAMPLES of one job's benchmark.
 		for ((job, expected), found) in again.iter().zip(&more) {
@@ -1674,18 +1920,14 @@ pub(crate) fn measure(
 		(counts.fingerprint, counts.host) = (resolved.label(), resolved.describe());
 	}
 	// The crates of the workspace's own code, which a site of its allocations names first.
-	let own = if options.programs.is_empty() {
-		cargo::crates(dir, &options.cargo)?
-	} else {
-		BTreeSet::new()
-	};
+	let own = &crates;
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted { measures }) = found.allocs {
 			// SwoleSim's hooks take a call's stack as they count its allocation, so the sites add up
 			// to `alloc_count`.
 			counts
 				.sites
-				.insert(found.name.clone(), sites::sites(&found.stacks, &own));
+				.insert(found.name.clone(), sites::sites(&found.stacks, own));
 			allocs.entry(found.name.clone()).or_default().insert(0, measures);
 		}
 		if !found.functions.is_empty() {
@@ -1976,10 +2218,38 @@ impl Drop for Jobs {
 	}
 }
 
+/// Per-run state shared across all jobs and repeat rounds of a `sim` measurement.
+#[derive(Default)]
+struct SimRun {
+	#[cfg(swole_sim)]
+	launch: LaunchCache,
+	#[cfg(target_os = "linux")]
+	performance: std::sync::OnceLock<Vec<usize>>,
+}
+
+impl SimRun {
+	#[cfg(target_os = "linux")]
+	fn performance(&self) -> Result<&[usize], String> {
+		if let Some(cpus) = self.performance.get() {
+			return Ok(cpus);
+		}
+		let cpus = cores::performance()?;
+		Ok(self.performance.get_or_init(|| cpus))
+	}
+}
+
 /// Runs each job under SwoleSim, counted by `counter`, `parallel` at once, each in a directory of
 /// its own under `work`, and gathers what each measured, in the jobs' order.
-fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result<Vec<Vec<Found>>, String> {
+fn run(
+	jobs: &[&Job],
+	work: &Work,
+	parallel: usize,
+	counter: &Counter,
+	sim_run: &SimRun,
+) -> Result<Vec<Vec<Found>>, String> {
 	let total = jobs.len();
+	#[cfg(target_os = "linux")]
+	let performance = if total > 0 { Some(sim_run.performance()?) } else { None };
 	let queue = Mutex::new(jobs.iter().enumerate());
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
@@ -1998,7 +2268,11 @@ fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result
 						let dir = work.job(index.to_string());
 						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
 						// worker, so jobs of this run and of runs beside it spread as it spreads them.
-						let cpu = match sim_cpu() {
+						#[cfg(target_os = "linux")]
+						let cpu = sim_cpu_from(performance.expect("total > 0"));
+						#[cfg(not(target_os = "linux"))]
+						let cpu = sim_cpu();
+						let cpu = match cpu {
 							Ok(cpu) => cpu,
 							Err(err) => {
 								failed.store(true, Ordering::Relaxed);
@@ -2007,11 +2281,11 @@ fn run(jobs: &[&Job], work: &Work, parallel: usize, counter: &Counter) -> Result
 							}
 						};
 						#[cfg(swole_sim)]
-						let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu);
+						let result = swolesim::count(job, &dir, cpu, &counter.probe.cpu, &sim_run.launch);
 						// `sim`'s setup refuses such a host first.
 						#[cfg(not(swole_sim))]
 						let result: Measured = {
-							let _ = (&dir, cpu, counter);
+							let _ = (&dir, cpu, counter, sim_run);
 							Err(SIM_HOST.to_owned())
 						};
 						let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2188,29 +2462,35 @@ pub(crate) fn environment(command: &Command, preload: &Path) -> BTreeMap<OsStrin
 	env
 }
 
+/// Picks a performance CPU from `performance` for a `sim` job without re-reading sysfs.
+#[cfg(target_os = "linux")]
+pub(crate) fn sim_cpu_from(performance: &[usize]) -> Result<usize, String> {
+	unsafe extern "C" {
+		fn sched_getcpu() -> i32;
+	}
+	// SAFETY: it takes nothing.
+	let current = unsafe { sched_getcpu() };
+	let current = usize::try_from(current)
+		.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))?;
+	if performance.contains(&current) {
+		return Ok(current);
+	}
+	crate::perf::with_affinity(performance, || {
+		// SAFETY: it takes nothing.
+		let cpu = unsafe { sched_getcpu() };
+		usize::try_from(cpu)
+			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
+	})
+}
+
 /// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
 /// it may use counts the same on every host. Keep a performance-core caller where possible, and
 /// choose one of those cores when the scheduler started this thread on an efficiency core.
 pub(crate) fn sim_cpu() -> Result<usize, String> {
 	#[cfg(target_os = "linux")]
 	{
-		unsafe extern "C" {
-			fn sched_getcpu() -> i32;
-		}
-		// SAFETY: it takes nothing.
-		let current = unsafe { sched_getcpu() };
-		let current = usize::try_from(current)
-			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))?;
 		let performance = cores::performance()?;
-		if performance.contains(&current) {
-			return Ok(current);
-		}
-		crate::perf::with_affinity(&performance, || {
-			// SAFETY: it takes nothing.
-			let cpu = unsafe { sched_getcpu() };
-			usize::try_from(cpu)
-				.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
-		})
+		sim_cpu_from(&performance)
 	}
 	#[cfg(not(target_os = "linux"))]
 	Err("sim pins its counts to a CPU on Linux alone".to_owned())
@@ -2512,6 +2792,50 @@ mod tests {
 		assert_eq!(series[0], series[2]);
 		assert_eq!(series[1], series[3]);
 		assert_ne!(series[0].1, series[1].1);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn launch_cache_reuses_program_and_library_path_plans_identically() {
+		let root = std::env::temp_dir().join(format!("swole-launch-cache-test-{}", std::process::id()));
+		let _root_guard = TestDir::new(root.clone());
+		let profile = root.join("target/release");
+		let out = profile.join("build/a-0123/out");
+		std::fs::create_dir_all(&out).unwrap();
+		std::fs::write(out.join("liba.so"), "a").unwrap();
+		let exe = profile.join("bench");
+		script(&exe, "#!/bin/sh\nprintf %s \"$0\"\n");
+		let link = profile.join("bench-link");
+		std::os::unix::fs::symlink("bench", &link).unwrap();
+		let owned = std::sync::Arc::new(BTreeMap::from([(profile.clone(), "profile/release".to_owned())]));
+		let cache = LaunchCache::default();
+
+		for program in [&exe, &link] {
+			let mut command = Command::new(program);
+			command.env(
+				LIBRARY_PATH,
+				format!("{}:/usr/lib;{}/$LIB", out.display(), profile.display()),
+			);
+			let uncached = Launch::new(&command, &owned).unwrap();
+			let first = Launch::new_cached(&command, &owned, &cache).unwrap();
+			let second = Launch::new_cached(&command, &owned, &cache).unwrap();
+			assert_eq!(first.shown(), uncached.shown());
+			assert_eq!(second.shown(), uncached.shown());
+			assert_eq!(
+				first.library_path_read().unwrap().series,
+				uncached.library_path_read().unwrap().series
+			);
+			assert_eq!(
+				second.library_path_read().unwrap().series,
+				uncached.library_path_read().unwrap().series
+			);
+			assert_eq!(
+				second.command(&command).output().unwrap().stdout,
+				second.path.as_os_str().as_encoded_bytes()
+			);
+		}
+		assert_eq!(cache.programs.lock().unwrap().len(), 2);
+		assert_eq!(cache.library_paths.lock().unwrap().len(), 1);
 	}
 
 	/// Copies made and run while other threads make and run theirs, as parallel `sim` jobs do:

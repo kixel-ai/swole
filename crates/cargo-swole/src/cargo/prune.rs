@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::{Build, Members, key, members, reach, test_targets, workspace};
+use super::{Build, Members, key, members_from_metadata, reach, test_targets, workspace};
 use crate::Benchmarks;
+use serde_json::Value;
 
 #[cfg(test)]
 mod test;
@@ -15,6 +16,7 @@ pub(super) fn select(
 	dir: &Path,
 	root: &Path,
 	how: &Build,
+	raw_metadata: &Value,
 	metadata: &mut Option<Members>,
 ) -> Result<Vec<String>, String> {
 	let Some(wanted) = how.benchmarks else {
@@ -46,7 +48,7 @@ pub(super) fn select(
 	if files.is_empty() {
 		return Ok(Vec::new());
 	}
-	let members = metadata.insert(members(dir, args)?);
+	let members = metadata.insert(members_from_metadata(dir, args, raw_metadata)?);
 	let mut packages = BTreeSet::new();
 	let mut benches = BTreeSet::new();
 	for file in &files {

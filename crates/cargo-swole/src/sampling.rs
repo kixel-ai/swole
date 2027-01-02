@@ -1262,12 +1262,10 @@ mod linux {
 				.iter()
 				.map(|ring| {
 					let mut bytes = [0u8; 24];
-					let file = ring
-						.fd()
-						.try_clone()
-						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
-					std::fs::File::from(file)
-						.read_exact(&mut bytes)
+					// SAFETY: `ring` stays open past this File, which borrows it without closing it.
+					let mut file =
+						std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(ring.fd().as_raw_fd()) });
+					file.read_exact(&mut bytes)
 						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
 					let [_, enabled, running] = std::array::from_fn(|i| {
 						u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))

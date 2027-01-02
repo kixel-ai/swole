@@ -107,38 +107,47 @@ mod heap {
 		let _ = real();
 	}
 
+	#[inline]
 	fn real() -> Option<&'static Real> {
 		if STATE.load(Acquire) != FOUND {
-			if STATE.compare_exchange(UNFOUND, FINDING, Acquire, Acquire).is_err() {
-				// Found already by another thread, or being found by this one, under `dlsym`.
-				if STATE.load(Acquire) != FOUND {
-					return None;
-				}
-				// SAFETY: STATE's Acquire load observes the one-time REAL write before FOUND.
-				return unsafe { (*REAL.0.get()).as_ref() };
-			}
-			macro_rules! find {
-				($name:literal, $ty:ty) => {
-					// SAFETY: glibc's function of this name has this type.
-					unsafe { core::mem::transmute::<*mut core::ffi::c_void, $ty>(find(concat!($name, "\0").as_bytes())) }
-				};
-			}
-			let real = Real {
-				malloc: find!("malloc", Malloc),
-				free: find!("free", Free),
-				calloc: find!("calloc", Calloc),
-				realloc: find!("realloc", Realloc),
-				posix_memalign: find!("posix_memalign", PosixMemalign),
-				aligned_alloc: find!("aligned_alloc", Aligned),
-				memalign: find!("memalign", Aligned),
-				valloc: find!("valloc", Malloc),
-				pvalloc: find!("pvalloc", Malloc),
-			};
-			// SAFETY: only this thread writes it, before STATE says FOUND.
-			unsafe { *REAL.0.get() = Some(real) };
-			register_atfork();
-			STATE.store(FOUND, Release);
+			return real_slow();
 		}
+		// SAFETY: written once, before STATE turned FOUND.
+		unsafe { (*REAL.0.get()).as_ref() }
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn real_slow() -> Option<&'static Real> {
+		if STATE.compare_exchange(UNFOUND, FINDING, Acquire, Acquire).is_err() {
+			// Found already by another thread, or being found by this one, under `dlsym`.
+			if STATE.load(Acquire) != FOUND {
+				return None;
+			}
+			// SAFETY: STATE's Acquire load observes the one-time REAL write before FOUND.
+			return unsafe { (*REAL.0.get()).as_ref() };
+		}
+		macro_rules! find {
+			($name:literal, $ty:ty) => {
+				// SAFETY: glibc's function of this name has this type.
+				unsafe { core::mem::transmute::<*mut core::ffi::c_void, $ty>(find(concat!($name, "\0").as_bytes())) }
+			};
+		}
+		let real = Real {
+			malloc: find!("malloc", Malloc),
+			free: find!("free", Free),
+			calloc: find!("calloc", Calloc),
+			realloc: find!("realloc", Realloc),
+			posix_memalign: find!("posix_memalign", PosixMemalign),
+			aligned_alloc: find!("aligned_alloc", Aligned),
+			memalign: find!("memalign", Aligned),
+			valloc: find!("valloc", Malloc),
+			pvalloc: find!("pvalloc", Malloc),
+		};
+		// SAFETY: only this thread writes it, before STATE says FOUND.
+		unsafe { *REAL.0.get() = Some(real) };
+		register_atfork();
+		STATE.store(FOUND, Release);
 		// SAFETY: written once, before STATE turned FOUND.
 		unsafe { (*REAL.0.get()).as_ref() }
 	}

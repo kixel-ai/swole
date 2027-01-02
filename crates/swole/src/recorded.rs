@@ -135,6 +135,7 @@ impl Peak {
 	}
 }
 
+#[repr(align(64))]
 struct Recorded {
 	name: &'static str,
 	value: AtomicU64,
@@ -364,4 +365,17 @@ pub(crate) fn check() -> Result<(), String> {
 pub(crate) fn forgive() {
 	MISUSED_BY.store(std::ptr::null_mut(), Ordering::Release);
 	MISUSED.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn counters_are_cache_line_aligned() {
+		assert!(align_of::<Counter>() >= 64);
+		assert!(align_of::<Peak>() >= 64);
+		assert!(size_of::<Counter>() >= 64);
+		assert!(size_of::<Peak>() >= 64);
+	}
 }

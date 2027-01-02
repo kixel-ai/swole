@@ -34,4 +34,3 @@ Non-goals: deleting the legacy Rust preload files, `crates/cargo-swole/build.rs`
 ## Required
 
 - [snek-workspace-bootstrap](/quest/m4/snek-workspace-bootstrap.md) - establishes `snek.toml`, `rattle/`, and CI proving gates
-- [runner-and-harness-hot-path-cleanup](/quest/m3/runner-and-harness-hot-path-cleanup.md) - shards `heap-threads.so` off its single global spinlock in `allocs.rs`/`lock.rs` before porting

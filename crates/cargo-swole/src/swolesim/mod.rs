@@ -190,8 +190,14 @@ fn measured_libc(images: &[Report]) -> Result<Option<String>, String> {
 
 /// Run the guest for one job, following every process it starts, and parse the single-pass
 /// result each image wrote.
-pub(crate) fn count(job: &crate::Job, dir: &crate::Work, cpu: usize, policy: &str) -> crate::Measured {
-	Ok(measure(job, dir, cpu, policy, false)?
+pub(crate) fn count(
+	job: &crate::Job,
+	dir: &crate::Work,
+	cpu: usize,
+	policy: &str,
+	cache: &crate::LaunchCache,
+) -> crate::Measured {
+	Ok(measure(job, dir, cpu, policy, false, Some(cache))?
 		.into_iter()
 		.map(|(found, ..)| found)
 		.collect())
@@ -207,6 +213,7 @@ pub(crate) fn measure(
 	cpu: usize,
 	policy: &str,
 	detail: bool,
+	cache: Option<&crate::LaunchCache>,
 ) -> Result<Vec<Measurement>, String> {
 	let label = &job.label;
 	let results = dir.join("swolesim");
@@ -214,7 +221,10 @@ pub(crate) fn measure(
 	let mut command = job.command();
 	let layout = guest_layout(&command);
 	command.env(crate::protocol::ONE_CPU, "1");
-	let launch = crate::Launch::new(&command, &job.owned)?;
+	let launch = match cache {
+		Some(cache) => crate::Launch::new_cached(&command, &job.owned, cache)?,
+		None => crate::Launch::new(&command, &job.owned)?,
+	};
 	let command = launch.command(&command);
 	let output = run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
@@ -436,8 +446,12 @@ pub(crate) fn relist(
 	discovered: &mut crate::cargo::Discovered,
 	policy: &str,
 ) -> Result<std::collections::BTreeSet<String>, String> {
+	if discovered.listed.is_empty() {
+		return Ok(std::collections::BTreeSet::new());
+	}
+	let performance = crate::cores::performance()?;
 	discovered.relist(|command, label| {
-		run(command, None, crate::sim_cpu()?, policy, false).map_err(|e| format!("{label}: {e}"))
+		run(command, None, crate::sim_cpu_from(&performance)?, policy, false).map_err(|e| format!("{label}: {e}"))
 	})
 }
 

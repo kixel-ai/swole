@@ -1117,6 +1117,9 @@ pub(crate) struct Discovered {
 	read: Read,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
 	pub(crate) rustflags: HostFlags,
+	/// The crates of the workspace, as rustc names them in its symbols, extracted from the
+	/// metadata already gathered during discovery.
+	pub(crate) crates: BTreeSet<String>,
 }
 
 impl Discovered {
@@ -1170,9 +1173,10 @@ impl Discovered {
 
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(&self) -> Vec<Job> {
+		let owned = std::sync::Arc::new(self.read.owned.clone());
 		let mut jobs = Vec::new();
 		for listed in &self.listed {
-			jobs.extend(listed.jobs(&self.read, &self.rustflags));
+			jobs.extend(listed.jobs(&self.read, &owned, &self.rustflags));
 		}
 		jobs
 	}
@@ -1239,7 +1243,12 @@ impl Discovered {
 }
 
 impl Listed {
-	fn jobs(&self, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
+	fn jobs(
+		&self,
+		read: &Read,
+		owned: &std::sync::Arc<BTreeMap<PathBuf, String>>,
+		rustflags: &HostFlags,
+	) -> impl Iterator<Item = Job> {
 		self.names.iter().cloned().map(move |name| {
 			let mut command = self.launch.command(&self.target.executable);
 			command.env(protocol::HARNESS_ONLY, &name);
@@ -1250,7 +1259,7 @@ impl Listed {
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
 				build: read.env.clone(),
-				owned: read.owned.clone(),
+				owned: std::sync::Arc::clone(owned),
 				scratch: read.scratch.clone(),
 				rustflags: rustflags.clone(),
 			}
@@ -1264,9 +1273,14 @@ impl Listed {
 /// measures the jobs fails a run left with no benchmark.
 pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
-	let workspace = workspace_root(dir, args)?;
+	let raw_metadata = workspace_metadata(dir, args)?;
+	let workspace = raw_metadata["workspace_root"]
+		.as_str()
+		.map(PathBuf::from)
+		.ok_or("cargo metadata returned no workspace_root")?;
+	let crates = metadata_crates(&raw_metadata)?;
 	let mut metadata = None;
-	let mut selection = prune::select(dir, &workspace, how, &mut metadata)?;
+	let mut selection = prune::select(dir, &workspace, how, &raw_metadata, &mut metadata)?;
 	let build_args = if selection.is_empty() {
 		args
 	} else {
@@ -1287,6 +1301,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 			skipped: Vec::new(),
 			read,
 			rustflags,
+			crates,
 		});
 	}
 	// Every target lists its benchmarks at once, each only evaluating their args. Keep the
@@ -1324,7 +1339,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 		let Some(names) = listed? else {
 			let members = match &metadata {
 				Some(members) => members,
-				None => metadata.insert(members(dir, args)?),
+				None => metadata.insert(members_from_metadata(dir, args, &raw_metadata)?),
 			};
 			let (package, member) = members
 				.packages
@@ -1360,6 +1375,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 		skipped,
 		read,
 		rustflags,
+		crates,
 	})
 }
 
@@ -1481,6 +1497,11 @@ pub struct Dependency {
 /// The members of the workspace the build `args` select from `dir`.
 pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 	let metadata = workspace_metadata(dir, args)?;
+	members_from_metadata(dir, args, &metadata)
+}
+
+/// Parses [`Members`] from already-fetched `cargo metadata --no-deps` JSON.
+pub(super) fn members_from_metadata(dir: &Path, args: &[String], metadata: &Value) -> Result<Members, String> {
 	let packages = metadata["packages"]
 		.as_array()
 		.ok_or("cargo metadata listed no packages")?;
@@ -1768,12 +1789,9 @@ fn reach(args: &[String]) -> Vec<&'static str> {
 		.collect()
 }
 
-/// The crates of the workspace the build `args` select from `dir`, as rustc names them in its
-/// symbols: each target of each member, a `-` in its name a `_`.
-pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
-	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
-	let metadata: Value =
-		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+/// The crates of the workspace from already-fetched `cargo metadata --no-deps` JSON, as rustc
+/// names them in its symbols: each target of each member, a `-` in its name a `_`.
+fn metadata_crates(metadata: &Value) -> Result<BTreeSet<String>, String> {
 	let mut crates = BTreeSet::new();
 	for package in metadata["packages"]
 		.as_array()
@@ -2952,6 +2970,7 @@ mod tests {
 			skipped: vec!["foreign".into()],
 			read: Default::default(),
 			rustflags: Default::default(),
+			crates: Default::default(),
 		};
 		let names = discovered.names(None).unwrap();
 		crate::schema::assert_contract(&discovered.document(&names), "list", include_str!("schema/list.json"));
