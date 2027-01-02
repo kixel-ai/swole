@@ -11,7 +11,7 @@
 //! the wrong instruction, and a PMU such as Arm's opens `cycles:pp` as imprecise cycles without a
 //! word.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{DISASSEMBLED, Elf, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, find, group};
 use crate::perf::Sampler;
 use crate::profile::Function;
-use crate::sampling::Site;
+use crate::sampling::{Object, Site};
 use crate::{Options, cargo, perf};
 
 #[cfg(test)]
@@ -55,19 +55,31 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 		supported(Path::new(perf::PMUS), vendor().as_deref())?;
 	}
 	let (pmu, sampling) = precise(perf::Sampling::precise().map_err(perf::Unsampled::why))?;
-	eprintln!(
-		"swole: sampling with {} by {} on PMU {}{}, every {} cycles, or {} while the kernel throttles it",
-		perf::Sampling::NAME,
-		sampling.sampler.name(),
-		pmu.name,
-		weighted(sampling.sampler),
-		perf::PERIODS[0],
-		perf::PERIODS[1..]
-			.iter()
-			.map(u64::to_string)
-			.collect::<Vec<_>>()
-			.join(" then ")
-	);
+	let periods = perf::periods_for(perf::max_sample_rate(), perf::cpu_max_hz(&pmu.cpus));
+	if periods.len() > 1 {
+		eprintln!(
+			"swole: sampling with {} by {} on PMU {}{}, every {} cycles, or {} while the kernel throttles it",
+			perf::Sampling::NAME,
+			sampling.sampler.name(),
+			pmu.name,
+			weighted(sampling.sampler),
+			periods[0],
+			periods[1..]
+				.iter()
+				.map(u64::to_string)
+				.collect::<Vec<_>>()
+				.join(" then ")
+		);
+	} else {
+		eprintln!(
+			"swole: sampling with {} by {} on PMU {}{}, every {} cycles",
+			perf::Sampling::NAME,
+			sampling.sampler.name(),
+			pmu.name,
+			weighted(sampling.sampler),
+			periods[0],
+		);
+	}
 	let preload = crate::preload::threads()?;
 	eprintln!("swole: building the working tree");
 	let dir = Path::new(".")
@@ -90,9 +102,9 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 			crate::bench::INSPECT_WALL.as_secs()
 		);
 		let work = crate::work(&dir)?;
-		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
-			let sites = taken.samples.locate(taken.maps)?;
-			Profile::new(sites, taken, &tree).map_err(|why| format!("{name}: {why}"))
+		let sampled = crate::bench::inspect(&job, &sampling, periods, cpu, &preload, &work, |taken| {
+			let (sites, objects) = taken.samples.locate_with_objects(taken.maps)?;
+			Profile::new_with_objects(sites, Some(&objects), taken, &tree).map_err(|why| format!("{name}: {why}"))
 		})?;
 		work.remove()?;
 		(sampled, cpu)
@@ -223,7 +235,17 @@ impl Listing {
 impl Profile {
 	/// Rolls `sites` up by function, line, and symbol, and disassembles the hottest symbols, while
 	/// the files `taken` ran are there to read.
+	#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 	fn new(sites: Vec<Site>, taken: &crate::bench::Taken, tree: &Tree) -> Result<Self, String> {
+		Self::new_with_objects(sites, None, taken, tree)
+	}
+
+	fn new_with_objects(
+		sites: Vec<Site>,
+		objects: Option<&HashMap<String, Object>>,
+		taken: &crate::bench::Taken,
+		tree: &Tree,
+	) -> Result<Self, String> {
 		let cycles: u64 = sites.iter().map(|site| site.cycles).sum();
 		// Every sample weighed nothing, as IBS ops that all completed as they were tagged would.
 		if cycles == 0 {
@@ -265,7 +287,13 @@ impl Profile {
 			let sites = &symbols[held];
 			let elf = match files.entry(path) {
 				Entry::Occupied(entry) => entry.into_mut(),
-				Entry::Vacant(entry) => entry.insert(Elf::load(Path::new(path))?),
+				Entry::Vacant(entry) => {
+					let loaded = match objects.and_then(|map| map.get(path)) {
+						Some(object) => Elf::from_object(object)?,
+						None => Elf::load(Path::new(path))?,
+					};
+					entry.insert(loaded)
+				}
 			};
 			let insns = elf.decode(*start, *size)?;
 			// By address, which two mappings of one file share.

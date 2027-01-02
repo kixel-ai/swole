@@ -9,7 +9,9 @@ use iced_x86::{
 };
 
 use super::Table;
-use crate::inspect::{Insn, Names, Normal};
+#[cfg(test)]
+use crate::inspect::Names;
+use crate::inspect::{Insn, Normal};
 
 /// What an [`Elf`](super::super::Elf) this decodes holds.
 pub(in crate::inspect) const ARCHITECTURE: (object::Architecture, &str) = (object::Architecture::X86_64, "x86_64");
@@ -25,22 +27,30 @@ pub(in crate::inspect) fn import_slot(relocation: object::elf::RelocationType) -
 	)
 }
 
-/// Name PLT entries by the slot each jumps through. Before the jump, a CET stub can have
-/// endbr64 and mold can load the relocation index into r11d.
-pub(in crate::inspect) fn plt(bytes: &[u8], start: u64, names: &mut Names) {
+/// Map PLT entry addresses to the GOT slot each jumps through. Before the jump, a CET stub can
+/// have endbr64 and mold can load the relocation index into r11d.
+pub(in crate::inspect) fn plt_entries(bytes: &[u8], start: u64) -> Vec<(u64, u64)> {
+	let mut entries = Vec::new();
 	let mut entry = None;
 	for instruction in Decoder::with_ip(64, bytes, start, DecoderOptions::NONE) {
 		if matches!(instruction.code(), Opcode::Endbr64 | Opcode::Mov_r32_imm32) {
 			entry.get_or_insert(instruction.ip());
 			continue;
 		}
-		if instruction.is_jmp_near_indirect()
-			&& instruction.is_ip_rel_memory_operand()
-			&& let Some((_, name)) = names.get(&instruction.ip_rel_memory_address())
-		{
-			names.insert(entry.unwrap_or(instruction.ip()), (0, Rc::from(format!("{name}@plt"))));
+		if instruction.is_jmp_near_indirect() && instruction.is_ip_rel_memory_operand() {
+			entries.push((entry.unwrap_or(instruction.ip()), instruction.ip_rel_memory_address()));
 		}
 		entry = None;
+	}
+	entries
+}
+
+#[cfg(test)]
+pub(in crate::inspect) fn plt(bytes: &[u8], start: u64, names: &mut Names) {
+	for (entry, slot) in plt_entries(bytes, start) {
+		if let Some((_, name)) = names.get(&slot) {
+			names.insert(entry, (0, Rc::from(format!("{name}@plt"))));
+		}
 	}
 }
 
@@ -56,7 +66,7 @@ fn branch(instruction: &Instruction) -> Option<u64> {
 
 impl Symbols {
 	/// Local branches show their addresses and compare by where they land in the alignment.
-	fn resolve(&self, instruction: &Instruction) -> Option<(u64, &Rc<str>)> {
+	fn resolve(&self, instruction: &Instruction) -> Option<(u64, Rc<str>)> {
 		let address = if instruction.is_ip_rel_memory_operand() {
 			instruction.ip_rel_memory_address()
 		} else {
@@ -74,7 +84,7 @@ impl Symbols {
 			} else {
 				0
 			};
-			(name.clone(), offset)
+			(name, offset)
 		});
 		if branch(&instruction).is_some() {
 			instruction.set_near_branch64(0);
@@ -99,7 +109,7 @@ impl SymbolResolver for Symbols {
 		match instruction.op_kind(operand?) {
 			OpKind::Memory | OpKind::NearBranch64 => {
 				let (address, name) = self.resolve(instruction)?;
-				Some(SymbolResult::with_str(address, name))
+				Some(SymbolResult::with_string(address, name.to_string()))
 			}
 			_ => None,
 		}

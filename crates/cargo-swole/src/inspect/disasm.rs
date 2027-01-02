@@ -17,11 +17,11 @@ use x86 as arch;
 
 #[cfg(all(swole_sim, test))]
 pub(super) use arch::decode;
-pub(super) use arch::{ARCHITECTURE, Code, decode_with_table, import_slot, plt};
+pub(super) use arch::{ARCHITECTURE, Code, decode_with_table, import_slot, plt_entries};
 #[cfg(not(swole_sim))]
-pub(super) use none::Table;
+pub(super) use none::{Entry, NameKind, NameSpan, Table};
 #[cfg(swole_sim)]
-pub(super) use table::Table;
+pub(super) use table::{Entry, NameKind, NameSpan, Table};
 
 #[cfg(swole_sim)]
 mod table;

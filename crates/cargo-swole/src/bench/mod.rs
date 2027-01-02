@@ -801,21 +801,27 @@ impl From<String> for Failure {
 	}
 }
 
-/// Runs `attempt` at each of `perf::PERIODS` in turn, coarser while the kernel throttles its
-/// sampling: what it found at the first that took. Fails closed when even the coarsest is
-/// throttled, since omitting the throttled stretches skews the shares.
-fn backoff<T>(mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
-	for (at, &period) in perf::PERIODS.iter().enumerate() {
+/// Runs `attempt` at each of `periods` in turn, coarser while the kernel throttles its sampling:
+/// what it found at the first that took. Always falls back to the coarsest period in `perf::PERIODS`
+/// if `periods` is empty, and fails closed when even the coarsest is throttled, since omitting the
+/// throttled stretches skews the shares.
+fn backoff<T>(periods: &[u64], mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
+	let periods = if periods.is_empty() {
+		&perf::PERIODS[perf::PERIODS.len() - 1..]
+	} else {
+		periods
+	};
+	for (at, &period) in periods.iter().enumerate() {
 		match attempt(period) {
 			Ok(found) => return Ok(found),
-			Err(Failure::Throttled(err)) if at + 1 == perf::PERIODS.len() => {
+			Err(Failure::Throttled(err)) if at + 1 == periods.len() => {
 				return Err(format!("{err}, even every {period} cycles"));
 			}
 			Err(Failure::Throttled(_)) => {}
 			Err(Failure::Other(err)) => return Err(err),
 		}
 	}
-	unreachable!("the coarsest period returns")
+	unreachable!("periods is always non-empty and the last entry returns")
 }
 
 /// Samples `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
@@ -835,7 +841,7 @@ fn sample<T>(
 		let armed = crate::sampling::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, None, dir)?;
 		let sampler = how.sampling.sampler;
-		let mut rings = armed.rings(process.child.inner.id(), sampler)?;
+		let mut rings = armed.rings(process.child.inner.id())?;
 		let window = process.window();
 		if window.is_own() {
 			process.finish()?;
@@ -846,7 +852,9 @@ fn sample<T>(
 			)));
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
-		rings.during(|| process.sample(how.iterations))?.0?;
+		let mut warmup = crate::sampling::Samples::new(sampler);
+		process.sample_while(how.iterations, |fd| rings.wait(fd, &mut warmup))?;
+		rings.drain(&mut warmup)?;
 		// Where the scheduling check starts, so a perf session that held the PMU only during the
 		// warm-up neither fails the profile nor hides a later one.
 		let warm = rings.times()?;
@@ -855,10 +863,9 @@ fn sample<T>(
 		let mut samples = crate::sampling::Samples::new(sampler);
 		// A throttled profile is retried at a coarser period, so sampling on would only waste its time.
 		while samples.count() < INSPECTED && samples.throttled == 0 && started.elapsed() < INSPECT_WALL {
-			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
-			sample?;
+			process.sample_while(how.iterations, |fd| rings.wait(fd, &mut samples))?;
+			rings.drain(&mut samples)?;
 			calls += how.iterations;
-			samples.add(taken);
 		}
 		let path = format!("/proc/{}/maps", process.child.inner.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
@@ -933,6 +940,7 @@ fn sample<T>(
 pub(crate) fn inspect<T>(
 	job: &Job,
 	sampling: &perf::Sampling,
+	periods: &[u64],
 	cpu: usize,
 	preload: &Path,
 	dir: &Work,
@@ -956,7 +964,7 @@ pub(crate) fn inspect<T>(
 		iterations: time.iterations,
 		call: time.nanos,
 	};
-	backoff(|period| {
+	backoff(periods, |period| {
 		sample(
 			job,
 			Profiling {

@@ -314,12 +314,7 @@ fn tells_imports_apart_in_a_custom_code_section() {
 	}
 	std::hint::black_box(swole_inspect_calls as *const ());
 	let elf = Elf::load(&std::env::current_exe().unwrap()).unwrap();
-	let &(start, size, _) = elf
-		.table
-		.entries
-		.iter()
-		.find(|(_, _, name)| &**name == "swole_inspect_calls")
-		.unwrap();
+	let (start, size) = elf.table.find_raw("swole_inspect_calls").unwrap();
 	let calls = elf.decode(start, size).unwrap();
 	assert_eq!(calls[0].text, "bl getpid@plt");
 	assert_eq!(calls[1].text, "bl getppid@plt");
@@ -329,10 +324,7 @@ fn tells_imports_apart_in_a_custom_code_section() {
 
 #[test]
 fn refuses_missing_or_truncated_code() {
-	let elf = Elf {
-		code: [(0x100, bytes(&[NOP, RET]))].into(),
-		..Elf::default()
-	};
+	let elf = Elf::from_memory([(0x100, bytes(&[NOP, RET]))]);
 	assert_eq!(elf.decode(0x104, 4).unwrap()[0].text, "ret");
 	for (start, size) in [
 		(0xff, 4),

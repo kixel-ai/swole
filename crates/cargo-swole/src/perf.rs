@@ -159,10 +159,76 @@ impl Sampler {
 
 /// The sampling periods in cycles, in the order a profile tries them while the kernel stops a
 /// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
-/// a second at 5 GHz, and each about twice the last. Fixed periods, since the kernel starts one it
-/// adjusts toward a rate at a single cycle, and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
-/// sample on the same instruction.
-pub const PERIODS: [u64; 3] = [250_007, 500_009, 1_000_003];
+/// a second at 5 GHz, and each about twice the last up to 8,000,009 (~675 Hz on a 5.4 GHz core,
+/// fitting cleanly under a 1,000 Hz `perf_event_max_sample_rate` cap). Fixed periods, since the
+/// kernel starts one it adjusts toward a rate at a single cycle, and throttles as such a burst
+/// comes in. Prime, so no loop's length divides one and lands every sample on the same instruction.
+pub const PERIODS: [u64; 6] = [250_007, 500_009, 1_000_003, 2_000_003, 4_000_037, 8_000_009];
+
+/// Assumed peak CPU clock rate (5 GHz) when sysfs cpufreq cannot report a core's maximum frequency.
+pub const ASSUMED_MAX_HZ: u64 = 5_000_000_000;
+
+/// The kernel's `perf_event_max_sample_rate` limit in Hz, when readable on Linux.
+pub fn max_sample_rate() -> Option<u64> {
+	#[cfg(target_os = "linux")]
+	{
+		std::fs::read_to_string("/proc/sys/kernel/perf_event_max_sample_rate")
+			.ok()?
+			.trim()
+			.parse()
+			.ok()
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		None
+	}
+}
+
+/// The highest maximum clock frequency in Hz reported by sysfs cpufreq across `cpus`, when readable.
+pub fn cpu_max_hz(cpus: &[usize]) -> Option<u64> {
+	#[cfg(target_os = "linux")]
+	{
+		cpus.iter()
+			.filter_map(|&cpu| {
+				let read_khz = |name: &str| {
+					std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/{name}"))
+						.ok()?
+						.trim()
+						.parse::<u64>()
+						.ok()
+				};
+				read_khz("cpuinfo_max_freq")
+					.or_else(|| read_khz("scaling_max_freq"))
+					.and_then(|khz| khz.checked_mul(1_000))
+			})
+			.max()
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = cpus;
+		None
+	}
+}
+
+/// The suffix of [`PERIODS`] whose worst-case sample rate at the core's peak clock `max_hz`
+/// (defaulting to [`ASSUMED_MAX_HZ`]) stays within `max_sample_rate`, skipping periods that would
+/// exceed the kernel cap at peak frequency instead of hitting throttle backoff first. Always
+/// retains at least the coarsest period as the final fallback.
+pub fn periods_for(max_sample_rate: Option<u64>, max_hz: Option<u64>) -> &'static [u64] {
+	let Some(rate) = max_sample_rate else {
+		return &PERIODS;
+	};
+	if rate == 0 {
+		return &PERIODS[PERIODS.len() - 1..];
+	}
+	let hz = max_hz.unwrap_or(ASSUMED_MAX_HZ);
+	let min_period = hz.div_ceil(rate);
+	let start = PERIODS
+		.iter()
+		.position(|&period| period >= min_period)
+		.unwrap_or(PERIODS.len() - 1);
+	&PERIODS[start..]
+}
 
 impl Sampling {
 	/// The event's name, as perf spells it.

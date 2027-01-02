@@ -1,6 +1,6 @@
 //! Timed harness startup, sampling protocol, and shutdown.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ChildStdout, Stdio};
 use std::time::{Duration, Instant};
@@ -75,7 +75,10 @@ pub(super) struct Process {
 	label: String,
 	dir: Work,
 	pub(super) child: Child,
-	stdout: BufReader<ChildStdout>,
+	stdout: ChildStdout,
+	/// Buffered bytes already read from `stdout`, unread starting at `buf_pos`.
+	buf: Vec<u8>,
+	buf_pos: usize,
 	/// The target's own output, apart from its samples.
 	log: std::fs::File,
 	/// Whether any sample (including warmup/calibration) observed another thread alive or started.
@@ -203,12 +206,14 @@ impl Process {
 		}
 		#[cfg(not(windows))]
 		let _ = cpus;
-		let stdout = BufReader::new(child.inner.stdout.take().expect("stdout is piped"));
+		let stdout = child.inner.stdout.take().expect("stdout is piped");
 		let mut process = Self {
 			label,
 			dir: dir.to_owned(),
 			child,
 			stdout,
+			buf: Vec::new(),
+			buf_pos: 0,
 			log,
 			threaded: false,
 			libc: None,
@@ -249,6 +254,13 @@ impl Process {
 		let label = &self.label;
 		let dir = &self.dir;
 		drop(self.child.inner.stdin.take());
+		if self.buf_pos < self.buf.len() {
+			self.log
+				.write_all(&self.buf[self.buf_pos..])
+				.map_err(|e| format!("cannot keep {label}'s output: {e}"))?;
+			self.buf.clear();
+			self.buf_pos = 0;
+		}
 		std::io::copy(&mut self.stdout, &mut self.log).map_err(|e| format!("cannot keep {label}'s output: {e}"))?;
 		let status = self.child.wait().map_err(|e| format!("cannot wait for {label}: {e}"))?;
 		if !status.success() {
@@ -260,6 +272,162 @@ impl Process {
 		}
 		Ok(())
 	}
+
+	/// Runs one timed sample while invoking `wait` with `stdout`'s raw descriptor before each
+	/// blocking read, so Linux perf ring buffers can be polled on the same thread alongside stdout.
+	#[cfg(target_os = "linux")]
+	pub(super) fn sample_while(
+		&mut self,
+		iterations: u64,
+		mut wait: impl FnMut(i32) -> Result<(), String>,
+	) -> Result<Sample, String> {
+		use std::os::fd::AsRawFd as _;
+		self.sample_inner(iterations, |stdout| wait(stdout.as_raw_fd()))
+	}
+
+	fn sample_inner(
+		&mut self,
+		iterations: u64,
+		mut wait: impl FnMut(&ChildStdout) -> Result<(), String>,
+	) -> Result<Sample, String> {
+		let started = Instant::now();
+		let stdin = self.child.inner.stdin.as_mut().expect("stdin is piped while timing");
+		if writeln!(stdin, "{iterations}").and_then(|()| stdin.flush()).is_err() {
+			return Err(self.failure());
+		}
+		let mut usage = None;
+		let mut window = None;
+		let mut threaded = false;
+		let mut recorded: Vec<Measure> = Vec::new();
+		let mut chunk = [0u8; 8192];
+		let mut scanned = self.buf_pos;
+		loop {
+			let pending = &self.buf[scanned..];
+			let nl = {
+				#[cfg(unix)]
+				{
+					memchr::memchr(b'\n', pending)
+				}
+				#[cfg(not(unix))]
+				{
+					pending.iter().position(|&b| b == b'\n')
+				}
+			};
+			if let Some(rel) = nl {
+				let start = self.buf_pos;
+				let end = scanned + rel + 1;
+				self.buf_pos = end;
+				scanned = end;
+				// Parse before borrowing `self` mutably for failure/logging.
+				let record =
+					protocol::parse_line(&self.buf[start..end - 1]).map_err(|err| format!("{}: {err}", self.label))?;
+				match record {
+					Some(Record::Sample(nanos)) => {
+						if self.buf_pos == self.buf.len() {
+							self.buf.clear();
+							self.buf_pos = 0;
+						}
+						self.threaded |= threaded;
+						return Ok(Sample {
+							nanos,
+							wall: started.elapsed(),
+							usage,
+							window,
+							recorded,
+						});
+					}
+					Some(Record::Wall(nanos)) => window = Some(Duration::from_nanos(nanos)),
+					Some(Record::Rusage(value)) => usage = Some(value),
+					Some(Record::Recorded(name, reading)) => {
+						let counter = reading.measure(name, Some(iterations))?;
+						if name != self.label || recorded.iter().any(|other| other.name == counter.name) {
+							return Err(format!(
+								"{}: unexpected recorded counter {} for {name}",
+								self.label, counter.name
+							));
+						}
+						recorded.push(counter);
+					}
+					Some(Record::Libc(resolved)) => {
+						if let Some(existing) = &self.libc
+							&& existing != &resolved
+						{
+							return Err(format!(
+								"{}: reported conflicting libc builds ({existing}, {resolved})",
+								self.label
+							));
+						}
+						self.libc = Some(resolved);
+					}
+					Some(Record::Throughput(name, declared)) => {
+						if name != self.label || self.throughput.is_some_and(|before| before != declared) {
+							return Err(format!("{}: declared throughput {declared:?} for {name}", self.label));
+						}
+						self.throughput = Some(declared);
+					}
+					Some(Record::Threaded(name)) => {
+						if name != self.label {
+							return Err(format!("{}: declared threaded {name}", self.label));
+						}
+						threaded = true;
+					}
+					Some(Record::Window(declared)) => {
+						if let Some(existing) = self.window
+							&& existing != declared
+						{
+							return Err(format!(
+								"{}: declared conflicting timing windows ({existing}, {declared})",
+								self.label
+							));
+						}
+						self.window = Some(declared);
+					}
+					Some(Record::OwnTimer(name)) => {
+						return Err(format!(
+							"{}: printed untimed timer record for {name} during timing. For Git builds, use one revision for the runner and harness",
+							self.label
+						));
+					}
+					_ => self
+						.log
+						.write_all(&self.buf[start..end])
+						.map_err(|e| format!("cannot keep {}'s output: {e}", self.label))?,
+				}
+				if self.buf_pos == self.buf.len() {
+					self.buf.clear();
+					self.buf_pos = 0;
+					scanned = 0;
+				}
+				continue;
+			}
+			scanned = self.buf.len();
+			if self.buf_pos > 0 {
+				self.buf.drain(..self.buf_pos);
+				scanned -= self.buf_pos;
+				self.buf_pos = 0;
+			}
+			wait(&self.stdout)?;
+			match self.stdout.read(&mut chunk) {
+				Ok(0) => {
+					// EOF can truncate the digits of the final sample. Keep any incomplete bytes
+					// in the log and report failure.
+					if !self.buf.is_empty() {
+						self.log
+							.write_all(&self.buf)
+							.map_err(|e| format!("cannot keep {}'s output: {e}", self.label))?;
+						self.buf.clear();
+					}
+					return Err(self.failure());
+				}
+				Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(e) => {
+					let failure = self.failure();
+					return Err(format!("cannot read {}'s output ({e}): {failure}", self.label));
+				}
+			}
+		}
+	}
 }
 
 impl Drop for Process {
@@ -270,101 +438,7 @@ impl Drop for Process {
 
 impl Side for Process {
 	fn sample(&mut self, iterations: u64) -> Result<Sample, String> {
-		let started = Instant::now();
-		let stdin = self.child.inner.stdin.as_mut().expect("stdin is piped while timing");
-		if writeln!(stdin, "{iterations}").and_then(|()| stdin.flush()).is_err() {
-			return Err(self.failure());
-		}
-		// Bytes, since the benchmark's own output need not be UTF-8.
-		let mut line = Vec::new();
-		let mut usage = None;
-		let mut window = None;
-		let mut threaded = false;
-		let mut recorded: Vec<Measure> = Vec::new();
-		loop {
-			line.clear();
-			match self.stdout.read_until(b'\n', &mut line) {
-				Ok(0) => return Err(self.failure()),
-				Ok(_) => {}
-				Err(e) => {
-					let failure = self.failure();
-					return Err(format!("cannot read {}'s output ({e}): {failure}", self.label));
-				}
-			}
-			// EOF can truncate the digits of the final sample. Only a complete reply counts.
-			let record = match line.strip_suffix(b"\n") {
-				Some(line) => protocol::parse_line(line).map_err(|err| format!("{}: {err}", self.label))?,
-				None => None,
-			};
-			match record {
-				Some(Record::Sample(nanos)) => {
-					self.threaded |= threaded;
-					return Ok(Sample {
-						nanos,
-						wall: started.elapsed(),
-						usage,
-						window,
-						recorded,
-					});
-				}
-				Some(Record::Wall(nanos)) => window = Some(Duration::from_nanos(nanos)),
-				Some(Record::Rusage(value)) => usage = Some(value),
-				Some(Record::Recorded(name, reading)) => {
-					let counter = reading.measure(name, Some(iterations))?;
-					if name != self.label || recorded.iter().any(|other| other.name == counter.name) {
-						return Err(format!(
-							"{}: unexpected recorded counter {} for {name}",
-							self.label, counter.name
-						));
-					}
-					recorded.push(counter);
-				}
-				Some(Record::Libc(resolved)) => {
-					if let Some(existing) = &self.libc
-						&& existing != &resolved
-					{
-						return Err(format!(
-							"{}: reported conflicting libc builds ({existing}, {resolved})",
-							self.label
-						));
-					}
-					self.libc = Some(resolved);
-				}
-				Some(Record::Throughput(name, declared)) => {
-					if name != self.label || self.throughput.is_some_and(|before| before != declared) {
-						return Err(format!("{}: declared throughput {declared:?} for {name}", self.label));
-					}
-					self.throughput = Some(declared);
-				}
-				Some(Record::Threaded(name)) => {
-					if name != self.label {
-						return Err(format!("{}: declared threaded {name}", self.label));
-					}
-					threaded = true;
-				}
-				Some(Record::Window(declared)) => {
-					if let Some(existing) = self.window
-						&& existing != declared
-					{
-						return Err(format!(
-							"{}: declared conflicting timing windows ({existing}, {declared})",
-							self.label
-						));
-					}
-					self.window = Some(declared);
-				}
-				Some(Record::OwnTimer(name)) => {
-					return Err(format!(
-						"{}: printed untimed timer record for {name} during timing. For Git builds, use one revision for the runner and harness",
-						self.label
-					));
-				}
-				_ => self
-					.log
-					.write_all(&line)
-					.map_err(|e| format!("cannot keep {}'s output: {e}", self.label))?,
-			}
-		}
+		self.sample_inner(iterations, |_| Ok(()))
 	}
 }
 

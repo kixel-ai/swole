@@ -122,12 +122,7 @@ fn tells_imports_apart_in_a_custom_code_section() {
 	}
 	std::hint::black_box(swole_inspect_calls as *const ());
 	let elf = Elf::load(&std::env::current_exe().unwrap()).unwrap();
-	let &(start, size, _) = elf
-		.table
-		.entries
-		.iter()
-		.find(|(_, _, name)| &**name == "swole_inspect_calls")
-		.unwrap();
+	let (start, size) = elf.table.find_raw("swole_inspect_calls").unwrap();
 	let calls = elf.decode(start, size).unwrap();
 	assert_eq!(calls[0].text, "call getpid@plt");
 	assert_eq!(calls[1].text, "call getppid@plt");
@@ -152,10 +147,7 @@ fn keeps_registers_and_immediates_that_look_like_addresses() {
 
 #[test]
 fn refuses_missing_or_truncated_code() {
-	let elf = Elf {
-		code: [(0x100, vec![0x48, 0x89, 0xe5, 0xc3])].into(),
-		..Elf::default()
-	};
+	let elf = Elf::from_memory([(0x100, vec![0x48, 0x89, 0xe5, 0xc3])]);
 	assert_eq!(elf.decode(0x103, 1).unwrap()[0].text, "ret");
 	for (start, size) in [(0xff, 1), (0x100, 0), (0x103, 2), (0x100, u64::MAX)] {
 		assert!(elf.decode(start, size).is_err());
@@ -173,10 +165,7 @@ fn rejects_a_profile_in_the_middle_of_an_instruction() {
 	use crate::inspect::Spot;
 	use crate::profile::{Costs, Function, Instr};
 
-	let elf = Elf {
-		code: [(0x100, vec![0x48, 0x89, 0xe5, 0xc3])].into(),
-		..Elf::default()
-	};
+	let elf = Elf::from_memory([(0x100, vec![0x48, 0x89, 0xe5, 0xc3])]);
 	let costs = Costs::instructions(1);
 	let instr = Instr {
 		costs,

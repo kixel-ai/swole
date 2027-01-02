@@ -1045,7 +1045,9 @@ SwoleSim never runs code paths that need the CPU features it hides, such as AMX,
 models a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
 CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
-(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
+(about a second at 5 GHz, longer on hosts with a lower `perf_event_max_sample_rate`, where it starts
+at a period that fits the cap at the core's maximum clock and steps up to 8,000,009 cycles while the
+kernel throttles it), or
 for 10 s at most, saying so when that leaves it short, and
 prints each function's, source line's, and instruction's share, the three hottest symbols
 disassembled, `global_asm!` code with no line table and shared libraries' among them. Intel's PEBS
@@ -1563,7 +1565,7 @@ integers, with zero for an unknown line in a known file.
 - Each disassembly has `head` and nullable `base` as for functions, each adding the static
   `instruction_count`. Its `kind` is `listing` for a standalone run, `new` or `unpaired` for a
   head listing without a matching base symbol, or `diff` for matched symbols. With more than
-  4,000 instructions on either side of a pair, `kind` is `too_large`, `truncated` is true and
+  64,000 instructions on either side of a pair, `kind` is `too_large`, `truncated` is true and
   `entries` is empty. An empty `diff` means unchanged code. Each entry has nullable `base` and
   `head` instructions with costs (zero for unexecuted code). A listing or addition has only
   a head instruction, a deletion only a base instruction, and a retargeted branch has both.

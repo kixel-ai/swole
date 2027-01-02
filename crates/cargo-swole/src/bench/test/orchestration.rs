@@ -205,7 +205,7 @@ fn throttled_below(coarsest: u64, tried: &mut Vec<u64>) -> impl FnMut(u64) -> Re
 #[test]
 fn backs_off_to_a_coarser_period_while_throttled() {
 	let mut tried = Vec::new();
-	let found = backoff(throttled_below(perf::PERIODS[1], &mut tried));
+	let found = backoff(&perf::PERIODS, throttled_below(perf::PERIODS[1], &mut tried));
 	assert_eq!(found, Ok(Some(perf::PERIODS[1])));
 	assert_eq!(tried, perf::PERIODS[..2]);
 }
@@ -213,7 +213,7 @@ fn backs_off_to_a_coarser_period_while_throttled() {
 #[test]
 fn fails_closed_when_every_period_is_throttled() {
 	let mut tried = Vec::new();
-	let err = backoff(throttled_below(u64::MAX, &mut tried)).unwrap_err();
+	let err = backoff(&perf::PERIODS, throttled_below(u64::MAX, &mut tried)).unwrap_err();
 	assert_eq!(tried, perf::PERIODS);
 	let last = perf::PERIODS[perf::PERIODS.len() - 1];
 	assert_eq!(err, format!("throttled every {last} cycles, even every {last} cycles"));
@@ -222,10 +222,47 @@ fn fails_closed_when_every_period_is_throttled() {
 #[test]
 fn retries_no_other_failure() {
 	let mut tried = 0;
-	let err = backoff(|_| -> Result<(), _> {
+	let err = backoff(&perf::PERIODS, |_| -> Result<(), _> {
 		tried += 1;
 		Err(Failure::Other("lost samples".to_owned()))
 	})
 	.unwrap_err();
 	assert_eq!((tried, err.as_str()), (1, "lost samples"));
+}
+
+#[test]
+fn rate_aware_periods_skip_throttled_entries_and_keep_coarsest_fallback() {
+	let last = perf::PERIODS[perf::PERIODS.len() - 1];
+	assert_eq!(last, 8_000_009);
+	// Unreadable sysctl falls back to the full list.
+	assert_eq!(perf::periods_for(None, None), &perf::PERIODS);
+	// Linux default 100 kHz starts at the finest period.
+	assert_eq!(perf::periods_for(Some(100_000), Some(5_400_000_000)), &perf::PERIODS);
+	// 15 kHz skips 250,007 (~21.6 kHz at 5.4 GHz) and starts at 500,009.
+	assert_eq!(
+		perf::periods_for(Some(15_000), Some(5_400_000_000)),
+		&perf::PERIODS[1..]
+	);
+	// 2,000 Hz on a 5.4 GHz core needs >= 2,700,000 cycles -> starts at 4,000,037.
+	assert_eq!(
+		perf::periods_for(Some(2_000), Some(5_400_000_000)),
+		&[4_000_037, 8_000_009]
+	);
+	// 1,000 Hz on Arrow Lake (5.4 GHz) or assumed 5 GHz -> lands straight on 8,000,009.
+	assert_eq!(perf::periods_for(Some(1_000), Some(5_400_000_000)), &[8_000_009]);
+	assert_eq!(perf::periods_for(Some(1_000), None), &[8_000_009]);
+	// Extreme caps (including 0 Hz or 1 Hz) always retain the coarsest period and never panic in backoff.
+	for cap in [0, 1, 100] {
+		let periods = perf::periods_for(Some(cap), Some(5_400_000_000));
+		assert_eq!(periods, &[last], "cap={cap}");
+		let mut tried = Vec::new();
+		let err = backoff(periods, throttled_below(u64::MAX, &mut tried)).unwrap_err();
+		assert_eq!(tried, [last]);
+		assert_eq!(err, format!("throttled every {last} cycles, even every {last} cycles"));
+	}
+	// Even an explicitly empty slice passed to backoff falls back to the coarsest period.
+	let mut tried = Vec::new();
+	let found = backoff(&[], throttled_below(last, &mut tried));
+	assert_eq!(found, Ok(Some(last)));
+	assert_eq!(tried, [last]);
 }

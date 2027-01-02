@@ -9,8 +9,15 @@
 //! around exactly what its clock brackets, so setup, steps, and inputs built between calls stay out
 //! of a profile as they stay out of a time.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
+use addr2line::LookupContinuation as _;
+
+use crate::elf::{PagedFile, PagedSection};
 use crate::perf::Sampler;
 use crate::profile::{Function, object};
 
@@ -26,6 +33,12 @@ impl SymbolInterval for (u64, u64) {
 }
 
 impl<T> SymbolInterval for (u64, u64, T) {
+	fn interval(&self) -> (u64, u64) {
+		(self.0, self.1)
+	}
+}
+
+impl SymbolInterval for (u64, u64, u32, u32) {
 	fn interval(&self) -> (u64, u64) {
 		(self.0, self.1)
 	}
@@ -59,7 +72,7 @@ impl SymbolIndex {
 }
 
 pub(crate) fn symbol_index<T: SymbolInterval>(symbols: &[T]) -> SymbolIndex {
-	let mut events: BTreeMap<u64, Vec<(bool, usize)>> = BTreeMap::new();
+	let mut events: Vec<(u64, bool, usize)> = Vec::with_capacity(symbols.len() * 2);
 	let mut points = BTreeMap::new();
 	for (index, symbol) in symbols.iter().enumerate() {
 		let (start, size) = symbol.interval();
@@ -69,24 +82,27 @@ pub(crate) fn symbol_index<T: SymbolInterval>(symbols: &[T]) -> SymbolIndex {
 			}
 			continue;
 		};
-		events.entry(start).or_default().push((true, index));
-		events.entry(end).or_default().push((false, index));
+		events.push((start, true, index));
+		events.push((end, false, index));
 	}
+	// Process ends (false) before starts (true) at each coordinate boundary.
+	events.sort_unstable_by_key(|&(pos, added, _)| (pos, added));
 	let mut active = BTreeSet::new();
-	let mut segments = Vec::new();
-	let mut events = events.into_iter().peekable();
-	while let Some((start, changes)) = events.next() {
-		for &(added, index) in &changes {
-			if !added {
-				active.remove(&(symbols[index].interval().0, index));
-			}
-		}
-		for &(added, index) in &changes {
+	let mut segments: Vec<(u64, u64, usize)> = Vec::new();
+	let mut i = 0;
+	while i < events.len() {
+		let start = events[i].0;
+		while i < events.len() && events[i].0 == start {
+			let (_, added, index) = events[i];
+			let sym_start = symbols[index].interval().0;
 			if added {
-				active.insert((symbols[index].interval().0, index));
+				active.insert((sym_start, index));
+			} else {
+				active.remove(&(sym_start, index));
 			}
+			i += 1;
 		}
-		let Some(&(end, _)) = events.peek() else { break };
+		let Some(&(end, _, _)) = events.get(i) else { break };
 		if let Some(&(_, index)) = active.iter().next_back() {
 			if segments
 				.last()
@@ -165,20 +181,6 @@ impl Samples {
 		Ok(())
 	}
 
-	/// Adds `other`'s.
-	pub fn add(&mut self, other: Self) {
-		assert_eq!(self.sampler, other.sampler);
-		for (ip, weight) in other.user {
-			*self.user.entry(ip).or_default() += weight;
-		}
-		self.kernel += other.kernel;
-		self.count += other.count;
-		self.lost += other.lost;
-		self.throttled += other.throttled;
-		self.filled += other.filled;
-		self.unweighed += other.unweighed;
-	}
-
 	/// How many samples it holds.
 	pub fn count(&self) -> u64 {
 		self.count
@@ -203,9 +205,16 @@ impl Samples {
 
 	/// Where each of its samples lies, given the process's `/proc/<pid>/maps`: a site for each
 	/// instruction pointer, and one for the kernel's.
+	#[cfg(test)]
 	pub fn locate(&self, maps: &str) -> Result<Vec<Site>, String> {
+		self.locate_with_objects(maps).map(|(sites, _)| sites)
+	}
+
+	/// Resolves samples against `/proc/<pid>/maps` and returns the loaded ELF [`Object`]s so
+	/// disassembly reuses the exact same open descriptors and parsed symbol tables.
+	pub(crate) fn locate_with_objects(&self, maps: &str) -> Result<(Vec<Site>, HashMap<String, Object>), String> {
 		let mappings = mappings(maps)?;
-		let mut objects: HashMap<&str, Option<Object>> = HashMap::new();
+		let mut objects: HashMap<String, Option<Object>> = HashMap::new();
 		let mut sites = Vec::new();
 		if self.kernel > 0 {
 			sites.push(Site::bare(function(KERNEL, "kernel"), self.kernel));
@@ -218,15 +227,16 @@ impl Samples {
 				continue;
 			};
 			let shown = object(&mapping.path);
-			let object = objects.entry(&mapping.path).or_insert_with(|| {
-				mapping
-					.path
-					.starts_with('/')
-					.then(|| Object::load(&mapping.path))
-					.flatten()
-			});
+			if !objects.contains_key(&mapping.path) {
+				let loaded = if mapping.path.starts_with('/') {
+					Object::load(&mapping.path)?
+				} else {
+					None
+				};
+				objects.insert(mapping.path.clone(), loaded);
+			}
 			// A mapping of no file, such as `[vdso]`, names its samples itself.
-			let Some(object) = object else {
+			let Some(object) = objects.get(&mapping.path).and_then(Option::as_ref) else {
 				let name = if mapping.path.starts_with('/') {
 					"[unknown]"
 				} else {
@@ -238,7 +248,7 @@ impl Samples {
 				});
 				continue;
 			};
-			let found = object.locate(ip - mapping.start + mapping.offset);
+			let found = object.locate(ip - mapping.start + mapping.offset)?;
 			sites.push(Site {
 				function: function(found.function.as_deref().unwrap_or("[unknown]"), &shown),
 				path: Some(mapping.path.clone()),
@@ -248,7 +258,11 @@ impl Samples {
 				cycles: weight,
 			});
 		}
-		Ok(sites)
+		let loaded = objects
+			.into_iter()
+			.filter_map(|(path, obj)| obj.map(|obj| (path, obj)))
+			.collect();
+		Ok((sites, loaded))
 	}
 }
 
@@ -349,47 +363,207 @@ pub(crate) fn mappings(maps: &str) -> Result<Vec<Mapping>, String> {
 	Ok(mappings)
 }
 
-/// An ELF file, its symbols and debug info, and where each of its loaded segments lies in it.
+type DwoCache = RefCell<HashMap<(addr2line::gimli::DwoId, PathBuf), Option<crate::elf::LoadedDwo>>>;
+
+/// An ELF file, its symbols and debug info, and where each of its loaded segments lies in it,
+/// opened once through a buffered, identity-verified [`PagedFile`].
 pub(crate) struct Object {
-	loader: addr2line::Loader,
+	file: Rc<PagedFile>,
+	context: Option<addr2line::Context<PagedSection>>,
+	dwo_cache: DwoCache,
 	/// Each loaded segment's offset and size in the file, and its address.
 	segments: Vec<(u64, u64, u64)>,
-	/// Each function symbol's address, size, and name, by address: the symbol table's, or without
-	/// one, the dynamic symbols'.
-	symbols: Vec<(u64, u64, String)>,
+	/// Contiguous arena holding raw (mangled) names referenced by `symbols`, `symbol_map`, and `imports`.
+	strings: Rc<str>,
+	/// Each function symbol's `(address, size, name_offset, name_len)`, sorted by address:
+	/// the symbol table's, or without one, the dynamic symbols'.
+	symbols: Vec<(u64, u64, u32, u32)>,
 	index: SymbolIndex,
+	/// Sorted `SymbolMap` entries `(address, size, name_offset, name_len)` for fallback lookup and disassembly.
+	symbol_map: Vec<(u64, u64, u32, u32)>,
+	/// Imported GOT slots and PLT entries `(address, name_offset, name_len, is_plt)`.
+	imports: Vec<(u64, u32, u32, bool)>,
+	/// Executable sections `vaddr -> (file_offset, file_size)` for on-demand disassembly reads.
+	executable_sections: BTreeMap<u64, (u64, u64)>,
+	text_size: Option<u64>,
+	architecture: object::Architecture,
 }
 
 impl Object {
-	/// The ELF file at `path`, or none when it cannot be read as one, whose samples then name no function.
-	pub(crate) fn load(path: &str) -> Option<Self> {
-		use object::{Object as _, ObjectSegment as _, ObjectSymbol as _};
-		let data = std::fs::read(path).ok()?;
-		let file = object::File::parse(&*data).ok()?;
-		let segments = file
+	/// Opens the ELF file at `path` once. Returns `Ok(None)` when `path` cannot be opened or is
+	/// not an ELF file; returns `Err` when an ELF file is truncated, corrupt, or modified while
+	/// being read.
+	pub(crate) fn load(path: &str) -> Result<Option<Self>, String> {
+		use object::{Object as _, ObjectSection as _, ObjectSegment as _, ObjectSymbol as _};
+		let Ok(file) = PagedFile::open(Path::new(path)) else {
+			return Ok(None);
+		};
+		if !file.is_elf()? {
+			return Ok(None);
+		}
+		let cache = file.read_cache();
+		let parsed = object::File::parse(&cache).map_err(|e| {
+			file.verify()
+				.err()
+				.unwrap_or_else(|| format!("{path} is not a valid ELF file: {e}"))
+		})?;
+		if parsed.format() != object::BinaryFormat::Elf {
+			return Ok(None);
+		}
+		let architecture = parsed.architecture();
+		let text_size = parsed.section_by_name(".text").map(|s| s.size());
+		let segments = parsed
 			.segments()
 			.map(|segment| {
 				let (offset, size) = segment.file_range();
 				(offset, size, segment.address())
 			})
 			.collect();
-		let table = if file.symbol_table().is_some() {
-			file.symbols()
+		let mut strings = String::new();
+		let table = if parsed.symbol_table().is_some() {
+			parsed.symbols()
 		} else {
-			file.dynamic_symbols()
+			parsed.dynamic_symbols()
 		};
-		let mut symbols: Vec<(u64, u64, String)> = table
-			.filter(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.size() > 0)
-			.filter_map(|symbol| Some((symbol.address(), symbol.size(), symbol.name().ok()?.to_owned())))
-			.collect();
-		symbols.sort();
+		let mut symbols: Vec<(u64, u64, u32, u32)> = Vec::new();
+		for symbol in table {
+			if symbol.kind() == object::SymbolKind::Text
+				&& symbol.size() > 0
+				&& let Ok(name) = symbol.name()
+				&& let (Ok(off), Ok(len)) = (u32::try_from(strings.len()), u32::try_from(name.len()))
+			{
+				strings.push_str(name);
+				symbols.push((symbol.address(), symbol.size(), off, len));
+			}
+		}
+		symbols.sort_unstable_by(|a, b| {
+			let na = &strings[a.2 as usize..a.2 as usize + a.3 as usize];
+			let nb = &strings[b.2 as usize..b.2 as usize + b.3 as usize];
+			(a.0, a.1, na).cmp(&(b.0, b.1, nb))
+		});
 		let index = symbol_index(&symbols);
-		Some(Self {
-			loader: addr2line::Loader::new(path).ok()?,
+		let raw_map = parsed.symbol_map();
+		let mut symbol_map = Vec::with_capacity(raw_map.symbols().len());
+		for s in raw_map.symbols() {
+			let name = s.name();
+			if let (Ok(off), Ok(len)) = (u32::try_from(strings.len()), u32::try_from(name.len())) {
+				strings.push_str(name);
+				symbol_map.push((s.address(), s.size(), off, len));
+			}
+		}
+		let (imports, executable_sections) =
+			crate::inspect::collect_imports(&parsed, Path::new(path), &mut strings, &symbol_map)?;
+		let context = crate::elf::dwarf_context(&parsed, &file)?;
+		file.verify()?;
+		Ok(Some(Self {
+			file,
+			context,
+			dwo_cache: RefCell::new(HashMap::new()),
 			segments,
+			strings: Rc::from(strings),
 			symbols,
 			index,
-		})
+			symbol_map,
+			imports,
+			executable_sections,
+			text_size,
+			architecture,
+		}))
+	}
+
+	pub(crate) fn file(&self) -> Rc<PagedFile> {
+		Rc::clone(&self.file)
+	}
+
+	pub(crate) fn strings(&self) -> Rc<str> {
+		Rc::clone(&self.strings)
+	}
+
+	pub(crate) fn symbol_map(&self) -> &[(u64, u64, u32, u32)] {
+		&self.symbol_map
+	}
+
+	pub(crate) fn imports(&self) -> &[(u64, u32, u32, bool)] {
+		&self.imports
+	}
+
+	pub(crate) fn executable_sections(&self) -> &BTreeMap<u64, (u64, u64)> {
+		&self.executable_sections
+	}
+
+	pub(crate) fn text_size(&self) -> Option<u64> {
+		self.text_size
+	}
+
+	pub(crate) fn architecture(&self) -> object::Architecture {
+		self.architecture
+	}
+
+	fn raw_name(&self, off: u32, len: u32) -> &str {
+		let start = off as usize;
+		&self.strings[start..start + len as usize]
+	}
+
+	fn find_symbol(&self, probe: u64) -> Option<&str> {
+		let idx = match self.symbol_map.binary_search_by_key(&probe, |&(addr, ..)| addr) {
+			Ok(idx) => idx,
+			Err(idx) => idx.checked_sub(1)?,
+		};
+		let &(addr, size, off, len) = self.symbol_map.get(idx)?;
+		if size == 0 || probe.wrapping_sub(addr) < size {
+			Some(self.raw_name(off, len))
+		} else {
+			None
+		}
+	}
+
+	fn load_dwo(
+		&self,
+		load: addr2line::SplitDwarfLoad<PagedSection>,
+	) -> Result<Option<Arc<addr2line::gimli::Dwarf<PagedSection>>>, String> {
+		use addr2line::gimli::Reader as _;
+		let mut path = PathBuf::new();
+		if let Some(dir) = load.comp_dir.as_ref() {
+			let Ok(bytes) = dir.to_slice() else {
+				self.file.verify()?;
+				return Ok(None);
+			};
+			let Some(part) = bytes_to_path(&bytes) else {
+				return Ok(None);
+			};
+			path.push(part);
+		}
+		let Some(file) = load.path.as_ref() else {
+			return Ok(None);
+		};
+		let Ok(bytes) = file.to_slice() else {
+			self.file.verify()?;
+			return Ok(None);
+		};
+		let Some(part) = bytes_to_path(&bytes) else {
+			return Ok(None);
+		};
+		path.push(part);
+		let key = (load.dwo_id, path.clone());
+		if let Some(cached) = self.dwo_cache.borrow().get(&key) {
+			if let Some((dwo_file, dwarf)) = cached {
+				dwo_file.verify()?;
+				return Ok(Some(Arc::clone(dwarf)));
+			}
+			return Ok(None);
+		}
+		let loaded = crate::elf::load_dwo(&path, load.dwo_id, &load.parent)?;
+		let dwarf = loaded.as_ref().map(|(_, dwarf)| Arc::clone(dwarf));
+		self.dwo_cache.borrow_mut().insert(key, loaded);
+		Ok(dwarf)
+	}
+
+	fn verify_files(&self) -> Result<(), String> {
+		self.file.verify()?;
+		for (dwo_file, _) in self.dwo_cache.borrow().values().flatten() {
+			dwo_file.verify()?;
+		}
+		Ok(())
 	}
 
 	/// The address `offset` in the file loads at.
@@ -405,58 +579,88 @@ impl Object {
 	/// not Rust's standard library's, whose generic helpers belong to the code that called them, or
 	/// the outermost when every frame is, else the symbol there, with that frame's source line; and
 	/// the symbol whose bytes hold it.
-	pub(crate) fn locate(&self, offset: u64) -> Found {
+	pub(crate) fn locate(&self, offset: u64) -> Result<Found, String> {
+		self.verify_files()?;
 		let Some(probe) = self.address(offset) else {
-			return Found::default();
+			return Ok(Found::default());
 		};
 		let symbol_entry = symbol(&self.symbols, &self.index, probe);
-		let symbol = symbol_entry.map(|&(address, size, ref name)| (address, size, demangle(name)));
+		let symbol = symbol_entry.map(|&(address, size, off, len)| (address, size, demangle(self.raw_name(off, len))));
 		let enclosing = symbol_entry
-			.map(|(_, _, name)| name.as_str())
-			.or_else(|| self.loader.find_symbol(probe));
+			.map(|&(_, _, off, len)| self.raw_name(off, len))
+			.or_else(|| self.find_symbol(probe));
 		let mut found = Found {
 			address: Some(probe),
 			symbol,
 			..Found::default()
 		};
-		if let Ok(mut frames) = self.loader.find_frames(probe) {
-			let mut outermost = None;
-			let mut current = frames.next();
-			while let Ok(Some(frame)) = current {
-				let next = frames.next();
-				let is_outermost = matches!(next, Ok(None));
-				let location = frame.location.as_ref();
-				let line = location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
-				// A line table's row with no function around it, as assembly has, still says where it is.
-				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
-					found.line = found.line.or(line);
+		if let Some(context) = &self.context {
+			let mut lookup = context.find_frames(probe);
+			let frames = loop {
+				match lookup {
+					addr2line::LookupResult::Output(output) => break output,
+					addr2line::LookupResult::Load { load, continuation } => {
+						let dwo = self.load_dwo(load)?;
+						lookup = continuation.resume(dwo);
+					}
+				}
+			};
+			self.verify_files()?;
+			if let Ok(mut frames) = frames {
+				let mut outermost = None;
+				let mut current = frames.next();
+				while let Ok(Some(frame)) = current {
+					let next = frames.next();
+					let is_outermost = matches!(next, Ok(None));
+					let location = frame.location.as_ref();
+					let line =
+						location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
+					// A line table's row with no function around it, as assembly has, still says where it is.
+					let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
+						found.line = found.line.or(line);
+						current = next;
+						continue;
+					};
+					if !location.and_then(|location| location.file).is_some_and(standard) {
+						found.function = Some(if is_outermost {
+							qualified(&name, enclosing)
+						} else {
+							demangle(&name)
+						});
+						found.line = line;
+						self.verify_files()?;
+						return Ok(found);
+					}
+					outermost = Some((name.into_owned(), line, is_outermost));
 					current = next;
-					continue;
-				};
-				if !location.and_then(|location| location.file).is_some_and(standard) {
+				}
+				self.verify_files()?;
+				if let Some((name, line, is_outermost)) = outermost {
 					found.function = Some(if is_outermost {
 						qualified(&name, enclosing)
 					} else {
 						demangle(&name)
 					});
 					found.line = line;
-					return found;
+					return Ok(found);
 				}
-				outermost = Some((name.into_owned(), line, is_outermost));
-				current = next;
-			}
-			if let Some((name, line, is_outermost)) = outermost {
-				found.function = Some(if is_outermost {
-					qualified(&name, enclosing)
-				} else {
-					demangle(&name)
-				});
-				found.line = line;
-				return found;
 			}
 		}
-		found.function = self.loader.find_symbol(probe).map(demangle);
-		found
+		self.verify_files()?;
+		found.function = self.find_symbol(probe).map(demangle);
+		Ok(found)
+	}
+}
+
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::ffi::OsStrExt as _;
+		Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+	}
+	#[cfg(not(unix))]
+	{
+		std::str::from_utf8(bytes).ok().map(PathBuf::from)
 	}
 }
 
@@ -738,11 +942,11 @@ pub(crate) mod tests {
 			.unwrap();
 		assert!(status.success());
 
-		let object = Object::load(binary.to_str().unwrap()).unwrap();
-		let &(address, _, _) = object
+		let object = Object::load(binary.to_str().unwrap()).unwrap().unwrap();
+		let &(address, _, _, _) = object
 			.symbols
 			.iter()
-			.find(|(_, _, name)| demangle(name).ends_with("::marker"))
+			.find(|&&(_, _, off, len)| demangle(object.raw_name(off, len)).ends_with("::marker"))
 			.unwrap();
 		let offset = object
 			.segments
@@ -753,9 +957,23 @@ pub(crate) mod tests {
 					.then_some(offset + address - base)
 			})
 			.unwrap();
-		let found = object.locate(offset);
+		let found = object.locate(offset).unwrap();
 		assert_eq!(found.function.as_deref(), Some("fixture::marker"));
 		assert!(found.line.is_some());
+
+		// Truncating a loaded ELF binary in place fails loudly on locate rather than raising SIGBUS.
+		std::fs::OpenOptions::new()
+			.write(true)
+			.open(&binary)
+			.unwrap()
+			.set_len(64)
+			.unwrap();
+		let err = object.locate(offset).unwrap_err();
+		assert!(err.contains("truncated") || err.contains("changed"), "{err}");
+
+		// Opening a truncated ELF binary fails loudly instead of silently returning None.
+		let err = Object::load(binary.to_str().unwrap()).err().unwrap();
+		assert!(err.contains("not a valid ELF") || err.contains("truncated"), "{err}");
 	}
 }
 
@@ -887,9 +1105,22 @@ mod linux {
 	impl Armed {
 		/// The ring buffer of each sampling event the process `pid`, now started, handed over,
 		/// whose samples alone each keeps.
-		pub fn rings(self, pid: u32, sampler: Sampler) -> Result<Rings, String> {
-			let rings = self.receive()?.into_iter().map(Ring::map).collect::<Result<_, _>>()?;
-			Ok(Rings { rings, pid, sampler })
+		pub fn rings(self, pid: u32) -> Result<Rings, String> {
+			let rings: Vec<Ring> = self.receive()?.into_iter().map(Ring::map).collect::<Result<_, _>>()?;
+			let mut polled: Vec<PollFd> = rings
+				.iter()
+				.map(|ring| PollFd {
+					fd: ring.fd().as_raw_fd(),
+					events: POLLIN,
+					revents: 0,
+				})
+				.collect();
+			polled.push(PollFd {
+				fd: -1,
+				events: POLLIN,
+				revents: 0,
+			});
+			Ok(Rings { rings, polled, pid })
 		}
 
 		/// Every event the process, now started, handed over, in the order it opened them.
@@ -943,54 +1174,38 @@ mod linux {
 		}
 	}
 
-	/// What `run` returns, run on a thread of its own while this one calls `read` each time one of
-	/// the ring buffers whose descriptors are `fds` passes its watermark, and once more as `run`
-	/// returns. `whose` names the rings in its errors, as "a profile's".
-	pub fn watch<T: Send>(
+	/// Polls `polled` (ring descriptors followed by one wakeup/stdout descriptor in the last slot)
+	/// until the final descriptor reports an event, calling `read` whenever any ring descriptor
+	/// wakes. Returns an error if a ring descriptor closes or errors while reading.
+	fn poll_until(
 		whose: &str,
-		fds: &[i32],
-		run: impl FnOnce() -> T + Send,
+		polled: &mut [PollFd],
 		mut read: impl FnMut() -> Result<(), String>,
-	) -> Result<T, String> {
-		let (wake, done) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
-		// Drop the read callback before the scope joins the worker, even when a read fails.
-		std::thread::scope(move |scope| {
-			// Its end of the pipe closes as it returns, which wakes the reader one last time.
-			let worker = scope.spawn(move || {
-				let out = run();
-				drop(done);
-				out
-			});
-			let mut polled: Vec<PollFd> = fds
-				.iter()
-				.copied()
-				.chain([wake.as_raw_fd()])
-				.map(|fd| PollFd {
-					fd,
-					events: POLLIN,
-					revents: 0,
-				})
-				.collect();
-			loop {
-				// SAFETY: `polled` holds `polled.len()` entries the call writes the events of.
-				if unsafe { poll(polled.as_mut_ptr(), polled.len() as u64, -1) } < 0 {
-					let err = std::io::Error::last_os_error();
-					if err.kind() == std::io::ErrorKind::Interrupted {
-						continue;
-					}
-					return Err(format!("cannot wait on {whose} ring buffers: {err}"));
-				}
-				read()?;
-				let (rings, wake) = polled.split_at(polled.len() - 1);
-				if rings.iter().any(|fd| fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
-					return Err(format!("{whose} ring buffer closed while it was read"));
-				}
-				if wake[0].revents != 0 {
-					break;
-				}
+	) -> Result<(), String> {
+		let ring_count = polled.len() - 1;
+		loop {
+			for fd in polled.iter_mut() {
+				fd.revents = 0;
 			}
-			Ok(worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-		})
+			// SAFETY: `polled` holds `polled.len()` entries the call writes the events of.
+			if unsafe { poll(polled.as_mut_ptr(), polled.len() as u64, -1) } < 0 {
+				let err = std::io::Error::last_os_error();
+				if err.kind() == std::io::ErrorKind::Interrupted {
+					continue;
+				}
+				return Err(format!("cannot wait on {whose} ring buffers: {err}"));
+			}
+			let (rings, ready) = polled.split_at(ring_count);
+			if rings.iter().any(|fd| fd.revents & POLLIN != 0) {
+				read()?;
+			}
+			if rings.iter().any(|fd| fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
+				return Err(format!("{whose} ring buffer closed while it was read"));
+			}
+			if ready[0].revents != 0 {
+				return Ok(());
+			}
+		}
 	}
 
 	/// `struct pollfd`.
@@ -1009,26 +1224,34 @@ mod linux {
 	/// The ring buffers of a process's sampling events, one each.
 	pub struct Rings {
 		rings: Vec<Ring>,
+		/// Reusable poll table holding every ring FD followed by the child stdout FD.
+		polled: Vec<PollFd>,
 		/// The process whose samples count, of all that ran on the CPUs.
 		pid: u32,
-		sampler: Sampler,
 	}
 
 	impl Rings {
-		/// What `run` returns, and every sample of the process taken meanwhile, read as each ring
-		/// fills past its watermark, so a call of any length fits in rings sized for the locked
-		/// memory a user may have. A ring still fills, and counts in [`Samples::filled`], when the
-		/// reader falls behind.
-		pub fn during<T: Send>(&mut self, run: impl FnOnce() -> T + Send) -> Result<(T, Samples), String> {
-			let fds: Vec<i32> = self.rings.iter().map(|ring| ring.fd().as_raw_fd()).collect();
-			let mut samples = Samples::new(self.sampler);
-			let out = watch("a profile's", &fds, run, || {
-				for ring in &mut self.rings {
-					ring.drain(self.pid, &mut samples)?;
+		/// Waits until `ready_fd` is readable (or hangs up), draining every ring into `samples`
+		/// whenever a ring crosses its watermark so a single sample of any length stays bounded
+		/// without spawning threads or creating pipes.
+		pub fn wait(&mut self, ready_fd: i32, samples: &mut Samples) -> Result<(), String> {
+			let last = self.polled.len() - 1;
+			self.polled[last].fd = ready_fd;
+			let (rings, pid) = (&mut self.rings, self.pid);
+			poll_until("a profile's", &mut self.polled, || {
+				for ring in rings.iter_mut() {
+					ring.drain(pid, samples)?;
 				}
 				Ok(())
-			})?;
-			Ok((out, samples))
+			})
+		}
+
+		/// Drains every remaining record from every ring into `samples`.
+		pub fn drain(&mut self, samples: &mut Samples) -> Result<(), String> {
+			for ring in &mut self.rings {
+				ring.drain(self.pid, samples)?;
+			}
+			Ok(())
 		}
 
 		/// How long each event has been enabled and running so far, to pass [`Rings::scheduled`]
@@ -1121,14 +1344,137 @@ mod linux {
 		}
 	}
 
-	/// A sampling event's ring buffer, mapped: a header page, then the data the kernel writes.
-	pub struct Ring {
-		fd: OwnedFd,
+	/// The memory-mapped ring view shared with the kernel (or a synthetic buffer in unit tests).
+	struct RingBuf {
 		base: *mut u8,
-		len: usize,
 		/// Where the data starts past the header, and its size.
 		offset: usize,
 		size: usize,
+		/// Reusable record buffer, avoiding per-record heap allocations.
+		scratch: Vec<u8>,
+	}
+
+	impl RingBuf {
+		fn new(base: *mut u8, offset: usize, size: usize) -> Self {
+			Self {
+				base,
+				offset,
+				size,
+				scratch: vec![0u8; MOST_RAW_RECORD],
+			}
+		}
+
+		/// The kernel's `u64` at `at` in the header page.
+		fn word(&self, at: usize) -> &AtomicU64 {
+			// SAFETY: the header page holds an aligned `u64` there, which the kernel and swole
+			// share, for as long as the mapping.
+			unsafe { AtomicU64::from_ptr(self.base.add(at).cast()) }
+		}
+
+		/// Adds every record of the process `pid` since the last drain to `samples`, and frees its room.
+		fn drain(&mut self, pid: u32, samples: &mut Samples) -> Result<(), String> {
+			let filled = self.records(samples.most(), |kind, misc, record| {
+				match kind {
+					PERF_RECORD_SAMPLE => samples.take(misc, record, pid)?,
+					// Written once room returns after a ring overflowed, so the reader fell behind.
+					PERF_RECORD_LOST => samples.filled += 1,
+					PERF_RECORD_LOST_SAMPLES => samples.lost += field(kind, record, 8)?,
+					PERF_RECORD_THROTTLE => samples.throttled += 1,
+					_ => {}
+				}
+				Ok(())
+			})?;
+			if filled {
+				samples.filled += 1;
+			}
+			Ok(())
+		}
+
+		/// Hands `each` every record since the last drain, its kind, its header's `misc`, and its
+		/// bytes, the header's among them, then frees their room; and says whether the ring had too
+		/// little left for a record of `most` bytes, the largest its events write, so the kernel may
+		/// have dropped what came next unsaid.
+		fn records(
+			&mut self,
+			most: usize,
+			mut each: impl FnMut(u32, u16, &[u8]) -> Result<(), String>,
+		) -> Result<bool, String> {
+			// Acquire orders all subsequent ring-buffer reads after reading `data_head`, matching
+			// Linux's `smp_load_acquire(&pc->data_head)` contract.
+			let head = self.word(DATA_HEAD).load(Ordering::Acquire);
+			let mut tail = self.word(DATA_TAIL).load(Ordering::Relaxed);
+			let room = self
+				.size
+				.checked_sub(most)
+				.ok_or_else(|| format!("a perf ring buffer is smaller than its {most}-byte record"))?;
+			// Without room for another record, the kernel dropped what came next, and says so only
+			// in a record it writes once there is room again, which may never come. It keeps a
+			// byte of the ring free, so a record fits only in less than the rest.
+			let filled = head.saturating_sub(tail) >= room as u64;
+			while tail < head {
+				if head - tail < 8 {
+					return Err(format!(
+						"a perf ring buffer holds a record of {} bytes, which no kernel writes",
+						head - tail
+					));
+				}
+				let mut header = [0u8; 8];
+				self.copy_bytes(tail, &mut header);
+				let kind = u32::from_ne_bytes(header[0..4].try_into().expect("4 bytes"));
+				let misc = u16::from_ne_bytes(header[4..6].try_into().expect("2 bytes"));
+				let size = u16::from_ne_bytes(header[6..8].try_into().expect("2 bytes")) as u64;
+				if size < 8 || size as usize > self.size || tail.checked_add(size).is_none_or(|end| end > head) {
+					return Err(format!(
+						"a perf ring buffer holds a record of {size} bytes, which no kernel writes"
+					));
+				}
+				let len = size as usize;
+				if self.scratch.len() < len {
+					self.scratch.resize(len, 0);
+				}
+				self.scratch[..8].copy_from_slice(&header);
+				if len > 8 {
+					copy_ring_bytes(self.base, self.offset, self.size, tail + 8, &mut self.scratch[8..len]);
+				}
+				each(kind, misc, &self.scratch[..len])?;
+				tail += size;
+			}
+			// Release orders all prior ring-buffer loads before publishing `data_tail`, matching
+			// Linux's `smp_store_release(&pc->data_tail, tail)` contract.
+			self.word(DATA_TAIL).store(tail, Ordering::Release);
+			Ok(filled)
+		}
+
+		/// Copies `dst.len()` bytes starting at `at` in 1 or 2 contiguous slices, handling
+		/// wrap-around across the ring boundary once.
+		fn copy_bytes(&self, at: u64, dst: &mut [u8]) {
+			copy_ring_bytes(self.base, self.offset, self.size, at, dst);
+		}
+	}
+
+	/// Copies `dst.len()` bytes starting at `at` in 1 or 2 contiguous slices, handling
+	/// wrap-around across the ring boundary once.
+	fn copy_ring_bytes(base: *mut u8, offset: usize, size: usize, at: u64, dst: &mut [u8]) {
+		debug_assert!(size > 0 && dst.len() <= size);
+		let start = (at % size as u64) as usize;
+		let first = dst.len().min(size - start);
+		// SAFETY: `head` was loaded with Acquire and the caller verified `at + dst.len() <= head`,
+		// so the kernel will not overwrite `[at, at + dst.len())` until `DATA_TAIL` is published
+		// with Release. Both slices lie inside `[offset, offset + size)`.
+		unsafe {
+			let data = base.add(offset);
+			std::ptr::copy_nonoverlapping(data.add(start), dst.as_mut_ptr(), first);
+			if first < dst.len() {
+				std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr().add(first), dst.len() - first);
+			}
+		}
+	}
+
+	/// A sampling event's ring buffer, mapped: a header page, then the data the kernel writes.
+	pub struct Ring {
+		fd: OwnedFd,
+		len: usize,
+		buf: RingBuf,
 	}
 
 	/// Where `perf_event_mmap_page` holds how far the kernel wrote and swole read, and where the
@@ -1212,10 +1558,8 @@ mod linux {
 			}
 			Ok(Self {
 				fd,
-				base,
 				len,
-				offset,
-				size,
+				buf: RingBuf::new(base, offset, size),
 			})
 		}
 
@@ -1225,85 +1569,21 @@ mod linux {
 		}
 
 		/// The kernel's `u64` at `at` in the header page.
+		#[cfg(test)]
 		fn word(&self, at: usize) -> &AtomicU64 {
-			// SAFETY: the header page holds an aligned `u64` there, which the kernel and swole
-			// share, for as long as the mapping.
-			unsafe { AtomicU64::from_ptr(self.base.add(at).cast()) }
+			self.buf.word(at)
 		}
 
 		/// Adds every record of the process `pid` since the last drain to `samples`, and frees its room.
 		fn drain(&mut self, pid: u32, samples: &mut Samples) -> Result<(), String> {
-			let filled = self.records(samples.most(), |kind, misc, record| {
-				match kind {
-					PERF_RECORD_SAMPLE => samples.take(misc, record, pid)?,
-					// Written once room returns after a ring overflowed, so the reader fell behind.
-					PERF_RECORD_LOST => samples.filled += 1,
-					PERF_RECORD_LOST_SAMPLES => samples.lost += field(kind, record, 8)?,
-					PERF_RECORD_THROTTLE => samples.throttled += 1,
-					_ => {}
-				}
-				Ok(())
-			})?;
-			if filled {
-				samples.filled += 1;
-			}
-			Ok(())
-		}
-
-		/// Hands `each` every record since the last drain, its kind, its header's `misc`, and its
-		/// bytes, the header's among them, then frees their room; and says whether the ring had too
-		/// little left for a record of `most` bytes, the largest its events write, so the kernel may
-		/// have dropped what came next unsaid.
-		pub fn records(
-			&mut self,
-			most: usize,
-			mut each: impl FnMut(u32, u16, &[u8]) -> Result<(), String>,
-		) -> Result<bool, String> {
-			let head = self.word(DATA_HEAD).load(Ordering::Acquire);
-			let mut tail = self.word(DATA_TAIL).load(Ordering::Relaxed);
-			let room = self
-				.size
-				.checked_sub(most)
-				.ok_or_else(|| format!("a perf ring buffer is smaller than its {most}-byte record"))?;
-			// Without room for another record, the kernel dropped what came next, and says so only
-			// in a record it writes once there is room again, which may never come. It keeps a
-			// byte of the ring free, so a record fits only in less than the rest.
-			let filled = head.saturating_sub(tail) >= room as u64;
-			while tail < head {
-				let header = self.copy(tail, 8);
-				let kind = u32::from_ne_bytes(header[0..4].try_into().expect("4 bytes"));
-				let misc = u16::from_ne_bytes(header[4..6].try_into().expect("2 bytes"));
-				let size = u16::from_ne_bytes(header[6..8].try_into().expect("2 bytes")) as u64;
-				if size < 8 || size as usize > self.size || tail.checked_add(size).is_none_or(|end| end > head) {
-					return Err(format!(
-						"a perf ring buffer holds a record of {size} bytes, which no kernel writes"
-					));
-				}
-				each(kind, misc, &self.copy(tail, size as usize))?;
-				tail += size;
-			}
-			self.word(DATA_TAIL).store(tail, Ordering::Release);
-			Ok(filled)
-		}
-
-		/// `len` bytes of data from `at`, which may wrap around the data's end.
-		fn copy(&self, at: u64, len: usize) -> Vec<u8> {
-			debug_assert!(self.size > 0);
-			let start = (at % self.size as u64) as usize;
-			(0..len)
-				.map(|i| {
-					let index = self.offset + (start + i) % self.size;
-					// SAFETY: the index lies within the mapped data.
-					unsafe { self.base.add(index).read_volatile() }
-				})
-				.collect()
+			self.buf.drain(pid, samples)
 		}
 	}
 
 	impl Drop for Ring {
 		fn drop(&mut self) {
 			// SAFETY: the mapping made in `map`, of this length.
-			unsafe { munmap(self.base.cast(), self.len) };
+			unsafe { munmap(self.buf.base.cast(), self.len) };
 		}
 	}
 
@@ -1582,38 +1862,40 @@ mod linux {
 			let ring = Ring::map_pages(unsafe { OwnedFd::from_raw_fd(fd) }, 1).unwrap();
 			// The reader maps the same ring separately, while this thread watches its head.
 			let reader_fd = ring.fd().try_clone().unwrap();
-			let capacity = ring.size / MOST_RECORD;
+			let capacity = ring.buf.size / MOST_RECORD;
 			let head = ring.word(DATA_HEAD);
 			let samples = std::thread::scope(|scope| {
-				let (stop, running) = mpsc::channel::<()>();
+				let (wake, stop) = std::io::pipe().unwrap();
 				let (drained, progress) = mpsc::channel();
 				let reader = scope.spawn(move || {
 					let mut ring = Ring::map_pages(reader_fd, 1).unwrap();
-					let fds = [ring.fd().as_raw_fd()];
+					let mut polled = [
+						PollFd {
+							fd: ring.fd().as_raw_fd(),
+							events: POLLIN,
+							revents: 0,
+						},
+						PollFd {
+							fd: wake.as_raw_fd(),
+							events: POLLIN,
+							revents: 0,
+						},
+					];
 					let mut samples = Samples::new(Sampler::Pebs);
-					watch(
-						"a profile's",
-						&fds,
-						move || {
-							let _ = running.recv();
-						},
-						{
-							let (ring, samples) = (&mut ring, &mut samples);
-							move || {
-								ring.drain(std::process::id(), samples)?;
-								let _ = drained.send(ring.word(DATA_TAIL).load(Ordering::Relaxed));
-								Ok(())
-							}
-						},
-					)
+					poll_until("a profile's", &mut polled, || {
+						ring.drain(std::process::id(), &mut samples)?;
+						let _ = drained.send(ring.word(DATA_TAIL).load(Ordering::Relaxed));
+						Ok(())
+					})
 					.unwrap();
+					ring.drain(std::process::id(), &mut samples).unwrap();
 					samples
 				});
 				let deadline = Instant::now() + WATCHDOG;
 				// Linux wakes the reader when the head moves past each watermark. Wait for its
 				// tail before producing more, so descheduling the reader cannot fill this ring.
 				// Read past three rings since throttle and unthrottle records also move the head.
-				for mark in (watermark as u64..=3 * ring.size as u64).step_by(watermark as usize) {
+				for mark in (watermark as u64..=3 * ring.buf.size as u64).step_by(watermark as usize) {
 					while head.load(Ordering::Acquire) <= mark {
 						assert!(Instant::now() < deadline, "the kernel did not write past byte {mark}");
 						std::hint::spin_loop();
@@ -1635,6 +1917,226 @@ mod linux {
 				samples.count()
 			);
 			assert_eq!((samples.lost, samples.filled), (0, 0));
+		}
+
+		/// Synthetic in-memory perf ring buffer backed by an 8-byte-aligned buffer.
+		struct FakeRing {
+			storage: Vec<u64>,
+			offset: usize,
+			size: usize,
+			written: u64,
+		}
+
+		impl FakeRing {
+			fn new(size: usize) -> Self {
+				let offset = 4096;
+				let words = (offset + size).div_ceil(8);
+				Self {
+					storage: vec![0u64; words],
+					offset,
+					size,
+					written: 0,
+				}
+			}
+
+			fn buf(&mut self) -> RingBuf {
+				RingBuf::new(self.storage.as_mut_ptr().cast::<u8>(), self.offset, self.size)
+			}
+
+			fn push(&mut self, record: &[u8]) {
+				// SAFETY: `self.storage` holds `self.offset + self.size` bytes aligned to 8.
+				let data = unsafe { self.storage.as_mut_ptr().cast::<u8>().add(self.offset) };
+				let start = (self.written % self.size as u64) as usize;
+				let first = record.len().min(self.size - start);
+				// SAFETY: `start + first <= self.size` and `record.len() - first <= self.size`.
+				unsafe {
+					std::ptr::copy_nonoverlapping(record.as_ptr(), data.add(start), first);
+					if first < record.len() {
+						std::ptr::copy_nonoverlapping(record.as_ptr().add(first), data, record.len() - first);
+					}
+				}
+				self.written += record.len() as u64;
+				// SAFETY: `DATA_HEAD` is 8-byte aligned within the header page of `self.storage`.
+				let head = unsafe { AtomicU64::from_ptr(self.storage.as_mut_ptr().cast::<u8>().add(DATA_HEAD).cast()) };
+				head.store(self.written, Ordering::Release);
+			}
+		}
+
+		fn pebs_record(pid: u32, ip: u64, period: u64) -> Vec<u8> {
+			let mut record = Vec::with_capacity(MOST_RECORD);
+			record.extend(PERF_RECORD_SAMPLE.to_ne_bytes());
+			record.extend(PERF_RECORD_MISC_USER.to_ne_bytes());
+			record.extend((MOST_RECORD as u16).to_ne_bytes());
+			record.extend(ip.to_ne_bytes());
+			record.extend(pid.to_ne_bytes());
+			record.extend(pid.to_ne_bytes());
+			record.extend(period.to_ne_bytes());
+			record
+		}
+
+		fn control_record(kind: u32, payload: &[u8]) -> Vec<u8> {
+			let mut record = Vec::with_capacity(8 + payload.len());
+			record.extend(kind.to_ne_bytes());
+			record.extend(0u16.to_ne_bytes());
+			record.extend(((8 + payload.len()) as u16).to_ne_bytes());
+			record.extend(payload);
+			record
+		}
+
+		#[test]
+		fn ring_handles_wrap_around_split_headers_and_lost_throttle_records() {
+			let mut fake = FakeRing::new(256);
+			let mut ring = fake.buf();
+			let mut samples = Samples::new(Sampler::Pebs);
+
+			// Helper to advance `fake.written % 256` to `target` using drained padding records well below `room`.
+			let advance_to = |fake: &mut FakeRing, ring: &mut RingBuf, samples: &mut Samples, target: usize| {
+				let cur = (fake.written % 256) as usize;
+				let mut rem = (target + 256 - cur) % 256;
+				if rem > 0 && rem < 8 {
+					rem += 256;
+				}
+				while rem > 0 {
+					let step = if rem > 128 { 120 } else { rem };
+					fake.push(&control_record(99, &vec![0u8; step - 8]));
+					ring.drain(7, samples).unwrap();
+					rem -= step;
+				}
+				assert_eq!((fake.written % 256) as usize, target);
+			};
+
+			// Position the ring so a sample body wraps across byte 256 (starts at 240, 16+16 bytes).
+			advance_to(&mut fake, &mut ring, &mut samples, 240);
+			assert_eq!(ring.word(DATA_TAIL).load(Ordering::Acquire), 240);
+
+			let wrapped_sample = pebs_record(7, 0x1000, 100);
+			fake.push(&wrapped_sample); // bytes 240..272 (wraps at 256)
+			ring.drain(7, &mut samples).unwrap();
+			assert_eq!(samples.count(), 1);
+			assert_eq!(samples.user.get(&0x1000), Some(&100));
+			assert_eq!(ring.word(DATA_TAIL).load(Ordering::Acquire), 272);
+
+			// Test 8-byte header split across the wrap at EVERY split boundary 1..=7 bytes before end.
+			for rem in 1..=7usize {
+				advance_to(&mut fake, &mut ring, &mut samples, 256 - rem);
+
+				// Push a sample whose 8-byte header spans the wrap (`rem` bytes at tail, `8 - rem` at 0).
+				let ip = 0x2000 + rem as u64;
+				fake.push(&pebs_record(7, ip, 50));
+				// Follow immediately with LOST, LOST_SAMPLES, and THROTTLE records.
+				fake.push(&control_record(PERF_RECORD_LOST, &1u64.to_ne_bytes()));
+				fake.push(&control_record(PERF_RECORD_LOST_SAMPLES, &3u64.to_ne_bytes()));
+				fake.push(&control_record(PERF_RECORD_THROTTLE, &[0u8; 8]));
+				ring.drain(7, &mut samples).unwrap();
+				assert_eq!(samples.user.get(&ip), Some(&50), "header split rem={rem}");
+			}
+			assert_eq!(samples.count(), 1 + 7);
+			assert_eq!(samples.filled, 7);
+			assert_eq!(samples.lost, 7 * 3);
+			assert_eq!(samples.throttled, 7);
+
+			// Also test a THROTTLE record whose own 8-byte header splits 4+4 across wrap.
+			advance_to(&mut fake, &mut ring, &mut samples, 252);
+			fake.push(&control_record(PERF_RECORD_THROTTLE, &[0u8; 8]));
+			ring.drain(7, &mut samples).unwrap();
+			assert_eq!(samples.throttled, 8);
+		}
+
+		#[test]
+		fn ring_detects_full_buffer_and_rejects_corrupt_records() {
+			// Full-ring detection: 256-byte ring with MOST_RECORD = 32 -> room = 224.
+			let mut fake = FakeRing::new(256);
+			let mut ring = fake.buf();
+			for i in 0..7u64 {
+				fake.push(&pebs_record(7, 0x3000 + i, 10)); // 7 * 32 = 224 >= room
+			}
+			let mut seen = 0;
+			let filled = ring
+				.records(MOST_RECORD, |_, _, _| {
+					seen += 1;
+					Ok(())
+				})
+				.unwrap();
+			assert!(filled);
+			assert_eq!(seen, 7);
+
+			// Corrupt trailing fragment (< 8 bytes).
+			let mut fake = FakeRing::new(256);
+			let mut ring = fake.buf();
+			fake.push(&[1, 2, 3, 4]);
+			assert!(ring.records(MOST_RECORD, |_, _, _| Ok(())).is_err());
+
+			// Corrupt size < 8.
+			let mut fake = FakeRing::new(256);
+			let mut ring = fake.buf();
+			let mut bad = [0u8; 8];
+			bad[6..8].copy_from_slice(&4u16.to_ne_bytes());
+			fake.push(&bad);
+			assert!(ring.records(MOST_RECORD, |_, _, _| Ok(())).is_err());
+
+			// Corrupt size > head - tail.
+			let mut fake = FakeRing::new(256);
+			let mut ring = fake.buf();
+			let mut overrun = [0u8; 8];
+			overrun[6..8].copy_from_slice(&64u16.to_ne_bytes());
+			fake.push(&overrun);
+			assert!(ring.records(MOST_RECORD, |_, _, _| Ok(())).is_err());
+		}
+
+		#[test]
+		fn ring_preserves_acquire_release_ordering_across_threads() {
+			const TOTAL: u64 = 1000;
+			const RING_SIZE: usize = 256;
+			const OFFSET: usize = 4096;
+			let mut storage = vec![0u64; (OFFSET + RING_SIZE) / 8];
+			let base = storage.as_mut_ptr().cast::<u8>() as usize;
+
+			std::thread::scope(|scope| {
+				let producer = scope.spawn(move || {
+					let base = base as *mut u8;
+					// SAFETY: `storage` outlives the scoped thread and holds an 8-byte-aligned header
+					// page followed by `RING_SIZE` data bytes.
+					let (head, tail, data) = unsafe {
+						(
+							AtomicU64::from_ptr(base.add(DATA_HEAD).cast()),
+							AtomicU64::from_ptr(base.add(DATA_TAIL).cast()),
+							base.add(OFFSET),
+						)
+					};
+					let mut written = 0u64;
+					for i in 0..TOTAL {
+						let record = pebs_record(42, 0x10_0000 + i, 7);
+						while written - tail.load(Ordering::Acquire) > (RING_SIZE - MOST_RECORD * 2) as u64 {
+							std::hint::spin_loop();
+						}
+						let start = (written % RING_SIZE as u64) as usize;
+						let first = record.len().min(RING_SIZE - start);
+						// SAFETY: the consumer does not read past `head`, and `written - tail` leaves
+						// at least two records of free space so this write never overlaps `[tail, head)`.
+						unsafe {
+							std::ptr::copy_nonoverlapping(record.as_ptr(), data.add(start), first);
+							if first < record.len() {
+								std::ptr::copy_nonoverlapping(record.as_ptr().add(first), data, record.len() - first);
+							}
+						}
+						written += record.len() as u64;
+						head.store(written, Ordering::Release);
+					}
+				});
+
+				let mut ring = RingBuf::new(base as *mut u8, OFFSET, RING_SIZE);
+				let mut samples = Samples::new(Sampler::Pebs);
+				while samples.count() < TOTAL {
+					ring.drain(42, &mut samples).unwrap();
+					std::thread::yield_now();
+				}
+				producer.join().unwrap();
+				assert_eq!(samples.count(), TOTAL);
+				assert_eq!(samples.user.len(), TOTAL as usize);
+				for i in 0..TOTAL {
+					assert_eq!(samples.user.get(&(0x10_0000 + i)), Some(&7));
+				}
+			});
 		}
 	}
 }

@@ -50,8 +50,8 @@ path = "src/bin/cargo-swole.rs"
 test = false
 
 [dependencies]
-addr2line = { version = "0.27.1", default-features = false, features = ["loader"] }
-object = { version = "0.41.1", default-features = false, features = ["elf", "macho", "pe", "read_core", "std"] }
+addr2line = { version = "0.27.1", default-features = false, features = ["std"] }
+object = { version = "0.41.1", default-features = false, features = ["compression", "elf", "macho", "pe", "read_core", "std"] }
 rustc-demangle = "0.1.28"
 semver = "1.0.28"
 serde.workspace = true

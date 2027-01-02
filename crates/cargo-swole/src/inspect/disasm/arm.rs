@@ -11,7 +11,9 @@ use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::InstDecoder;
 
 use super::Table;
-use crate::inspect::{Insn, Names, Normal};
+#[cfg(test)]
+use crate::inspect::Names;
+use crate::inspect::{Insn, Normal};
 
 /// What an [`Elf`](super::super::Elf) this decodes holds.
 pub(in crate::inspect) const ARCHITECTURE: (object::Architecture, &str) = (object::Architecture::Aarch64, "aarch64");
@@ -38,21 +40,30 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
 	bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word))
 }
 
-/// Name PLT entries by the slot each jumps through: `adrp x16, page; ldr x17, [x16, #offset]`,
+/// Map PLT entry addresses to the GOT slot each jumps through: `adrp x16, page; ldr x17, [x16, #offset]`,
 /// behind a `bti c` where the linker marks branch targets.
-pub(in crate::inspect) fn plt(bytes: &[u8], start: u64, names: &mut Names) {
+pub(in crate::inspect) fn plt_entries(bytes: &[u8], start: u64) -> Vec<(u64, u64)> {
 	let words: Vec<u32> = words(bytes).collect();
+	let mut entries = Vec::new();
 	for (i, pair) in words.windows(2).enumerate() {
 		let address = start + 4 * i as u64;
 		if let Some(Kind::Adr { page: true, target }) = one(pair[0], address).map(|found| found.kind)
 			&& pair[0] & 31 == 16
 			&& pair[1] & 31 == 17
 			&& let Some((16, offset)) = low(pair[1])
-			&& let Some((_, name)) = names.get(&(target + offset))
 		{
 			let marked = i > 0 && words[i - 1] == BTI_C;
-			let name = Rc::from(format!("{name}@plt"));
-			names.insert(address - 4 * u64::from(marked), (0, name));
+			entries.push((address - 4 * u64::from(marked), target + offset));
+		}
+	}
+	entries
+}
+
+#[cfg(test)]
+pub(in crate::inspect) fn plt(bytes: &[u8], start: u64, names: &mut Names) {
+	for (entry, slot) in plt_entries(bytes, start) {
+		if let Some((_, name)) = names.get(&slot) {
+			names.insert(entry, (0, Rc::from(format!("{name}@plt"))));
 		}
 	}
 }
@@ -258,7 +269,7 @@ pub(in crate::inspect) fn decode_with_table(bytes: &[u8], start: u64, table: &Rc
 			let named = reference
 				.address
 				.filter(|to| branch_target.is_none() || !function.range.contains(to))
-				.and_then(|to| table.lookup(to).map(|(at, name)| (name.clone(), to - at)));
+				.and_then(|to| table.lookup(to).map(|(at, name)| (name, to - at)));
 			Insn {
 				address,
 				text: text(word, address, reference.address, named.as_ref()),

@@ -3,6 +3,7 @@
 //! given, from one run of the benchmark under SwoleSim costing every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
+mod diff;
 mod disasm;
 mod json;
 pub(crate) mod native;
@@ -15,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+use diff::{DIFFED, lcs, pair_scores};
+
 use crate::compare::{Checkout, Sides};
+use crate::elf::PagedFile;
 use crate::lifecycle::Capture as _;
 use crate::profile::{Benchmark, Costs, Function, Instr};
 use crate::{Job, Options, args, cargo, usage};
@@ -27,10 +31,8 @@ const DISASSEMBLED: usize = 3;
 /// The most source lines tabled.
 const LINES: usize = 10;
 
-/// The most executed instructions one function lists, hottest first, and the most instructions of
-/// either side's function a diff compares, since its table grows with their product.
+/// The most executed instructions one function lists, hottest first.
 const LISTED: usize = 120;
-const DIFFED: usize = 4000;
 
 /// The most copies of a function that are tried against one of the other side's, and how much of
 /// the two a copy's instructions must share to be the same code.
@@ -470,12 +472,33 @@ fn crate_file(rest: &str) -> Option<&str> {
 	rest.strip_prefix("src/")?.split_once('/').map(|(_, file)| file)
 }
 
-/// The ELF's text and data symbols, keyed by address. The formatter owns a handle to the same
-/// names the diff compares.
+/// The ELF's text and data symbols, keyed by address. Used by disassembly unit tests.
+#[cfg(all(test, swole_sim))]
 type Names = BTreeMap<u64, (u64, Rc<str>)>;
 
-/// Keep the code with its symbols: another build can replace the file before the diff runs.
-#[derive(Default)]
+/// Where executable section bytes come from: on-demand verified reads from an open descriptor, or
+/// in-memory buffers for unit tests.
+enum CodeSource {
+	File {
+		file: Rc<PagedFile>,
+		/// Each executable section's `(file_offset, file_size)` keyed by virtual address.
+		sections: BTreeMap<u64, (u64, u64)>,
+	},
+	#[cfg(test)]
+	Memory(BTreeMap<u64, Vec<u8>>),
+}
+
+#[cfg(test)]
+impl Default for CodeSource {
+	fn default() -> Self {
+		Self::Memory(BTreeMap::new())
+	}
+}
+
+/// Keep an open descriptor to the executable with its symbol index: an atomic unlink+rename build
+/// cannot replace our inode before the diff runs, while in-place truncation or modification fails
+/// loudly on verified reads.
+#[cfg_attr(test, derive(Default))]
 struct Elf {
 	/// Each sized function symbol's address and size, by address.
 	symbols: Vec<(u64, u64)>,
@@ -483,86 +506,124 @@ struct Elf {
 	table: Rc<disasm::Table>,
 	/// The report measures `.text`, but a hot function can live in any executable section.
 	text_size: u64,
-	code: BTreeMap<u64, Vec<u8>>,
+	code: CodeSource,
 }
 
 impl Elf {
+	#[cfg(all(test, swole_sim))]
+	fn from_memory(sections: impl IntoIterator<Item = (u64, Vec<u8>)>) -> Self {
+		Self {
+			code: CodeSource::Memory(sections.into_iter().collect()),
+			..Self::default()
+		}
+	}
+
 	fn load(path: &Path) -> Result<Self, String> {
-		use object::{Object as _, ObjectSection as _, ObjectSymbol as _, ObjectSymbolTable as _};
-		let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-		let file = object::File::parse(&*data).map_err(|e| format!("{} is not an executable: {e}", path.display()))?;
-		if file.format() != object::BinaryFormat::Elf || file.architecture() != disasm::ARCHITECTURE.0 {
+		let file = PagedFile::open(path)?;
+		Self::from_paged(file)
+	}
+
+	fn from_paged(file: Rc<PagedFile>) -> Result<Self, String> {
+		use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+		let path = file.path().to_owned();
+		let cache = file.read_cache();
+		let parsed = object::File::parse(&cache).map_err(|e| {
+			file.verify()
+				.err()
+				.unwrap_or_else(|| format!("{} is not an executable: {e}", path.display()))
+		})?;
+		if parsed.format() != object::BinaryFormat::Elf || parsed.architecture() != disasm::ARCHITECTURE.0 {
 			return Err(format!(
 				"{} is not an {} ELF file",
 				path.display(),
 				disasm::ARCHITECTURE.1
 			));
 		}
-		let text_size = file
+		let text_size = parsed
 			.section_by_name(".text")
 			.ok_or_else(|| format!("{} has no .text", path.display()))?
 			.size();
-		let mut symbols: Vec<_> = file
+		let mut symbols: Vec<_> = parsed
 			.symbols()
 			.filter(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.size() > 0)
 			.map(|symbol| (symbol.address(), symbol.size()))
 			.collect();
-		symbols.sort();
+		symbols.sort_unstable();
 		let index = crate::sampling::symbol_index(&symbols);
-		// The symbol map also covers data and, in a stripped library, dynamic symbols.
-		let mut names: Names = file
-			.symbol_map()
-			.symbols()
-			.iter()
-			.map(|s| (s.address(), (s.size(), Rc::from(crate::sampling::demangle(s.name())))))
-			.collect();
-		// Imported functions have no definition here. A call can read the relocated GOT slot
-		// directly, or branch to a PLT stub that jumps through it.
-		if let (Some(table), Some(relocations)) = (file.dynamic_symbol_table(), file.dynamic_relocations()) {
-			for (slot, relocation) in relocations {
-				if let object::RelocationFlags::Elf { r_type } = relocation.flags()
-					&& disasm::import_slot(r_type)
-					&& let object::RelocationTarget::Symbol(index) = relocation.target()
-					&& let Ok(symbol) = table.symbol_by_index(index)
-					&& let Ok(name) = symbol.name()
-				{
-					names.insert(slot, (0, Rc::from(crate::sampling::demangle(name))));
-				}
-			}
-		}
-		let mut code = BTreeMap::new();
-		for section in file.sections().filter(|s| s.kind() == object::SectionKind::Text) {
-			let bytes = section.data().map_err(|e| {
-				format!(
-					"cannot read code at {:#x} of {}: {e}",
-					section.address(),
-					path.display()
-				)
-			})?;
-			if matches!(section.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")) {
-				disasm::plt(bytes, section.address(), &mut names);
-			}
-			code.insert(section.address(), bytes.to_vec());
-		}
-		let table = Rc::new(disasm::Table::new(&names));
+		let (table, sections) = build_disasm_table(&parsed, &path)?;
+		file.verify()?;
 		Ok(Self {
 			symbols,
 			index,
-			table,
+			table: Rc::new(table),
 			text_size,
-			code,
+			code: CodeSource::File { file, sections },
+		})
+	}
+
+	fn from_object(object: &crate::sampling::Object) -> Result<Self, String> {
+		let file = object.file();
+		let path = file.path();
+		if object.architecture() != disasm::ARCHITECTURE.0 {
+			return Err(format!(
+				"{} is not an {} ELF file",
+				path.display(),
+				disasm::ARCHITECTURE.1
+			));
+		}
+		let text_size = object
+			.text_size()
+			.ok_or_else(|| format!("{} has no .text", path.display()))?;
+		let table = table_from_object(object)?;
+		file.verify()?;
+		Ok(Self {
+			symbols: Vec::new(),
+			index: crate::sampling::SymbolIndex::default(),
+			table: Rc::new(table),
+			text_size,
+			code: CodeSource::File {
+				file,
+				sections: object.executable_sections().clone(),
+			},
 		})
 	}
 
 	fn decode(&self, start: u64, size: u64) -> Result<Vec<Insn>, String> {
-		use object::read::ReadRef as _;
-		let bytes = self
-			.code
-			.range(..=start)
-			.next_back()
-			.and_then(|(&address, bytes)| bytes.as_slice().read_bytes_at(start - address, size).ok())
-			.filter(|bytes| !bytes.is_empty())
-			.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+		if size == 0 {
+			return Err(format!("no code for a {size}-byte function at {start:#x}"));
+		}
+		let owned;
+		let bytes: &[u8] = match &self.code {
+			CodeSource::File { file, sections } => {
+				let (&section_addr, &(file_offset, section_size)) = sections
+					.range(..=start)
+					.next_back()
+					.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+				let rel = start - section_addr;
+				let end = rel
+					.checked_add(size)
+					.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+				if end > section_size {
+					return Err(format!("no code for a {size}-byte function at {start:#x}"));
+				}
+				let len =
+					usize::try_from(size).map_err(|_| format!("no code for a {size}-byte function at {start:#x}"))?;
+				let read_off = file_offset
+					.checked_add(rel)
+					.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?;
+				owned = file.read_verified(read_off, len)?;
+				&owned
+			}
+			#[cfg(test)]
+			CodeSource::Memory(code) => {
+				use object::read::ReadRef as _;
+				code.range(..=start)
+					.next_back()
+					.and_then(|(&address, bytes)| bytes.as_slice().read_bytes_at(start - address, size).ok())
+					.filter(|bytes| !bytes.is_empty())
+					.ok_or_else(|| format!("no code for a {size}-byte function at {start:#x}"))?
+			}
+		};
 		disasm::decode_with_table(bytes, start, &self.table)
 	}
 
@@ -594,6 +655,144 @@ impl Elf {
 		}
 		crate::sampling::symbol(&self.symbols, &self.index, address).map(|&(start, size)| (start, size))
 	}
+}
+
+/// Imported GOT slot or PLT entry: `(address, name_offset, name_len, is_plt)`.
+pub(crate) type ImportEntry = (u64, u32, u32, bool);
+
+/// Executable section file ranges keyed by virtual address: `vaddr -> (file_offset, file_size)`.
+pub(crate) type CodeSections = BTreeMap<u64, (u64, u64)>;
+
+/// Collects imported GOT slot and PLT entry overrides from `parsed` without copying `.text`,
+/// returning `(address, name_offset, name_len, is_plt)` sorted by address.
+pub(crate) fn collect_imports<'data, R: object::ReadRef<'data>>(
+	parsed: &object::File<'data, R>,
+	path: &Path,
+	strings: &mut String,
+	symbol_map: &[(u64, u64, u32, u32)],
+) -> Result<(Vec<ImportEntry>, CodeSections), String> {
+	use object::{Object as _, ObjectSection as _, ObjectSymbol as _, ObjectSymbolTable as _};
+	let mut overrides: BTreeMap<u64, (u32, u32, bool)> = BTreeMap::new();
+	// Imported functions have no definition here. A call can read the relocated GOT slot
+	// directly, or branch to a PLT stub that jumps through it.
+	if let (Some(table), Some(relocations)) = (parsed.dynamic_symbol_table(), parsed.dynamic_relocations()) {
+		for (slot, relocation) in relocations {
+			if let object::RelocationFlags::Elf { r_type } = relocation.flags()
+				&& disasm::import_slot(r_type)
+				&& let object::RelocationTarget::Symbol(index) = relocation.target()
+				&& let Ok(symbol) = table.symbol_by_index(index)
+				&& let Ok(name) = symbol.name()
+				&& let (Ok(off), Ok(len)) = (u32::try_from(strings.len()), u32::try_from(name.len()))
+			{
+				strings.push_str(name);
+				overrides.insert(slot, (off, len, false));
+			}
+		}
+	}
+	let mut sections = BTreeMap::new();
+	for section in parsed.sections().filter(|s| s.kind() == object::SectionKind::Text) {
+		if let Some((offset, size)) = section.file_range() {
+			sections.insert(section.address(), (offset, size));
+		}
+		if matches!(section.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")) {
+			let bytes = section.data().map_err(|e| {
+				format!(
+					"cannot read code at {:#x} of {}: {e}",
+					section.address(),
+					path.display()
+				)
+			})?;
+			for (entry, slot) in disasm::plt_entries(bytes, section.address()) {
+				let target = overrides.get(&slot).map(|&(off, len, _)| (off, len)).or_else(|| {
+					let idx = symbol_map.binary_search_by_key(&slot, |&(addr, ..)| addr).ok()?;
+					let (_, _, off, len) = symbol_map[idx];
+					Some((off, len))
+				});
+				if let Some((off, len)) = target {
+					overrides.insert(entry, (off, len, true));
+				}
+			}
+		}
+	}
+	let imports = overrides
+		.into_iter()
+		.map(|(addr, (off, len, plt))| (addr, off, len, plt))
+		.collect();
+	Ok((imports, sections))
+}
+
+fn merge_table(
+	strings: Rc<str>,
+	symbol_map: &[(u64, u64, u32, u32)],
+	imports: &[(u64, u32, u32, bool)],
+) -> disasm::Table {
+	let mut entries = Vec::with_capacity(symbol_map.len() + imports.len());
+	let (mut i, mut j) = (0, 0);
+	let push_span = |entries: &mut Vec<disasm::Entry>, start: u64, size: u64, off: u32, len: u32, plt: bool| {
+		let kind = if plt {
+			disasm::NameKind::RawPlt
+		} else {
+			disasm::NameKind::Raw
+		};
+		if let Some(name) = disasm::NameSpan::from_parts(off, len, kind) {
+			entries.push(disasm::Entry { start, size, name });
+		}
+	};
+	while i < symbol_map.len() && j < imports.len() {
+		let (sa, ss, so, sl) = symbol_map[i];
+		let (ia, io, il, ip) = imports[j];
+		match sa.cmp(&ia) {
+			std::cmp::Ordering::Less => {
+				push_span(&mut entries, sa, ss, so, sl, false);
+				i += 1;
+			}
+			std::cmp::Ordering::Greater => {
+				push_span(&mut entries, ia, 0, io, il, ip);
+				j += 1;
+			}
+			std::cmp::Ordering::Equal => {
+				push_span(&mut entries, ia, 0, io, il, ip);
+				while i < symbol_map.len() && symbol_map[i].0 == ia {
+					i += 1;
+				}
+				j += 1;
+			}
+		}
+	}
+	while i < symbol_map.len() {
+		let (sa, ss, so, sl) = symbol_map[i];
+		push_span(&mut entries, sa, ss, so, sl, false);
+		i += 1;
+	}
+	while j < imports.len() {
+		let (ia, io, il, ip) = imports[j];
+		push_span(&mut entries, ia, 0, io, il, ip);
+		j += 1;
+	}
+	disasm::Table::from_raw(strings, entries)
+}
+
+fn build_disasm_table<'data, R: object::ReadRef<'data>>(
+	parsed: &object::File<'data, R>,
+	path: &Path,
+) -> Result<(disasm::Table, CodeSections), String> {
+	use object::Object as _;
+	let raw_map = parsed.symbol_map();
+	let mut strings = String::new();
+	let mut symbol_map = Vec::with_capacity(raw_map.symbols().len());
+	for s in raw_map.symbols() {
+		let name = s.name();
+		if let (Ok(off), Ok(len)) = (u32::try_from(strings.len()), u32::try_from(name.len())) {
+			strings.push_str(name);
+			symbol_map.push((s.address(), s.size(), off, len));
+		}
+	}
+	let (imports, sections) = collect_imports(parsed, path, &mut strings, &symbol_map)?;
+	Ok((merge_table(Rc::from(strings), &symbol_map, &imports), sections))
+}
+
+fn table_from_object(object: &crate::sampling::Object) -> Result<disasm::Table, String> {
+	Ok(merge_table(object.strings(), object.symbol_map(), object.imports()))
 }
 
 /// The size of the `.text` of each executable a set of jobs runs, read once each: a target's
@@ -940,17 +1139,9 @@ fn pairs<'a>(
 			Ok(tried)
 		};
 		let (was, is) = (tried(base, &was)?, tried(head, &is)?);
-		let resemblance = |a: &[Insn], b: &[Insn]| -> f64 {
-			if a.is_empty() || b.is_empty() {
-				return 0.0;
-			}
-			let same = lcs(a, b).iter().filter(|step| matches!(step, Step::Same(..))).count();
-			2.0 * same as f64 / (a.len() + b.len()) as f64
-		};
-		let scores: Vec<Vec<f64>> = was
-			.iter()
-			.map(|(_, was)| is.iter().map(|(_, is)| resemblance(was, is)).collect())
-			.collect();
+		let was_slices: Vec<&[Insn]> = was.iter().map(|(_, insns)| insns.as_slice()).collect();
+		let is_slices: Vec<&[Insn]> = is.iter().map(|(_, insns)| insns.as_slice()).collect();
+		let scores = pair_scores(&was_slices, &is_slices, RESEMBLANCE);
 		for (b, h) in mutual(&scores) {
 			pairs.insert((function, is[h].0), was[b].0);
 		}
@@ -1171,7 +1362,7 @@ struct Insn {
 	normal: Normal,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Normal {
 	instruction: disasm::Code,
 	symbol: Option<(Rc<str>, u64)>,
@@ -1295,40 +1486,7 @@ enum Step {
 	Add(usize),
 }
 
-/// The edits that turn `a` into `b`, by their longest common subsequence.
-fn lcs(a: &[Insn], b: &[Insn]) -> Vec<Step> {
-	let (n, m) = (a.len(), b.len());
-	// `table[i][j]` is the length of the longest common subsequence of `a[i..]` and `b[j..]`.
-	let mut table = vec![0u16; (n + 1) * (m + 1)];
-	let at = |i: usize, j: usize| i * (m + 1) + j;
-	for i in (0..n).rev() {
-		for j in (0..m).rev() {
-			table[at(i, j)] = if a[i].normal == b[j].normal {
-				table[at(i + 1, j + 1)] + 1
-			} else {
-				table[at(i + 1, j)].max(table[at(i, j + 1)])
-			};
-		}
-	}
-	let (mut i, mut j) = (0, 0);
-	let mut steps = Vec::new();
-	while i < n || j < m {
-		if i < n && j < m && a[i].normal == b[j].normal {
-			steps.push(Step::Same(i, j));
-			i += 1;
-			j += 1;
-		} else if j == m || (i < n && table[at(i + 1, j)] >= table[at(i, j + 1)]) {
-			steps.push(Step::Del(i));
-			i += 1;
-		} else {
-			steps.push(Step::Add(j));
-			j += 1;
-		}
-	}
-	steps
-}
-
-/// Keep the quadratic alignment bounded, and distinguish an oversized diff from identical code.
+/// Keep the alignment bounded, and distinguish an oversized diff from identical code.
 fn edits(before: &[Insn], after: &[Insn]) -> Option<Vec<Step>> {
 	if before.len() > DIFFED || after.len() > DIFFED {
 		return None;
@@ -1631,11 +1789,11 @@ mod tests {
 				let assembly = Assembly {
 					spot: &spots[0],
 					insns: if before {
-						vec![code.insns[0].clone(); 4001]
+						vec![code.insns[0].clone(); DIFFED + 1]
 					} else {
 						code.insns.clone()
 					},
-					before: before.then(|| (&spots[1], vec![code.insns[0].clone(); 4001])),
+					before: before.then(|| (&spots[1], vec![code.insns[0].clone(); DIFFED + 1])),
 					unpaired,
 				};
 				let document = json::document(
@@ -1865,5 +2023,62 @@ mod tests {
 		);
 		assert_eq!(homeless.shown("src/lib.rs"), "src/lib.rs");
 		assert_eq!(homeless.shown("/usr/include/stdio.h"), "/usr/include/stdio.h");
+	}
+
+	#[cfg(swole_sim)]
+	#[test]
+	fn elf_demangles_lazily_and_fails_loudly_on_truncation() {
+		let dir = cargo::Scratch::create().unwrap();
+		let copy = dir.0.join("self-bin");
+		std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+		let elf = Elf::load(&copy).unwrap();
+		// No symbols are demangled up front when loading the executable.
+		assert!(elf.table.entry_count() > 100);
+		assert_eq!(elf.table.demangled_count(), 0);
+		// Decoding one small function demangles only the symbols it references.
+		let &(start, size) = elf
+			.symbols
+			.iter()
+			.find(|&&(_, size)| (8..=256).contains(&size))
+			.unwrap();
+		let insns = elf.decode(start, size).unwrap();
+		assert!(!insns.is_empty());
+		assert!(
+			elf.table.demangled_count() < elf.table.entry_count() / 10,
+			"demangled {} of {} entries for one function",
+			elf.table.demangled_count(),
+			elf.table.entry_count()
+		);
+		// Truncating the mapped binary in place fails loudly on subsequent decode without SIGBUS.
+		std::fs::OpenOptions::new()
+			.write(true)
+			.open(&copy)
+			.unwrap()
+			.set_len(64)
+			.unwrap();
+		let err = elf.decode(start, size).err().unwrap();
+		assert!(err.contains("truncated") || err.contains("changed"), "{err}");
+	}
+
+	#[cfg(swole_sim)]
+	#[test]
+	fn merge_table_import_overrides_all_duplicate_symbols_at_same_address() {
+		let strings: Rc<str> = Rc::from("dup_one_dup_two_imp_plt");
+		let symbol_map = [
+			(0x1000, 16, 0, 7), // dup_one
+			(0x1000, 32, 8, 7), // dup_two at the same address
+			(0x2000, 16, 0, 7), // unrelated later symbol
+		];
+		let imports = [(0x1000, 16, 7, true)]; // imp_plt@plt
+		let table = merge_table(strings, &symbol_map, &imports);
+		assert_eq!(table.entry_count(), 2);
+		assert_eq!(
+			table.lookup(0x1000).map(|(addr, name)| (addr, name.to_string())),
+			Some((0x1000, "imp_plt@plt".to_owned()))
+		);
+		assert_eq!(
+			table.lookup(0x2000).map(|(addr, name)| (addr, name.to_string())),
+			Some((0x2000, "dup_one".to_owned()))
+		);
 	}
 }

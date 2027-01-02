@@ -43,6 +43,11 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
+#[cfg_attr(
+	not(swole_sim),
+	allow(dead_code, reason = "only inspect and native sampling read ELF files")
+)]
+pub(crate) mod elf;
 #[cfg_attr(not(swole_sim), allow(dead_code, reason = "only SwoleSim counts sim"))]
 mod profile;
 /// No host but Linux holds the bench lock or pins a CPU.
